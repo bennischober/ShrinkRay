@@ -81,29 +81,44 @@
   // ── per-title status: one derivation, read by the cells, the chips and
   // the totals, so the three can never disagree ──
   const normPath = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
-  const queuedSet = $derived(
-    new Set(
-      jobs
-        .filter((j) => j.state === 'queued')
-        .flatMap((j) => jobPaths(j))
-        .map(normPath),
-    ),
-  )
+  // the queue's line order is creation order (the job id): a queued job's
+  // position is 1 + the queued jobs created before it — the trail's
+  // newest-first order cannot carry it
+  const queuedPositions = $derived.by(() => {
+    const map = new Map<string, number>()
+    const queued = jobs.filter((j) => j.state === 'queued' && j.id != null)
+    ;[...queued]
+      .sort((a, b) => (a.id as number) - (b.id as number))
+      .forEach((j, i) => {
+        for (const p of jobPaths(j)) {
+          const key = normPath(p)
+          if (!map.has(key)) map.set(key, i + 1)
+        }
+      })
+    return map
+  })
 
-  // the newest failed per-movie outcome per title name: the snapshot is
-  // newest-first, so the first hit per name is the newest (issue #665)
+  // the newest outcome per title name decides whether a failure still
+  // reads: the trail is newest-first, so the first hit per name is the
+  // newest (issue #665) — a title that failed once and was later encoded
+  // or skipped shows its real state, not the superseded failure
   const failedReasons = $derived.by(() => {
-    const map = new Map<string, string>()
+    const newest = new Map<string, { failed: boolean; reason: string }>()
     for (const job of jobs) {
       if (job.kind !== 'encode' && job.kind !== 'plan') continue
       const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
       const list = job.kind === 'encode' ? r?.outcomes : r?.plans
       if (!list) continue
       for (const o of list) {
-        if (!isFailedOutcome(o) || map.has(o.movie)) continue
-        map.set(o.movie, o.error ?? o.reason ?? 'the encode failed')
+        if (newest.has(o.movie)) continue
+        newest.set(o.movie, {
+          failed: isFailedOutcome(o),
+          reason: o.error ?? o.reason ?? 'the encode failed',
+        })
       }
     }
+    const map = new Map<string, string>()
+    for (const [name, o] of newest) if (o.failed) map.set(name, o.reason)
     return map
   })
 
@@ -116,7 +131,8 @@
         libraryStatus(m, {
           runningHere: running?.path != null && running.path === m.path,
           runningStage: running?.stage ?? null,
-          queuedHere: queuedSet.has(normPath(m.path)),
+          queuedHere: queuedPositions.has(normPath(m.path)),
+          queuedPosition: queuedPositions.get(normPath(m.path)) ?? null,
           failedReason: failedReasons.get(m.name) ?? null,
         }),
       )

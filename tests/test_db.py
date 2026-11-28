@@ -1172,6 +1172,14 @@ class TestDb(unittest.TestCase):
             body = client.get("/api/library").json()
             entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
             self.assertTrue(entry["plan"]["stale"])
+            # a sub-second mtime shift (2-second mtime granularity on
+            # FAT/exFAT) stays fresh — the same 1.0 s tolerance /api/movie
+            # applies to the live file (issue #752 round 1, finding 3)
+            self.connection.execute("UPDATE files SET mtime = 100.5 WHERE id = ?", (file_id,))
+            self.connection.commit()
+            body = client.get("/api/library").json()
+            entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
+            self.assertFalse(entry["plan"]["stale"])
         finally:
             app_module.state.shutdown()
             app_module.state = None

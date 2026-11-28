@@ -1498,7 +1498,11 @@ def library(
                     "encoder": r["plan_encoder"],
                     "encoder_preset": r["plan_preset"],
                     "target_vmaf": r["plan_target"],
-                    "stale": r["plan_mtime"] != r["mtime"],
+                    # the same 1.0 s mtime tolerance /api/movie applies to the
+                    # live file, applied to the stored values — not the same
+                    # check: this one reads the database only (no stat, no
+                    # size comparison); the title page re-probes the file
+                    "stale": abs(r["plan_mtime"] - r["mtime"]) > 1.0,
                 }
                 if r["plan_mtime"] is not None
                 else None

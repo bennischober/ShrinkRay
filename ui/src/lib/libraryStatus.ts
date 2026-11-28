@@ -42,6 +42,9 @@ export interface LibraryStatusContext {
   runningStage?: string | null
   /** A queued job targets this path. */
   queuedHere?: boolean
+  /** This title's 1-based position in the queue, when queuedHere — the
+   * issue's "Queued (#2 in line)". Null when the trail carries no id. */
+  queuedPosition?: number | null
   /** The newest failed per-movie outcome's raw error or reason, already
    * resolved from the job trail with `isFailedOutcome` (issue #665). */
   failedReason?: string | null
@@ -74,7 +77,12 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     const label = stage != null ? (STAGE_LABELS[stage] ?? stage) : null
     return { key: 'in-progress', text: label ? `In progress — ${label}…` : 'In progress…' }
   }
-  if (ctx.queuedHere) return { key: 'queued', text: 'Queued' }
+  if (ctx.queuedHere) {
+    return {
+      key: 'queued',
+      text: ctx.queuedPosition != null ? `Queued (#${ctx.queuedPosition} in line)` : 'Queued',
+    }
+  }
   if (movie.missing) {
     return {
       key: 'missing',

@@ -221,18 +221,19 @@ describe('LibraryPage', () => {
   })
 
   // Zef-X's recorded decision on #634: 'Category' left the vocabulary — the
-  // filter is a folder filter, and both layouts show sensible folder values
+  // filter is a folder filter over the top-level folder (get_category's
+  // first path part), and both layouts show real folder values
   it('the folder filter lists both layouts and no Category vocabulary remains', () => {
     renderLibrary({
       movies: [
         movie({ path: '/root/Zerberus/a.mkv', name: 'a', category: 'Zerberus' }),
-        movie({ path: '/root/Movies/Zerberus Archiv/b.mkv', name: 'b', category: 'Movies/Zerberus Archiv' }),
+        movie({ path: '/root/Movies/Zerberus Archiv/b.mkv', name: 'b', category: 'Movies' }),
       ],
     })
     const select = screen.getByLabelText('Filter by folder') as HTMLSelectElement
     const options = [...select.options].map((o) => o.value)
     expect(options).toContain('Zerberus')
-    expect(options).toContain('Movies/Zerberus Archiv')
+    expect(options).toContain('Movies')
     expect(screen.queryByText(/^Category/)).toBeNull()
     expect(screen.getByRole('columnheader', { name: 'File' })).toBeTruthy()
   })
@@ -260,6 +261,56 @@ describe('LibraryPage', () => {
     })
     const swatch = container.querySelector('.bare-swatch') as HTMLElement
     expect(swatch.getAttribute('title')).toBe('Not yet decided')
+  })
+
+  // issue #752 round 1 finding 1: a failure only reads while it is the
+  // title's NEWEST outcome — a title that failed once and was later
+  // encoded shows its real state, and its realised saving counts
+  it('a superseded failure does not keep the row Failed', () => {
+    renderLibrary({
+      movies: [movie({ path: '/m/a.mkv', name: 'a.mkv', size: 3 * GIB, encode: encode() })],
+      jobs: [
+        // the trail is newest-first: the later, successful encode job first
+        {
+          id: 2,
+          kind: 'encode',
+          payload: { path: '/m/a.mkv' },
+          state: 'done',
+          result: {
+            outcomes: [
+              { movie: 'a.mkv', state: 'encoded', input_size: 3 * GIB, output_size: GIB },
+            ],
+          },
+          error: null,
+        },
+        {
+          id: 1,
+          kind: 'encode',
+          payload: { path: '/m/a.mkv' },
+          state: 'done',
+          result: {
+            outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'HandBrake exited with code 1' }],
+          },
+          error: null,
+        },
+      ],
+    })
+    expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
+    expect(screen.queryByText(/^Failed/)).toBeNull()
+  })
+
+  // issue #752 round 1 finding 5: the queued status carries its position
+  // in line (the issue's "Queued (#2 in line)") — by job id, the queue's
+  // creation order, regardless of the trail's newest-first order
+  it('a queued title reads its position in line', () => {
+    renderLibrary({
+      movies: [movie({ path: '/m/a.mkv', name: 'a.mkv' })],
+      jobs: [
+        { id: 7, kind: 'encode', payload: { path: '/m/a.mkv' }, state: 'queued', result: null, error: null },
+        { id: 3, kind: 'encode', payload: { path: '/m/b.mkv' }, state: 'queued', result: null, error: null },
+      ],
+    })
+    expect(screen.getByText('Queued (#2 in line)')).toBeTruthy()
   })
 
   it('a running job on this path renders the shared live-progress surface', () => {
