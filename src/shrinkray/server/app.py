@@ -104,6 +104,9 @@ _LIBRARY_FROM = """
             LEFT JOIN encodes e ON e.id = (
                 SELECT id FROM encodes WHERE file_id = f.id ORDER BY id DESC LIMIT 1
             )
+            LEFT JOIN plans p ON p.id = (
+                SELECT id FROM plans WHERE file_id = f.id ORDER BY id DESC LIMIT 1
+            )
             LEFT JOIN (
                 SELECT e.file_id,
                        MIN(CASE WHEN e.output_file = f.path THEN e.id END)
@@ -1403,6 +1406,9 @@ def library(
                    COALESCE((SELECT MAX(mtime) FROM files), 0),
                    COALESCE((SELECT COUNT(*) FROM files WHERE missing_scans > 0), 0),
                    COALESCE((SELECT COUNT(*) FROM encodes WHERE outcome != 'applied'), 0),
+                   -- a stored plan is library state too (issue #634): the Status
+                   -- column reads it, so a new plan must move the fingerprint
+                   COALESCE((SELECT MAX(id) FROM plans), 0),
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
@@ -1418,11 +1424,16 @@ def library(
         lambda c: c.execute(
             f"""
             SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                   f.size, f.hdr, f.missing_scans, f.missing_since,
+                   f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                    e.encode_seconds, e.outcome, e.outcome_reason, e.output_file,
                    e.probe_count, e.probe_seconds, e.tool_versions,
+                   p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
+                   p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
+                   p.created_at AS plan_created, p.target_vmaf AS plan_target,
+                   p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
+                   p.input_mtime AS plan_mtime,
                    {_RECLAIMED_COLUMN}
             {_LIBRARY_FROM}
             ORDER BY f.category, f.name
@@ -1472,6 +1483,30 @@ def library(
                 or r["output_size"] == r["size"]
             )
             else None,
+            # the stored plan per title (issue #634): the Status column's
+            # "Planned — ~x GB saving at CRF y" reads it; stale = the file's
+            # mtime moved since the plan was probed (the same flag /api/movie
+            # computes); None when the title has no plan row (input_mtime is
+            # NOT NULL on every plan row, so it is the existence test)
+            "plan": (
+                {
+                    "crf": r["plan_crf"],
+                    "achieved_vmaf": r["plan_vmaf"],
+                    "skipped_reason": r["plan_reason"],
+                    "estimated_size": r["plan_size"],
+                    "created_at": r["plan_created"],
+                    "encoder": r["plan_encoder"],
+                    "encoder_preset": r["plan_preset"],
+                    "target_vmaf": r["plan_target"],
+                    # the same 1.0 s mtime tolerance /api/movie applies to the
+                    # live file, applied to the stored values — not the same
+                    # check: this one reads the database only (no stat, no
+                    # size comparison); the title page re-probes the file
+                    "stale": abs(r["plan_mtime"] - r["mtime"]) > 1.0,
+                }
+                if r["plan_mtime"] is not None
+                else None
+            ),
         }
         for r in rows
     ]

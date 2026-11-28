@@ -89,4 +89,18 @@ describe('the shell data states (issue #629)', () => {
     expect(container.querySelector('.hero h2')!.textContent).toContain('Legend')
     window.location.hash = ''
   })
+  it('the library view mirror never rewrites a non-library hash — the deep link stays routable', () => {
+    mode = 'pending'
+    window.location.hash = '#/movie'
+    sessionStorage.setItem('sr.detail', '/media/Legend (2015)/Legend.mkv')
+    const { unmount } = render(App)
+    // at load on #/movie the shell resolves the detail from sessionStorage
+    // and mounts the library page, whose view mirror fires on mount: the
+    // guard must leave a hash that is not the library's untouched, or a
+    // reload loses the deep link (issue #752 round 1, finding 2)
+    expect(window.location.hash).toBe('#/movie')
+    unmount()
+    sessionStorage.removeItem('sr.detail')
+    window.location.hash = ''
+  })
 })

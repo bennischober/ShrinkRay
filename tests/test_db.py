@@ -1112,6 +1112,128 @@ class TestDb(unittest.TestCase):
             app_module.state.shutdown()
             app_module.state = None
 
+    def test_the_library_entry_carries_the_stored_plan(self):
+        """Issue #634: the library's entry carries the latest stored plan
+        (the Status column's "Planned — ~x GB saving at CRF y" reads it);
+        stale = the file's mtime moved since the plan was probed; a title
+        with no plan reads null."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            client = TestClient(fast_app)
+            file_id = db.upsert_file(
+                self.connection,
+                db.MovieRecord(
+                    path=Path("D:/x/planned.mkv"),
+                    mtime=100.0,
+                    size=16,
+                    name="planned",
+                    category="Cat",
+                ),
+            )
+            self.connection.commit()
+            body = client.get("/api/library").json()
+            entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
+            self.assertIsNone(entry["plan"], "a title without a plan read one")
+            db.save_plan(
+                self.connection,
+                file_id=file_id,
+                chosen_crf=22,
+                achieved_vmaf=96.1,
+                crop=None,
+                probes=[],
+                skipped_reason=None,
+                estimated_size=6,
+                input_mtime=100.0,
+                input_size=16,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=32,
+                sample_count=7,
+                sample_seconds=5.0,
+            )
+            self.connection.commit()
+            body = client.get("/api/library").json()
+            entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
+            self.assertEqual(entry["plan"]["crf"], 22)
+            self.assertEqual(entry["plan"]["estimated_size"], 6)
+            self.assertIsNone(entry["plan"]["skipped_reason"])
+            self.assertFalse(entry["plan"]["stale"])
+            # the file's mtime moved since the plan was probed
+            self.connection.execute("UPDATE files SET mtime = mtime + 10 WHERE id = ?", (file_id,))
+            self.connection.commit()
+            body = client.get("/api/library").json()
+            entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
+            self.assertTrue(entry["plan"]["stale"])
+            # a sub-second mtime shift (2-second mtime granularity on
+            # FAT/exFAT) stays fresh — the same 1.0 s tolerance /api/movie
+            # applies to the live file (issue #752 round 1, finding 3)
+            self.connection.execute("UPDATE files SET mtime = 100.5 WHERE id = ?", (file_id,))
+            self.connection.commit()
+            body = client.get("/api/library").json()
+            entry = next(e for e in body if e["path"] == "D:/x/planned.mkv")
+            self.assertFalse(entry["plan"]["stale"])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
+    def test_a_new_plan_busts_the_library_etag(self):
+        """Issue #634: a stored plan is library state — a new plan must move
+        the fingerprint, or the Status column goes stale behind a 304."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            client = TestClient(fast_app)
+            first = client.get("/api/library")
+            etag = first.headers["ETag"]
+            file_id = db.upsert_file(
+                self.connection,
+                db.MovieRecord(
+                    path=Path("D:/x/planned.mkv"),
+                    mtime=100.0,
+                    size=16,
+                    name="planned",
+                    category="Cat",
+                ),
+            )
+            db.save_plan(
+                self.connection,
+                file_id=file_id,
+                chosen_crf=22,
+                achieved_vmaf=96.1,
+                crop=None,
+                probes=[],
+                skipped_reason=None,
+                estimated_size=6,
+                input_mtime=100.0,
+                input_size=16,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=32,
+                sample_count=7,
+                sample_seconds=5.0,
+            )
+            self.connection.commit()
+            fresh = client.get("/api/library", headers={"If-None-Match": etag})
+            self.assertEqual(fresh.status_code, 200, "a new plan did not bust the etag")
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
     def test_movie_detail_av1_stored_skip_keeps_its_own_reason(self):
         """A stored SKIP verdict for an AV1 file keeps its own reason on the
         movie-detail route (issue #650, round 4): an AV1 file can have been

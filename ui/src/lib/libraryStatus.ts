@@ -1,0 +1,344 @@
+/**
+ * The library's per-title status derivation (issue #634): one pure helper
+ * answers "where does this title stand?" from the same sources every other
+ * surface reads — the live progress model, the queue, the stored plan, the
+ * encode record and the scan's missing flag — so the table's Status column,
+ * the filter chips and the totals can never disagree. The engine's reason
+ * strings never reach the screen: everything routes through `reasonText`
+ * (format.ts, the DESIGN.md glossary's one voice).
+ */
+
+import type { Job, JobOutcome, Movie } from './api'
+import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
+import { STAGE_LABELS } from './progress.svelte'
+
+/** The one status a library row can carry. The keys are the Status
+ * column's vocabulary; the chips group them (see LIBRARY_CHIPS). */
+export type LibraryStatusKey =
+  | 'in-progress'
+  | 'queued'
+  | 'planned'
+  | 'skipped'
+  | 'encoded'
+  | 'discarded'
+  | 'failed'
+  | 'missing'
+  | 'untouched'
+
+export interface LibraryStatus {
+  key: LibraryStatusKey
+  /** The cell's sentence, in the glossary's voice. */
+  text: string
+  /** Tooltip detail that left the columns (the CRF, a measured VMAF). */
+  detail?: string
+}
+
+/** The inputs a row's status reads, resolved by the caller (the page) from
+ * the shell's shared state — the derivation itself stays pure. */
+export interface LibraryStatusContext {
+  /** A running job is on this exact path right now. */
+  runningHere?: boolean
+  /** The running file's current stage (progress.svelte's stage ids). */
+  runningStage?: string | null
+  /** A queued job targets this path. */
+  queuedHere?: boolean
+  /** This title's 1-based position in the queue, when queuedHere — the
+   * issue's "Queued (#2 in line)". Null when the trail carries no id. */
+  queuedPosition?: number | null
+  /** This title's newest job-trail outcome's raw error or reason, when
+   * that outcome failed (the page resolves it with `isFailedOutcome`,
+   * issue #665) — a newer success or skip supersedes an older failure. */
+  failedReason?: string | null
+  /** The clock for "Missing since" — injectable, so tests never wait. */
+  now?: Date
+}
+
+/**
+ * Derives a title's status. Priority order (each rule wins over the ones
+ * below it):
+ *
+ * 1. a running job on this path — the file is being worked on now;
+ * 2. a queued job on this path;
+ * 3. the scan flagged the file missing — nothing downstream (plan,
+ *    encode) describes an absent file, so it wins over both;
+ * 4. the encode record was discarded — a declined swap is reported as
+ *    lost work (issue #625), not as a failure or a measurement, and this
+ *    check runs before the job trail's failed outcome so the one event
+ *    never reads twice;
+ * 5. the job trail's newest outcome for this title, when it failed —
+ *    the trail is newest-first, so a newer success or skip supersedes
+ *    an older failure (a failed-then-encoded title reads its real
+ *    state, issue #752 round 1);
+ * 6. a stored plan that is not stale — a stale plan's prediction no longer
+ *    holds (the file's mtime moved), so it reads as undecided;
+ * 7. the encode record itself (a skip, or an applied encode);
+ * 8. nothing — "Not yet decided".
+ */
+export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): LibraryStatus {
+  const now = ctx.now ?? new Date()
+  if (ctx.runningHere) {
+    const stage = ctx.runningStage ?? null
+    const label = stage != null ? (STAGE_LABELS[stage] ?? stage) : null
+    return { key: 'in-progress', text: label ? `In progress — ${label}…` : 'In progress…' }
+  }
+  if (ctx.queuedHere) {
+    return {
+      key: 'queued',
+      text: ctx.queuedPosition != null ? `Queued (#${ctx.queuedPosition} in line)` : 'Queued',
+    }
+  }
+  if (movie.missing) {
+    return {
+      key: 'missing',
+      text: movie.missing_since ? `Missing since ${absolute(movie.missing_since, now)}` : 'Missing',
+    }
+  }
+  const encode = movie.encode
+  if (encode?.outcome === 'discarded') {
+    return {
+      key: 'discarded',
+      text: `Discarded — ${reasonText(encode.outcome_reason ?? 'the swap was declined')}`,
+      detail: encode.crf != null ? `CRF ${crf(encode.crf)}` : undefined,
+    }
+  }
+  if (ctx.failedReason) {
+    return { key: 'failed', text: `Failed — ${reasonText(ctx.failedReason)}` }
+  }
+  const plan = movie.plan
+  if (plan && !plan.stale) {
+    if (plan.skipped_reason) {
+      return { key: 'skipped', text: `Planned — skipped: ${reasonText(plan.skipped_reason)}` }
+    }
+    return {
+      key: 'planned',
+      text:
+        plan.estimated_size != null
+          ? `Planned — ≈${bytes(plan.estimated_size)} saving at CRF ${crf(plan.crf)}`
+          : `Planned — at CRF ${crf(plan.crf)}`,
+      detail: plan.achieved_vmaf != null ? `measured VMAF ${vmaf(plan.achieved_vmaf)}` : undefined,
+    }
+  }
+  if (encode) {
+    if ((encode.preset ?? '').startsWith('skipped') || encode.outcome === 'skipped') {
+      return {
+        key: 'skipped',
+        text: encode.outcome_reason ? `Skipped — ${reasonText(encode.outcome_reason)}` : 'Skipped',
+      }
+    }
+    if (encode.preset) {
+      const saved =
+        encode.input_size != null && encode.output_size != null
+          ? encode.input_size - encode.output_size
+          : null
+      return {
+        key: 'encoded',
+        text: saved != null && saved > 0 ? `Encoded — saved ${bytes(saved)}` : 'Encoded',
+        detail: encode.crf != null ? `CRF ${crf(encode.crf)}` : undefined,
+      }
+    }
+  }
+  return { key: 'untouched', text: 'Not yet decided' }
+}
+
+/** The density chip class (tokens.css) each status renders as. `discarded`
+ * wears the red swatch — the glossary's "Discarded" is a lost-work bar, not
+ * the amber skip hatch. */
+export const STATUS_CHIP_CLASS: Record<LibraryStatusKey, string> = {
+  'in-progress': 'progress',
+  queued: 'untouched',
+  planned: 'planned',
+  skipped: 'skip',
+  encoded: 'done',
+  discarded: 'failed',
+  failed: 'failed',
+  missing: 'missing',
+  untouched: 'untouched',
+}
+
+/** The ink tone each status' text carries: teal = planned (a prediction),
+ * amber = work in progress, green = done, red = lost work, dim = no state. */
+export const STATUS_TONE_CLASS: Record<LibraryStatusKey, string> = {
+  'in-progress': 'tone-work',
+  queued: 'tone-dim',
+  planned: 'tone-planned',
+  skipped: 'tone-dim',
+  encoded: 'tone-ok',
+  discarded: 'tone-fail',
+  failed: 'tone-fail',
+  missing: 'tone-fail',
+  untouched: 'tone-dim',
+}
+
+/** Sort rank for the Status column: what needs attention first, what is
+ * done next, what was never looked at last. */
+export const STATUS_SORT_RANK: Record<LibraryStatusKey, number> = {
+  'in-progress': 0,
+  queued: 1,
+  planned: 2,
+  encoded: 3,
+  skipped: 4,
+  discarded: 5,
+  failed: 6,
+  missing: 7,
+  untouched: 8,
+}
+
+/** One filter chip: the status keys it selects. The Skipped chip groups the
+ * three states that hold no saving (a skip, a declined swap, a failed
+ * attempt) — the totals' exclusion rule is the same grouping. */
+export interface LibraryChip {
+  key: StatusFilter
+  label: string
+  keys: readonly LibraryStatusKey[]
+}
+
+export type StatusFilter =
+  | 'all'
+  | 'in-progress'
+  | 'queued'
+  | 'planned'
+  | 'encoded'
+  | 'skipped'
+  | 'untouched'
+  | 'missing'
+
+export const LIBRARY_CHIPS: readonly LibraryChip[] = [
+  { key: 'all', label: 'All', keys: ['in-progress', 'queued', 'planned', 'skipped', 'encoded', 'discarded', 'failed', 'missing', 'untouched'] },
+  { key: 'in-progress', label: 'In progress', keys: ['in-progress'] },
+  { key: 'queued', label: 'Queued', keys: ['queued'] },
+  { key: 'planned', label: 'Planned', keys: ['planned'] },
+  { key: 'encoded', label: 'Encoded', keys: ['encoded'] },
+  { key: 'skipped', label: 'Skipped', keys: ['skipped', 'discarded', 'failed'] },
+  { key: 'untouched', label: 'Untouched', keys: ['untouched'] },
+  { key: 'missing', label: 'Missing', keys: ['missing'] },
+]
+
+/** The bytes a row's Saving column stands for: realised for an applied
+ * encode, the plan's prediction for a planned one, 0 for everything else —
+ * a skipped, discarded or failed row holds no saving (issue #634's totals
+ * rule applies to the column and the sort too). */
+export function savingBytes(movie: Movie, status: LibraryStatus): number {
+  const encode = movie.encode
+  if (status.key === 'encoded' && encode?.input_size != null && encode.output_size != null) {
+    return encode.input_size - encode.output_size
+  }
+  const plan = movie.plan
+  if (status.key === 'planned' && plan?.estimated_size != null && movie.size != null) {
+    return movie.size - plan.estimated_size
+  }
+  return 0
+}
+
+export interface LibraryTotals {
+  titles: number
+  /** The files' current size on disk, over the whole filtered set. */
+  size: number
+  /** Bytes the applied encodes realised. */
+  realised: number
+  /** Bytes the plans predict, if they hold. */
+  predicted: number
+}
+
+/**
+ * The totals bar's sums over the WHOLE filtered set (never the page slice).
+ * Only an applied encode contributes to `realised` and only a live plan to
+ * `predicted` — skipped, discarded and failed rows are excluded from every
+ * saving sum (issue #634, test-pinned), and so are untouched, missing,
+ * queued and running rows, which have neither a measurement nor a plan.
+ */
+export function libraryTotals(
+  movies: readonly Movie[],
+  statusOf: (movie: Movie) => LibraryStatus,
+): LibraryTotals {
+  let size = 0
+  let realised = 0
+  let predicted = 0
+  for (const m of movies) {
+    size += m.size ?? 0
+    const key = statusOf(m).key
+    const encode = m.encode
+    if (key === 'encoded' && encode?.input_size != null && encode.output_size != null) {
+      realised += encode.input_size - encode.output_size
+    }
+    const plan = m.plan
+    if (key === 'planned' && plan?.estimated_size != null && m.size != null) {
+      predicted += m.size - plan.estimated_size
+    }
+  }
+  return { titles: movies.length, size, realised, predicted }
+}
+
+// ── view state: filter, search, folder, sort, page — mirrored into the
+// library's hash (#/library?status=skipped&sort=size) so a link, a bookmark
+// and a reload restore the same view (issue #634) ──
+
+export type LibrarySortKey = 'file' | 'status' | 'size' | 'saving' | 'quality'
+
+export interface LibraryView {
+  status: StatusFilter
+  query: string
+  folder: string | null
+  sort: LibrarySortKey
+  asc: boolean
+  page: number
+}
+
+export const LIBRARY_PAGE_SIZE = 100
+
+export const DEFAULT_LIBRARY_VIEW: LibraryView = {
+  status: 'all',
+  query: '',
+  folder: null,
+  sort: 'file',
+  asc: true,
+  page: 1,
+}
+
+const SORT_KEYS: readonly string[] = ['file', 'status', 'size', 'saving', 'quality']
+const STATUS_FILTER_KEYS: readonly string[] = [
+  'all',
+  'in-progress',
+  'queued',
+  'planned',
+  'encoded',
+  'skipped',
+  'untouched',
+  'missing',
+]
+
+/** Parses the library's hash (`#/library?status=skipped&sort=size`). An
+ * unknown or missing value falls back to the default, so an old link or a
+ * typo can never break the page. */
+export function parseLibraryView(hash: string): LibraryView {
+  const view: LibraryView = { ...DEFAULT_LIBRARY_VIEW }
+  const query = hash.split('?')[1]
+  if (!query) return view
+  const params = new URLSearchParams(query)
+  const status = params.get('status')
+  if (status != null && STATUS_FILTER_KEYS.includes(status)) {
+    view.status = status as StatusFilter
+  }
+  const sort = params.get('sort')
+  if (sort != null && SORT_KEYS.includes(sort)) view.sort = sort as LibrarySortKey
+  if (params.get('dir') === 'desc') view.asc = false
+  view.query = params.get('q') ?? ''
+  const folder = params.get('folder')
+  view.folder = folder ? folder : null
+  const page = Number(params.get('page'))
+  if (Number.isInteger(page) && page >= 1) view.page = page
+  return view
+}
+
+/** Serialises the view back into its hash; defaults are omitted, so the
+ * plain view stays `#/library`. */
+export function libraryViewHash(view: LibraryView): string {
+  const params = new URLSearchParams()
+  if (view.status !== 'all') params.set('status', view.status)
+  if (view.query.trim() !== '') params.set('q', view.query.trim())
+  if (view.folder != null) params.set('folder', view.folder)
+  if (view.sort !== 'file') params.set('sort', view.sort)
+  if (!view.asc) params.set('dir', 'desc')
+  if (view.page > 1) params.set('page', String(view.page))
+  const serialized = params.toString()
+  return serialized === '' ? '#/library' : `#/library?${serialized}`
+}

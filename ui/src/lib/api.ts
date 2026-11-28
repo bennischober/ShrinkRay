@@ -282,6 +282,11 @@ export interface Movie {
   missing?: boolean
   missing_since?: string | null
   encode: EncodeInfo | null
+  /** The stored plan per title (issue #634): the Library's Status column
+   * reads it ("Planned — ~x GB saving at CRF y"); `stale` = the file's
+   * mtime moved since the plan was probed. Null when the title has no
+   * plan. Absent from payloads older than the field. */
+  plan?: MoviePlan | null
 }
 
 export interface RetainedFile {
