@@ -281,6 +281,10 @@ export interface Movie {
   hdr: boolean
   missing?: boolean
   missing_since?: string | null
+  /** The last scan that saw this file (only `/api/movie`'s file payload
+   * carries it today; the library list does not). The title page's
+   * timeline Scanned entry reads it. */
+  scanned_at?: string | null
   encode: EncodeInfo | null
   /** The stored plan per title (issue #634): the Library's Status column
    * reads it ("Planned — ~x GB saving at CRF y"); `stale` = the file's

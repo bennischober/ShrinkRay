@@ -1546,7 +1546,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             """
             SELECT f.id, f.path, f.name, f.category, f.duration, f.codec,
                    f.width, f.height, f.size, f.hdr, f.missing_scans,
-                   f.missing_since
+                   f.missing_since, f.scanned_at
             FROM files f WHERE f.path = ?
             """,
             (str(p),),
@@ -1686,6 +1686,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             "hdr": bool(row["hdr"]),
             "missing": bool(row["missing_scans"]),
             "missing_since": row["missing_since"],
+            "scanned_at": row["scanned_at"],
             "generation": generation,
         },
         "history": history,
