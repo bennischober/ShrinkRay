@@ -45,8 +45,9 @@ export interface LibraryStatusContext {
   /** This title's 1-based position in the queue, when queuedHere — the
    * issue's "Queued (#2 in line)". Null when the trail carries no id. */
   queuedPosition?: number | null
-  /** The newest failed per-movie outcome's raw error or reason, already
-   * resolved from the job trail with `isFailedOutcome` (issue #665). */
+  /** This title's newest job-trail outcome's raw error or reason, when
+   * that outcome failed (the page resolves it with `isFailedOutcome`,
+   * issue #665) — a newer success or skip supersedes an older failure. */
   failedReason?: string | null
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
@@ -64,7 +65,10 @@ export interface LibraryStatusContext {
  *    lost work (issue #625), not as a failure or a measurement, and this
  *    check runs before the job trail's failed outcome so the one event
  *    never reads twice;
- * 5. the newest failed per-movie outcome from the job trail;
+ * 5. the job trail's newest outcome for this title, when it failed —
+ *    the trail is newest-first, so a newer success or skip supersedes
+ *    an older failure (a failed-then-encoded title reads its real
+ *    state, issue #752 round 1);
  * 6. a stored plan that is not stale — a stale plan's prediction no longer
  *    holds (the file's mtime moved), so it reads as undecided;
  * 7. the encode record itself (a skip, or an applied encode);

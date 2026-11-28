@@ -158,9 +158,9 @@ The register is quiet, dense and honest. Numbers carry units and fixed precision
 A two-ground palette where nearly everything is ink-on-console and four accent hues carry all the meaning; the dark values below are the defaults, with the light-theme twin named beside each.
 
 ### Primary
-- **Console Teal** (`--teal`, dark `#2dd4bf` / light `#0f766e`): The system's voice of "confirmed". Selection hatch and borders, checkbox accents, the primary action fill, the active rail item tint, the overview's running-band hatch and trace fill, measured VMAF values, focus rings, text carets, and text selection (at 12%/10% alpha via `--teal-glow`). On dark it brightens to `#2dd4bf` so accent survives the low ground; on light it deepens to `#0f766e`.
+- **Console Teal** (`--teal`, dark `#2dd4bf` / light `#0f766e`): The system's voice of "confirmed". Borders, the primary action fill, the active rail item tint, the overview's running-band hatch and trace fill, the planned chip's swatch hatch, measured VMAF values, focus rings, text carets, and text selection (at 12%/10% alpha via `--teal-glow`). On dark it brightens to `#2dd4bf` so accent survives the low ground; on light it deepens to `#0f766e`.
 - **Teal Ink** (`--teal-ink`, dark `#2dd4bf` / light `#0b5952`): Teal as *text*. On dark it equals the fill teal; on light it is the darker, contrast-safe `#0b5952`. Always use this token for teal text — never the fill value directly.
-- **Teal Glow** (`--teal-glow`, dark `rgba(45, 212, 191, 0.12)` / light `rgba(15, 118, 110, 0.1)`): The wash layer — text selection, the selection hatch (`--hatch-select`), the running-band hatch.
+- **Teal Glow** (`--teal-glow`, dark `rgba(45, 212, 191, 0.12)` / light `rgba(15, 118, 110, 0.1)`): The wash layer — text selection, the planned chip's swatch hatch (`--hatch-select`), the running-band hatch.
 
 ### Secondary
 - **Work Amber** (`--amber`, dark `#e0a45e` / light `#8a4307`): The figure in progress. Running-row hatching, `IN WORK` chips, the trace fill's leading edge, warning count badges on the rail, the HDR tag. (The poster corner tag wore amber too — reserved with the poster spec.) Amber is a status, never a decoration. (Round-6: the light value darkened from `#b45309` — it measured 3.89:1 on the light rail, below the 4.5:1 floor; `#8a4307` clears it on every light ground.)
@@ -176,7 +176,7 @@ A two-ground palette where nearly everything is ink-on-console and four accent h
 - **Rail** (`--rail`, dark `#0b0d10` / light `#dfe3e7`): The sidebar rail's darker ground — one step below the page, so navigation reads as chrome.
 - **Panel** (`--panel`, dark `#16191e` / light `#f8f9fa`): Cards, sheets, tables, chips, buttons at rest.
 - **Raised Panel** (`--panel-raised`, dark `#1b1f25` / light `#ffffff`): Hover/active cards and the default button fill — one step up from panel.
-- **Active Panel** (`--panel-active`, dark `#1c2a28` / light `#e2f0ee`): Teal-tinted ground for "under work" — active rail items and the armed bulk bar. Selected table rows fill with `--hatch-select` (the Layout section states it); `--panel-active` renders at the rail's active item (`App.svelte:603`), the done-strip (`OverviewPage.svelte:738`) and the keyboard skip link (`App.svelte:539`).
+- **Active Panel** (`--panel-active`, dark `#1c2a28` / light `#e2f0ee`): Teal-tinted ground for "under work" — active rail items and the active status chip. `--hatch-select` belongs to the planned chip's swatch (the Shapes section states it); `--panel-active` renders at the rail's active item (`App.svelte:727`, its folded-top-bar twin at `App.svelte:857`), the keyboard skip link (`App.svelte:660`), the status chips' active state (`LibraryPage.svelte:441`) and the done-strip (`OverviewPage.svelte:682`).
 - **Seam** (`--seam`, dark `#262c34` / light `#c9ced3`): The hairline workhorse — container borders, control borders, dividers, scrollbar thumbs.
 - **Row Line** (`--row-line`, dark `#1f242b` / light `#dde1e4`): Inner rules between table rows and panel sections (lighter than seam, so structure reads inside a panel).
 - **Ink** (`--ink`, dark `#e6e9ec` / light `#1e2328`): Primary text.
@@ -292,7 +292,7 @@ Responsive: below **900px** the rail folds into a top bar (nav goes horizontal w
 **No shadows — the system is flat and states it.** Depth is conveyed by four means only:
 
 - **Tonal layering**: rail → ground → panel → panel-raised, plus the teal-tinted `--panel-active` for "under work" — a lightness ladder, not a lighting model.
-- **Line weight**: 1px hairline seams for containers and controls; heavier *meaning* borders in accent colors where a surface exists (teal on the armed bulk bar; the amber trace edge at `JobsPage.svelte`'s running rows). Cards and confirmations render no accent border today (no card component; the ceremony is reserved).
+- **Line weight**: 1px hairline seams for containers and controls; heavier *meaning* borders in accent colors where a surface exists (teal on the active status chip; the amber trace edge at `JobsPage.svelte`'s running rows). Cards and confirmations render no accent border today (no card component; the ceremony is reserved).
 - **Density hatching**: the four repeating-linear-gradient hatch patterns (see Shapes) fill regions to signal state.
 - **Overlay scrim**: RESERVED with the ceremony spec (the deletion confirmation would sit on `rgba(0, 0, 0, 0.5)` at `z-index: 60`; no confirmation surface renders today). The sticky table header holds `z-index: 1`.
 
@@ -304,13 +304,13 @@ None. Do not introduce box-shadows, glows or blur. The single sanctioned excepti
 
 ## Shapes
 
-The form language is small, consistent console chrome. Corners are **4px** (`--radius`) on every card, panel, button and input; the **2px** radius belongs to chips and the HDR tag (the poster corner tag wore it; no poster component renders today); the **5px** pill radius belongs to the Overview's progress trace (a 10px-tall track fully rounded; the Jobs trace is 18px tall with a 3px radius) and scrollbar thumbs. Nothing rounds further — no large radii, no circles except checkbox glyphs.
+The form language is small, consistent console chrome. Corners are **4px** (`--radius`) on every card, panel, button and input; the **2px** radius belongs to chips and the HDR tag (the poster corner tag wore it; no poster component renders today); the **5px** pill radius belongs to the Overview's progress trace (a 10px-tall track fully rounded; the Jobs trace is 18px tall with a 3px radius) and scrollbar thumbs. Nothing rounds further — no large radii, no circles.
 
 - **Hatch patterns** (45° stripes, 4px on / 4px off unless noted):
   - `--hatch-work` — neutral grey at 18% alpha: the empty progress-trace track.
   - `--hatch-progress` — amber at 22% alpha: running rows, `IN WORK` chips, the jobs-log trace fill (terminated by a 2px amber right edge).
   - `--hatch-skip` — amber at 18% alpha, vertical 90°, 6px/6px: skipped-state chips (deliberately coarser so skip reads differently from progress).
-  - `--hatch-select` — teal glow: selected rows, `PLANNED` chips.
+  - `--hatch-select` — teal glow: the planned chip's swatch.
   - Low-alpha accent hatches (6–8%) also tint failure/error strips and the running overview band.
 - **Dashed borders mean "not finished / not available"**: the jobs-log's empty strips and the overview's quiet strip, plus the missing chip's dashed swatch. A dashed seam is an absence — never a style accent.
 - **Path truncation**: long paths use `direction: rtl` so the *tail* of the path stays visible — the folder and file name are the information.
@@ -431,9 +431,9 @@ The shell derives the state once (`App.svelte`) and passes it down; a page never
 
 Baseline commitments observed in the built components (single-user localhost, but keyboard operability and readable contrast are the product's stated floor):
 
-- **Focus**: global `:focus-visible` — 2px solid teal outline, 1px offset, in both themes. Checkboxes use `accent-color` (teal for selection). The movie page takes focus on open (`tabindex="-1"`) and closes on Escape.
+- **Focus**: global `:focus-visible` — 2px solid teal outline, 1px offset, in both themes. The movie page takes focus on open (`tabindex="-1"`) and closes on Escape.
 - **Dialogs & ceremonies**: the UI's dialog-adjacent surface today is the detail page: it receives focus on open (`tabindex="-1"`), closes on Escape, and restores focus to the triggering rail item when the detail was opened from Overview or Library (`App.svelte`'s closeDetail, index 0 or 1). From the Jobs page the restore index is 3, which is Retained, not Jobs — the pair to the map's `overview -> 0`, `jobs -> 3`, `otherwise -> 1` (App.svelte's closeDetail). The bar-crop confirmation ceremony (a `role="alertdialog"` strip, trap Tab, Escape → the safe verb, focus restored to the trigger, the destructive control stating the pixels it removes in `aria-label`/`title`) is the reserved shape a destructive action must wear if the product ever offers one — it renders nowhere today.
 - **Live status**: API errors use `role="alert"` with a labeled dismiss; both traces are `role="progressbar"` with `aria-valuenow/min/max` and labels ("encode progress", "{kind} progress").
-- **Navigation & data**: the rail nav is `aria-label="Sections"`; search, category select, and every checkbox carry `aria-label`s (including "Select {movie}"); icon-only ✕ buttons are labeled (the dismiss ✕ names what it dismisses); table sort headers carry `aria-sort`; page navigation is hash-routed (`#/library` etc.) with keyboard shortcuts `1`–`4` (pages) and `/` (search focus).
+- **Navigation & data**: the rail nav is `aria-label="Sections"`; the search box and the folder select carry `aria-label`s; icon-only ✕ buttons are labeled (the dismiss ✕ names what it dismisses); table sort headers carry `aria-sort`; page navigation is hash-routed (`#/library` etc.) with keyboard shortcuts `1`–`4` (pages) and `/` (search focus).
 - **Contrast**: accent text always goes through `--teal-ink` (dark `#2dd4bf`, light `#0b5952`); secondary text is `--ink-dim`; `--ink-faint` is the contrast floor chosen per theme (round-6: verified ≥ 4.5:1 on *every* ground of its own theme, not just the panel — light `#565d66` after the rail sweep caught `#6d757d` at 3.62:1); accent hues are deepened on light (`#8a4307`, `#b3382c`, `#15803d`) so they survive the bench.
 - **Motion**: both authored animations — `leader-draw` (240ms, the leader note) and `page-fade` (200ms, page entry) — are wrapped in `prefers-reduced-motion: no-preference` and degrade to plain appearance; the hint glyphs' opacity transitions run 120ms ease (`HintButton.svelte`/`HintMark.svelte`). No card border transition exists (no card component renders).
