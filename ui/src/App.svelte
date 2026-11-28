@@ -19,7 +19,7 @@
   import JobsPage from './lib/pages/JobsPage.svelte'
   import ConfigPage from './lib/pages/ConfigPage.svelte'
   import RetainedPage from './lib/pages/RetainedPage.svelte'
-  import MovieDetailPage from './lib/pages/MovieDetailPage.svelte'
+  import TitlePage from './lib/pages/TitlePage.svelte'
   import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from './lib/progress.svelte'
   import { isStageRow } from './lib/format'
   import { deriveConnection, freshnessText, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from './lib/connection'
@@ -84,21 +84,26 @@
     // (#/library?status=skipped&sort=size, issue #634): the page is the
     // part before the '?'
     const h = location.hash.replace(/^#\/?/, '').split('?')[0]
+    // #/jobs/<id> is the Jobs page with a highlighted run (issue #635):
+    // the deep link opens the page, the id arms the row highlight
+    if (/^jobs\/\d+$/.test(h)) return 'jobs'
     return (PAGES as string[]).includes(h) ? (h as Page) : 'overview'
   }
   let page = $state<Page>(pageFromHash())
-  // the single navigation gate: any page change closes the movie detail
-  // (the detail page replaces the page stack, so a rail click that only
-  // changed `page` behind the overlay looked like nothing happened)
+  // the single navigation gate: any page change closes the title page
+  // (the title page replaces the page stack, so a rail click that only
+  // changed `page` behind it looked like nothing happened)
   let detailMovie = $state<Movie | null>(null)
-  // where the detail was opened from — the back button returns there
-  let detailFrom = $state<'overview' | 'library' | 'jobs'>('overview')
-  /** The title path a `#/movie/<path>` hash carries, or null for a bare
-   * `#/movie`. The path is the page's URL (issue #635): a shared link, a
-   * bookmark and a reload all restore the same title, where sessionStorage
-   * only survived a reload in the same tab. */
-  function moviePathFromHash(): string | null {
-    const prefix = '#/movie/'
+  // where the title page was opened from — the back button returns there,
+  // and the rail keeps highlighting this page while the title is open
+  // (issue #635: the rail follows the origin, Library when opened directly)
+  let detailFrom = $state<'overview' | 'library' | 'jobs'>('library')
+  /** The title path a `#/title/<path>` hash carries, or null for another
+   * page. The path IS the page's URL (issue #635): a shared link, a
+   * bookmark and a reload all restore the same title with no session
+   * storage — the hash fragment never reaches the server. */
+  function titlePathFromHash(): string | null {
+    const prefix = '#/title/'
     if (!location.hash.startsWith(prefix)) return null
     try {
       return decodeURIComponent(location.hash.slice(prefix.length)) || null
@@ -106,10 +111,17 @@
       return null
     }
   }
+  /** The job a `#/jobs/<id>` hash names (the title page's related-jobs
+   * rows link here): the jobs page opens with that entry highlighted. */
+  function jobIdFromHash(): number | null {
+    const m = location.hash.match(/^#\/jobs\/(\d+)$/)
+    return m ? Number(m[1]) : null
+  }
   function goto(next: Page) {
     detailMovie = null
     detailPath = null
-    sessionStorage.removeItem('sr.detail')
+    // a rail navigation carries no run-focus target
+    focusJobId = null
     page = next
     location.hash = next === 'library' ? libraryHash.slice(1) : `/${next}`
   }
@@ -141,65 +153,74 @@
     // says LIBRARY for a title opened from Overview or Jobs (issue #635 review)
     pendingDetailFrom = from
     detailPath = null
-    // deep link: the hash stays routable (#/movie), the path rides in
-    // sessionStorage so F5 on a detail page restores the same title
-    sessionStorage.setItem('sr.detail', movie.path)
-    location.hash = '/movie/' + encodeURIComponent(movie.path)
+    // the path IS the URL (issue #635): restorable on reload, in a new tab
+    // and from a bookmark — no session storage on the round-trip
+    location.hash = '/title/' + encodeURIComponent(movie.path)
   }
   function closeDetail() {
     detailMovie = null
     detailPath = null
-    sessionStorage.removeItem('sr.detail')
     page = detailFrom
     location.hash = detailFrom === 'library' ? libraryHash.slice(1) : `/${detailFrom}`
     // Escape must not drop focus to BODY (round-6 P3, measured): the page
     // we return to has a rail item — keyboard users resume there, same
-    // contract as the dialogs restoring their trigger
+    // contract as the dialogs restoring their trigger. The rail's order is
+    // Overview, Library, Jobs, Retained, Config — Jobs is index 2.
     queueMicrotask(() => {
       const items = document.querySelectorAll<HTMLElement>('.rail-item')
-      items[detailFrom === 'overview' ? 0 : detailFrom === 'jobs' ? 3 : 1]?.focus()
+      items[detailFrom === 'overview' ? 0 : detailFrom === 'jobs' ? 2 : 1]?.focus()
     })
   }
-  // F5 on #/movie: restore the detail from sessionStorage (the poll may
-  // not have delivered the library yet — resolve lazily when it arrives)
-  if (pageFromHash() === 'overview' && location.hash === '#/movie') {
+  // a title hash is the page's URL: on load it parses straight into the
+  // pending detail path (the poll may not have delivered the library yet —
+  // resolved lazily when it arrives). A deep link has no origin to return
+  // to: the rail reads Library, per the issue's rule.
+  let detailPath = $state<string | null>(titlePathFromHash())
+  let focusJobId = $state<number | null>(jobIdFromHash())
+  // svelte-ignore state_referenced_locally -- the capture of the initial
+  // hash's path is the seed; the hashchange listener owns every later change
+  if (detailPath !== null || location.hash === '#/title' || location.hash === '#/title/') {
     page = 'library'
   }
-  let detailPath = $state<string | null>(
-    moviePathFromHash() ?? (location.hash === '#/movie' ? sessionStorage.getItem('sr.detail') : null)
-  )
 
   // back/forward support: hash is the single source of truth for pages,
-  // and leaving #/movie via the BROWSER (not the back button) must unmount
-  // the detail — otherwise the hash says library while a detail page is
-  // still mounted (a zombie the rail clicks can't explain)
+  // and leaving #/title/<path> via the BROWSER (not the back button) must
+  // unmount the title page — otherwise the hash says library while a title
+  // page is still mounted (a zombie the rail clicks can't explain)
   window.addEventListener('hashchange', () => {
-    const hashPath = moviePathFromHash()
-    if (hashPath !== null) {
-      detailPath = hashPath
-      page = 'library'
-      return
-    }
-    if (location.hash === '#/movie') {
-      // Forward onto a dead deep link (detail closed, session gone):
-      // settle on the overview instead of a zombie hash
-      if (!detailMovie && !sessionStorage.getItem('sr.detail')) {
-        window.history.replaceState(null, '', '#/overview')
-        page = 'overview'
-        return
+    const titlePath = titlePathFromHash()
+    if (titlePath !== null) {
+      // a title hash is never a page change: the rail keeps highlighting
+      // the page the title was opened from; a deep link (no origin) reads
+      // as Library — the pending path resolves when the library arrives
+      const same =
+        (detailMovie != null && normHashPath(detailMovie.path) === normHashPath(titlePath)) ||
+        (detailPath != null && normHashPath(detailPath) === normHashPath(titlePath))
+      if (!same) {
+        if (detailMovie == null && detailPath == null) pendingDetailFrom = 'library'
+        detailMovie = null
+        detailPath = titlePath
       }
-      // F5-restore case: park on the library until it arrives and the
-      // deep-link effect resolves sr.detail
+      return
+    }
+    if (location.hash === '#/title' || location.hash === '#/title/') {
+      // a bare #/title names no file: settle on the library, not a
+      // zombie overview
+      detailMovie = null
+      detailPath = null
       page = 'library'
       return
     }
+    focusJobId = jobIdFromHash()
     if (location.hash.startsWith('#/library')) libraryHash = location.hash
-    if (detailMovie) {
-      detailMovie = null
-      sessionStorage.removeItem('sr.detail')
-    }
+    if (detailMovie) detailMovie = null
+    detailPath = null
     page = pageFromHash()
   })
+  /** Path comparison that survives Windows/Unix separators and case. */
+  function normHashPath(v: string): string {
+    return v.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+  }
 
   // ── keyboard layer: 1–4 switch pages, / focuses search ──
   // the map binds 1-4 (Retained has no shortcut), so the legend must not
@@ -316,8 +337,9 @@
     }
   }
 
-  // deep-link restore: a reload on #/movie re-opens the detail as soon as
-  // the library arrives (the path rides in sessionStorage). The origin is
+  // deep-link restore: a reload (or a new tab, or a bookmark) on
+  // #/title/<path> re-opens the title as soon as the library arrives — the
+  // path rides the URL, so no session state is consulted. The origin is
   // not knowable after a reload — library is the honest default, since a
   // fresh session has no page history to return to. openDetailFromJobs
   // presets the origin it wants ('jobs') before the library arrives.
@@ -374,11 +396,11 @@
       openDetail(m, 'jobs')
     } else {
       // library not fetched yet (or movie absent from the snapshot): the
-      // deep-link restore resolves it as soon as the library arrives
+      // deep-link restore resolves it as soon as the library arrives —
+      // the path rides the URL now, so the hash carries it directly
       pendingDetailFrom = 'jobs'
       detailPath = path
-      detailFrom = 'jobs'
-      location.hash = '/movie'
+      location.hash = '/title/' + encodeURIComponent(path)
     }
   }
 
@@ -575,15 +597,15 @@
     {/if}
 
     {#if detailMovie}
-      <MovieDetailPage
+      <TitlePage
         movie={detailMovie}
         {targetVmaf}
         allJobs={history}
         {runningProgress}
         stale={connectionState === 'stale'}
         revealAvailable={status?.reveal_available ?? false}
-        onclose={closeDetail}
-        onjobs={() => goto('jobs')}
+        retainedFiles={retainedFiles}
+        onback={closeDetail}
         backTo={detailFrom}
       />
     {:else}
@@ -628,6 +650,7 @@
           {targetVmaf}
           stale={connectionState === 'stale'}
           onopenMovie={(p) => openDetailFromJobs(p)}
+          focusJobId={page === 'jobs' ? focusJobId : null}
         />
       </div>
       <div class="pages" class:hidden={page !== 'retained'}>

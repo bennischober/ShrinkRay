@@ -14,7 +14,7 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
   const baseURL = config.projects[0]?.use.baseURL ?? 'http://127.0.0.1:4173'
   const browser = await chromium.launch()
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  const title = `#/movie/${encodeURIComponent('/media/Filme/Titel 0 (2000).mkv')}`
+  const title = `#/title/${encodeURIComponent('/media/Filme/Titel 0 (2000).mkv')}`
   for (const route of ['', '#/library', '#/jobs', '#/retained', '#/config', title]) {
     await page.goto(`${baseURL}/?fixture=busy${route}`, { waitUntil: 'networkidle' })
     await page.evaluate(() => document.fonts.ready)

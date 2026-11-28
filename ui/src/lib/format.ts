@@ -261,6 +261,29 @@ export function reasonText(reason: string): string {
   return REASON_WORDS[reason] ?? reason
 }
 
+/** WHY a gate rejected a file, in one plain sentence (issue #635's
+ * Decision entry: the badge word alone does not teach the rule). Same
+ * keys as REASON_WORDS; an unknown reason has no invented explanation —
+ * the badge word is all the operator gets, visibly. */
+const GATE_EXPLANATIONS: Record<string, string> = {
+  'hdr not supported':
+    'HDR sources are not supported yet — ShrinkRay leaves the file untouched.',
+  'too short': 'The file is too short for samples to measure the quality on.',
+  'resolution too low': 'Below the 1080p class: ShrinkRay only re-encodes 1080p and up.',
+  'below min size': 'The file is below the size floor — the possible saving cannot pay for the encode.',
+  'source codec not a candidate': 'The source codec is not one ShrinkRay re-encodes.',
+  'already AV1 (the output format)':
+    'The file is already AV1 — ShrinkRay never re-encodes its own output format.',
+  'no size gain': 'No compression setting produced a smaller file at the quality target.',
+  'target unreachable': 'No setting reached the VMAF quality target.',
+  'saving below minimum': 'The predicted saving is below the minimum worth an encode.',
+  'output not smaller': 'The encode did not produce a smaller file, so nothing was swapped.',
+}
+
+export function gateExplanation(reason: string): string {
+  return GATE_EXPLANATIONS[reason] ?? ''
+}
+
 /** How many files are waiting in the queue (issue #631): one queued job can
  * name several paths, and a job with no paths still names one unit of work.
  * The running job is not counted. */

@@ -350,7 +350,7 @@ describe('JobsPage render', () => {
     })
     const link = container.querySelector<HTMLAnchorElement>('.entry.running a.movie-link')
     expect(link).toBeTruthy()
-    expect(link!.getAttribute('href')).toBe(`#/movie/${encodeURIComponent(path)}`)
+    expect(link!.getAttribute('href')).toBe(`#/title/${encodeURIComponent(path)}`)
     expect(link!.textContent).toContain('Titel 0 (2000).mkv')
     progressStub = null
   })

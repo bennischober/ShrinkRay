@@ -135,7 +135,7 @@ async function expectNoOverlappingText(page: Page): Promise<void> {
 
 for (const scenario of SCENARIOS) {
   const pages = scenario.title
-    ? [...PAGES, { hash: `#/movie/${encodeURIComponent(scenario.title)}`, name: 'title' }]
+    ? [...PAGES, { hash: `#/title/${encodeURIComponent(scenario.title)}`, name: 'title' }]
     : PAGES
   for (const { hash, name } of pages) {
     for (const theme of THEMES) {

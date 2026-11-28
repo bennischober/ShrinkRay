@@ -31,62 +31,6 @@
     "expected": "the page scrolls sideways",
     "repro": "cd ui && npx playwright test --project=phone-320 -g \"overview · busy · light\""
   },
-  "title · nasty-names · desktop-1024 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"title · nasty-names · dark\""
-  },
-  "title · nasty-names · desktop-1024 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"title · nasty-names · light\""
-  },
-  "title · nasty-names · phone-390 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · nasty-names · dark\""
-  },
-  "title · nasty-names · phone-390 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · nasty-names · light\""
-  },
-  "title · nasty-names · phone-320 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · nasty-names · dark\""
-  },
-  "title · nasty-names · phone-320 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · nasty-names · light\""
-  },
-  "title · busy · phone-390 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · busy · dark\""
-  },
-  "title · busy · phone-390 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · busy · light\""
-  },
-  "title · busy · phone-320 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · busy · dark\""
-  },
-  "title · busy · phone-320 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · busy · light\""
-  },
-  "title · failures · phone-390 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · failures · dark\""
-  },
-  "title · failures · phone-390 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"title · failures · light\""
-  },
-  "title · failures · phone-320 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · failures · dark\""
-  },
-  "title · failures · phone-320 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-320 -g \"title · failures · light\""
-  },
   "overview · nasty-names · phone-390 · dark": {
     "expected": "the page scrolls sideways",
     "repro": "cd ui && npx playwright test --project=phone-390 -g \"overview · nasty-names · dark\""

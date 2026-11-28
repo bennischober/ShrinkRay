@@ -22,7 +22,7 @@ ui/
 │                               # FileName, Time, ProgressBar, EmptyState, Panel,
 │                               # WorkProgress (the one running-work surface), QueueOutlook
 ├── src/lib/progress.svelte.ts  # the ONLY EventSource (rune store, flow not state)
-├── src/lib/pages/              # Overview, Library, Jobs, Retained, Config, MovieDetail
+├── src/lib/pages/              # Overview, Library, Jobs, Retained, Config, TitlePage
 │                               # + HintButton/HintMark (the shared hint glyphs)
 ├── src/tokens.css              # tokens + self-hosted Plex @font-face, both themes
 └── src/fonts/  public/         # woff2 faces, favicon.svg, icons.svg
@@ -41,7 +41,7 @@ ui/
 
 ## CONVENTIONS
 - **Svelte 5 runes only**: `$state`, `$derived`, `$props`, `$effect`. No stores, no
-  SvelteKit, no router package — pages are a hash (`#/library`, `#/movie`).
+  SvelteKit, no router package — pages are a hash (`#/library`, `#/title/<path>`, `#/jobs/<id>`) — the title page's path IS its URL (issue #635).
 - **Pages are dumb**: `src/lib/pages/*.svelte` take props and call `on*` handlers up to
   `App.svelte`, which owns all shared state. Pages never import another page; the
   shared vocabulary lives in `src/lib/components/` (issue #627).
@@ -91,7 +91,7 @@ ui/
   The theme is `document.documentElement.dataset.theme` (`App.svelte`); tokens select on
   `:root[data-theme='dark'|'light']`. Faces are self-hosted in `src/fonts` — no CDN.
 - **Persistence split**: `localStorage` `shrinkray.token`, `ms.theme`, `ms.paths`, `ms.out`,
-  `ms.vmaf`, `ms.workers`; `sessionStorage` `sr.detail`, `ms.jobsKind`, `ms.jobsState`.
+  `ms.vmaf`, `ms.workers`; `sessionStorage` `ms.jobsKind`, `ms.jobsState` (the title page keeps no session state — the path rides the URL, issue #635).
   The library's filter, search, folder, sort and page state is URL state, not storage:
   it lives in the page's hash (`#/library?status=skipped&sort=size`, issue #634) and the
   shell keeps the last library hash across the detail round-trip.

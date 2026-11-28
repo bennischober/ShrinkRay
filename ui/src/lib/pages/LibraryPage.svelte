@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isFailedOutcome, jobPaths, type Job, type JobOutcome, type Movie } from '../api'
+  import { jobPaths, type Job, type Movie } from '../api'
   import { bytes, crf, savedPercent, vmaf } from '../format'
   import {
     LIBRARY_CHIPS,
@@ -7,6 +7,7 @@
     STATUS_CHIP_CLASS,
     STATUS_SORT_RANK,
     STATUS_TONE_CLASS,
+    jobStatusContexts,
     libraryStatus,
     libraryTotals,
     libraryViewHash,
@@ -97,46 +98,12 @@
   // ── per-title status: one derivation, read by the cells, the chips and
   // the totals, so the three can never disagree ──
   const normPath = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
-  // the queue's line order is creation order (the job id): a queued job's
-  // position is 1 + the queued jobs created before it — the trail's
-  // newest-first order cannot carry it
-  const queuedPositions = $derived.by(() => {
-    const map = new Map<string, number>()
-    const queued = jobs.filter((j) => j.state === 'queued' && j.id != null)
-    ;[...queued]
-      .sort((a, b) => (a.id as number) - (b.id as number))
-      .forEach((j, i) => {
-        for (const p of jobPaths(j)) {
-          const key = normPath(p)
-          if (!map.has(key)) map.set(key, i + 1)
-        }
-      })
-    return map
-  })
-
-  // the newest outcome per title name decides whether a failure still
-  // reads: the trail is newest-first, so the first hit per name is the
-  // newest (issue #665) — a title that failed once and was later encoded
-  // or skipped shows its real state, not the superseded failure
-  const failedReasons = $derived.by(() => {
-    const newest = new Map<string, { failed: boolean; reason: string }>()
-    for (const job of jobs) {
-      if (job.kind !== 'encode' && job.kind !== 'plan') continue
-      const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
-      const list = job.kind === 'encode' ? r?.outcomes : r?.plans
-      if (!list) continue
-      for (const o of list) {
-        if (newest.has(o.movie)) continue
-        newest.set(o.movie, {
-          failed: isFailedOutcome(o),
-          reason: o.error ?? o.reason ?? 'the encode failed',
-        })
-      }
-    }
-    const map = new Map<string, string>()
-    for (const [name, o] of newest) if (o.failed) map.set(name, o.reason)
-    return map
-  })
+  // the queue positions and the per-title failure reasons come from the
+  // one shared derivation (libraryStatus.ts) — the title page's header
+  // badge reads the same maps, so the two surfaces cannot disagree
+  const jobCtx = $derived(jobStatusContexts(jobs))
+  const queuedPositions = $derived(jobCtx.queuedPositions)
+  const failedReasons = $derived(jobCtx.failedReasons)
 
   const statuses = $derived.by(() => {
     const map = new Map<string, LibraryStatus>()
@@ -357,7 +324,7 @@
                    path (middle-click, copy-link, Enter) -->
               <a
                 class="file-link"
-                href={`#/movie/${encodeURIComponent(movie.path)}`}
+                href={`#/title/${encodeURIComponent(movie.path)}`}
                 onclick={(e) => e.stopPropagation()}
                 title="Open the title's page"
               >
