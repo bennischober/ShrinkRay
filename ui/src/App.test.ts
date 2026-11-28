@@ -197,7 +197,7 @@ describe('the shell data states (issue #629)', () => {
     window.location.hash = ''
   })
 
-  it('the rail keeps highlighting Jobs while a title opened from Jobs is open (issue #635)', async () => {
+  it('the rail returns to the origin across the browser back from a Library-opened title (issue #635)', async () => {
     mode = 'live'
     window.location.hash = '#/library'
     const { container } = render(App)
@@ -220,6 +220,19 @@ describe('the shell data states (issue #629)', () => {
     })
     active = container.querySelector('.rail-item.active')!
     expect(active.textContent).toContain('Library')
+    window.location.hash = ''
+  })
+  it('a #/jobs/<id> deep link opens the Jobs page (issue #753 round 1, finding 1)', async () => {
+    mode = 'live'
+    window.location.hash = '#/jobs/5'
+    const { container } = render(App)
+    await vi.waitFor(
+      () => expect(container.querySelector('.rail-item.active')!.textContent).toContain('Jobs'),
+      { timeout: 3000 },
+    )
+    // the deep link lands on Jobs, never on Overview (the old mapping
+    // closed a title page opened from a related-jobs row): the rail's
+    // active item is the discriminator
     window.location.hash = ''
   })
 })

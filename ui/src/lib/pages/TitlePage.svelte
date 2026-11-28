@@ -252,7 +252,7 @@
     | { type: 'failed'; id: string; at: string | null; job: Job; reason: string }
     | { type: 'crf-search'; id: string; at: string | null; plan: MoviePlan }
     | { type: 'decision'; id: string; at: string | null; skippedReason: string | null }
-    | { type: 'scanned'; id: string; at: string | null; missingSince: string; scannedAt?: string | null }
+    | { type: 'scanned'; id: string; at: string | null; missingSince: string | null; scannedAt?: string | null }
 
   /** SQLite datetimes parse as UTC; an already-ISO value is accepted. */
   function storedTime(iso: string | null | undefined): number {
@@ -321,18 +321,25 @@
     // missing_since — "first seen" has no schema column yet and is not
     // invented here. When a first_seen column lands, this entry shows it
     // beside the last-scan and missing dates.
-    if (movie.missing_since) {
+    // the Scanned entry renders whenever the file carries a scan or a
+    // missing date (issue #753 round 1, finding 4): a present file shows
+    // its last scan; the missing date rides beside it when set
+    if (movie.missing_since || movie.scanned_at) {
       entries.push({
         type: 'scanned',
         id: 'scanned',
-        at: movie.scanned_at ?? movie.missing_since,
-        missingSince: movie.missing_since,
+        at: movie.scanned_at ?? movie.missing_since ?? null,
+        missingSince: movie.missing_since ?? null,
         scannedAt: movie.scanned_at ?? null,
       })
     }
     // newest first: an unparseable timestamp sorts last, and the stable
-    // sort keeps the insertion order (the issue's own order) on ties
+    // sort keeps the insertion order (the issue's own order) on ties.
+    // Nothing is newer than now: the live entry pins to the top
+    // (issue #753 round 1, finding 3)
     return entries.sort((a, b) => {
+      if (a.type === 'now') return -1
+      if (b.type === 'now') return 1
       const ta = storedTime(a.at)
       const tb = storedTime(b.at)
       if (Number.isNaN(ta) && Number.isNaN(tb)) return 0
@@ -410,7 +417,7 @@
   <!-- ══ hero: the file name — the one place it renders whole ══ -->
   <section class="hero">
     <div class="hero-main">
-      <h2 class="hero-name"><FileName path={movie.path} hero /></h2>
+      <h2 class="hero-name"><FileName path={movie.path} hero clamp="full" /></h2>
       <!-- the folder path, copyable: the operator pastes it into their own tools -->
       <p class="folder">
         <button class="folder-btn mono" onclick={copyFolder} title="Copy the folder path">
@@ -696,10 +703,12 @@
                       <span class="mono"><Time iso={e.scannedAt} /></span>
                     </div>
                   {/if}
-                  <div class="fact">
-                    <span class="legend">MISSING SINCE</span>
-                    <span class="mono bad"><Time iso={e.missingSince} /></span>
-                  </div>
+                  {#if e.missingSince}
+                    <div class="fact">
+                      <span class="legend">MISSING SINCE</span>
+                      <span class="mono bad"><Time iso={e.missingSince} /></span>
+                    </div>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -798,6 +807,8 @@
     padding: 2px 8px;
     cursor: copy;
     text-align: left;
+    /* a folder path is a token stream with no guaranteed break points */
+    overflow-wrap: anywhere;
   }
   .folder-btn:hover { color: var(--ink); border-color: var(--ink-dim); }
   .copied { color: var(--teal-ink); }

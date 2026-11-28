@@ -84,6 +84,9 @@
     // (#/library?status=skipped&sort=size, issue #634): the page is the
     // part before the '?'
     const h = location.hash.replace(/^#\/?/, '').split('?')[0]
+    // #/jobs/<id> is the Jobs page with a highlighted run (issue #635):
+    // the deep link opens the page, the id arms the row highlight
+    if (/^jobs\/\d+$/.test(h)) return 'jobs'
     return (PAGES as string[]).includes(h) ? (h as Page) : 'overview'
   }
   let page = $state<Page>(pageFromHash())
@@ -117,6 +120,8 @@
   function goto(next: Page) {
     detailMovie = null
     detailPath = null
+    // a rail navigation carries no run-focus target
+    focusJobId = null
     page = next
     location.hash = next === 'library' ? libraryHash.slice(1) : `/${next}`
   }

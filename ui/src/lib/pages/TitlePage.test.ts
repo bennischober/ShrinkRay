@@ -194,6 +194,10 @@ describe('TitlePage timeline (issue #635)', () => {
     await waitFor(() => expect(container.querySelector('.timeline')).not.toBeNull())
     // the Now entry carries the shared running-work component (stepper + ETA)
     expect(timelineSection(container).textContent).toContain('Now')
+    // nothing is newer than now: the live entry pins to the TOP of the
+    // newest-first timeline (issue #753 round 1, finding 3)
+    const firstEntry = container.querySelector('.timeline .entry')?.textContent ?? ''
+    expect(firstEntry).toContain('Now')
     expect(container.querySelector('.stepper')).not.toBeNull()
     expect(container.querySelector('[data-work-summary]')!.textContent).toContain('CRF search')
     expect(container.querySelector('[data-work-summary]')!.textContent).toContain('probe 3 of 6')
@@ -244,6 +248,19 @@ describe('TitlePage timeline (issue #635)', () => {
     const tl = timelineSection(container).textContent ?? ''
     expect(tl).toContain('LAST SCANNED')
     expect(tl).toContain('MISSING SINCE')
+  })
+
+  // a present file's last scan shows too — the entry's scope is the scan
+  // record, not the missing state (issue #753 round 1, finding 4)
+  it('renders the last scan for a present file with no missing date', async () => {
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [], plan: null })
+    const { container } = renderPage({
+      movie: movie({ scanned_at: '2026-11-25 21:14:00' } as never),
+    })
+    await waitFor(() => expect(container.querySelector('.timeline')).not.toBeNull())
+    const tl = timelineSection(container).textContent ?? ''
+    expect(tl).toContain('LAST SCANNED')
+    expect(tl).not.toContain('MISSING SINCE')
   })
 })
 
@@ -338,3 +355,89 @@ describe('TitlePage related jobs (issue #635)', () => {
     expect(container.querySelectorAll('.job-list > .job-row')).toHaveLength(0)
   })
 })
+
+describe('TitlePage provenance badge (issue #647)', () => {
+  afterEach(() => cleanup())
+
+  it('marks the row that produced the file being viewed only when the size matches', async () => {
+    // the identity rule's UI half: the path alone still matched after a
+    // restore - the badge requires the size identity too
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie({ size: 1000 }),
+      history: [encodeRec({ output_size: 1000 })],
+      plan: null,
+    })
+    const { container } = renderPage({ movie: movie({ size: 1000 }) })
+    await waitFor(() => expect(container.querySelector('.e-current')).not.toBeNull())
+    expect(container.querySelector('.e-current')!.textContent).toContain('this file')
+  })
+
+  it('never marks a discarded row as the file\u2019s producer', async () => {
+    // the outcome half of the identity rule (issue #647, round 11): a
+    // discarded attempt can carry a path claim (set_encode_output's
+    // contract) whose size matches - the row is history, and the badge
+    // must use the same rule db.latest_ancestry uses
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie({ size: 400 }),
+      history: [encodeRec({ id: 1, output_size: 400, outcome: 'discarded' })],
+      plan: null,
+    })
+    const { container } = renderPage({ movie: movie({ size: 400 }) })
+    await waitFor(() => expect(container.querySelectorAll('.timeline .entry').length).toBe(1))
+    expect(container.querySelector('.e-current')).toBeNull()
+  })
+
+  it('marks the most recent RECORD when the display order hides it', async () => {
+    // a chain (gen1 1000->500, gen2 500->400), the restore of the gen1
+    // retained original, then a re-encode: the new row is generation 1
+    // AGAIN and the generation-ordered history sorts it BEFORE the gen2
+    // row - the badge must follow the record id (the most recent), not
+    // the display position (issue #647, round 9). API order: id1/gen1,
+    // id3/gen1, id2/gen2; displayed newest-first: id2, id3, id1.
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie({ size: 400 }),
+      history: [
+        encodeRec({ id: 1, generation: 1, output_size: 500 }),
+        encodeRec({ id: 3, generation: 1, output_size: 400 }),
+        encodeRec({ id: 2, generation: 2, output_size: 400 }),
+      ],
+      plan: null,
+    })
+    const { container } = renderPage({ movie: movie({ size: 400 }) })
+    await waitFor(() => expect(container.querySelectorAll('.timeline .entry').length).toBe(3))
+    const entries = [...container.querySelectorAll('.timeline .entry')]
+    // displayed order: id2 (gen2), id3 (gen1 - the re-encode), id1 (gen1)
+    expect(entries[0].querySelector('.e-current')).toBeNull()
+    expect(entries[1].querySelector('.e-current')).not.toBeNull()
+    expect(entries[2].querySelector('.e-current')).toBeNull()
+  })
+
+  it('marks only the LATEST matching row when two rows carry a coinciding claim', async () => {
+    // the restore + a re-encode at the same size: both rows satisfy the
+    // path+size condition, but only the newest row produced the file being
+    // viewed - the older row is history (issue #647, round 8)
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie({ size: 500 }),
+      history: [encodeRec({ id: 1, output_size: 500 }), encodeRec({ id: 2, output_size: 500 })],
+      plan: null,
+    })
+    const { container } = renderPage({ movie: movie({ size: 500 }) })
+    await waitFor(() => expect(container.querySelectorAll('.timeline .entry').length).toBe(2))
+    const entries = [...container.querySelectorAll('.timeline .entry')]
+    // newest record (id2) first: only it produced the file on disk
+    expect(entries[0].querySelector('.e-current')).not.toBeNull()
+    expect(entries[1].querySelector('.e-current')).toBeNull()
+  })
+
+  it('leaves the badge off when the row\u2019s output size no longer matches', async () => {
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie({ size: 1000 }),
+      history: [encodeRec({ output_size: 500 })],
+      plan: null,
+    })
+    const { container } = renderPage({ movie: movie({ size: 1000 }) })
+    await waitFor(() => expect(container.querySelectorAll('.timeline .entry').length).toBe(1))
+    expect(container.querySelector('.e-current')).toBeNull()
+  })
+})
+
