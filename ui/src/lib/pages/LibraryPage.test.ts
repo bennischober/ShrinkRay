@@ -211,7 +211,7 @@ describe('LibraryPage', () => {
     const onopenmovie = vi.fn()
     const { container } = renderLibrary({ onopenmovie })
     const link = container.querySelector('a.file-link') as HTMLAnchorElement
-    expect(link.getAttribute('href')).toBe(`#/movie/${encodeURIComponent('/m/a.mkv')}`)
+    expect(link.getAttribute('href')).toBe(`#/title/${encodeURIComponent('/m/a.mkv')}`)
     await fireEvent.click(link)
     expect(onopenmovie).not.toHaveBeenCalled()
     const row = link.closest('[role="row"]') as HTMLElement

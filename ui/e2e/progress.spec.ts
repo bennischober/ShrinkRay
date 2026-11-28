@@ -11,7 +11,7 @@ const PAGES = [
   { name: 'overview', hash: '#/overview' },
   { name: 'jobs', hash: '#/jobs' },
   { name: 'library', hash: '#/library' },
-  { name: 'title', hash: `#/movie/${encodeURIComponent(TITLE)}` },
+  { name: 'title', hash: `#/title/${encodeURIComponent(TITLE)}` },
 ]
 
 test('the same running file shows the same progress on all four pages (issue #631)', async ({
@@ -45,7 +45,7 @@ test('the same running file shows the same progress on all four pages (issue #63
       const movieLink = page.locator('.entry.running a.movie-link').first()
       await expect(movieLink).toHaveAttribute(
         'href',
-        `#/movie/${encodeURIComponent(TITLE)}`,
+        `#/title/${encodeURIComponent(TITLE)}`,
       )
       await expect(movieLink).toContainText('Titel 0 (2000).mkv')
     }

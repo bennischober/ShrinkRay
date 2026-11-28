@@ -228,7 +228,12 @@ export interface EncodeRecord extends EncodeInfo {
 }
 
 export interface MovieDetail {
-  file: Omit<Movie, 'encode' | 'reclaimed_bytes'> & { generation?: number }
+  file: Omit<Movie, 'encode' | 'reclaimed_bytes'> & {
+    generation?: number
+    /** the file row's scan timestamp (the title page's Scanned entry;
+     * first seen / last scanned as separate fields do not exist yet) */
+    scanned_at?: string | null
+  }
   history: EncodeRecord[]
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's

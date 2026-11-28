@@ -8,7 +8,7 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import type { Job, JobOutcome, Movie } from './api'
+import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
 import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -138,6 +138,71 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     }
   }
   return { key: 'untouched', text: 'Not yet decided' }
+}
+
+/** The glossary word for a status key: the title page's header badge and
+ * any surface that shows the word beside the sentence (issue #635). */
+export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
+  'in-progress': 'In progress',
+  queued: 'Queued',
+  planned: 'Planned',
+  skipped: 'Skipped',
+  encoded: 'Encoded',
+  discarded: 'Discarded',
+  failed: 'Failed',
+  missing: 'Missing',
+  untouched: 'Not yet decided',
+}
+
+/** The job-trail context the status derivation reads, resolved once for
+ * a whole job list (the library page builds it per poll; the title page
+ * reads the single entry it needs from the same maps — one derivation,
+ * so the Status column and the title page's badge can never disagree).
+ * Keys: normalized paths (queue) and movie names (failures). */
+export interface JobStatusContexts {
+  /** normalized path → the title's 1-based position in the queue */
+  queuedPositions: Map<string, number>
+  /** movie name → the newest FAILED outcome's raw reason (a newer
+   * success or skip supersedes an older failure, issue #665) */
+  failedReasons: Map<string, string>
+}
+
+export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
+  const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
+  // the queue's line order is creation order (the job id): a queued job's
+  // position is 1 + the queued jobs created before it — the trail's
+  // newest-first order cannot carry it
+  const queuedPositions = new Map<string, number>()
+  const queued = jobs.filter((j) => j.state === 'queued' && j.id != null)
+  ;[...queued]
+    .sort((a, b) => (a.id as number) - (b.id as number))
+    .forEach((j, i) => {
+      for (const p of jobPaths(j)) {
+        const key = norm(p)
+        if (!queuedPositions.has(key)) queuedPositions.set(key, i + 1)
+      }
+    })
+  // the newest outcome per title name decides whether a failure still
+  // reads: the trail is newest-first, so the first hit per name is the
+  // newest (issue #665) — a title that failed once and was later encoded
+  // or skipped shows its real state, not the superseded failure
+  const newest = new Map<string, { failed: boolean; reason: string }>()
+  for (const job of jobs) {
+    if (job.kind !== 'encode' && job.kind !== 'plan') continue
+    const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
+    const list = job.kind === 'encode' ? r?.outcomes : r?.plans
+    if (!list) continue
+    for (const o of list) {
+      if (newest.has(o.movie)) continue
+      newest.set(o.movie, {
+        failed: isFailedOutcome(o),
+        reason: o.error ?? o.reason ?? 'the encode failed',
+      })
+    }
+  }
+  const failedReasons = new Map<string, string>()
+  for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
+  return { queuedPositions, failedReasons }
 }
 
 /** The density chip class (tokens.css) each status renders as. `discarded`

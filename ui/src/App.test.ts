@@ -1,7 +1,19 @@
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/svelte'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, cleanup } from '@testing-library/svelte'
 
 let mode: 'pending' | 'locked' | 'live' = 'pending'
+
+const LIBRARY = [
+  {
+    path: '/media/Legend (2015)/Legend.mkv',
+    name: 'Legend.mkv',
+    category: 'C',
+    size: 1024 ** 3,
+    duration: '02:00:00',
+    codec: 'h264',
+    hdr: false,
+  },
+]
 
 vi.mock('./lib/api', () => ({
   api: {
@@ -9,29 +21,31 @@ vi.mock('./lib/api', () => ({
       if (mode === 'live')
         return Promise.resolve({
           status: { watcher: 'running', worker: 'running' },
-          jobs: [],
-          library: [
+          jobs: [
             {
-              path: '/media/Legend (2015)/Legend.mkv',
-              name: 'Legend.mkv',
-              category: 'C',
-              size: 1024 ** 3,
-              duration: '02:00:00',
-              codec: 'h264',
-              hdr: false,
+              id: 3,
+              kind: 'encode',
+              payload: { paths: ['/media/Legend (2015)/Legend.mkv'] },
+              state: 'done',
+              result: null,
+              error: null,
             },
           ],
+          library: LIBRARY,
         })
       if (mode === 'locked') return Promise.reject(Object.assign(new Error('401'), { status: 401 }))
       return new Promise(() => {})
     },
     retained: () => Promise.resolve([]),
     config: () => Promise.resolve({}),
-    movie: () => Promise.resolve({}),
+    movie: () => Promise.resolve({ file: LIBRARY[0], history: [], plan: null }),
   },
   isAuthFailure: (e: unknown) => (e as { status?: number })?.status === 401,
   isFailedOutcome: () => false,
   jobPaths: () => [],
+  movieOutcome: () => null,
+  humanizeError: (_s: number | null, raw: string) => raw,
+  failedOutcomeNote: () => '',
   storeToken: () => {},
   storedToken: () => null,
   TOKEN_KEY: 'shrinkray.token',
@@ -50,7 +64,14 @@ vi.mock('./lib/progress.svelte', async (importOriginal) => {
 
 import App from './App.svelte'
 
+const TITLE_HASH = '#/title/' + encodeURIComponent('/media/Legend (2015)/Legend.mkv')
+
 describe('the shell data states (issue #629)', () => {
+  afterEach(() => {
+    cleanup()
+    window.location.hash = ''
+  })
+
   it('renders no count and no all-clear while loading', () => {
     mode = 'pending'
     const { container } = render(App)
@@ -77,11 +98,14 @@ describe('the shell data states (issue #629)', () => {
     expect(current).toHaveLength(1)
     expect(current[0].textContent).toContain('Overview')
   })
-  it('restores the title from its own URL, not only from sessionStorage (issue #635)', async () => {
+
+  it('restores the title from its own URL — on reload and in a new tab (issue #635)', async () => {
+    // a fresh render with only the hash set IS both a reload and a new-tab
+    // open: no sessionStorage, no other state carries the title
     mode = 'live'
-    window.location.hash = '#/movie/' + encodeURIComponent('/media/Legend (2015)/Legend.mkv')
+    window.location.hash = TITLE_HASH
     const { container } = render(App)
-    // the hero only renders on the detail page: asserting the name alone passed
+    // the hero only renders on the title page: asserting the name alone passed
     // with the fix reverted, because the library listing carries it too
     await vi.waitFor(() => expect(container.querySelector('.hero h2')).not.toBeNull(), {
       timeout: 3000,
@@ -89,18 +113,113 @@ describe('the shell data states (issue #629)', () => {
     expect(container.querySelector('.hero h2')!.textContent).toContain('Legend')
     window.location.hash = ''
   })
+
+  it('the title deep link has no origin: the rail reads Library (issue #635)', async () => {
+    mode = 'live'
+    window.location.hash = TITLE_HASH
+    const { container } = render(App)
+    await vi.waitFor(() => expect(container.querySelector('.hero h2')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    const active = container.querySelector('.rail-item.active')!
+    expect(active.textContent).toContain('Library')
+    window.location.hash = ''
+  })
+
   it('the library view mirror never rewrites a non-library hash — the deep link stays routable', () => {
     mode = 'pending'
-    window.location.hash = '#/movie'
-    sessionStorage.setItem('sr.detail', '/media/Legend (2015)/Legend.mkv')
+    window.location.hash = TITLE_HASH
     const { unmount } = render(App)
-    // at load on #/movie the shell resolves the detail from sessionStorage
-    // and mounts the library page, whose view mirror fires on mount: the
-    // guard must leave a hash that is not the library's untouched, or a
-    // reload loses the deep link (issue #752 round 1, finding 2)
-    expect(window.location.hash).toBe('#/movie')
+    // at load on #/title/… the shell parks on the library and resolves the
+    // pending path when the snapshot arrives: the view mirror must leave a
+    // hash that is not the library's untouched, or a reload loses the deep
+    // link (issue #752 round 1, finding 2)
+    expect(window.location.hash).toBe(TITLE_HASH)
     unmount()
-    sessionStorage.removeItem('sr.detail')
+    window.location.hash = ''
+  })
+
+  it('the back link returns to the origin with its filtered view intact (issue #635)', async () => {
+    mode = 'live'
+    window.location.hash = '#/library?status=untouched'
+    const { container } = render(App)
+    // the library page adopts the filtered hash
+    await vi.waitFor(() => expect(container.querySelector('.lib-body .lib-row')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    // open the title from the library row (the row is the click target; the
+    // anchor's href pin below proves the URL it would navigate to)
+    const link = container.querySelector<HTMLAnchorElement>('a.file-link')!
+    expect(link.getAttribute('href')).toBe(TITLE_HASH)
+    container.querySelector<HTMLElement>('.lib-body .lib-row')!.click()
+    await vi.waitFor(() => expect(container.querySelector('.hero h2')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    expect(window.location.hash).toBe(TITLE_HASH)
+    // the back link returns to the library with its view — the filtered
+    // hash rides libraryHash across the round-trip
+    const back = container.querySelector<HTMLButtonElement>('.page-head .back')!
+    expect(back.textContent).toContain('LIBRARY')
+    back.click()
+    await vi.waitFor(
+      () => expect(container.querySelector('.hero h2')).toBeNull(),
+      { timeout: 3000 },
+    )
+    expect(window.location.hash).toBe('#/library?status=untouched')
+    const active = container.querySelector('.rail-item.active')!
+    expect(active.textContent).toContain('Library')
+    // the untouched filter is restored (the view seeds from the kept hash)
+    const untouchedChip = [...container.querySelectorAll('.chip-btn')].find((b) =>
+      b.textContent?.includes('Untouched'),
+    )!
+    expect(untouchedChip.getAttribute('aria-pressed')).toBe('true')
+    window.location.hash = ''
+  })
+
+  it('the rail keeps highlighting Jobs while a title opened from Jobs is open (issue #635)', async () => {
+    mode = 'live'
+    window.location.hash = '#/jobs'
+    const { container } = render(App)
+    // the mocked run log holds one single-movie job: its row carries the
+    // title link, the only caller of the shell's openDetailFromJobs
+    await vi.waitFor(() => expect(container.querySelector('.movie-link')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    container.querySelector<HTMLElement>('.movie-link')!.click()
+    await vi.waitFor(() => expect(container.querySelector('.hero h2')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    // the rail follows the origin: Jobs, not Library (the issue's complaint)
+    const active = container.querySelector('.rail-item.active')!
+    expect(active.textContent).toContain('Jobs')
+    // the back link names the origin too
+    expect(container.querySelector('.page-head .back')!.textContent).toContain('JOBS')
+    window.location.hash = ''
+  })
+
+  it('the rail keeps highlighting Jobs while a title opened from Jobs is open (issue #635)', async () => {
+    mode = 'live'
+    window.location.hash = '#/library'
+    const { container } = render(App)
+    await vi.waitFor(() => expect(container.querySelector('.lib-row')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    // open from the library, then walk the browser back to the origin hash:
+    // the rail must show Library again, not a stale page
+    container.querySelector<HTMLElement>('.lib-body .lib-row')!.click()
+    await vi.waitFor(() => expect(container.querySelector('.hero h2')).not.toBeNull(), {
+      timeout: 3000,
+    })
+    // while the title is open the rail stays on the origin (Library here)
+    let active = container.querySelector('.rail-item.active')!
+    expect(active.textContent).toContain('Library')
+    // browser back: the hash leaves the title, the detail unmounts
+    window.location.hash = '#/library'
+    await vi.waitFor(() => expect(container.querySelector('.hero h2')).toBeNull(), {
+      timeout: 3000,
+    })
+    active = container.querySelector('.rail-item.active')!
+    expect(active.textContent).toContain('Library')
     window.location.hash = ''
   })
 })

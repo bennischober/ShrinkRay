@@ -20,6 +20,7 @@
     targetVmaf = 96,
     onopenMovie,
     stale = false,
+    focusJobId = null,
   }: {
     history: Job[]
     /** the library, for the running file's source size */
@@ -33,7 +34,21 @@
     /** The shell's data is no longer current: the clock stops so a frozen
      * elapsed time and ETA cannot keep looking live (issue #629). */
     stale?: boolean
+    /** A `#/jobs/<id>` deep link (the title page's related-jobs rows)
+     * names one entry: the page highlights and scrolls to it. */
+    focusJobId?: number | null
   } = $props()
+
+  // the deep-linked entry: marked and scrolled into view once (a sticky
+  // highlight would fight the operator's own reading position)
+  let focusedSeen = $state<number | null>(null)
+  $effect(() => {
+    const id = focusJobId
+    if (id == null || focusedSeen === id) return
+    focusedSeen = id
+    const el = document.querySelector<HTMLElement>(`.entry[data-job-id="${id}"]`)
+    el?.scrollIntoView({ block: 'center' })
+  })
 
   const progress = (job: Job) => fileProgressFor(job.id)
 
@@ -208,7 +223,7 @@
   {:else}
     {#snippet jobRow(job: Job)}
       {@const cols = timeColumns(job)}
-        <div class="entry" class:running={job.state === 'running'} class:failed={job.state === 'failed'} class:partial={job.state === 'done' && failedOutcomeNote(job) !== ''} class:open={job.id !== null && expanded.has(job.id)}>
+        <div class="entry" data-job-id={job.id} class:running={job.state === 'running'} class:failed={job.state === 'failed'} class:partial={job.state === 'done' && failedOutcomeNote(job) !== ''} class:open={job.id !== null && expanded.has(job.id)} class:linked={job.id !== null && job.id === focusJobId}>
           <div class="row mono">
             <span class="id">{job.id}</span>
             <span class="kind">{kindWord(job.kind)}</span>
@@ -247,7 +262,7 @@
               <div class="running-file mono">
                 <a
                   class="movie-link"
-                  href={`#/movie/${encodeURIComponent(singleMoviePath(job)!)}`}
+                  href={`#/title/${encodeURIComponent(singleMoviePath(job)!)}`}
                   onclick={() => onopenMovie(singleMoviePath(job)!)}
                   title="Open the movie's detail page"
                 >
@@ -447,6 +462,9 @@
     background: repeating-linear-gradient(45deg, rgba(224, 164, 94, 0.08) 0 4px, transparent 4px 8px), var(--panel);
   }
   .entry.open { background: var(--panel-raised); }
+  /* the #/jobs/<id> deep link's target: the teal-tinted "under work" ground
+     marks the entry the title page sent the operator to (issue #635) */
+  .entry.linked { background: var(--panel-active); }
   .row {
     display: grid;
     grid-template-columns: 44px 104px minmax(120px, 1fr) 150px 90px 112px 92px;

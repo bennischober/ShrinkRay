@@ -32,9 +32,14 @@
   }
   [data-shape='bar'] .mark { border-radius: 1px; width: 10px; height: 3px; }
   [data-shape='hatch'] .mark { border-radius: 1px; background: var(--hatch-work); }
+  /* the glossary's running state is an amber hatched dot, not a grey one */
+  .work[data-shape='hatch'] .mark { background: var(--hatch-progress); }
   .ok { color: var(--ok); }
   .work { color: var(--amber); }
   .fail { color: var(--red); }
   .idle { color: var(--ink-dim); }
   .dim { color: var(--ink-faint); }
+  /* planned: teal — the glossary's "Planned — ~x saved" is a prediction,
+     not a done state and not work in progress (issue #635) */
+  .planned { color: var(--teal-ink); }
 </style>
