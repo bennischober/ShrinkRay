@@ -91,8 +91,10 @@ ui/
   The theme is `document.documentElement.dataset.theme` (`App.svelte`); tokens select on
   `:root[data-theme='dark'|'light']`. Faces are self-hosted in `src/fonts` — no CDN.
 - **Persistence split**: `localStorage` `shrinkray.token`, `ms.theme`, `ms.paths`, `ms.out`,
-  `ms.vmaf`, `ms.workers`; `sessionStorage` `sr.detail`, `ms.query`, `ms.category`,
-  `ms.decision`, `ms.sortKey`, `ms.sortAsc`, `ms.jobsKind`, `ms.jobsState`.
+  `ms.vmaf`, `ms.workers`; `sessionStorage` `sr.detail`, `ms.jobsKind`, `ms.jobsState`.
+  The library's filter, search, folder, sort and page state is URL state, not storage:
+  it lives in the page's hash (`#/library?status=skipped&sort=size`, issue #634) and the
+  shell keeps the last library hash across the detail round-trip.
 - **Gate**: `npm run check` (svelte-check + `tsc`), `npm run test`, `npm run build` — vitest is
   happy-dom with `conditions: ['browser']` over `src/**/*.test.ts` (`api`, progress, JobsPage).
 

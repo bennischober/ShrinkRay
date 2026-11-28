@@ -80,7 +80,10 @@
   // ── routing: hash-based, so reload/bookmark keeps the position ──
   const PAGES: Page[] = ['overview', 'library', 'jobs', 'retained', 'config']
   function pageFromHash(): Page {
-    const h = location.hash.replace(/^#\/?/, '')
+    // a page's hash may carry its view state as a query
+    // (#/library?status=skipped&sort=size, issue #634): the page is the
+    // part before the '?'
+    const h = location.hash.replace(/^#\/?/, '').split('?')[0]
     return (PAGES as string[]).includes(h) ? (h as Page) : 'overview'
   }
   let page = $state<Page>(pageFromHash())
@@ -108,7 +111,26 @@
     detailPath = null
     sessionStorage.removeItem('sr.detail')
     page = next
-    location.hash = `/${next}`
+    location.hash = next === 'library' ? libraryHash.slice(1) : `/${next}`
+  }
+  // the library's view state lives in its hash (#/library?status=…): the
+  // shell keeps the last one so the detail round-trip and a rail return
+  // restore the view the operator filtered (issue #634)
+  let libraryHash = $state(location.hash.startsWith('#/library') ? location.hash : '#/library')
+  /** Mirrors the library page's view into its hash — and remembers it for
+   * the round-trip. replaceState keeps the filter clicks out of the history. */
+  function applyLibraryView(hash: string) {
+    libraryHash = hash
+    // only canonicalize a hash that IS the library's: a movie hash
+    // (#/movie/…) or another page's must never be rewritten from here
+    if (
+      page === 'library' &&
+      location.hash.startsWith('#/library') &&
+      location.hash !== hash
+    ) {
+      // window.history, not the `history` job list above
+      window.history.replaceState(null, '', hash)
+    }
   }
   let pendingDetailFrom: 'overview' | 'library' | 'jobs' = 'library'
   function openDetail(movie: Movie, from: 'overview' | 'library' | 'jobs') {
@@ -129,7 +151,7 @@
     detailPath = null
     sessionStorage.removeItem('sr.detail')
     page = detailFrom
-    location.hash = `/${detailFrom}`
+    location.hash = detailFrom === 'library' ? libraryHash.slice(1) : `/${detailFrom}`
     // Escape must not drop focus to BODY (round-6 P3, measured): the page
     // we return to has a rail item — keyboard users resume there, same
     // contract as the dialogs restoring their trigger
@@ -171,6 +193,7 @@
       page = 'library'
       return
     }
+    if (location.hash.startsWith('#/library')) libraryHash = location.hash
     if (detailMovie) {
       detailMovie = null
       sessionStorage.removeItem('sr.detail')
@@ -232,26 +255,6 @@
     ).length
   )
 
-  // ── plan/encode results of the latest finished jobs ──
-  interface PlanEntry {
-    movie: string
-    state: string
-    crf?: number | null
-    vmaf?: number | null
-    estimated_size?: number
-    saved_percent?: number
-    reason?: string
-    error?: string
-  }
-  const lastPlan = $derived(
-    history.find((j) => j.kind === 'plan' && j.state === 'done' && j.result)
-  )
-  const planEntries = $derived(
-    (lastPlan?.result as { plans?: PlanEntry[] } | null)?.plans ?? []
-  )
-
-  // ── selection (bulk ops live on the library page) ──
-  let selectedPaths = $state<Set<string>>(new Set())
 
   // issue #633: the Overview's sparkline is gone, and with it the
   // resident-memory window that fed it — no panel shows the trend, so no
@@ -268,7 +271,6 @@
   const NO_JOBS: Job[] = []
   const NO_RETAINED: RetainedFile[] = []
   const NO_PATHS: string[] = []
-  const NO_PLAN_SAVINGS: readonly (readonly [string, number])[] = []
 
   // ── refresh loop ──
   async function refresh() {
@@ -609,38 +611,13 @@
       <div class="pages" class:hidden={page !== 'library'}>
         <LibraryPage
           movies={page === 'library' ? movies : NO_MOVIES}
-          {selectedPaths}
+          jobs={page === 'library' ? history : NO_JOBS}
           {targetVmaf}
           runningProgress={page === 'library' ? runningProgress : null}
-          plannedPaths={
-            page === 'library'
-              ? planEntries.filter((p) => p.state === 'encode').map((p) => p.movie)
-              : NO_PATHS
-          }
-          planSavings={
-            page === 'library'
-              ? planEntries.flatMap((p) =>
-                  p.state === 'encode' && p.saved_percent != null && p.saved_percent > 0
-                    ? [[p.movie, p.saved_percent] as const]
-                    : [],
-                )
-              : NO_PLAN_SAVINGS
-          }
+          initialHash={libraryHash}
           onopenmovie={(m) => openDetail(m, 'library')}
+          onviewstate={applyLibraryView}
           stale={connectionState === 'stale'}
-          ontoggle={(path, checked) => {
-            const next = new Set(selectedPaths)
-            if (checked) next.add(path)
-            else next.delete(path)
-            selectedPaths = next
-          }}
-          onselectall={(checked, paths) => {
-            const next = new Set(selectedPaths)
-            if (checked) paths.forEach((p) => next.add(p))
-            else paths.forEach((p) => next.delete(p))
-            selectedPaths = next
-          }}
-          onclear={() => (selectedPaths = new Set())}
         />
       </div>
       <div class="pages" class:hidden={page !== 'jobs'}>

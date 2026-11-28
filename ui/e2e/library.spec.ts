@@ -21,12 +21,15 @@ for (const { width, height } of WIDTHS) {
     await page.evaluate(() => document.fonts.ready)
 
     // The role structure is present at this width, not just in the desktop DOM.
+    // Issue #634 reworked the table to five columns: File, Status, Size now,
+    // Saving, Quality (Category became the folder filter, CRF moved into the
+    // Status cell's tooltip, the selection checkboxes are gone).
     const table = page.getByRole('table', { name: /library catalog/i })
     await expect(table).toBeVisible()
     await expect(table.getByRole('rowgroup')).toHaveCount(2)
     await expect(table.getByRole('row')).toHaveCount(13)
-    await expect(table.getByRole('columnheader')).toHaveCount(8)
-    await expect(table.getByRole('cell')).toHaveCount(96)
+    await expect(table.getByRole('columnheader')).toHaveCount(5)
+    await expect(table.getByRole('cell')).toHaveCount(60)
 
     const measured = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
