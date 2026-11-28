@@ -614,7 +614,7 @@
           jobs={page === 'library' ? history : NO_JOBS}
           {targetVmaf}
           runningProgress={page === 'library' ? runningProgress : null}
-          initialHash={libraryHash}
+          {libraryHash}
           onopenmovie={(m) => openDetail(m, 'library')}
           onviewstate={applyLibraryView}
           stale={connectionState === 'stale'}

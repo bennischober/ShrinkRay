@@ -65,7 +65,7 @@ function renderLibrary(
   opts: {
     movies?: Movie[]
     jobs?: Job[]
-    initialHash?: string
+    libraryHash?: string
     runningProgress?: FileProgressView | null
     onopenmovie?: (m: Movie) => void
     onviewstate?: (hash: string) => void
@@ -75,7 +75,7 @@ function renderLibrary(
     movies: opts.movies ?? [movie(), movie({ path: '/m/b.mkv', name: 'b.mkv' })],
     jobs: opts.jobs ?? [],
     targetVmaf: 96,
-    initialHash: opts.initialHash ?? '#/library',
+    libraryHash: opts.libraryHash ?? '#/library',
     runningProgress: opts.runningProgress ?? null,
     onopenmovie: opts.onopenmovie ?? (() => {}),
     onviewstate: opts.onviewstate,
@@ -138,7 +138,7 @@ describe('LibraryPage', () => {
 
   it('restores filter and sort from the URL hash (issue #634 requirement 3)', () => {
     renderLibrary({
-      initialHash: '#/library?status=encoded&sort=size&dir=desc',
+      libraryHash: '#/library?status=encoded&sort=size&dir=desc',
       movies: [
         movie({ path: '/m/small.mkv', name: 'small', size: GIB, encode: encode({ input_size: GIB, output_size: GIB / 2, saved_percent: 50 }) }),
         movie({ path: '/m/big.mkv', name: 'big', size: 4 * GIB, encode: encode({ input_size: 4 * GIB, output_size: GIB, saved_percent: 75 }) }),
@@ -154,7 +154,7 @@ describe('LibraryPage', () => {
 
   it('mirrors the view back into the library hash', () => {
     const seen: string[] = []
-    renderLibrary({ initialHash: '#/library?status=encoded', onviewstate: (h) => seen.push(h) })
+    renderLibrary({ libraryHash: '#/library?status=encoded', onviewstate: (h) => seen.push(h) })
     expect(seen[0]).toBe('#/library?status=encoded')
   })
 
@@ -311,6 +311,46 @@ describe('LibraryPage', () => {
       ],
     })
     expect(screen.getByText('Queued (#2 in line)')).toBeTruthy()
+  })
+
+  // issue #752 round 3 finding 1: a library hash arriving while the page
+  // is mounted (a bookmark click, a pasted link, back/forward) is adopted
+  it('adopts a library hash arriving from outside the page while mounted', async () => {
+    const base = {
+      movies: [movie(), movie({ path: '/m/b.mkv', name: 'b.mkv', encode: encode() })],
+      jobs: [],
+      targetVmaf: 96,
+      libraryHash: '#/library?status=skipped',
+      onopenmovie: () => {},
+    }
+    const { rerender } = render(LibraryPage, base)
+    // the skipped filter is active: the encoded row is filtered out
+    expect(screen.queryByText(/^Encoded — saved/)).toBeNull()
+    await rerender({ ...base, libraryHash: '#/library?status=encoded' })
+    expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
+    expect(screen.queryByText(/^Not yet decided/)).toBeNull()
+  })
+
+  it('the mirror echo settles: the adoption guard never re-adopts its own hash', async () => {
+    const onviewstate = vi.fn()
+    const base = {
+      movies: [movie()],
+      jobs: [],
+      targetVmaf: 96,
+      libraryHash: '#/library',
+      onopenmovie: () => {},
+      onviewstate,
+    }
+    const { rerender } = render(LibraryPage, base)
+    expect(onviewstate).toHaveBeenCalledTimes(1)
+    // the shell echoes the emitted hash back through the prop; the test
+    // harness's props-object swap re-runs every prop-reading effect, so
+    // the mirror emits the SAME hash once more — but the guard must stop
+    // the adopt → re-parse → re-emit cycle: the count settles at 2 and
+    // the second emission carries the first's hash
+    await rerender({ ...base, libraryHash: onviewstate.mock.calls[0][0] })
+    expect(onviewstate).toHaveBeenCalledTimes(2)
+    expect(onviewstate).toHaveBeenLastCalledWith(onviewstate.mock.calls[0][0])
   })
 
   it('a running job on this path renders the shared live-progress surface', () => {

@@ -29,7 +29,7 @@
     jobs = [],
     targetVmaf,
     runningProgress = null,
-    initialHash = '#/library',
+    libraryHash = '#/library',
     onopenmovie,
     onviewstate,
     stale = false,
@@ -40,10 +40,11 @@
     jobs?: Job[]
     targetVmaf: number
     runningProgress?: FileProgressView | null
-    /** The hash the view restores from: the shell keeps the library's last
-     * hash across the detail round-trip, so the filtered view survives
-     * opening a title (the round-6 lost-view report, now URL-backed). */
-    initialHash?: string
+    /** The library's current hash: the seed the view restores from on
+     * mount, and — while the page stays mounted — the adoption signal for
+     * a hash that arrives from outside this page (a bookmark click, a
+     * pasted link, back/forward). */
+    libraryHash?: string
     onopenmovie: (movie: Movie) => void
     /** The shell mirrors the view into the URL hash (shareable, restorable
      * on load — issue #634's requirement 3). */
@@ -55,14 +56,29 @@
 
   // ── view state: status chip, search, folder, sort, page — one object,
   // restored from and mirrored into the library's hash ──
-  // the seed is deliberately once: the shell re-mounts this page with the
-  // hash it kept for the detail round-trip, so later prop changes must not
-  // clobber the operator's live view
+  // seeded from the hash on mount; while mounted, a hash that arrives from
+  // OUTSIDE this page (a bookmark click, a pasted link, back/forward) is
+  // adopted by the effect below — a hash this page emitted itself is the
+  // mirror's echo and must not clobber the operator's live view
   // svelte-ignore state_referenced_locally
-  let view = $state<LibraryView>(parseLibraryView(initialHash))
+  let view = $state<LibraryView>(parseLibraryView(libraryHash))
+  /** The hash this page last emitted: a prop carrying it is the mirror's
+   * echo, never an external navigation. */
+  // svelte-ignore state_referenced_locally -- the capture of the initial
+  // view's hash is the seed the adoption guard compares against first
+  let lastEmitted = libraryViewHash(view)
 
   $effect(() => {
-    onviewstate?.(libraryViewHash(view))
+    const hash = libraryViewHash(view)
+    lastEmitted = hash
+    onviewstate?.(hash)
+  })
+
+  $effect(() => {
+    const incoming = libraryHash
+    if (incoming === lastEmitted) return
+    if (!incoming.startsWith('#/library')) return
+    view = parseLibraryView(incoming)
   })
 
   function setStatus(key: StatusFilter) {
