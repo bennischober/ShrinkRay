@@ -232,6 +232,19 @@ describe('TitlePage timeline (issue #635)', () => {
     expect(tl).toContain('Scanned')
     expect(tl).toContain('MISSING SINCE')
   })
+
+  // the driver's scanned_at (server commit 50266a8) rides /api/movie: the
+  // Scanned entry shows the last scan beside the missing date (issue #635)
+  it('renders the last scan beside the missing date', async () => {
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [], plan: null })
+    const { container } = renderPage({
+      movie: movie({ missing: true, missing_since: '2026-11-26 08:00:00', scanned_at: '2026-11-25 21:14:00' } as never),
+    })
+    await waitFor(() => expect(container.querySelector('.timeline')).not.toBeNull())
+    const tl = timelineSection(container).textContent ?? ''
+    expect(tl).toContain('LAST SCANNED')
+    expect(tl).toContain('MISSING SINCE')
+  })
 })
 
 describe('TitlePage decision gates (issue #635)', () => {

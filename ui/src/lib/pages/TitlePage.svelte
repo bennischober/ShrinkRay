@@ -252,7 +252,7 @@
     | { type: 'failed'; id: string; at: string | null; job: Job; reason: string }
     | { type: 'crf-search'; id: string; at: string | null; plan: MoviePlan }
     | { type: 'decision'; id: string; at: string | null; skippedReason: string | null }
-    | { type: 'scanned'; id: string; at: string | null; missingSince: string }
+    | { type: 'scanned'; id: string; at: string | null; missingSince: string; scannedAt?: string | null }
 
   /** SQLite datetimes parse as UTC; an already-ISO value is accepted. */
   function storedTime(iso: string | null | undefined): number {
@@ -317,16 +317,17 @@
       // file was eligible
       entries.push({ type: 'decision', id: 'decision', at: null, skippedReason: null })
     }
-    // TODO(server): the Scanned entry renders from missing_since only —
-    // "first seen" and "last scanned" need the driver's fields on
-    // /api/movie's file record; they do not exist yet and are not invented
-    // here. When they land, this entry shows them beside the missing date.
+    // TODO(server): the Scanned entry renders from scanned_at and
+    // missing_since — "first seen" has no schema column yet and is not
+    // invented here. When a first_seen column lands, this entry shows it
+    // beside the last-scan and missing dates.
     if (movie.missing_since) {
       entries.push({
         type: 'scanned',
         id: 'scanned',
-        at: movie.missing_since,
+        at: movie.scanned_at ?? movie.missing_since,
         missingSince: movie.missing_since,
+        scannedAt: movie.scanned_at ?? null,
       })
     }
     // newest first: an unparseable timestamp sorts last, and the stable
@@ -689,6 +690,12 @@
                 </div>
               {:else if e.type === 'scanned'}
                 <div class="entry-body facts">
+                  {#if e.scannedAt}
+                    <div class="fact">
+                      <span class="legend">LAST SCANNED</span>
+                      <span class="mono"><Time iso={e.scannedAt} /></span>
+                    </div>
+                  {/if}
                   <div class="fact">
                     <span class="legend">MISSING SINCE</span>
                     <span class="mono bad"><Time iso={e.missingSince} /></span>
