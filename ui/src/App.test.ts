@@ -15,13 +15,17 @@ const LIBRARY = [
   },
 ]
 
+/** The jobs payload the live-mode snapshot serves; the SC 4.1.3 test flips
+ * a job's state between polls to drive a milestone transition. */
+let jobsPayload: unknown[] = []
+
 vi.mock('./lib/api', () => ({
   api: {
     snapshot: () => {
       if (mode === 'live')
         return Promise.resolve({
           status: { watcher: 'running', worker: 'running' },
-          jobs: [
+          jobs: jobsPayload.length > 0 ? jobsPayload : [
             {
               id: 3,
               kind: 'encode',
@@ -275,6 +279,28 @@ describe('the shell data states (issue #629)', () => {
     // the deep link lands on Jobs, never on Overview (the old mapping
     // closed a title page opened from a related-jobs row): the rail's
     // active item is the discriminator
+    window.location.hash = ''
+  })
+  it('job milestones announce through the polite live region; ticks never do (SC 4.1.3, issue #636)', async () => {
+    mode = 'live'
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'running', result: null, error: null },
+    ]
+    const { container } = render(App)
+    const region = () => container.querySelector('[role="status"]')
+    await vi.waitFor(() => expect(region()).not.toBeNull(), { timeout: 3000 })
+    expect(region()!.textContent).toBe('')
+    // the transition running -> done is a milestone: one line announces it
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'done', result: null, error: null },
+    ]
+    await vi.waitFor(() => expect(region()!.textContent).toContain('Encode job 5 finished'), { timeout: 4000 })
+    const announced = region()!.textContent
+    // a percent tick (the same state, a new result payload) announces nothing
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'done', result: { percent: 99 }, error: null },
+    ]
+    await vi.waitFor(() => expect(region()!.textContent).toBe(announced), { timeout: 4000 })
     window.location.hash = ''
   })
 })

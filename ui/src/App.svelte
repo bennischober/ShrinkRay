@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { queueLabel, reclaimedTotalBytes } from './lib/format'
+  import { queueLabel, reclaimedTotalBytes, kindWord } from './lib/format'
   import { onMount } from 'svelte'
   import {
     api,
@@ -30,6 +30,11 @@
   let movies: Movie[] = $state([])
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
+  // SC 4.1.3 (issue #636): job milestones announce through ONE polite live
+  // region — a file finished, a job failed, a job cancelled; per-second
+  // progress ticks never reach it (only a state transition writes text)
+  let announcement = $state('')
+  let seenJobStates = new Map<number, string>()
   let error = $state<string | null>(null)
   /** The server requires a bearer token and none is stored (issue #36):
    * the UI asks for it instead of showing a red error strip. */
@@ -379,6 +384,28 @@
     }
   })
 
+  // SC 4.1.3 (issue #636): the milestone announcements compare each poll's
+  // job states against the last seen ones — a transition to a terminal
+  // state writes one line; a percent tick (no state change) writes nothing
+  $effect(() => {
+    const next = new Map<number, string>()
+    const lines: string[] = []
+    for (const j of history) {
+      if (j.id == null) continue
+      next.set(j.id, j.state)
+      const prev = seenJobStates.get(j.id)
+      if (prev !== undefined && prev !== j.state) {
+        const kind = kindWord(j.kind)
+        if (j.state === 'done') lines.push(`${kind} job ${j.id} finished`)
+        else if (j.state === 'failed') lines.push(`${kind} job ${j.id} failed${j.error ? ': ' + j.error : ''}`)
+        else if (j.state === 'cancelled') lines.push(`${kind} job ${j.id} cancelled`)
+        else if (j.state === 'interrupted') lines.push(`${kind} job ${j.id} was interrupted`)
+      }
+    }
+    seenJobStates = next
+    if (lines.length > 0) announcement = lines.join('; ')
+  })
+
   // adaptive polling: one snapshot request per tick, fast while work runs,
   // relaxed when idle, slow while the tab is hidden
   let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -489,6 +516,9 @@
 <!-- skip link: the first focusable element — keyboard users reach page
      content in one Tab instead of walking seven rail controls -->
 <a class="skip-link" href="#main-content">SKIP TO CONTENT</a>
+
+<!-- SC 4.1.3 (issue #636): one polite live region for the job milestones -->
+<div class="sr-only" role="status">{announcement}</div>
 
 <div class="console">
   <!-- ══ sidebar rail ══ -->
@@ -692,6 +722,19 @@
 </div>
 
 <style>
+  /* the screen-reader live region: visible to AT, invisible to the eye
+     (SC 4.1.3, issue #636) */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
   /* skip link: invisible until keyboard-focused, then a console-styled
      jump label over the content */
   .skip-link {
