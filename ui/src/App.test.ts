@@ -15,13 +15,21 @@ const LIBRARY = [
   },
 ]
 
+/** The jobs payload the live-mode snapshot serves; the SC 4.1.3 test flips
+ * a job's state between polls to drive a milestone transition. */
+let jobsPayload: unknown[] = []
+/** The live-mode snapshot's call count: the silence phase's proof that a
+ * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
+let snapshotCalls = 0
+
 vi.mock('./lib/api', () => ({
   api: {
     snapshot: () => {
-      if (mode === 'live')
+      if (mode === 'live') {
+        snapshotCalls++
         return Promise.resolve({
           status: { watcher: 'running', worker: 'running' },
-          jobs: [
+          jobs: jobsPayload.length > 0 ? jobsPayload : [
             {
               id: 3,
               kind: 'encode',
@@ -33,6 +41,7 @@ vi.mock('./lib/api', () => ({
           ],
           library: LIBRARY,
         })
+      }
       if (mode === 'locked') return Promise.reject(Object.assign(new Error('401'), { status: 401 }))
       return new Promise(() => {})
     },
@@ -97,6 +106,48 @@ describe('the shell data states (issue #629)', () => {
     const current = container.querySelectorAll('[aria-current="page"]')
     expect(current).toHaveLength(1)
     expect(current[0].textContent).toContain('Overview')
+  })
+
+  it('renders five tab items, each pairing its label with an icon (issue #636)', () => {
+    mode = 'live'
+    const { container } = render(App)
+    const items = container.querySelectorAll('.rail-item')
+    expect(items).toHaveLength(5)
+    // the phone tab bar pairs every label with its glyph; the icons live in
+    // the DOM at every width (the media query only resizes them)
+    expect(container.querySelectorAll('.rail-item .rail-icon')).toHaveLength(5)
+    // the active tab is marked beyond colour: aria-current AND the active
+    // class land on the same element
+    const active = container.querySelector('.rail-item.active')!
+    expect(active.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('the legend and the keyboard map agree: every promised page key navigates (issue #636)', async () => {
+    mode = 'live'
+    const { container } = render(App)
+    // the legend advertises the map's keys (fixed in #701): the pin keeps
+    // the two from drifting apart again
+    const legend = container.querySelector('.shortcut-hint')!
+    expect(legend.textContent).toContain('1–4')
+    const expected = ['Overview', 'Library', 'Jobs', 'Config']
+    for (let i = 0; i < 4; i += 1) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: String(i + 1) }))
+      // the page state flushes on a microtask: wait for it, then read the rail
+      await vi.waitFor(() =>
+        expect(container.querySelector('.rail-item.active')!.textContent).toContain(expected[i]),
+      )
+    }
+  })
+
+  it("'/' reaches the library's search from the keyboard (issue #636)", async () => {
+    mode = 'live'
+    const { container } = render(App)
+    expect(container.querySelector('.shortcut-hint')!.textContent).toContain('/')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/' }))
+    // '/' navigates to the library first; the focus lands on the next frame
+    await vi.waitFor(() =>
+      expect(document.activeElement?.classList.contains('search')).toBe(true),
+    )
   })
 
   it('restores the title from its own URL — on reload and in a new tab (issue #635)', async () => {
@@ -233,6 +284,34 @@ describe('the shell data states (issue #629)', () => {
     // the deep link lands on Jobs, never on Overview (the old mapping
     // closed a title page opened from a related-jobs row): the rail's
     // active item is the discriminator
+    window.location.hash = ''
+  })
+  it('job milestones announce through the polite live region; ticks never do (SC 4.1.3, issue #636)', async () => {
+    mode = 'live'
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'running', result: null, error: null },
+    ]
+    const { container } = render(App)
+    const region = () => container.querySelector('[role="status"]')
+    await vi.waitFor(() => expect(region()).not.toBeNull(), { timeout: 3000 })
+    expect(region()!.textContent).toBe('')
+    // the transition running -> done is a milestone: one line announces it
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'done', result: null, error: null },
+    ]
+    await vi.waitFor(() => expect(region()!.textContent).toContain('Encode job 5 finished'), { timeout: 4000 })
+    const announced = region()!.textContent
+    // a percent tick (the same state, a new result payload) announces
+    // nothing: the phase waits for the tick's poll to actually DELIVER
+    // (the call count grows), then holds the region's text (issue #754
+    // round 2, finding 2 — the bare waitFor passed on its first check
+    // before any poll ran and pinned nothing)
+    jobsPayload = [
+      { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'done', result: { percent: 99 }, error: null },
+    ]
+    const callsBeforeTick = snapshotCalls
+    await vi.waitFor(() => expect(snapshotCalls).toBeGreaterThan(callsBeforeTick), { timeout: 4000 })
+    expect(region()!.textContent).toBe(announced)
     window.location.hash = ''
   })
 })

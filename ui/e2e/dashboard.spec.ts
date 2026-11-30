@@ -244,6 +244,10 @@ for (const scenario of SCENARIOS) {
             document.querySelectorAll('tbody tr:nth-child(n+3), .lib-body .lib-row:nth-child(n+3)').forEach((el) => el.remove())
             document.querySelectorAll('.log > :nth-child(n+5)').forEach((el) => el.remove())
           })
+          // the entrance animations (page-fade 200 ms) leave text mid-fade:
+          // color-contrast would measure blended colours that exist for a
+          // fifth of a second — settle every animation before the scan
+          await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)))
           const axe = await new AxeBuilder({ page })
             .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
             .analyze()
@@ -282,6 +286,93 @@ for (const scenario of SCENARIOS) {
     }
   }
 }
+
+/** The phone layer (issue #636): below 900px the rail is the bottom tab bar
+ * — five icon+label tabs, every tab inside the viewport, the keyboard legend
+ * gone — and the card modes are the RENDERED layout, not just CSS that exists.
+ * The desktop projects pin the inverse, so the pins fail if the breakpoint
+ * moves or the rules are deleted. The `failures` fixture carries jobs rows,
+ * plan entries, a title with related jobs and retained originals, so every
+ * pinned surface renders. */
+test('the bottom tab bar and the card modes (issue #636)', async ({ page }, testInfo) => {
+  const width = testInfo.project.use.viewport?.width ?? 0
+  const phone = width <= 900
+  await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
+  await page.goto('/?fixture=failures', { waitUntil: 'load' })
+  await page.evaluate(() => document.fonts.ready)
+
+  // five tabs, and the active one is marked beyond colour in the DOM
+  const tabs = page.locator('.rail-nav .rail-item')
+  await expect(tabs).toHaveCount(5)
+  await expect(tabs.locator('.rail-icon')).toHaveCount(5)
+  await expect(page.locator('.rail-item[aria-current="page"]')).toHaveCount(1)
+
+  if (phone) {
+    // every tab inside the viewport, none clipped by the right edge
+    const boxes = await tabs.evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, vh: window.innerHeight, vw: window.innerWidth }
+      }),
+    )
+    for (const b of boxes) {
+      expect(b.right, 'a tab is clipped by the viewport').toBeLessThanOrEqual(b.vw + 1)
+      expect(b.left).toBeGreaterThanOrEqual(-1)
+      // the tab bar hugs the bottom edge (thumb reach)
+      expect(b.top).toBeGreaterThan(b.vh * 0.6)
+    }
+    // a keyboard legend is meaningless on a touch device (hover: none)
+    await expect(page.locator('.rail-foot .shortcut-hint')).toBeHidden()
+    // the card modes are the rendered layout
+    await page.goto('/?fixture=failures#/jobs', { waitUntil: 'load' })
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.locator('.log-head').first().evaluate((el) => getComputedStyle(el).display)).toBe('none')
+    expect(await page.locator('.entry .row').first().evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+    // the title page's job trail stacks
+    await page.goto(`/?fixture=failures#/title/${encodeURIComponent('/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv')}`, { waitUntil: 'load' })
+    await page.evaluate(() => document.fonts.ready)
+    const trail = page.locator('.job-list .job-row').first()
+    await expect(trail).toBeVisible()
+    expect(await trail.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+    // the retained rows are cards
+    await page.goto('/?fixture=failures#/retained', { waitUntil: 'load' })
+    await page.evaluate(() => document.fonts.ready)
+    const retainedRow = page.locator('.rt-body .rt-row').first()
+    await expect(retainedRow).toBeVisible()
+    expect(await retainedRow.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+    // the column heads stay in the accessibility tree, clipped to a 1px box
+    // (the library's pattern): hidden, not removed
+    const head = await page.locator('.rt-head').evaluate((el) => {
+      const s = getComputedStyle(el)
+      return { position: s.position, height: s.height }
+    })
+    expect(head.position).toBe('absolute')
+    expect(parseInt(head.height)).toBeLessThanOrEqual(1)
+  } else {
+    // desktop keeps the side rail and the table/grid layouts
+    await expect(page.locator('.rail-foot .shortcut-hint')).toBeVisible()
+    await page.goto('/?fixture=failures#/jobs', { waitUntil: 'load' })
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.locator('.log-head').first().evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+  }
+})
+
+/** The overview's last-plan card (issue #636): the `failures` fixture has no
+ * plan job, so this pin runs on `busy` — and only on the phone projects, so
+ * the two heavy renders stay on the widths the card mode belongs to. */
+test('the last-plan table is a card stack on a phone (issue #636)', async ({ page }, testInfo) => {
+  const width = testInfo.project.use.viewport?.width ?? 0
+  test.skip(width > 900, 'the card mode is the phone layout')
+  await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
+  await page.goto('/?fixture=busy', { waitUntil: 'load' })
+  await page.evaluate(() => document.fonts.ready)
+  const planHead = page.locator('.plan-head').first()
+  await expect(planHead).toBeAttached()
+  expect(await planHead.evaluate((el) => getComputedStyle(el).display)).toBe('none')
+  const planRow = page.locator('.plan-row:not(.plan-head)').first()
+  await expect(planRow).toBeVisible()
+  expect(await planRow.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+})
 
 /** The overlap check's firing proof (issue #628, review round 5 B3): the real
  * Jobs row #4 overlap is NOT reproducible on any fixture — #632 fixed its

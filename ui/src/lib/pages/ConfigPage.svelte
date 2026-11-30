@@ -245,7 +245,9 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    max-width: 340px;
+    /* 340px overflowed a 320px phone: the chip can never exceed its panel
+       (issue #636) */
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -274,6 +276,16 @@
   /* 150px slot: at 120px "max threads per encode (0 = all cores)" wrapped
      to three cramped lines (round-6) */
   .field span { width: 150px; flex-shrink: 0; }
+  /* a phone wraps the label above the value instead of clipping it
+     (issue #636); flex-shrink: 0 would otherwise hold the label at its
+     max-content width past the viewport */
+  @media (max-width: 480px) {
+    .field { flex-wrap: wrap; }
+    .field span { width: auto; flex-shrink: 1; min-width: 0; }
+  }
+  /* the output path is a token stream with no guaranteed break points */
+  .src { overflow-wrap: anywhere; }
+  .config-error .block { overflow-wrap: anywhere; }
   .foot {
     display: flex;
     justify-content: space-between;

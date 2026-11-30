@@ -408,7 +408,7 @@
   .filters select {
     background: var(--panel);
     color: var(--ink);
-    border: 1px solid var(--seam);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     padding: 3px 8px;
     font-size: 11px;
@@ -431,6 +431,8 @@
     cursor: pointer;
     font: inherit;
     text-decoration: none;
+    /* SC 2.5.8: the title link is a pointer target even when the row is not */
+    min-height: 24px;
   }
   .movie-link:hover { text-decoration: underline; }
   .running-file { padding: 0 0 6px; min-width: 0; }
@@ -555,5 +557,11 @@
        inside its auto track instead of widening the row past the phone */
     .dur { grid-area: dur; white-space: normal; overflow-wrap: anywhere; }
     .ops { grid-area: ops; justify-self: end; }
+    /* the DETAIL toggle is one of the page's primary touch targets
+       (SC 2.5.8 mobile guidance, issue #636) */
+    .mini { min-height: 44px; min-width: 64px; }
+    /* the state badge's nowrap label sets the auto track's min-content and
+       pushed the row past the phone under text spacing (probe, issue #636) */
+    .state :global(.badge) { white-space: normal; }
   }
 </style>

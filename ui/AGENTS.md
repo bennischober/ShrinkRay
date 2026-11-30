@@ -15,7 +15,7 @@ a product-rule violation. `npm run build` writes `ui/dist`, served by
 ## STRUCTURE
 ```
 ui/
-├── src/App.svelte              # shell: rail, hash routing, poll loop, all shared state
+├── src/App.svelte              # shell: rail + phone tab bar, hash routing, poll loop, all shared state
 ├── src/lib/api.ts              # the ONLY network client + hand-mirrored API types
 ├── src/lib/format.ts           # the shared formatter layer (issue #627; #655 lists the rest)
 ├── src/lib/components/          # the shared vocabulary: PageHeader, StatusBadge,
@@ -90,6 +90,8 @@ ui/
 - **Styling**: consume `var(--token)` from `tokens.css`, scoped `<style>` per component.
   The theme is `document.documentElement.dataset.theme` (`App.svelte`); tokens select on
   `:root[data-theme='dark'|'light']`. Faces are self-hosted in `src/fonts` — no CDN.
+  Form controls take their boundary from `--control-border` (SC 1.4.11, issue #636);
+  panel/card seams stay `--seam`.
 - **Persistence split**: `localStorage` `shrinkray.token`, `ms.theme`, `ms.paths`, `ms.out`,
   `ms.vmaf`, `ms.workers`; `sessionStorage` `ms.jobsKind`, `ms.jobsState` (the title page keeps no session state — the path rides the URL, issue #635).
   The library's filter, search, folder, sort and page state is URL state, not storage:
@@ -117,8 +119,17 @@ ui/
   live methods are `snapshot`, `retained`, `movie`, `config`, `reveal`. Adding a caller is
   fine; changing a shape without the server is not.
 - `App.svelte` hardcodes Windows defaults (`D:\Movies`, `D:\Encoded`) and VMAF 96;
-  `SHORTCUT_LEGEND` says `1–4: pages` while the map binds only 1-4 (Retained has none) —
-the legend binds `1`-`4` and matches the map (fixed in #701)
+  `SHORTCUT_LEGEND` says `1–4: pages` and the map binds exactly those keys (the
+  agreement is pinned in `App.test.ts`, issue #636).
+- **The phone shell** (issue #636): below 900px the rail renders as a bottom tab
+  bar (five icon+label tabs, 44px targets — the floor lives in the shell CSS,
+  App.svelte's phone media block; the tab structure and the active marking are
+  pinned in `App.test.ts` and `e2e/dashboard.spec.ts`), active = teal inset rule
+  + raised ground + label weight; the keyboard legend hides below 900px and on
+  `@media (hover: none)`. Tables become stacked cards below 768px (library, jobs,
+  last-plan, category bars, retained, title trail). The contrast floors are
+  pinned by `src/lib/contrast.test.ts`, which computes every audited pair's
+  ratio from the `tokens.css` values.
 - `--poster-ground`/`--poster-line` (`tokens.css`) outlived `PosterCard.svelte`, deleted
   in #180; the root `DESIGN.md` still describes the demoted poster grid. `ui/README.md` is
   project documentation (rewritten 2026-10-24), not the Vite template.

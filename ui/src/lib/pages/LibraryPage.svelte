@@ -437,7 +437,7 @@
   .search {
     flex: 0 1 260px;
     background: var(--panel);
-    border: 1px solid var(--seam);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     color: var(--ink);
     padding: 6px 12px;
@@ -445,7 +445,7 @@
   .search:focus { border-color: var(--teal); outline: none; }
   .folder {
     background: var(--panel);
-    border: 1px solid var(--seam);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     color: var(--ink);
     padding: 6px 10px;

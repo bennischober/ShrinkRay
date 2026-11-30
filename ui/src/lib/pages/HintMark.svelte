@@ -22,8 +22,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 15px;
-    height: 15px;
+    /* SC 2.5.8: a pointer target, however small its glyph — the visual
+       circle stays glyph-sized inside the 24px hit area */
+    width: 24px;
+    height: 24px;
+    margin: -4px;
     padding: 0;
     border: 1px solid var(--seam);
     border-radius: 50%;

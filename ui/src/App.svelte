@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { queueLabel, reclaimedTotalBytes } from './lib/format'
+  import { queueLabel, reclaimedTotalBytes, kindWord } from './lib/format'
   import { onMount } from 'svelte'
   import {
     api,
@@ -30,6 +30,11 @@
   let movies: Movie[] = $state([])
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
+  // SC 4.1.3 (issue #636): job milestones announce through ONE polite live
+  // region — a file finished, a job failed, a job cancelled; per-second
+  // progress ticks never reach it (only a state transition writes text)
+  let announcement = $state('')
+  let seenJobStates = new Map<number, string>()
   let error = $state<string | null>(null)
   /** The server requires a bearer token and none is stored (issue #36):
    * the UI asks for it instead of showing a red error strip. */
@@ -79,6 +84,27 @@
 
   // ── routing: hash-based, so reload/bookmark keeps the position ──
   const PAGES: Page[] = ['overview', 'library', 'jobs', 'retained', 'config']
+  /** The tab bar's glyphs (issue #636): static markup we author, rendered
+   * with {@html} — never user data. 1.5px strokes on the 16px grid, so the
+   * icons read as console chrome, not illustration. */
+  const PAGE_ICONS: Record<Page, string> = {
+    overview:
+      '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
+    library:
+      '<rect x="2.5" y="2.5" width="11" height="11" rx="1"/><path d="M6 2.5v11M10 2.5v11"/>',
+    jobs: '<path d="M1.5 8h3l2-4.5 3 9 2-4.5h3"/>',
+    retained:
+      '<rect x="2" y="3" width="12" height="4" rx="0.5"/><path d="M3.5 7v6h9V7M6.5 9.5h3"/>',
+    config:
+      '<path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.8"/><circle cx="10" cy="11.5" r="1.8"/>',
+  }
+  const PAGE_LABELS: Record<Page, string> = {
+    overview: 'Overview',
+    library: 'Library',
+    jobs: 'Jobs',
+    retained: 'Retained',
+    config: 'Config',
+  }
   function pageFromHash(): Page {
     // a page's hash may carry its view state as a query
     // (#/library?status=skipped&sort=size, issue #634): the page is the
@@ -237,7 +263,10 @@
     } else if (e.key === '/') {
       e.preventDefault()
       goto('library')
-      queueMicrotask(() => document.querySelector<HTMLInputElement>('.search')?.focus())
+      // the library page un-hides with the flush of the state change above;
+      // a same-microtask focus targeted the still-hidden page and did nothing
+      // (measured in happy-dom) — focus on the next frame, after layout
+      requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus())
     }
   }
 
@@ -355,6 +384,28 @@
     }
   })
 
+  // SC 4.1.3 (issue #636): the milestone announcements compare each poll's
+  // job states against the last seen ones — a transition to a terminal
+  // state writes one line; a percent tick (no state change) writes nothing
+  $effect(() => {
+    const next = new Map<number, string>()
+    const lines: string[] = []
+    for (const j of history) {
+      if (j.id == null) continue
+      next.set(j.id, j.state)
+      const prev = seenJobStates.get(j.id)
+      if (prev !== undefined && prev !== j.state) {
+        const kind = kindWord(j.kind)
+        if (j.state === 'done') lines.push(`${kind} job ${j.id} finished`)
+        else if (j.state === 'failed') lines.push(`${kind} job ${j.id} failed${j.error ? ': ' + j.error : ''}`)
+        else if (j.state === 'cancelled') lines.push(`${kind} job ${j.id} cancelled`)
+        else if (j.state === 'interrupted') lines.push(`${kind} job ${j.id} was interrupted`)
+      }
+    }
+    seenJobStates = next
+    if (lines.length > 0) announcement = lines.join('; ')
+  })
+
   // adaptive polling: one snapshot request per tick, fast while work runs,
   // relaxed when idle, slow while the tab is hidden
   let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -466,6 +517,9 @@
      content in one Tab instead of walking seven rail controls -->
 <a class="skip-link" href="#main-content">SKIP TO CONTENT</a>
 
+<!-- SC 4.1.3 (issue #636): one polite live region for the job milestones -->
+<div class="sr-only" role="status">{announcement}</div>
+
 <div class="console">
   <!-- ══ sidebar rail ══ -->
   <aside class="rail">
@@ -474,27 +528,23 @@
       <p class="legend">LIBRARY CONSOLE</p>
     </div>
     <nav class="rail-nav" aria-label="Sections">
-      <button class="rail-item" class:active={page === 'overview'} aria-current={page === 'overview' ? 'page' : undefined} onclick={() => goto('overview')}>
-        <span class="rail-label">Overview</span>
-        {#if showCounts && failedJobs.length > 0}<span class="rail-badge bad mono">{failedJobs.length}</span>{/if}
-      </button>
-      <button class="rail-item" class:active={page === 'library'} aria-current={page === 'library' ? 'page' : undefined} onclick={() => goto('library')}>
-        <span class="rail-label">Library</span>
-        {#if showCounts}<span class="rail-badge mono">{movies.length}</span>{/if}
-      </button>
-      <button class="rail-item" class:active={page === 'jobs'} aria-current={page === 'jobs' ? 'page' : undefined} onclick={() => goto('jobs')}>
-        <span class="rail-label">Jobs</span>
-        {#if showCounts && runningJobs.length > 0}<span class="rail-badge warn mono" title={queueLabel(runningJobs.length)} aria-label={queueLabel(runningJobs.length)}>{runningJobs.length}</span>{/if}
-      </button>
-      <button class="rail-item" class:active={page === 'retained'} aria-current={page === 'retained' ? 'page' : undefined} onclick={() => goto('retained')}>
-        <span class="rail-label">Retained</span>
-        {#if showCounts && retainedFiles.filter((f) => f.present).length > 0}<span class="rail-badge warn mono">
-          {retainedFiles.filter((f) => f.present).length}
-        </span>{/if}
-      </button>
-      <button class="rail-item" class:active={page === 'config'} aria-current={page === 'config' ? 'page' : undefined} onclick={() => goto('config')}>
-        <span class="rail-label">Config</span>
-      </button>
+      {#each PAGES as p (p)}
+        <button
+          class="rail-item"
+          class:active={page === p}
+          aria-current={page === p ? 'page' : undefined}
+          onclick={() => goto(p)}
+        >
+          <svg class="rail-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">{@html PAGE_ICONS[p]}</svg>
+          <span class="rail-label">{PAGE_LABELS[p]}</span>
+          {#if p === 'overview' && showCounts && failedJobs.length > 0}<span class="rail-badge bad mono">{failedJobs.length}</span>{/if}
+          {#if p === 'library' && showCounts}<span class="rail-badge mono">{movies.length}</span>{/if}
+          {#if p === 'jobs' && showCounts && runningJobs.length > 0}<span class="rail-badge warn mono" title={queueLabel(runningJobs.length)} aria-label={queueLabel(runningJobs.length)}>{runningJobs.length}</span>{/if}
+          {#if p === 'retained' && showCounts && retainedFiles.filter((f) => f.present).length > 0}<span class="rail-badge warn mono">
+            {retainedFiles.filter((f) => f.present).length}
+          </span>{/if}
+        </button>
+      {/each}
     </nav>
     <div class="rail-foot">
       <button class="theme-toggle legend" onclick={() => (theme = theme === 'dark' ? 'light' : 'dark')}
@@ -672,6 +722,19 @@
 </div>
 
 <style>
+  /* the screen-reader live region: visible to AT, invisible to the eye
+     (SC 4.1.3, issue #636) */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
   /* skip link: invisible until keyboard-focused, then a console-styled
      jump label over the content */
   .skip-link {
@@ -748,6 +811,14 @@
   .rail-item.active {
     color: var(--ink);
     background: var(--panel-active);
+  }
+  /* the tab bar's glyphs: desktop rail reads text-only, the phone bar pairs
+     each label with its icon (issue #636) */
+  .rail-icon {
+    display: none;
+    width: 18px;
+    height: 18px;
+    flex: none;
   }
   .rail-badge {
     font-size: 10.5px;
@@ -842,6 +913,9 @@
     color: var(--red);
     cursor: pointer;
     font-size: 12px;
+    /* SC 2.5.8: a pointer target, however small its glyph */
+    min-width: 24px;
+    min-height: 24px;
   }
 
   @media (max-width: 900px) {
@@ -855,7 +929,9 @@
       position: sticky;
       bottom: 0;
       z-index: 20;
-      flex-direction: column;
+      /* the tab row sits at the very bottom edge — thumb reach — and the
+         status foot above it */
+      flex-direction: column-reverse;
       gap: 6px;
       padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
       border-right: none;
@@ -870,16 +946,26 @@
     }
     .rail-item {
       justify-content: center;
-      padding: 8px 2px;
+      /* SC 2.5.8: the tab bar is the phone's primary touch surface */
+      min-height: 44px;
+      padding: 6px 2px;
       white-space: normal;
       text-align: center;
       font-size: 10px;
       letter-spacing: 0.04em;
+      flex-direction: column;
+      gap: 2px;
     }
+    .rail-icon { display: block; }
     .rail-item.active {
+      /* more than colour: the teal inset rule, the raised ground, and the
+         label's weight step (10px -> 600) mark the active tab (issue #636) */
       background: var(--panel-active);
       box-shadow: inset 0 2px 0 var(--teal);
+      font-weight: 600;
     }
+    .rail-badge { position: absolute; top: 3px; right: 4px; }
+    .rail-item { position: relative; }
     .rail-foot {
       margin-top: 0;
       flex-direction: row;
@@ -890,6 +976,7 @@
       border-top: none;
       gap: 8px;
     }
+    .rail-foot .theme-toggle { min-height: 44px; }
     /* the freshness line is long and grows with the age ("Updated 27 s ago ·
        reconnecting…"): on its own row it cannot push the bar past the viewport
        (issue #636 review) */
@@ -903,9 +990,10 @@
     .main { padding: 14px 12px 20px; flex: 1; }
     /* the margin belongs to the element that scrolls into view, not to the
        container: on .main it changed nothing and a tabbed-to button still landed
-       fully behind the sticky bar (issue #636 review) */
+       fully behind the sticky bar (issue #636 review). The bar is ~130px tall
+       with its 44px tabs, so the margin covers it. */
     :global(.main :is(button, a, input, select, textarea, summary)) {
-      scroll-margin-bottom: 84px;
+      scroll-margin-bottom: 132px;
     }
   }
 
@@ -937,11 +1025,22 @@
     text-transform: uppercase;
     color: var(--ink-dim);
   }
-  .unlock input { width: 100%; margin-bottom: 12px; }
+  .unlock input {
+    width: 100%;
+    margin-bottom: 12px;
+    /* the design system's input voice (seam fill, control boundary — the
+       boundary is what identifies the field, SC 1.4.11) */
+    background: var(--panel-raised);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius);
+    padding: 6px 12px;
+  }
   .unlock button { padding: 6px 16px; }
   .unlock-wrong { color: var(--red); margin: 0 0 12px; font-size: 11px; }
   .loading { padding: 14vh 0; text-align: center; font-size: 12px; }
   .freshness { margin-left: auto; }
-  .freshness.live { color: var(--green); }
+  /* --ok, not a --green that never existed (the live colour silently fell
+     back to inherited ink — spotted in the #636 audit) */
+  .freshness.live { color: var(--ok); }
   .freshness.stale { color: var(--amber); }
 </style>

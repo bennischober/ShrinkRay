@@ -727,16 +727,16 @@
           {#each relatedJobs as job (job.id ?? `j-${job.kind}`)}
             {#if job.id != null}
               <a class="job-row mono" href={`#/jobs/${job.id}`} title="Open the job in the run log">
-                <span class="dim">#{job.id}</span>
-                <span>{kindWord(job.kind)}</span>
-                <span class={job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}>{stateWord(job.state)}</span>
+                <span class="j-id dim">#{job.id}</span>
+                <span class="j-kind">{kindWord(job.kind)}</span>
+                <span class="j-state {job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}">{stateWord(job.state)}</span>
                 <span class="j-when dim">{job.started_at ? relative(job.started_at) : ''}</span>
               </a>
             {:else}
               <div class="job-row mono">
-                <span class="dim">—</span>
-                <span>{kindWord(job.kind)}</span>
-                <span class={job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}>{stateWord(job.state)}</span>
+                <span class="j-id dim">—</span>
+                <span class="j-kind">{kindWord(job.kind)}</span>
+                <span class="j-state {job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}">{stateWord(job.state)}</span>
                 <span class="j-when dim">{job.started_at ? relative(job.started_at) : ''}</span>
               </div>
             {/if}
@@ -747,16 +747,16 @@
               {#each runJobs as job (job.id ?? `r-${job.kind}`)}
                 {#if job.id != null}
                   <a class="job-row mono" href={`#/jobs/${job.id}`} title="Open the job in the run log">
-                    <span class="dim">#{job.id}</span>
-                    <span>{kindWord(job.kind)}</span>
-                    <span class={job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}>{stateWord(job.state)}</span>
+                    <span class="j-id dim">#{job.id}</span>
+                    <span class="j-kind">{kindWord(job.kind)}</span>
+                    <span class="j-state {job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}">{stateWord(job.state)}</span>
                     <span class="j-when dim">{job.started_at ? relative(job.started_at) : ''}</span>
                   </a>
                 {:else}
                   <div class="job-row mono">
-                    <span class="dim">—</span>
-                    <span>{kindWord(job.kind)}</span>
-                    <span class={job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}>{stateWord(job.state)}</span>
+                    <span class="j-id dim">—</span>
+                    <span class="j-kind">{kindWord(job.kind)}</span>
+                    <span class="j-state {job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'dim'}">{stateWord(job.state)}</span>
                     <span class="j-when dim">{job.started_at ? relative(job.started_at) : ''}</span>
                   </div>
                 {/if}
@@ -782,6 +782,8 @@
     font-size: var(--fs-legend);
     letter-spacing: var(--track-legend);
     text-transform: uppercase;
+    /* SC 2.5.8 pointer-target floor */
+    min-height: 24px;
   }
   .back:hover { text-decoration: underline; }
   .dim { color: var(--ink-dim); }
@@ -929,8 +931,27 @@
   .job-row .ok { color: var(--teal-ink); }
   .j-when { margin-left: auto; }
   .runs { padding: 4px 0; }
-  .runs summary { cursor: pointer; padding: 4px 0; }
+  .runs summary { cursor: pointer; padding: 4px 0; min-height: 24px; }
   .runs summary:hover { color: var(--ink); }
+
+  /* below 768px a trail row becomes a card: the four inline cells wrap and
+     clip on a phone; the card keeps #id + kind as the primary fact, the
+     state and the time beneath (issue #636) */
+  @media (max-width: 768px) {
+    .job-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      grid-template-areas:
+        'id kind'
+        'state when';
+      gap: 2px 10px;
+      padding: 9px 0;
+    }
+    .j-id { grid-area: id; }
+    .j-kind { grid-area: kind; font-weight: 600; }
+    .j-state { grid-area: state; }
+    .j-when { grid-area: when; margin-left: 0; }
+  }
 
   @media (max-width: 820px) {
     /* same min-content clamp as the overview's 640px rule: a bare `1fr`

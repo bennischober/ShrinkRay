@@ -25,6 +25,11 @@
     justify-content: space-between;
     gap: 16px;
     margin: 0 0 18px;
+    /* a phone width cannot hold title + aside on one line (the retained
+       header's h1 collapsed to 0 under the hint + refresh buttons — issue
+       #636): the aside wraps under the title instead of starving it */
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
   .text { min-width: 0; }
   h1 {
