@@ -1,20 +1,4 @@
 {
-  "overview · busy · desktop-1024 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"overview · busy · dark\""
-  },
-  "overview · busy · desktop-1024 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"overview · busy · light\""
-  },
-  "overview · busy · phone-390 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"overview · busy · dark\""
-  },
-  "overview · busy · phone-390 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"overview · busy · light\""
-  },
   "overview · busy · phone-320 · dark": {
     "expected": "the page scrolls sideways",
     "repro": "cd ui && npx playwright test --project=phone-320 -g \"overview · busy · dark\""
@@ -22,14 +6,6 @@
   "overview · busy · phone-320 · light": {
     "expected": "the page scrolls sideways",
     "repro": "cd ui && npx playwright test --project=phone-320 -g \"overview · busy · light\""
-  },
-  "overview · nasty-names · phone-390 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"overview · nasty-names · dark\""
-  },
-  "overview · nasty-names · phone-390 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"overview · nasty-names · light\""
   },
   "overview · nasty-names · phone-320 · dark": {
     "expected": "the page scrolls sideways",
@@ -70,30 +46,6 @@
   "config · failures · phone-320 · light": {
     "expected": "the page scrolls sideways",
     "repro": "cd ui && npx playwright test --project=phone-320 -g \"config · failures · light\""
-  },
-  "retained · failures · desktop-1024 · dark": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"retained · failures · dark\""
-  },
-  "retained · failures · desktop-1024 · light": {
-    "expected": "the page scrolls sideways",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"retained · failures · light\""
-  },
-  "retained · busy · desktop-1024 · light": {
-    "expected": "serious axe violations",
-    "repro": "cd ui && npx playwright test --project=desktop-1024 -g \"retained · busy · light\""
-  },
-  "retained · busy · phone-390 · light": {
-    "expected": "serious axe violations",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"retained · busy · light\""
-  },
-  "retained · failures · phone-390 · dark": {
-    "expected": "serious axe violations",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"retained · failures · dark\""
-  },
-  "retained · failures · phone-390 · light": {
-    "expected": "serious axe violations",
-    "repro": "cd ui && npx playwright test --project=phone-390 -g \"retained · failures · light\""
   },
   "retained · empty · phone-320 · dark": {
     "expected": "toBeVisible() failed",
