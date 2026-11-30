@@ -122,15 +122,14 @@ ui/
   `SHORTCUT_LEGEND` says `1–4: pages` and the map binds exactly those keys (the
   agreement is pinned in `App.test.ts`, issue #636).
 - **The phone shell** (issue #636): below 900px the rail renders as a bottom tab
-  bar (five icon+label tabs, 44px targets (the floor lives in the shell CSS,
-  App.svelte's phone media block), active = teal inset rule + raised ground
-  + label weight (the tab structure and the active marking are pinned in
-  `App.test.ts` and `e2e/dashboard.spec.ts`; the 44px floor is CSS, not a
-  test pin); the
-  keyboard legend hides below 900px and on `@media (hover: none)`. Tables become
-  stacked cards below 768px (library, jobs, last-plan, category bars, retained,
-  title trail). The contrast floors are pinned by `src/lib/contrast.test.ts`, which
-  computes every audited pair's ratio from the `tokens.css` values.
+  bar (five icon+label tabs, 44px targets — the floor lives in the shell CSS,
+  App.svelte's phone media block; the tab structure and the active marking are
+  pinned in `App.test.ts` and `e2e/dashboard.spec.ts`), active = teal inset rule
+  + raised ground + label weight; the keyboard legend hides below 900px and on
+  `@media (hover: none)`. Tables become stacked cards below 768px (library, jobs,
+  last-plan, category bars, retained, title trail). The contrast floors are
+  pinned by `src/lib/contrast.test.ts`, which computes every audited pair's
+  ratio from the `tokens.css` values.
 - `--poster-ground`/`--poster-line` (`tokens.css`) outlived `PosterCard.svelte`, deleted
   in #180; the root `DESIGN.md` still describes the demoted poster grid. `ui/README.md` is
   project documentation (rewritten 2026-10-24), not the Vite template.
