@@ -111,7 +111,11 @@ describe('token contrast, both themes (issue #636)', () => {
   it('text on a running row keeps 4.5:1 on the amber hatch composite (SC 1.4.3)', () => {
     // the hatch token's rgba, composited over the panel it stripes: the
     // effective ground under the row's ink-dim text
-    const hatchAt = css.indexOf('--hatch-progress')
+    // the COLON anchors the search at the declaration: a bare name match
+    // lands in the token's own explanatory comment first and measured
+    // --hatch-work's grey rgba instead of the amber hatch (issue #754
+    // round 2, finding 1)
+    const hatchAt = css.indexOf('--hatch-progress:')
     if (hatchAt === -1) throw new Error('--hatch-progress not found')
     const rgba = /rgba\([^)]*\)/.exec(css.slice(hatchAt))
     if (rgba == null) throw new Error('--hatch-progress carries no rgba to audit')

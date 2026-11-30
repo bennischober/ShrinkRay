@@ -18,11 +18,15 @@ const LIBRARY = [
 /** The jobs payload the live-mode snapshot serves; the SC 4.1.3 test flips
  * a job's state between polls to drive a milestone transition. */
 let jobsPayload: unknown[] = []
+/** The live-mode snapshot's call count: the silence phase's proof that a
+ * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
+let snapshotCalls = 0
 
 vi.mock('./lib/api', () => ({
   api: {
     snapshot: () => {
-      if (mode === 'live')
+      if (mode === 'live') {
+        snapshotCalls++
         return Promise.resolve({
           status: { watcher: 'running', worker: 'running' },
           jobs: jobsPayload.length > 0 ? jobsPayload : [
@@ -37,6 +41,7 @@ vi.mock('./lib/api', () => ({
           ],
           library: LIBRARY,
         })
+      }
       if (mode === 'locked') return Promise.reject(Object.assign(new Error('401'), { status: 401 }))
       return new Promise(() => {})
     },
@@ -296,11 +301,17 @@ describe('the shell data states (issue #629)', () => {
     ]
     await vi.waitFor(() => expect(region()!.textContent).toContain('Encode job 5 finished'), { timeout: 4000 })
     const announced = region()!.textContent
-    // a percent tick (the same state, a new result payload) announces nothing
+    // a percent tick (the same state, a new result payload) announces
+    // nothing: the phase waits for the tick's poll to actually DELIVER
+    // (the call count grows), then holds the region's text (issue #754
+    // round 2, finding 2 — the bare waitFor passed on its first check
+    // before any poll ran and pinned nothing)
     jobsPayload = [
       { id: 5, kind: 'encode', payload: { paths: ['/media/Legend (2015)/Legend.mkv'] }, state: 'done', result: { percent: 99 }, error: null },
     ]
-    await vi.waitFor(() => expect(region()!.textContent).toBe(announced), { timeout: 4000 })
+    const callsBeforeTick = snapshotCalls
+    await vi.waitFor(() => expect(snapshotCalls).toBeGreaterThan(callsBeforeTick), { timeout: 4000 })
+    expect(region()!.textContent).toBe(announced)
     window.location.hash = ''
   })
 })
