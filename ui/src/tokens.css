@@ -46,7 +46,10 @@
 
   --ink: #e6e9ec;              /* primary text */
   --ink-dim: #9aa3ad;          /* secondary text */
-  --ink-faint: #838b93;        /* disabled/ghost (contrast-floor safe) */
+  /* contrast audit (#636): #838b93 measured 4.31:1 on --panel-active (the
+     linked Jobs entry's id) — below the 4.5:1 floor. #8b8e93 clears 4.5:1
+     on every dark ground while staying clearly fainter than --ink-dim. */
+  --ink-faint: #8b8e93;        /* disabled/ghost (contrast-floor safe) */
 
   --teal: #2dd4bf;             /* accent (dark: brighter for contrast) */
   --teal-ink: #2dd4bf;         /* teal as text on dark */
@@ -54,6 +57,11 @@
   --amber: #e0a45e;            /* work in progress */
   --red: #f27265;              /* failure/destruction */
   --ok: #57c98a;
+
+  /* the boundary a form control is identified by (issue #636, SC 1.4.11):
+     >= 3:1 against every ground a control sits on. The panel/card seams
+     stay --seam — grouping hairlines are decoration, not identification. */
+  --control-border: #696f72;
 
   --poster-ground: #1a1e24;    /* poster card ground */
   --poster-line: #2a3138;
@@ -86,7 +94,14 @@
      #8a4307 clears 4.5:1 there and stays amber. */
   --amber: #8a4307;
   --red: #b3382c;
-  --ok: #15803d;
+  /* contrast audit (#636): #15803d measured 3.89:1 on the light rail
+     (worst ground) — below the 4.5:1 floor. #14702c clears it with margin
+     on every light ground. */
+  --ok: #14702c;
+
+  /* the boundary a form control is identified by (issue #636, SC 1.4.11);
+     see the dark block's comment. */
+  --control-border: #757b7f;
 
   --poster-ground: #ffffff;
   --poster-line: #c9ced3;
@@ -109,9 +124,11 @@
 
   --radius: 4px;               /* console chrome: small, consistent */
 
-  /* density hatch patterns (state as density) */
+  /* density hatch patterns (state as density). --hatch-progress's amber
+     sits at 20% (was 22%): the running row's ink-dim text measured 4.48:1
+     on the 22% composite — a hair under the 4.5:1 floor (#636). */
   --hatch-work: repeating-linear-gradient(45deg, rgba(128, 140, 152, 0.18) 0 4px, transparent 4px 8px);
-  --hatch-progress: repeating-linear-gradient(45deg, rgba(224, 164, 94, 0.22) 0 4px, transparent 4px 8px);
+  --hatch-progress: repeating-linear-gradient(45deg, rgba(224, 164, 94, 0.2) 0 4px, transparent 4px 8px);
   --hatch-skip: repeating-linear-gradient(90deg, rgba(224, 164, 94, 0.18) 0 6px, transparent 6px 12px);
   --hatch-select: repeating-linear-gradient(45deg, var(--teal-glow) 0 4px, transparent 4px 8px);
 }

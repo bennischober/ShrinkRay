@@ -704,7 +704,10 @@
   .bars { display: flex; flex-direction: column; gap: 4px; padding: 10px 14px 14px; }
   .bar-row {
     display: grid;
-    grid-template-columns: 150px 1fr 170px;
+    /* the numbers column is 224px, not 170px: the busiest category's
+       figures measure 216px in mono and overflowed the page by 5px at
+       desktop widths (issue #636's overflow probe) */
+    grid-template-columns: 150px 1fr 224px;
     gap: 10px;
     align-items: center;
   }
@@ -736,6 +739,25 @@
     box-shadow: inset -1px 0 0 var(--teal);
   }
   .bar-nums { font-size: 10px; text-align: right; white-space: nowrap; }
+
+  /* below 768px the bar row's 150px+170px tracks plus gaps overflow a phone:
+     the name, the track and the facts stack (issue #636) */
+  @media (max-width: 768px) {
+    .bar-row {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas:
+        'name'
+        'track'
+        'nums';
+      gap: 3px;
+    }
+    .bar-name { grid-area: name; }
+    .bar-track { grid-area: track; }
+    .bar-nums { grid-area: nums; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+    /* the legend annotation is nowrap on desktop; on a phone it would push
+       the panel head past the viewport (probe: 267px nowrap at 320) */
+    .bar-legend { white-space: normal; }
+  }
 
   /* plan list */
   .plan-list { display: flex; flex-direction: column; padding: 4px 14px 14px; }
@@ -797,8 +819,13 @@
     padding: 9px 14px;
     border-bottom: 1px solid var(--row-line);
     gap: 12px;
+    /* a phone width cannot hold title + legend + action on one line: the
+       head wraps and every item may shrink (issue #636, the 320 probe) */
+    flex-wrap: wrap;
+    row-gap: 2px;
   }
-  .bar-legend { color: var(--ink-faint); white-space: nowrap; }
+  .panel-head > * { min-width: 0; }
+  .bar-legend { color: var(--ink-faint); white-space: normal; }
   .pad { padding: 16px 14px; }
   .fail-row {
     display: flex;
