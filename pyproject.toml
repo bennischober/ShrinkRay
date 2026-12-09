@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.162.5",
     "loguru>=0.8.0",
-    "pydantic>=2.14.3",
+    "pydantic>=2.14.4",
     "rich>=15.0.0",
     "textual>=8.2.8",
     "typer>=0.29.1",
@@ -26,11 +26,11 @@ dev = [
     "httpx2>=2.14.0",
     "import-linter>=2.15",
     "mypy>=2.4.1",
-    "playwright>=1.65.2",
+    "playwright>=1.65.3",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "requests>=2.34.2",
-    "ruff>=0.17.3",
+    "ruff>=0.17.6",
 ]
 
 [project.urls]
