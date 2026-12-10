@@ -4,10 +4,10 @@ The hard invariants in AGENTS.md are promises about what happens when something 
 
 How to work a probe:
 
-1. Start a fresh instance for it (`instance.sh up probe-<name> ...`) on its own copy of the staged library - a probe that damages its library must not spoil another's evidence.
-2. `instance.sh truth probe-<name> before`.
-3. Stage the bad day.
-4. `instance.sh truth probe-<name> after`, then `truth.py diff before after`. An `ALARM` line means a source's bytes are at no path: stop and verify by hand - that is the worst finding this project can have.
+1. Copy the staged library for it (`cp -a <workspace>/media <workspace>/media-probe-<name>`) - a probe that damages its library must not spoil another's evidence.
+2. `instance.sh truth probe-<name> before --media <workspace>/media-probe-<name>`, before the instance starts: its first scan begins within a second, so a snapshot after `up` is already an "after".
+3. Start the instance on that copy (`instance.sh up probe-<name> --media <workspace>/media-probe-<name> ...`) and stage the bad day.
+4. `instance.sh truth probe-<name> after`, then `truth.py diff before after`. An `ALARM` line means a source's bytes have no home of their own (its `.shrinkray-original` or a path that is new), and `GONE` means a media path vanished: stop and verify by hand - that is the worst finding this project can have.
 5. Look at what the operator would see: the log, a dashboard capture, the exit code. A failure the operator cannot see is a defect even when the files are fine (invariant 5).
 6. Bring the instance back and see whether it recovers by itself.
 
@@ -22,7 +22,7 @@ Useful staging tricks, all confined to the throwaway instance:
 
 ## 1. Never delete a source file
 
-- After every scenario in this file and in the walk: every source's bytes exist at its path or as its `.shrinkray-original` (`truth.py diff` checks exactly this).
+- After every scenario in this file and in the walk: every source's bytes exist at its path or as its `.shrinkray-original` (`truth.py diff` checks this; an identical copy elsewhere in the library does not count as the source surviving).
 - The retained original is the same inode as the source was: renamed aside, not copied and deleted.
 - Encode a file that already has a `.shrinkray-original` beside it (a second generation, or a leftover): which bytes survive? The first original must not be overwritten silently.
 - `retained` recover, then encode again, then recover again.

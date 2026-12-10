@@ -48,7 +48,7 @@ For every command and every flag in the inventory, at least one run that would n
 
 ## C. Resident mode
 
-Mode B, on the staged library. One instance for the calm walk; separate instances for anything disruptive.
+Mode B, on a copy of the staged library (`cp -a`; never the staged library itself, which every probe copies). One instance for the calm walk; separate instances, each with its own copy, for anything disruptive.
 
 Lifecycle, each step with a truth snapshot and a dashboard capture:
 

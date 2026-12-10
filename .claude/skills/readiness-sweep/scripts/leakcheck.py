@@ -74,6 +74,82 @@ COMMON = {
 }
 
 
+# Ordinary prose words that never name a film on their own. They are dropped
+# only as single-word phrases: in a pair or a whole name they still count.
+ORDINARY = {
+    "that",
+    "this",
+    "with",
+    "from",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "your",
+    "have",
+    "will",
+    "into",
+    "than",
+    "then",
+    "them",
+    "they",
+    "there",
+    "their",
+    "these",
+    "those",
+    "about",
+    "after",
+    "before",
+    "over",
+    "under",
+    "only",
+    "also",
+    "just",
+    "more",
+    "most",
+    "some",
+    "such",
+    "each",
+    "every",
+    "other",
+    "would",
+    "could",
+    "should",
+    "been",
+    "were",
+    "being",
+    "does",
+    "done",
+    "disk",
+    "drive",
+    "file",
+    "files",
+    "folder",
+    "video",
+    "audio",
+    "track",
+    "tracks",
+    "frame",
+    "frames",
+    "size",
+    "time",
+    "last",
+    "first",
+    "next",
+    "same",
+    "both",
+    "here",
+    "very",
+    "much",
+    "many",
+    "like",
+    "make",
+    "made",
+    "upon",
+}
+
+
 def distinctive_words(name: str) -> list[str]:
     return [
         word
@@ -83,7 +159,8 @@ def distinctive_words(name: str) -> list[str]:
 
 
 def words(name: str) -> list[str]:
-    return [word for word in re.split(r"[^0-9A-Za-zÀ-ɏ]+", name) if word]
+    # any script's letters and digits: a title in Cyrillic or CJK is a title too
+    return [word for word in re.split(r"[\W_]+", name) if word]
 
 
 def media_phrases(directories: list[Path]) -> dict[str, str]:
@@ -108,8 +185,14 @@ def media_phrases(directories: list[Path]) -> dict[str, str]:
                 phrases[" ".join(words(stem)).lower()] = source
             for first, second in itertools.pairwise(distinctive):
                 phrases[f"{first} {second}".lower()] = source
+            # A single word is enough to name a film ("<Title> (1995)"). Four
+            # letters is the floor because shorter words collide with ordinary
+            # prose; outside the ASCII range two letters already carry a name.
+            # A false hit costs one look at the draft; a miss publishes a title.
             for word in distinctive:
-                if len(word) >= 7:
+                if word.lower() in ORDINARY:
+                    continue
+                if len(word) >= 4 or (len(word) >= 2 and not word.isascii()):
                     phrases[word.lower()] = source
     return phrases
 
@@ -161,7 +244,7 @@ def main() -> int:
             # match inside "says that something"
             flat = f" {' '.join(words(line)).lower()} "
             for phrase, source in phrases.items():
-                if len(phrase) >= 6 and f" {phrase} " in flat:
+                if f" {phrase} " in flat:
                     found.append(f'line {number}: "{phrase}" is {source}')
         for secret in secrets:
             if secret in text:

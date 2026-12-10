@@ -152,13 +152,18 @@ def regressions(slug: str, work: Path, since: str | None, tracking: list[int]) -
 
     rows: list[str] = []
     still_open: list[int] = []
+    unreadable: list[int] = []
     print(f"reading {len(numbers)} issues and their timelines (about 2 s each)...", file=sys.stderr)
     for done, number in enumerate(sorted(numbers), start=1):
         if done % 10 == 0:
             print(f"  {done}/{len(numbers)}", file=sys.stderr)
         try:
             issue = gh(f"repos/{slug}/issues/{number}")
-        except RuntimeError:
+        except RuntimeError as error:
+            # never dropped: an issue missing from the index would be missing
+            # from the ledger, and nobody would see it was not verified
+            print(f"  #{number}: could not be read ({error})", file=sys.stderr)
+            unreadable.append(number)
             continue
         if "pull_request" in issue:
             continue
@@ -198,6 +203,11 @@ def regressions(slug: str, work: Path, since: str | None, tracking: list[int]) -
         title = issue["title"].replace("|", "/")[:90]
         rows.append(f"| #{number} | {issue['closed_at'][:10]} | {fix} | {labels} | {title} |  |  |")
 
+    # an issue that could not be read still gets its row: unverified, visibly
+    rows += [
+        f"| #{number} | ? | COULD NOT BE READ - run issues.py again | ? | ? |  |  |"
+        for number in unreadable
+    ]
     index = [
         "# Regression rows",
         "",
@@ -215,6 +225,12 @@ def regressions(slug: str, work: Path, since: str | None, tracking: list[int]) -
     print(
         f"{len(rows)} closed issues -> {out / 'INDEX.md'} ({len(still_open)} referenced issues are still open)"
     )
+    if unreadable:
+        print(
+            f"WARNING: {len(unreadable)} issue(s) could not be read and are rows marked COULD NOT BE READ: "
+            + ", ".join(f"#{n}" for n in unreadable),
+            file=sys.stderr,
+        )
 
 
 def main() -> int:

@@ -5,6 +5,7 @@
 #
 # Usage: preflight.sh [--new]
 set -uo pipefail
+case "${1:-}" in -h | --help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 . "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 2
 

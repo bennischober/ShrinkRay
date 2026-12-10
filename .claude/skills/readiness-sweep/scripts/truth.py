@@ -9,7 +9,8 @@ files change, what was left behind after an interruption.
 
     truth.py snap DIR [--db FILE]        JSON on stdout
     truth.py diff BEFORE.json AFTER.json a readable list; exits 1 when a
-                                         source's bytes cannot be found
+                                         source's bytes have no home of their
+                                         own (ALARM) or a media path is GONE
                   [--all]                also name every untouched file
 
 Standard library only, so it also runs inside the container
@@ -263,11 +264,44 @@ def stream_changes(source: dict[str, Any], output: dict[str, Any]) -> list[str]:
     gap = abs(float(source.get("duration") or 0) - float(output.get("duration") or 0))
     if gap > 0.1:
         changes.append(f"CHANGED duration by {gap:.2f} s")
-    if (source.get("video") or {}).get("pix_fmt", "").endswith("10le") and not (
-        (output.get("video") or {}).get("pix_fmt", "").endswith("10le")
+    # pix_fmt is None for a file without a video stream - a broken output is
+    # exactly what this has to report, not crash on
+    if ((source.get("video") or {}).get("pix_fmt") or "").endswith("10le") and not (
+        ((output.get("video") or {}).get("pix_fmt") or "").endswith("10le")
     ):
         changes.append("CHANGED bit depth: a 10-bit source came out 8-bit")
     return changes
+
+
+def own_home(
+    path: str,
+    entry: dict[str, Any],
+    candidates: list[str],
+    old: dict[str, Any],
+    new: dict[str, Any],
+    claimed: set[str],
+) -> str | None:
+    """Where a changed source's bytes went, or None when they went nowhere of its own.
+
+    Only two places count: its own retained original (path + the sidecar
+    suffix), or a path that did not exist before (a rename). A file that held
+    the same bytes before the run - a copy, or another hard link to the same
+    inode - is not this source surviving: the staged library has many such
+    twins, and counting them would hide a lost source. Another source's
+    sidecar, or a new path already credited to another source, does not count
+    either.
+    """
+    if path + SIDECAR_SUFFIX in candidates and path + SIDECAR_SUFFIX not in claimed:
+        return path + SIDECAR_SUFFIX
+    fresh = [
+        candidate
+        for candidate in candidates
+        if candidate not in old
+        and candidate not in claimed
+        and not candidate.endswith(SIDECAR_SUFFIX)
+    ]
+    same_inode = [candidate for candidate in fresh if new[candidate]["inode"] == entry["inode"]]
+    return (same_inode or fresh or [None])[0]
 
 
 def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) -> int:
@@ -278,6 +312,7 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
     for path, entry in new.items():
         by_print.setdefault(entry["fingerprint"], []).append(path)
     alarms = 0
+    claimed: set[str] = set()
 
     print(
         f"before {before['taken']}  ->  after {after['taken']}   ({len(old)} -> {len(new)} files)\n"
@@ -294,16 +329,10 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
             untouched += 1
             if show_all:
                 print(f"  untouched      {path}")
-        elif entry["fingerprint"] in by_print:
-            # its own retained original first, then the file it was renamed to
-            homes = by_print[entry["fingerprint"]]
-            home = next(
-                (candidate for candidate in homes if candidate == path + SIDECAR_SUFFIX),
-                next(
-                    (candidate for candidate in homes if new[candidate]["inode"] == entry["inode"]),
-                    homes[0],
-                ),
-            )
+        elif home := own_home(
+            path, entry, by_print.get(entry["fingerprint"], []), old, new, claimed
+        ):
+            claimed.add(home)
             same_file = (
                 "same inode, renamed"
                 if new[home]["inode"] == entry["inode"]
@@ -321,8 +350,15 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
                     print(f"                 {line}")
         else:
             alarms += 1
+            elsewhere = by_print.get(entry["fingerprint"], [])
             print(
-                f"  ALARM          {path}: its bytes ({gib(entry['size'])}) are at no path in the folder"
+                f"  ALARM          {path}: its bytes ({gib(entry['size'])}) have no home of their own"
+                + (
+                    f" - identical bytes exist only at {len(elsewhere)} path(s) that held them"
+                    " before or belong to another source, which is not this source surviving"
+                    if elsewhere
+                    else ""
+                )
             )
     print(
         f"  {untouched} file(s) untouched, same bytes at the same path"
@@ -333,6 +369,7 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
     old_media = {p for p, e in old.items() if e["kind"] == "media"}
     new_media = {p for p, e in new.items() if e["kind"] == "media"}
     for path in sorted(old_media - new_media):
+        alarms += 1
         print(f"  GONE           {path}")
     for path in sorted(new_media - old_media):
         print(f"  NEW MEDIA FILE {path} ({gib(new[path]['size'])})")

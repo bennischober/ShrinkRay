@@ -10,6 +10,7 @@
 #
 # Usage: inventory.sh            (prints markdown checklist rows)
 set -uo pipefail
+case "${1:-}" in -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 . "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 2
 
@@ -72,7 +73,7 @@ section "Dashboard hash routes (App.svelte's page list, plus routes the code lin
 } | sort -u | rows
 
 section "Terminal UI (shrinkray setup): screens, key bindings, fields"
-grep -nE '^class .*(Screen|App)\b|\("[a-z+]+", "[a-z_]+", "[^"]+"\)' src/shrinkray/tui.py 2>/dev/null |
+grep -nE '^class .*(Screen|App)\b|\("[a-z+_]+", "[a-z_.]+", "[^"]+"\)' src/shrinkray/tui.py 2>/dev/null |
     sed -E 's/^([0-9]+):\s*/tui.py:\1 /' | rows
 grep -nE '^\s+Field\(' src/shrinkray/tui.py 2>/dev/null | sed -E 's/^([0-9]+):\s*/tui.py:\1 /' | cut -c1-150 | rows
 

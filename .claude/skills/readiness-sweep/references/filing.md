@@ -58,15 +58,17 @@ Then the body, in this order (AGENTS.md, "Write issues someone else can pick up"
 - **Acceptance criteria.** What must be true for this to be closed - checkable by the next sweep, because the next sweep will check exactly these.
 - **Hypothesis.** The suspected cause with file and line, labelled as a hypothesis, and what was done to test it.
 
-The title states the defect or the need, not the solution. Labels come from the repository's set (`gh label list`): `bug`, `blocker`, `ui`, `docs`, `security`, `performance`, `quality`, `scanner`, `db`, `correctness`, `needs-decision`.
+The title states the defect or the need, not the solution. Labels come from the repository's set (`gh label list`): `bug`, `blocker`, `ui`, `docs`, `security` (hardening only, nothing exploitable - see below), `performance`, `quality`, `scanner`, `db`, `correctness`, `needs-decision`.
 
 Never include a film title, a file or folder name from the library, a token, a user name, an e-mail address or a local path. Describe media by properties: size, resolution, codec, bit depth, track count, whether it has bars or grain. AGENTS.md's invariant 2 also bars naming certain kinds of third-party products anywhere - read it before describing an operator's setup.
 
 ## 5. Check, then post
 
+**Exploitable findings never become a public issue** (AGENTS.md, "Write issues someone else can pick up"; SECURITY.md). Anything an attacker could use - a token that leaks, an authentication or containment bypass, a route that acts without a token, a crafted file that runs code - is drafted as `drafts/SECURITY-<slug>.md` and never goes through step 3. It is reported privately through the repository's security advisories, as SECURITY.md describes. If private reporting is not available, the draft goes to the person who started the sweep, who gets it to the maintainer; the public report and tracking issue say only that a private security report exists, never what it is about.
+
 1. `scripts/leakcheck.py --media test_media --secret-file <each instance>/data/token <workspace>/drafts/*.md` (add `--media` for any other folder real films came from) - and read each draft once yourself; the script cannot recognise a name it has never seen.
 2. Read all the drafts as one set: merge duplicates, split what mixes two defects, drop what you would not defend to the maintainer.
-3. Unless the run is `drafts-only`: `gh issue create --title "<title>" --label "<labels>" --body-file <body without the two header lines>` for each, and write the number into the ledger row and the draft's file name.
+3. Unless the run is `drafts-only`, for every draft except `SECURITY-*`: `gh issue create --title "<title>" --label "<labels>" --body-file <body without the two header lines>` for each, and write the number into the ledger row and the draft's file name.
 4. In this repository `gh issue view <N>` fails without `--json` (a retired Projects field); use `gh issue view <N> --json title,state,body` or `gh api repos/<owner>/<repo>/issues/<N>`.
 
 ## 6. Track

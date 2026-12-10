@@ -93,11 +93,19 @@ def probe_rows() -> list[tuple[str, str]]:
 
 
 def state_rows() -> list[str]:
+    """Resident mode's lifecycle steps (section C) and the dashboard's states (section D)."""
     text = (SKILL / "references" / "surfaces.md").read_text(encoding="utf-8")
-    block = text.split("**States.**", 1)[1].split("**Truth.**", 1)[0]
-    return [
-        line[2:].strip().replace("|", "/") for line in block.splitlines() if line.startswith("- ")
+    lifecycle = text.split("Lifecycle, each step", 1)[1].split("\n\n", 2)[1]
+    states = text.split("**States.**", 1)[1].split("**Truth.**", 1)[0]
+    rows = [
+        "C. " + re.sub(r"^\d+\.\s*", "", line).strip()
+        for line in lifecycle.splitlines()
+        if re.match(r"\d+\. ", line)
     ]
+    rows += ["D. " + line[2:].strip() for line in states.splitlines() if line.startswith("- ")]
+    if not rows:
+        sys.exit("ledger.py: no states found in surfaces.md - its headings moved; fix state_rows()")
+    return [row.replace("|", "/")[:200] for row in rows]
 
 
 # Probe groups (headings of references/probes.md, by their leading number)

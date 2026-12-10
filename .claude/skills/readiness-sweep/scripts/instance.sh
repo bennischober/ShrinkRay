@@ -9,10 +9,10 @@
 # workspace, published on 127.0.0.1 only.
 #
 # Usage:
-#   instance.sh up   NAME --image IMG [--mount-src [--accept-drift]] [--media DIR] [--ro-media]
+#   instance.sh up   NAME --image IMG --media DIR [--mount-src [--accept-drift]] [--ro-media]
 #                    [--port N] [--env K=V]... [--volume SPEC]... [--docker-arg ARG]...
 #                    [-- COMMAND...]          resident instance, detached
-#   instance.sh run  NAME --image IMG [--mount-src [--accept-drift]] [--media DIR]
+#   instance.sh run  NAME --image IMG --media DIR [--mount-src [--accept-drift]]
 #                    [--ro-media] [--data] [--env K=V]... [--volume SPEC]...
 #                    [--docker-arg ARG]... -- COMMAND...
 #                                             one-shot CLI in the foreground;
@@ -25,20 +25,30 @@
 #   instance.sh ls                            the sweep's containers
 #   instance.sh url|token|dir NAME            base URL, dashboard token, instance folder
 #   instance.sh logs NAME [docker-logs args]
-#   instance.sh exec NAME -- COMMAND...       run inside the container
+#   instance.sh exec NAME [--tty] -- COMMAND... run inside the container
+#   instance.sh name NAME                     the container's name (unique per
+#                                             workspace; use it for tmux too)
 #   instance.sh truth NAME LABEL [--media DIR] on-disk + database snapshot of NAME's
 #                                             library, taken inside the container
 #                                             when it runs (same view of the files
 #                                             and the live database), otherwise from
 #                                             the host - also for a one-shot NAME.
 #                                             --media names the library before
-#                                             NAME's first run (a "before" snapshot)
+#                                             NAME's first run (a "before" snapshot);
+#                                             a --media other than NAME's library is refused
+
 #   instance.sh kill NAME                     SIGKILL (the interruption probe)
 #   instance.sh start NAME                    start it again after a kill or stop
 #   instance.sh down NAME | --all             graceful stop, remove the container;
 #                                             the instance folder stays as evidence.
 #                                             --all means this workspace's instances:
 #                                             another sweep's are left running
+#
+# --media is required, and the pristine staged library (<workspace>/media) is
+# refused unless --ro-media: every instance works on its own cp -a copy.
+#
+# A snapshot label is written once: truth refuses to replace NAME-LABEL.json,
+# because a "before" retaken later is no longer a before.
 #
 # --mount-src runs HEAD's source inside an older image by bind-mounting src/,
 # ui/dist, tools/, the entrypoint and the seed config over the image's copies
@@ -146,12 +156,18 @@ Running HEAD's source on them tests a mix nobody ships. Build an image from HEAD
         : >"$cache.warned"
     fi
     [ -f "$REPO/ui/dist/index.html" ] || die "ui/dist is not built: run 'npm ci && npm run build' in ui/"
-    # a build from uncommitted dashboard changes is not HEAD's dashboard
-    [ -z "$(git -C "$REPO" status --porcelain -- ui/src ui/index.html ui/package.json ui/vite.config.ts)" ] ||
+    # ui/dist is not tracked, so nothing records which tree it was built from.
+    # It counts as HEAD's dashboard only when ui/ has no uncommitted change and
+    # the build is newer than both the last commit touching ui/ and the last
+    # time HEAD moved (a checkout or merge): a dist built on another branch
+    # before switching here would otherwise pass.
+    [ -z "$(git -C "$REPO" status --porcelain -- ui)" ] ||
         die "ui/ has uncommitted changes: ui/dist would not be HEAD's dashboard"
     built="$(stat -c %Y "$REPO/ui/dist/index.html")"
-    newest="$(git -C "$REPO" log -1 --format=%ct -- ui/src ui/index.html ui/package.json ui/vite.config.ts)"
-    [ "$built" -ge "$newest" ] || die "ui/dist is older than the last commit that touched the dashboard: run 'npm run build' in ui/"
+    newest="$(git -C "$REPO" log -1 --format=%ct -- ui)"
+    moved="$(git -C "$REPO" reflog -1 --date=unix --format=%gd HEAD 2>/dev/null | tr -dc 0-9)"
+    [ "$built" -ge "$newest" ] && [ "$built" -ge "${moved:-0}" ] ||
+        die "ui/dist was built before HEAD's dashboard was checked out: run 'npm ci && npm run build' in ui/"
 }
 
 # Fills the docker-run argument array shared by `up` and `run`.
@@ -176,9 +192,18 @@ parse_common() {
     done
     [ -n "$image" ] || die "--image is required (preflight.sh lists the local ones)"
     docker image inspect "$image" >/dev/null 2>&1 || die "image '$image' is not present locally; pulling or building one is a decision for the start of the sweep, not for this script"
-    [ -n "$media" ] || media="$(sweep_dir)/media"
+    # No default library. The staged one (<workspace>/media) is the pristine
+    # reference every probe copies: an instance that may write to it (the
+    # resident mode encodes in place) would turn later copies into libraries
+    # full of encodes and sidecars, and re-staging cannot repair existing files.
+    [ -n "$media" ] || die "--media is required: work on a copy, cp -a '$(sweep_dir)/media' '$(sweep_dir)/media-<name>'"
     [ -d "$media" ] || die "media folder '$media' does not exist"
     media="$(cd "$media" && pwd)"
+    pristine="$(cd "$(sweep_dir)" && pwd)/media"
+    case "$media/" in
+        "$pristine"/*) [ "$ro_media" = 1 ] ||
+            die "'$media' is the pristine staged library: copy it (cp -a) for this instance, or pass --ro-media to only read it" ;;
+    esac
     if [ "$mount_src" = 1 ]; then
         check_mount_src "$image"
         docker_args+=(
@@ -232,14 +257,16 @@ case "$subcommand" in
             --volume "$media_spec" --volume "$dir/data:/data" \
             --volume "$dir/scratch:/tmp/shrinkray" --volume "$dir/output:/output" \
             "${docker_args[@]}" "$image" "${command[@]}" >/dev/null
+        answered=0
         for _ in $(seq 45); do
             state="$(docker inspect --format '{{.State.Status}}' "$(container_name "$name")")"
             [ "$state" = running ] || break
-            curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+            curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && { answered=1; break; }
             sleep 2
         done
-        if [ "$state" != running ]; then
-            echo "instance '$name' is $state - it did not stay up. Its last output:"
+        if [ "$answered" != 1 ]; then
+            # still running but silent after 90 s is a finding too, not "up"
+            echo "instance '$name' is $state and did not answer on port $port within 90 s. Its last output:"
             docker logs --tail 25 "$(container_name "$name")" 2>&1 | sed 's/^/  /'
             exit 1
         fi
@@ -285,9 +312,15 @@ case "$subcommand" in
         ;;
     exec)
         name="${1:?instance name}"; shift
+        tty=()
+        [ "${1:-}" = "--tty" ] && { tty=(--interactive --tty); shift; }
         [ "${1:-}" = "--" ] && shift
         id="$(require_container "$name")"
-        docker exec "$id" "$@"
+        docker exec "${tty[@]}" "$id" "$@"
+        ;;
+    name)
+        # unique per workspace and instance: also the name for a tmux session
+        container_name "${1:?instance name}"
         ;;
     truth)
         name="${1:?instance name}"; label="${2:?snapshot label}"
@@ -295,7 +328,13 @@ case "$subcommand" in
         [ "${3:-}" = "--media" ] && given_media="$(cd "${4:?--media needs a folder}" && pwd)"
         out="$(sweep_dir)/evidence/truth"
         mkdir -p "$out"
+        [ ! -e "$out/$name-$label.json" ] || die "$out/$name-$label.json exists: a snapshot is taken once, choose another label"
         id="$(container_id "$name")"
+        recorded="$(sed -n 's/^media=//p' "$(instance_dir "$name")/meta" 2>/dev/null || true)"
+        # the library is the instance's; a --media naming another one would
+        # put one library's snapshot under another's label
+        [ -z "$given_media" ] || [ -z "$recorded" ] || [ "$given_media" = "$recorded" ] ||
+            die "'$name' works on '$recorded', not '$given_media': snapshot under a name whose library this is"
         if [ -z "$id" ] && [ ! -f "$(instance_dir "$name")/meta" ]; then
             [ -n "$given_media" ] || die "no instance named '$name' in this workspace yet: for a snapshot before its first run, add --media <its library>"
             mkdir -p "$(instance_dir "$name")"
@@ -343,7 +382,7 @@ case "$subcommand" in
         echo "removed: ${ids:-nothing to remove}"
         ;;
     *)
-        sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac

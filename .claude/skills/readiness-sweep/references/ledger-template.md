@@ -30,7 +30,7 @@ One per line of `inventory.md`, grouped as there. Add a row for anything found t
 
 ## States (dashboard and resident mode)
 
-One per state listed in `surfaces.md`, sections C and D.
+One per lifecycle step in `surfaces.md` section C and per state in section D.
 
 | State | Produced | Captured | Checked against truth | Result |
 |---|---|---|---|---|

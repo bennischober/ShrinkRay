@@ -153,12 +153,14 @@ if [ "$many" -gt 0 ]; then
         title="$(printf 'Title %05d (%d)' "$i" $((1950 + i % 75)))"
         folder="$dest/many/Shelf $((i % 12 + 1))/$title"
         mkdir -p "$folder"
-        [ -f "$folder/$title.mkv" ] && continue
         # a file takes about a thousand links on NTFS: every 900th title is a
-        # real copy, and the titles after it are links to that one
+        # real copy, and the titles after it are links to that one. On a re-run
+        # the existing copy is the base again, so the links after it resume.
         if [ $(((i - 1) % 900)) = 0 ]; then
             base="$folder/$title.mkv"
-            cp "$dest/gates/small-720p.mkv" "$base"
+            [ -f "$base" ] || cp "$dest/gates/small-720p.mkv" "$base"
+        elif [ -f "$folder/$title.mkv" ]; then
+            continue
         else
             ln "$base" "$folder/$title.mkv"
         fi
