@@ -10,7 +10,7 @@
 #
 # Usage:
 #   instance.sh up   NAME --image IMG --media DIR [--mount-src [--accept-drift]] [--ro-media]
-#                    [--port N] [--env K=V]... [--volume SPEC]... [--docker-arg ARG]...
+#                    [--port N] [--scratch-tmpfs SIZE] [--env K=V]... [--volume SPEC]... [--docker-arg ARG]...
 #                    [-- COMMAND...]          resident instance, detached
 #   instance.sh run  NAME --image IMG --media DIR [--mount-src [--accept-drift]]
 #                    [--ro-media] [--data] [--env K=V]... [--volume SPEC]...
@@ -203,7 +203,7 @@ check_reuse() { # check_reuse NAME up|run
 
 # Fills the docker-run argument array shared by `up` and `run`.
 parse_common() {
-    image="" mount_src=0 accept_drift=0 drift="" media="" ro_media=0 port="" with_data=0
+    image="" mount_src=0 accept_drift=0 drift="" media="" ro_media=0 port="" with_data=0 scratch_size=""
     docker_args=() command=()
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -214,6 +214,7 @@ parse_common() {
             --ro-media) ro_media=1; shift ;;
             --port) port="$2"; shift 2 ;;
             --data) with_data=1; shift ;;
+            --scratch-tmpfs) scratch_size="$2"; shift 2 ;;
             --env) docker_args+=(--env "$2"); shift 2 ;;
             --volume) docker_args+=(--volume "$2"); shift 2 ;;
             --docker-arg) docker_args+=("$2"); shift 2 ;;
@@ -222,6 +223,11 @@ parse_common() {
         esac
     done
     [ -n "$image" ] || die "--image is required (preflight.sh lists the local ones)"
+    # the scratch folder is a bind mount into the instance folder, or - for
+    # the full-disk probe - a small tmpfs in its place (two mounts on one
+    # path are refused by Docker)
+    scratch_mount=(--volume "$(instance_dir "$name")/scratch:/tmp/shrinkray")
+    [ -z "$scratch_size" ] || scratch_mount=(--tmpfs "/tmp/shrinkray:size=$scratch_size")
     docker image inspect "$image" >/dev/null 2>&1 || die "image '$image' is not present locally; pulling or building one is a decision for the start of the sweep, not for this script"
     # No default library. The staged one (<workspace>/media) is the pristine
     # reference every probe copies: an instance that may write to it (the
@@ -286,6 +292,16 @@ record_meta() {
 subcommand="${1:-}"
 [ $# -gt 0 ] && shift
 
+# With two sweeps on the machine, a call that lost its SWEEP= prefix resolves
+# to CURRENT - perhaps the other sweep - and both derive the same instance
+# names. So while another workspace has running instances, nothing here acts
+# without an explicit SWEEP.
+if [ -z "${SWEEP:-}" ] && [ -n "$subcommand" ] && [ "$subcommand" != ls ]; then
+    others="$(docker ps --filter "label=$LABEL" --format '{{.Label "shrinkray.sweep.workspace"}}' |
+        grep -vxF "$(workspace_name)" | sort -u | tr '\n' ' ')"
+    [ -z "$others" ] || die "another sweep's instances are running ($others): call with SWEEP='<your workspace>' so this cannot act on theirs"
+fi
+
 case "$subcommand" in
     up)
         name="${1:?instance name}"; shift
@@ -303,7 +319,7 @@ case "$subcommand" in
         docker run --detach --name "$(container_name "$name")" --label "$LABEL" --label "$(workspace_label)" \
             --publish "127.0.0.1:$port:8420" --stop-timeout 120 \
             --volume "$media_spec" --volume "$dir/data:/data" \
-            --volume "$dir/scratch:/tmp/shrinkray" --volume "$dir/output:/output" \
+            "${scratch_mount[@]}" --volume "$dir/output:/output" \
             "${docker_args[@]}" "$image" "${command[@]}" >/dev/null
         answered=0
         for _ in $(seq 45); do
@@ -337,7 +353,7 @@ case "$subcommand" in
         # without a database (hard invariant 9), and the default proves it.
         [ "$with_data" = 1 ] && docker_args+=(--volume "$dir/data:/data")
         docker run --rm --name "$(container_name "$name-run-$$")" --label "$LABEL" --label "$(workspace_label)" \
-            --volume "$media_spec" --volume "$dir/scratch:/tmp/shrinkray" --volume "$dir/output:/output" \
+            --volume "$media_spec" "${scratch_mount[@]}" --volume "$dir/output:/output" \
             --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}"
         ;;
     ls)
@@ -390,10 +406,14 @@ case "$subcommand" in
             printf 'media=%s\n' "$given_media" >"$(instance_dir "$name")/meta"
         fi
         db_args=()
+        # written aside and moved in when complete: a failed snapshot must not
+        # leave a file that the write-once rule then refuses to retake
+        partial="$out/.$name-$label.json.partial"
+        trap 'rm -f "$partial"' EXIT
         if [ -n "$id" ] && [ "$(docker inspect --format '{{.State.Running}}' "$id")" = true ]; then
             docker exec "$id" test -f /data/metadata.db && db_args=(--db /data/metadata.db)
             docker exec -i "$id" python - snap /media "${db_args[@]}" \
-                <"$(dirname "$0")/truth.py" >"$out/$name-$label.json"
+                <"$(dirname "$0")/truth.py" >"$partial"
         else
             # A killed or stopped instance is snapshotted from the host: what is
             # on disk before a restart gets the chance to tidy it up is exactly
@@ -403,9 +423,10 @@ case "$subcommand" in
             dir="$(instance_dir "$name")"
             media="$(sed -n 's/^media=//p' "$dir/meta")"
             [ -f "$dir/data/metadata.db" ] && db_args=(--db "$dir/data/metadata.db")
-            python3 "$(dirname "$0")/truth.py" snap "$media" "${db_args[@]}" >"$out/$name-$label.json"
+            python3 "$(dirname "$0")/truth.py" snap "$media" "${db_args[@]}" >"$partial"
             echo "(no running container: snapshot taken from the host)" >&2
         fi
+        mv "$partial" "$out/$name-$label.json"
         echo "$out/$name-$label.json"
         ;;
     kill)

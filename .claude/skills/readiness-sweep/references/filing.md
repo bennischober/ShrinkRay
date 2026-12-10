@@ -75,6 +75,8 @@ Never include a film title, a file or folder name from the library, a token, a u
 
 ## 6. Track
 
+Skipped entirely in a `drafts-only` run: no tracking issue is created, edited or commented on.
+
 One open tracking issue holds the sweep's result. Find it (`gh issue list --search "tracking in:title" --state open`); create one only if none exists.
 
 - Add each new issue to its task list, under the group it belongs to.

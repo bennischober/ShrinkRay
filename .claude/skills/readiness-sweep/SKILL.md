@@ -82,7 +82,7 @@ These containers are started by the docs' commands, not by `instance.sh`, so its
 
 - **The library** is a copy in the workspace (`cp -a <workspace>/media <workspace>/media-install`), never `test_media` itself and never the staged library: the product encodes in place.
 - **The data, output and scratch folders** go under `<workspace>/instances/install/`, never into the checkout (compose's defaults `./data`, `./output` and `./scratch` are not gitignored).
-- **The container name** is `shrinkray-sweep-<workspace>-install` instead of the printed one, so it cannot collide with an operator's own container. For compose, run it from a copy of `docker-compose.yml` in `<workspace>/instances/install/` with `-p shrinkray-sweep-<workspace>`, so the operator's own compose project from this checkout is never recreated.
+- **The container name** is `shrinkray-sweep-<workspace>-install` instead of the printed one, so it cannot collide with an operator's own container. For compose, run it from a copy of `docker-compose.yml` in `<workspace>/instances/install/` with `-p shrinkray-sweep-<workspace>`, so the operator's own compose project from this checkout is never recreated. In that copy, `build: context:` points at the checkout's absolute path (the copy's own folder has no Dockerfile) and `image:` becomes `shrinkray:sweep-<workspace>`, so the build never retags an image the sweep did not create (the printed `shrinkray:local` may be the operator's). Building is a ground-rule decision: without consent it is a *not covered* row, never a run on whatever `shrinkray:local` happens to exist.
 - **The port** is published as `127.0.0.1:<free port>:8420`: the sweep never exposes an instance to the network. That the printed command binds every interface is something to judge, not to copy.
 
 Step 10 removes these by that name and project (`docker rm -f shrinkray-sweep-<workspace>-install`, `docker compose -p shrinkray-sweep-<workspace> down`), because `instance.sh down --all` only knows its own.
@@ -123,7 +123,7 @@ Every closed issue in `regressions/INDEX.md` needs a result: *still fixed* (its 
 
 ### 10. Report and clean up
 
-Write `<workspace>/report.md` from `references/report-template.md`: verdict first, then the subject, the coverage table (`scripts/ledger.py --count` prints it from the ledger), findings, regressions, what was not covered, what held up. If the harness does not let you write the file, put the report in your reply and leak-check it through standard input (`leakcheck.py ... -`). Post the same text (leak-checked) as a comment on the readiness tracking issue, and update that issue's body with the new children.
+Write `<workspace>/report.md` from `references/report-template.md`: verdict first, then the subject, the coverage table (`scripts/ledger.py --count` prints it from the ledger), findings, regressions, what was not covered, what held up. If the harness does not let you write the file, put the report in your reply and leak-check it through standard input (`leakcheck.py ... -`). Unless the run is `drafts-only`, post the same text (leak-checked) as a comment on the readiness tracking issue and update that issue's body with the new children. A `drafts-only` run touches no issue at all: the report stays in the workspace.
 
 Then `scripts/instance.sh down --all <workspace name from the ledger>`, remove step 4's install containers by their name and compose project, and tell the person what remains on disk and how large it is - the workspace stays as evidence until they delete it.
 

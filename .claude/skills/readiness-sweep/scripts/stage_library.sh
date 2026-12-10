@@ -52,8 +52,16 @@ encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
 for encoder in libx264 libx265 libsvtav1; do
     grep -q " $encoder " <<<"$encoders" || { echo "this ffmpeg has no $encoder: generate the fixtures where one does" >&2; exit 2; }
 done
+# Confined to the workspace: the script writes fixtures beside whatever is
+# there and backdates every file under --dest, so pointing it at a folder of
+# real films would touch files the sweep did not create.
+workspace="$(cd "$(sweep_dir)" && pwd -P)"
+case "$(realpath -m "$dest")/" in
+    "$workspace"/?*) ;;
+    *) echo "--dest must be inside the sweep's workspace ($workspace)" >&2; exit 2 ;;
+esac
 mkdir -p "$dest"
-dest="$(cd "$dest" && pwd)"
+dest="$(cd "$dest" && pwd -P)"
 # beside the library, not in it: a leftover must not be scanned as media
 parts="$(mktemp -d "$(dirname "$dest")/.stage-parts.XXXXXX")"
 trap 'rm -rf "$parts"' EXIT

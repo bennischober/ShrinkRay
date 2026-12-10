@@ -15,7 +15,7 @@ Useful staging tricks, all confined to the throwaway instance:
 
 - **Kill at a stage**: watch `instance.sh logs -f` (or poll `/api/status`) for the stage, then `instance.sh kill`. `docker stop` is the polite variant; both matter.
 - **A binary that lies**: bind-mount a stub over the binary's path (`--volume <stub>:/usr/local/bin/HandBrakeCLI:ro`) that exits 0 without writing output, writes a truncated file, exits non-zero, hangs, or prints an old version.
-- **A full disk**: give the scratch folder or the library a small tmpfs (`--docker-arg --tmpfs --docker-arg /tmp/shrinkray:size=20m`, or a tmpfs as `/media` with the tiny fixtures copied in). This fills a disk without filling a real one.
+- **A full disk**: a small tmpfs fills a disk without filling a real one. For the scratch folder, `instance.sh up ... --scratch-tmpfs 20m` puts one where the bind mount would be. For the library, mount one inside it (`--docker-arg --mount --docker-arg type=tmpfs,destination=/media/full-disk,tmpfs-size=30m`) and copy a fixture in after the start (`instance.sh exec <name> -- cp /media/<fixture> /media/full-disk/`). Docker refuses a second mount on `/tmp/shrinkray` or `/media` itself.
 - **A read-only library**: `--ro-media`, with and without `SHRINKRAY_WATCH_OUTPUT`.
 - **A hostile name**: fixtures named with a leading dash, quotes, `$(...)`, a semicolon, a newline, a trailing space, 200+ characters, mixed scripts. `stage_library.sh --hostile-names` makes them where the filesystem allows; a name it cannot create is listed.
 - **A file that changes while read**: append to a fixture or replace it during its plan or encode.
