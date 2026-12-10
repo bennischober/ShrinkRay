@@ -400,34 +400,48 @@ class TestStatusPollSilence(unittest.TestCase):
         self.assertNotIn("GET /api/status", text, text)
         self.assertIn("GET /api/library", text, text)
 
-    def test_the_uvicorn_access_filter_drops_status_polls(self) -> None:
-        """Issue #471: the filter drops uvicorn's own /api/status access line
-        (the second of the two lines per healthcheck poll) and keeps the rest."""
-        import logging
 
-        from shrinkray.server.app import _StatusAccessFilter
+class TestTokenNeverLogged(unittest.TestCase):
+    """Issue #823: a request to /api/events?token=X leaves no X in any log
+    output. The token is the API's only guard on a NAS; the query string is
+    the EventSource workaround, so every dashboard visit carried the token
+    through uvicorn's access log into the container log. The application's
+    own lines use the path only; the uvicorn access log itself is switched
+    off at the config seam (test_watch_output pins access_log=False)."""
 
-        f = _StatusAccessFilter()
-        status = logging.LogRecord(
-            "uvicorn.access",
-            logging.INFO,
-            "p",
-            1,
-            '%s - "%s %s HTTP/1.1" %d',
-            ("x", "GET", "/api/status", 200),
-            None,
-        )
-        library = logging.LogRecord(
-            "uvicorn.access",
-            logging.INFO,
-            "p",
-            1,
-            '%s - "%s %s HTTP/1.1" %d',
-            ("x", "GET", "/api/library", 200),
-            None,
-        )
-        self.assertFalse(f.filter(status))
-        self.assertTrue(f.filter(library))
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ[AUTH_TOKEN_ENV] = TOKEN
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        if app_module.state is not None:
+            app_module.state.shutdown()
+        app_module.state = None
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_a_live_update_request_leaves_no_token_in_any_log_line(self) -> None:
+        from loguru import logger
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        try:
+            # end the stream deterministically: the generator checks the app
+            # shutdown flag right after the hello frame (issue #431), so the
+            # request completes instead of blocking on an open SSE connection
+            app_module.state.app_shutdown.set()
+            client = TestClient(fast_app)
+            response = client.get("/api/events", params={"token": TOKEN})
+            self.assertEqual(response.status_code, 200)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertNotIn(TOKEN, text, text)
+        # the request line is still written, without the query string
+        self.assertIn("GET /api/events", text, text)
 
 
 class TestEncodeWindowStatusField(unittest.TestCase):

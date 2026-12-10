@@ -9,7 +9,6 @@ Run with `shrinkray serve` (the resident mode; `app` stays as a hidden alias).
 
 import hmac
 import json
-import logging
 import os
 import os.path
 import queue
@@ -310,18 +309,6 @@ async def log_requests(
 # scanning, writing or exposing arbitrary filesystem locations. Set via
 # allow_roots() at startup, derived from the database location by default.
 _allowed_roots: list[Path] = []
-
-
-class _StatusAccessFilter(logging.Filter):
-    """Drops uvicorn's access lines for the healthcheck's /api/status polls.
-
-    The Dockerfile's 30-second healthcheck produced two lines per poll (the
-    middleware's and uvicorn's own); neither carries operator signal and
-    together they dominated every captured log (issue #471).
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        return "/api/status" not in record.getMessage()
 
 
 def allow_roots(roots: list[Path]) -> None:
@@ -1886,11 +1873,19 @@ def _serve_forever(host: str, port: int) -> None:
             super().handle_exit(sig, frame)
 
     config = uvicorn.Config(
-        app, host=host, port=port, log_level="info", timeout_graceful_shutdown=15
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=15,
+        # uvicorn's access line records the full request line, query string
+        # included, and /api/events must accept the token as ?token= (an
+        # EventSource cannot set a header): every dashboard visit would write
+        # the token into the container log (issue #823). The middleware below
+        # logs every /api request with the path only, so nothing is lost -
+        # and the second line per request of #782 goes with it.
+        access_log=False,
     )
-    # the healthcheck's /api/status polls must not dominate the transcript
-    # (issue #471): the middleware drops its own line, this drops uvicorn's
-    logging.getLogger("uvicorn.access").addFilter(_StatusAccessFilter())
     _ServerWithAppShutdown(config).run()
 
 
