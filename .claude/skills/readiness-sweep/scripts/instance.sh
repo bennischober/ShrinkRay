@@ -216,12 +216,14 @@ parse_common() {
     # full of encodes and sidecars, and re-staging cannot repair existing files.
     [ -n "$media" ] || die "--media is required: work on a copy, cp -a '$(sweep_dir)/media' '$(sweep_dir)/media-<name>'"
     [ -d "$media" ] || die "media folder '$media' does not exist"
-    media="$(cd "$media" && pwd)"
-    pristine="$(cd "$(sweep_dir)" && pwd)/media"
+    # physical paths (-P): the bind mount follows symlinks, so the guards must
+    # judge where a link leads, not where it sits
+    media="$(cd "$media" && pwd -P)"
+    pristine="$(cd "$(sweep_dir)" && pwd -P)/media"
     case "$media/" in
         "$pristine"/*) [ "$ro_media" = 1 ] ||
             die "'$media' is the pristine staged library: copy it (cp -a) for this instance, or pass --ro-media to only read it" ;;
-        "$(cd "$(sweep_dir)" && pwd)"/*) ;;
+        "$(cd "$(sweep_dir)" && pwd -P)"/*) ;;
         # Outside the workspace is where real films live (test_media itself).
         # The resident mode encodes in place: they are only ever read.
         *) [ "$ro_media" = 1 ] ||

@@ -221,6 +221,9 @@ def snap(root: Path, db: Path | None) -> dict[str, Any]:
     )
     return {
         "taken": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        # inode numbers and owners of a bind mount can differ between the host
+        # and a container on some setups; diff warns when two views are mixed
+        "view": "container" if Path("/.dockerenv").exists() else "host",
         "root": str(root),
         "files": files,
         "empty_dirs": empty_dirs,
@@ -318,10 +321,18 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
         by_print.setdefault(entry["fingerprint"], []).append(path)
     alarms = 0
     claimed: set[str] = set()
+    edges_only = 0
 
     print(
         f"before {before['taken']}  ->  after {after['taken']}   ({len(old)} -> {len(new)} files)\n"
     )
+    views = (before.get("view", "unknown"), after.get("view", "unknown"))
+    if views[0] != views[1]:
+        print(
+            f"NOTE: before was taken in the {views[0]} view, after in the {views[1]} view. On some setups a"
+            " bind mount reports other inode numbers or owners inside a container: before trusting a"
+            " 'DIFFERENT inode' or owner/mode line, stat one untouched file from both sides.\n"
+        )
 
     print("Sources (hard invariant 1: a source's bytes are never lost)")
     untouched = 0
@@ -331,9 +342,20 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
         strength = entry["fingerprint_kind"]
         current = new.get(path)
         if current and current["fingerprint"] == entry["fingerprint"]:
+            if strength == "edges" and current["mtime"] != entry["mtime"]:
+                # Only the size and both ends were hashed: a file rewritten in
+                # place with the same ends would look untouched. A changed
+                # mtime is the sign; the middle has to be compared by hand.
+                alarms += 1
+                print(
+                    f"  REWRITTEN?     {path}: same size and ends ({gib(entry['size'])}, edges hash) but"
+                    " its mtime changed - compare the whole file before calling it untouched"
+                )
+                continue
             untouched += 1
+            edges_only += strength == "edges"
             if show_all:
-                print(f"  untouched      {path}")
+                print(f"  untouched      {path} ({strength} hash)")
         elif home := own_home(
             path, entry, by_print.get(entry["fingerprint"], []), old, new, claimed
         ):
@@ -377,6 +399,7 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
             )
     print(
         f"  {untouched} file(s) untouched, same bytes at the same path"
+        + (f" ({edges_only} of them by size, ends and mtime only)" if edges_only else "")
         + ("" if show_all else " (--all names them)")
     )
 

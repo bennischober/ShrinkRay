@@ -78,6 +78,15 @@ Run `tools/gate.sh` and, in `ui/`, `npm run check && npm run test && npm run bui
 
 Follow the README and `docs/docker.md` literally, as someone who has never seen the project: the commands as printed, with only the substitutions the docs name. Every place where that fails, needs knowledge the docs do not give, or behaves differently from what they say is a finding - this is the first thing a stranger meets.
 
+These containers are started by the docs' commands, not by `instance.sh`, so its guards do not cover them. Make exactly these substitutions, and name them in the report as the only ones:
+
+- **The library** is a copy in the workspace (`cp -a <workspace>/media <workspace>/media-install`), never `test_media` itself and never the staged library: the product encodes in place.
+- **The data, output and scratch folders** go under `<workspace>/instances/install/`, never into the checkout (compose's defaults `./data`, `./output` and `./scratch` are not gitignored).
+- **The container name** is `shrinkray-sweep-<workspace>-install` instead of the printed one, so it cannot collide with an operator's own container. For compose, run it from a copy of `docker-compose.yml` in `<workspace>/instances/install/` with `-p shrinkray-sweep-<workspace>`, so the operator's own compose project from this checkout is never recreated.
+- **The port** is published as `127.0.0.1:<free port>:8420`: the sweep never exposes an instance to the network. That the printed command binds every interface is something to judge, not to copy.
+
+Step 10 removes these by that name and project (`docker rm -f shrinkray-sweep-<workspace>-install`, `docker compose -p shrinkray-sweep-<workspace> down`), because `instance.sh down --all` only knows its own.
+
 Where a printed step would pull or build an image, or install something on the machine itself (`install.ps1`), the ground rules come first. If the step cannot be run as printed, that install path is a *not covered* row. Running a different command in its place and calling the path tested is exactly the substitution this sweep exists to catch.
 
 Then use the scripts for everything after:
@@ -116,7 +125,7 @@ Every closed issue in `regressions/INDEX.md` needs a result: *still fixed* (its 
 
 Write `<workspace>/report.md` from `references/report-template.md`: verdict first, then the subject, the coverage table (`scripts/ledger.py --count` prints it from the ledger), findings, regressions, what was not covered, what held up. If the harness does not let you write the file, put the report in your reply and leak-check it through standard input (`leakcheck.py ... -`). Post the same text (leak-checked) as a comment on the readiness tracking issue, and update that issue's body with the new children.
 
-Then `scripts/instance.sh down --all`, and tell the person what remains on disk and how large it is - the workspace stays as evidence until they delete it.
+Then `scripts/instance.sh down --all`, remove step 4's install containers by their name and compose project, and tell the person what remains on disk and how large it is - the workspace stays as evidence until they delete it.
 
 ## The verdict
 

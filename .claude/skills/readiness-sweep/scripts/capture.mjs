@@ -37,7 +37,9 @@ for (let i = 2; i < process.argv.length; i++) {
   else args.set(key.slice(2), process.argv[++i])
 }
 if (args.get('help') || process.argv.length <= 2) {
-  console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 20).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'))
+  const lines = readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1)
+  const header = lines.slice(0, lines.findIndex((l) => !l.startsWith('//')))
+  console.log(header.map((l) => l.replace(/^\/\/ ?/, '')).join('\n'))
   process.exit(0)
 }
 const base = String(args.get('base') ?? '').replace(/\/$/, '')

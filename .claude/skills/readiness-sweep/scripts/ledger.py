@@ -96,7 +96,8 @@ def state_rows() -> list[str]:
     """Resident mode's lifecycle steps (section C) and the dashboard's states (section D)."""
     text = (SKILL / "references" / "surfaces.md").read_text(encoding="utf-8")
     lifecycle = text.split("Lifecycle, each step", 1)[1].split("\n\n", 2)[1]
-    states = text.split("**States.**", 1)[1].split("**Truth.**", 1)[0]
+    # the states themselves, not the recipes for reaching them that follow
+    states = text.split("**States.**", 1)[1].split("**Truth.**", 1)[0].split("How to reach", 1)[0]
     rows = [
         "C. " + re.sub(r"^\d+\.\s*", "", line).strip()
         for line in lifecycle.splitlines()
