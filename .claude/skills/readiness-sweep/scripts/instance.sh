@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Throwaway ShrinkRay containers for the sweep. Every container it starts -
+# including the short helper runs that read an image's packages - is named
+# shrinkray-sweep-<workspace>-<name> and labelled with shrinkray.sweep=1 and
+# the workspace's name, and every subcommand looks containers up by all three.
+# So nothing here can stop, kill or remove a container this sweep did not
+# start: not the operator's, and not a second sweep's running beside it. Each
+# instance keeps its data, scratch and output folders under the sweep's
+# workspace, published on 127.0.0.1 only.
+#
+# Usage:
+#   instance.sh up   NAME --image IMG [--mount-src [--accept-drift]] [--media DIR] [--ro-media]
+#                    [--port N] [--env K=V]... [--volume SPEC]... [--docker-arg ARG]...
+#                    [-- COMMAND...]          resident instance, detached
+#   instance.sh run  NAME --image IMG [--mount-src [--accept-drift]] [--media DIR]
+#                    [--ro-media] [--data] [--env K=V]... [--volume SPEC]...
+#                    [--docker-arg ARG]... -- COMMAND...
+#                                             one-shot CLI in the foreground;
+#                                             exits with the command's code. The
+#                                             command runs in an empty working
+#                                             directory, instances/NAME/cwd, so
+#                                             whatever it writes there stays
+#                                             visible. /data is mounted only with
+#                                             --data. Parallel runs may share a NAME.
+#   instance.sh ls                            the sweep's containers
+#   instance.sh url|token|dir NAME            base URL, dashboard token, instance folder
+#   instance.sh logs NAME [docker-logs args]
+#   instance.sh exec NAME -- COMMAND...       run inside the container
+#   instance.sh truth NAME LABEL [--media DIR] on-disk + database snapshot of NAME's
+#                                             library, taken inside the container
+#                                             when it runs (same view of the files
+#                                             and the live database), otherwise from
+#                                             the host - also for a one-shot NAME.
+#                                             --media names the library before
+#                                             NAME's first run (a "before" snapshot)
+#   instance.sh kill NAME                     SIGKILL (the interruption probe)
+#   instance.sh start NAME                    start it again after a kill or stop
+#   instance.sh down NAME | --all             graceful stop, remove the container;
+#                                             the instance folder stays as evidence.
+#                                             --all means this workspace's instances:
+#                                             another sweep's are left running
+#
+# --mount-src runs HEAD's source inside an older image by bind-mounting src/,
+# ui/dist, tools/, the entrypoint and the seed config over the image's copies
+# (the image installs the package editable). It refuses when a package the
+# image has installed is not the version HEAD's lock file pins, and lists the
+# differences; --accept-drift goes ahead anyway and writes them into the
+# instance's meta file, from where the report has to quote them. What it can
+# never bring up to date is the image itself: the Dockerfile, the base system
+# and the ffmpeg / HandBrake binaries are the image's - the report must say so.
+# A freshly built image is the faithful subject; this is the fallback when
+# there is no room or no consent to build one.
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+die() { echo "instance.sh: $*" >&2; exit 2; }
+workspace_name() { basename "$(sweep_dir)"; }
+workspace_label() { printf 'shrinkray.sweep.workspace=%s\n' "$(workspace_name)"; }
+container_name() { printf 'shrinkray-sweep-%s-%s\n' "$(workspace_name)" "$1"; }
+helper_run() { # a short labelled container that reads something from an image
+    docker run --rm --label "$LABEL" --label "$(workspace_label)" \
+        --name "$(container_name "helper-$$-$RANDOM")" "$@"
+}
+
+# The container id, only if it is one of ours: name, sweep label AND this
+# workspace's label.
+container_id() {
+    docker ps -a --filter "name=^$(container_name "$1")\$" --filter "label=$LABEL" \
+        --filter "label=$(workspace_label)" --format '{{.ID}}'
+}
+require_container() {
+    local id
+    id="$(container_id "$1")"
+    [ -n "$id" ] || die "no sweep container named '$1' (see: instance.sh ls)"
+    printf '%s\n' "$id"
+}
+instance_dir() { printf '%s/instances/%s\n' "$(sweep_dir)" "$1"; }
+
+free_port() {
+    local taken
+    taken="$(docker ps --format '{{.Ports}}' | grep -oE ':[0-9]+->' | tr -d ':->' | sort -u | tr '\n' ' ')"
+    python3 - "$taken" <<'PY'
+import socket
+import sys
+
+taken = set(sys.argv[1].split())
+for port in range(8431, 8500):
+    if str(port) in taken:
+        continue
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+    print(port)
+    break
+PY
+}
+
+# Refuses a --mount-src that would lie about what is under test. Sets $drift to
+# the runtime packages whose installed version is not the one HEAD pins.
+check_mount_src() {
+    local image="$1" built newest cache
+    # The comparison costs a container start; an image's packages never change,
+    # so it is done once per image and workspace.
+    cache="$(sweep_dir)/instances/.drift-$(docker image inspect "$image" --format '{{.Id}}' | cut -c8-19)"
+    if [ -f "$cache" ]; then
+        drift="$(cat "$cache")"
+    else
+    drift="$(
+        python3 - <(cd "$REPO" && uv export --frozen --no-dev --no-emit-project --no-hashes --quiet) \
+            <(helper_run --entrypoint uv "$image" pip freeze --python /app/.venv/bin/python 2>/dev/null) <<'PY'
+import re
+import sys
+
+def pins(path):
+    found = {}
+    for line in open(path):
+        match = re.match(r"^([A-Za-z0-9._-]+)==([^\s;]+)(\s*;.*)?$", line.strip())
+        if match:
+            found[match.group(1).lower().replace("_", "-")] = (match.group(2), bool(match.group(3)))
+    return found
+
+wanted, installed = pins(sys.argv[1]), pins(sys.argv[2])
+if not wanted or not installed:
+    print("could-not-compare")
+for name, (version, conditional) in sorted(wanted.items()):
+    have = installed.get(name)
+    if have is None and not conditional:
+        print(f"{name}:missing->{version}")
+    elif have is not None and have[0] != version:
+        print(f"{name}:{have[0]}->{version}")
+PY
+    )"
+    drift="$(printf '%s' "$drift" | tr '\n' ' ')"
+    mkdir -p "$(dirname "$cache")"
+    printf '%s' "$drift" >"$cache"
+    fi
+    if [ -n "$drift" ] && [ "$accept_drift" != 1 ]; then
+        die "the packages installed in $image are not the ones HEAD pins: $drift
+Running HEAD's source on them tests a mix nobody ships. Build an image from HEAD (ask first if room is tight), or pass --accept-drift and carry this list into the report."
+    fi
+    # said once per workspace and image; the meta file of every instance keeps it
+    if [ -n "$drift" ] && [ ! -f "$cache.warned" ]; then
+        echo "WARNING: dependency drift accepted, the report must name it: $drift" >&2
+        : >"$cache.warned"
+    fi
+    [ -f "$REPO/ui/dist/index.html" ] || die "ui/dist is not built: run 'npm ci && npm run build' in ui/"
+    # a build from uncommitted dashboard changes is not HEAD's dashboard
+    [ -z "$(git -C "$REPO" status --porcelain -- ui/src ui/index.html ui/package.json ui/vite.config.ts)" ] ||
+        die "ui/ has uncommitted changes: ui/dist would not be HEAD's dashboard"
+    built="$(stat -c %Y "$REPO/ui/dist/index.html")"
+    newest="$(git -C "$REPO" log -1 --format=%ct -- ui/src ui/index.html ui/package.json ui/vite.config.ts)"
+    [ "$built" -ge "$newest" ] || die "ui/dist is older than the last commit that touched the dashboard: run 'npm run build' in ui/"
+}
+
+# Fills the docker-run argument array shared by `up` and `run`.
+parse_common() {
+    image="" mount_src=0 accept_drift=0 drift="" media="" ro_media=0 port="" with_data=0
+    docker_args=() command=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --image) image="$2"; shift 2 ;;
+            --mount-src) mount_src=1; shift ;;
+            --accept-drift) accept_drift=1; shift ;;
+            --media) media="$2"; shift 2 ;;
+            --ro-media) ro_media=1; shift ;;
+            --port) port="$2"; shift 2 ;;
+            --data) with_data=1; shift ;;
+            --env) docker_args+=(--env "$2"); shift 2 ;;
+            --volume) docker_args+=(--volume "$2"); shift 2 ;;
+            --docker-arg) docker_args+=("$2"); shift 2 ;;
+            --) shift; command=("$@"); break ;;
+            *) die "unknown option '$1'" ;;
+        esac
+    done
+    [ -n "$image" ] || die "--image is required (preflight.sh lists the local ones)"
+    docker image inspect "$image" >/dev/null 2>&1 || die "image '$image' is not present locally; pulling or building one is a decision for the start of the sweep, not for this script"
+    [ -n "$media" ] || media="$(sweep_dir)/media"
+    [ -d "$media" ] || die "media folder '$media' does not exist"
+    media="$(cd "$media" && pwd)"
+    if [ "$mount_src" = 1 ]; then
+        check_mount_src "$image"
+        docker_args+=(
+            --volume "$REPO/src:/app/src:ro"
+            --volume "$REPO/ui/dist:/app/ui/dist:ro"
+            --volume "$REPO/tools:/app/tools:ro"
+            --volume "$REPO/tools/container-shrinkray.sh:/usr/local/bin/shrinkray:ro"
+            --volume "$REPO/container-config.json:/app/config.json:ro"
+        )
+    fi
+}
+
+record_meta() {
+    local dir="$1"
+    {
+        echo "image=$image"
+        echo "image_id=$(docker image inspect "$image" --format '{{.Id}}')"
+        echo "mount_src=$mount_src"
+        echo "dependency_drift=${drift:-none}"
+        local binaries
+        binaries="$(sweep_dir)/instances/.binaries-$(docker image inspect "$image" --format '{{.Id}}' | cut -c8-19)"
+        [ -f "$binaries" ] || helper_run --entrypoint sh "$image" -c \
+            'ffmpeg -version | head -1 | cut -d" " -f3; HandBrakeCLI --version 2>/dev/null | head -1' 2>/dev/null |
+            tr '\n' ' ' >"$binaries"
+        echo "image_binaries=$(cat "$binaries")"
+        echo "head=$(git -C "$REPO" rev-parse HEAD)"
+        echo "media=$media"
+        echo "ro_media=$ro_media"
+        echo "started=$(date -Is)"
+    } >"$dir/meta"
+}
+
+subcommand="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$subcommand" in
+    up)
+        name="${1:?instance name}"; shift
+        [ -z "$(container_id "$name")" ] || die "'$name' already exists: instance.sh down $name first"
+        parse_common "$@"
+        dir="$(instance_dir "$name")"
+        mkdir -p "$dir"/{data,scratch,output}
+        [ -n "$port" ] || port="$(free_port)"
+        [ -n "$port" ] || die "no free port between 8431 and 8499"
+        record_meta "$dir"
+        echo "$port" >"$dir/port"
+        media_spec="$media:/media"
+        [ "$ro_media" = 1 ] && media_spec="$media_spec:ro"
+        docker run --detach --name "$(container_name "$name")" --label "$LABEL" --label "$(workspace_label)" \
+            --publish "127.0.0.1:$port:8420" --stop-timeout 120 \
+            --volume "$media_spec" --volume "$dir/data:/data" \
+            --volume "$dir/scratch:/tmp/shrinkray" --volume "$dir/output:/output" \
+            "${docker_args[@]}" "$image" "${command[@]}" >/dev/null
+        for _ in $(seq 45); do
+            state="$(docker inspect --format '{{.State.Status}}' "$(container_name "$name")")"
+            [ "$state" = running ] || break
+            curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+            sleep 2
+        done
+        if [ "$state" != running ]; then
+            echo "instance '$name' is $state - it did not stay up. Its last output:"
+            docker logs --tail 25 "$(container_name "$name")" 2>&1 | sed 's/^/  /'
+            exit 1
+        fi
+        echo "up: http://127.0.0.1:$port  container $(container_name "$name")  folder $dir"
+        ;;
+    run)
+        name="${1:?instance name}"; shift
+        parse_common "$@"
+        [ ${#command[@]} -gt 0 ] || die "run needs a command after --"
+        dir="$(instance_dir "$name")"
+        mkdir -p "$dir"/{data,scratch,output,cwd}
+        record_meta "$dir"
+        media_spec="$media:/media"
+        [ "$ro_media" = 1 ] && media_spec="$media_spec:ro"
+        # The working directory is a mounted empty folder, so that anything a
+        # command writes "here" without being asked is visible afterwards. The
+        # scratch mount keeps probe samples out of Docker's own storage. The
+        # data folder is mounted only on request: the one-shot CLI must work
+        # without a database (hard invariant 9), and the default proves it.
+        [ "$with_data" = 1 ] && docker_args+=(--volume "$dir/data:/data")
+        docker run --rm --name "$(container_name "$name-run-$$")" --label "$LABEL" --label "$(workspace_label)" \
+            --volume "$media_spec" --volume "$dir/scratch:/tmp/shrinkray" --volume "$dir/output:/output" \
+            --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}"
+        ;;
+    ls)
+        # every sweep's containers, so that a second sweep on the machine is seen
+        docker ps -a --filter "label=$LABEL" \
+            --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label "shrinkray.sweep.workspace"}}'
+        ;;
+    url)
+        echo "http://127.0.0.1:$(cat "$(instance_dir "${1:?instance name}")/port")"
+        ;;
+    token)
+        cat "$(instance_dir "${1:?instance name}")/data/token"
+        ;;
+    dir)
+        instance_dir "${1:?instance name}"
+        ;;
+    logs)
+        name="${1:?instance name}"; shift
+        id="$(require_container "$name")"
+        docker logs "$@" "$id"
+        ;;
+    exec)
+        name="${1:?instance name}"; shift
+        [ "${1:-}" = "--" ] && shift
+        id="$(require_container "$name")"
+        docker exec "$id" "$@"
+        ;;
+    truth)
+        name="${1:?instance name}"; label="${2:?snapshot label}"
+        given_media=""
+        [ "${3:-}" = "--media" ] && given_media="$(cd "${4:?--media needs a folder}" && pwd)"
+        out="$(sweep_dir)/evidence/truth"
+        mkdir -p "$out"
+        id="$(container_id "$name")"
+        if [ -z "$id" ] && [ ! -f "$(instance_dir "$name")/meta" ]; then
+            [ -n "$given_media" ] || die "no instance named '$name' in this workspace yet: for a snapshot before its first run, add --media <its library>"
+            mkdir -p "$(instance_dir "$name")"
+            printf 'media=%s\n' "$given_media" >"$(instance_dir "$name")/meta"
+        fi
+        db_args=()
+        if [ -n "$id" ] && [ "$(docker inspect --format '{{.State.Running}}' "$id")" = true ]; then
+            docker exec "$id" test -f /data/metadata.db && db_args=(--db /data/metadata.db)
+            docker exec -i "$id" python - snap /media "${db_args[@]}" \
+                <"$(dirname "$0")/truth.py" >"$out/$name-$label.json"
+        else
+            # A killed or stopped instance is snapshotted from the host: what is
+            # on disk before a restart gets the chance to tidy it up is exactly
+            # what an interruption probe wants to see. A one-shot NAME has no
+            # container at all; its library is the one its meta file names. The
+            # host's ffprobe then describes the files.
+            dir="$(instance_dir "$name")"
+            media="$(sed -n 's/^media=//p' "$dir/meta")"
+            [ -f "$dir/data/metadata.db" ] && db_args=(--db "$dir/data/metadata.db")
+            python3 "$(dirname "$0")/truth.py" snap "$media" "${db_args[@]}" >"$out/$name-$label.json"
+            echo "(no running container: snapshot taken from the host)" >&2
+        fi
+        echo "$out/$name-$label.json"
+        ;;
+    kill)
+        id="$(require_container "${1:?instance name}")"
+        docker kill "$id" >/dev/null
+        echo "killed $(container_name "$1") (SIGKILL) at $(date +%T)"
+        ;;
+    start)
+        id="$(require_container "${1:?instance name}")"
+        docker start "$id" >/dev/null
+        echo "started $(container_name "$1") again"
+        ;;
+    down)
+        if [ "${1:-}" = "--all" ]; then
+            ids="$(docker ps -a --filter "label=$LABEL" --filter "label=$(workspace_label)" --format '{{.ID}}')"
+        else
+            ids="$(require_container "${1:?instance name or --all}")"
+        fi
+        for id in $ids; do
+            docker stop --time 120 "$id" >/dev/null 2>&1 || true
+            docker rm "$id" >/dev/null
+        done
+        echo "removed: ${ids:-nothing to remove}"
+        ;;
+    *)
+        sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
+        exit 2
+        ;;
+esac

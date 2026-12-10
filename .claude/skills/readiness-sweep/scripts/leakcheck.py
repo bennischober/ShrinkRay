@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Checks text that is about to be posted publicly for things that must stay local.
+
+An issue, a comment and a report on a tracking issue are public and permanent.
+The sweep handles real media, tokens of live instances and paths on someone's
+machine, and none of that belongs in them: media is described by its
+properties ("a 29 GiB 1080p h264 film with letterbox bars"), never by title or
+file name.
+
+    leakcheck.py [--media DIR]... [--secret-file FILE]... DRAFT...   (DRAFT "-" is stdin)
+
+It reports, per draft:
+  - a media file or folder name (or two consecutive words of one) from DIR.
+    Folders named synthetic or starting with "_" are skipped: generated
+    fixtures and the sweep's own workspace carry no private names.
+  - the content of a secret file (an instance's token)
+  - an e-mail address, a home-directory path, the repository's local path
+
+Exits 1 on any hit. A hit is a reason to rewrite the sentence, not to tune this
+script. It cannot recognise a title it has never seen, so read the draft too.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MEDIA_SUFFIXES = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm"}
+# Words every release name shares; matching on them would flag every draft.
+TECHNICAL = re.compile(
+    r"^(\d+p?|\d{4}|[hx]\.?26[45]|hevc|avc|av1|vp9|web-?dl|webrip|bluray|blu-ray|remux|uhd|hdr\d*|sdr|dv|"
+    r"truehd|atmos|dts(-?hd)?|ma|aac|ac3|e-?ac3|flac|opus|\d\.\d|en|de|fr|es|it|ja|multi|proper|repack|"
+    r"the|a|an|of|and|in|to|for|on|at|is|film|movie|media|original|shrinkray|sample|test|synthetic)$",
+    re.IGNORECASE,
+)
+# Folder words that organise a library rather than name a title. A phrase made
+# only of these (and technical words) identifies nothing.
+COMMON = {
+    "real",
+    "serve",
+    "data",
+    "files",
+    "films",
+    "movies",
+    "library",
+    "output",
+    "scratch",
+    "tmp",
+    "temp",
+    "new",
+    "old",
+    "encodes",
+    "skips",
+    "gates",
+    "broken",
+    "names",
+    "hostile",
+    "many",
+    "shelf",
+    "title",
+    "season",
+    "episode",
+    "series",
+    "extras",
+    "featurettes",
+    "specials",
+    "collection",
+    "disc",
+    "part",
+}
+
+
+def distinctive_words(name: str) -> list[str]:
+    return [
+        word
+        for word in words(name)
+        if len(word) >= 2 and not TECHNICAL.match(word) and word.lower() not in COMMON
+    ]
+
+
+def words(name: str) -> list[str]:
+    return [word for word in re.split(r"[^0-9A-Za-zÀ-ɏ]+", name) if word]
+
+
+def media_phrases(directories: list[Path]) -> dict[str, str]:
+    """Phrases that identify a media file, mapped to a redacted description of their source."""
+    phrases: dict[str, str] = {}
+    for directory in directories:
+        for path in directory.rglob("*"):
+            inside = path.relative_to(directory).parts[:-1]
+            if any(part == "synthetic" or part.startswith("_") for part in inside):
+                continue
+            if path.is_dir() and (path.name == "synthetic" or path.name.startswith("_")):
+                continue
+            name = path.name.removesuffix(".shrinkray-original")
+            if path.is_file() and Path(name).suffix.lower() not in MEDIA_SUFFIXES:
+                continue
+            stem = Path(name).stem if path.is_file() else name
+            source = f"a {'file' if path.is_file() else 'folder'} name under {directory.name}/"
+            distinctive = distinctive_words(stem)
+            if not distinctive:
+                continue
+            if len(stem) >= 6:
+                phrases[" ".join(words(stem)).lower()] = source
+            for first, second in itertools.pairwise(distinctive):
+                phrases[f"{first} {second}".lower()] = source
+            for word in distinctive:
+                if len(word) >= 7:
+                    phrases[word.lower()] = source
+    return phrases
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--media", type=Path, action="append", default=[])
+    parser.add_argument("--secret-file", type=Path, action="append", default=[])
+    parser.add_argument("drafts", type=Path, nargs="+")
+    args = parser.parse_args()
+
+    phrases = media_phrases(args.media)
+    secrets = []
+    for path in args.secret_file:
+        if not path.is_file():
+            # a check that silently checks less is the failure this script exists to prevent
+            print(
+                f"warning: secret file {path} does not exist - nothing checked for it",
+                file=sys.stderr,
+            )
+            continue
+        text = path.read_text().strip()
+        if len(text) >= 8:
+            secrets.append(text)
+    repo = subprocess.run(
+        ["git", "-C", str(Path(__file__).parent), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    patterns = {
+        "an e-mail address": re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+        "a home-directory path": re.compile(r"(/home/|/Users/|[A-Za-z]:\\Users\\)[^\s/\\]+"),
+        "a drive-letter path": re.compile(r"\b[A-Za-z]:\\[^\s`]+"),
+    }
+    # noreply addresses are attribution, not personal data
+    allowed_mail = re.compile(r"noreply@|@users\.noreply\.github\.com|@example\.(com|org)")
+
+    hits = 0
+    for draft in args.drafts:
+        # "-" reads standard input: text that was never a file (a report
+        # returned as a message) is checked the same way
+        text = sys.stdin.read() if str(draft) == "-" else draft.read_text(encoding="utf-8")
+        found: list[str] = []
+        for number, line in enumerate(text.splitlines(), start=1):
+            # whole words only: "that s" from a name with an apostrophe must not
+            # match inside "says that something"
+            flat = f" {' '.join(words(line)).lower()} "
+            for phrase, source in phrases.items():
+                if len(phrase) >= 6 and f" {phrase} " in flat:
+                    found.append(f'line {number}: "{phrase}" is {source}')
+        for secret in secrets:
+            if secret in text:
+                found.append("a secret file's content (a token)")
+        if repo and (repo in text or str(Path(repo).parent) in text):
+            found.append("the repository's local path")
+        for label, pattern in patterns.items():
+            for match in pattern.finditer(text):
+                if label == "an e-mail address" and allowed_mail.search(match.group()):
+                    continue
+                found.append(f"{label}: {match.group()[:40]}")
+        for line in sorted(set(found)):
+            hits += 1
+            print(f"{draft.name}: {line}")
+    if hits:
+        print(f"\n{hits} hit(s). Rewrite the sentences; describe media by its properties.")
+        return 1
+    print(
+        f"clean: {len(args.drafts)} draft(s), checked against {len(phrases)} media phrases and {len(secrets)} secret(s)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
