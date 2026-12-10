@@ -82,11 +82,14 @@ else
     row "synthetic fixtures" "none - tools/generate-test-media.sh makes them (a few MB each)"
 fi
 # Real media is counted and sized, never named: this output gets pasted.
-real="$(find "$REPO/test_media" -maxdepth 1 -type f \
+# Anywhere below test_media, except the sweep's own workspaces, the synthetic
+# fixtures and other generated folders (a leading underscore): a library kept
+# folder-per-title is the layout the product is made for.
+real="$(find "$REPO/test_media" \( -name synthetic -o -name '_*' \) -prune -o -type f \
     \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.ts' -o -iname '*.m2ts' -o -iname '*.webm' -o -iname '*.avi' \) \
     -printf '%s\n' 2>/dev/null | sort -n)"
 if [ -n "$real" ]; then
-    row "real media" "$(printf '%s\n' "$real" | wc -l) files directly in test_media/, sizes in GiB: $(printf '%s\n' "$real" | awk '{printf "%.1f ", $1/1073741824}')"
+    row "real media" "$(printf '%s\n' "$real" | wc -l) files under test_media/, sizes in GiB: $(printf '%s\n' "$real" | awk '{printf "%.1f ", $1/1073741824}')"
 else
     row "real media" "none - the real-content checks cannot run; say so in the report"
 fi

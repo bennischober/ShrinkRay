@@ -150,9 +150,9 @@ def probe_in_scope(scope: str | None, group: str) -> bool:
 def count(ledger: Path) -> int:
     """The report's coverage table, counted from the ledger's rows.
 
-    How: "ran" counts as Ran, "read" as Read only; any row without one, or
-    whose result says "not covered", counts as Not covered - so the three add
-    up to Rows. Issues collects the #N and draft references in Result.
+    How: "ran" counts as Ran, "read" as Read only. A row without one, with an
+    empty result, or whose result says "not covered" or "cannot verify",
+    counts as Not covered - so the three add up to Rows. Issues collects the #N and draft references in Result.
     """
     if not ledger.is_file():
         sys.exit(f"ledger.py: {ledger} does not exist")
@@ -168,14 +168,17 @@ def count(ledger: Path) -> int:
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells[0] in ("Surface", "State", "Invariant", "Issue", ""):
             continue
+        # A step that names an outcome ("no, could not reach it", "-") is not
+        # a step that was done.
+        done = lambda cell: bool(cell) and not re.match(r"(-|no\b|not\b)", cell.lower())  # noqa: E731
         if part.startswith("Inventory"):
             key, how, result = cells[0], cells[2], cells[3]
         elif part.startswith("States"):
-            key, how, result = "States", ("ran" if cells[1] else ""), cells[4]
+            key, how, result = "States", ("ran" if done(cells[1]) else ""), cells[4]
         elif part.startswith("Probes"):
             key, how, result = "Probes", cells[2], cells[3]
         elif part.startswith("Regressions"):
-            key, how, result = "Regressions", ("ran" if cells[2] else ""), cells[4]
+            key, how, result = "Regressions", ("ran" if done(cells[2]) else ""), cells[4]
         else:
             continue
         if key not in table:
@@ -183,7 +186,10 @@ def count(ledger: Path) -> int:
             order.append(key)
         row = table[key]
         row[0] += 1
-        if "not covered" in result.lower() or how not in ("ran", "read"):
+        # only a finished row with an outcome counts: an empty result is a row
+        # not yet done, and "cannot verify" is a row that could not show anything
+        unfinished = not result or re.search(r"not covered|cannot verify", result.lower())
+        if unfinished or how not in ("ran", "read"):
             row[3] += 1
         elif how == "ran":
             row[1] += 1
@@ -222,6 +228,13 @@ def main() -> int:
     outside = f"not covered: outside scope {args.scope}"
     template = (SKILL / "references" / "ledger-template.md").read_text(encoding="utf-8")
     head = template.split("## Inventory rows", 1)[0]
+    # the durable record of which workspace this is: a resumed session takes
+    # it from here, because CURRENT may point at another sweep's workspace
+    head = head.replace(
+        "## Subject",
+        f"Workspace: `{work.resolve()}` - name: `{work.resolve().name}`. When resuming, every script call runs with `SWEEP='{work.resolve()}'` unless `test_media/_sweep/CURRENT` holds that name.\n\n## Subject",
+        1,
+    )
     parts = [head]
 
     parts.append(

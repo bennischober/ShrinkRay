@@ -36,7 +36,9 @@ Severity, by what it does to the stranger:
 `<workspace>/known-open.tsv` lists every open issue. For each finding, grep it and search closed issues too (`gh issue list --state all --search "<two or three distinctive words>"`).
 
 - **Open and the same defect**: no new issue. Comment only if you add something it lacks (a second reproduction path, a measurement, a narrower cause).
-- **Closed, and it reproduces on a build that contains the fix** (`regressions/INDEX.md` says whether it does): a regression. Reopen it with a comment carrying the new evidence (`gh issue reopen <N> --comment ...`), unless the defect is only related - then a new issue that links it.
+- **Closed, and it reproduces on a build that contains the fix** (`regressions/INDEX.md` says whether it does): a regression. Reopen it with a comment carrying the new evidence, unless the defect is only related - then a new issue that links it.
+
+Every comment is public text like an issue: write it to `drafts/comment-<N>.md`, let it go through §5's checks with the drafts, and post it with `--body-file` (`gh issue comment <N> --body-file ...`, `gh issue reopen <N> --comment "$(cat ...)"` after the check). Evidence pasted inline - diff output, stream lists with track and chapter titles, log lines - is exactly where names and paths hide.
 - **Same root cause as another finding of this sweep**: one issue, both symptoms in it. Different causes behind one symptom: separate issues.
 
 ## 4. Write it
@@ -68,7 +70,7 @@ Never include a film title, a file or folder name from the library, a token, a u
 
 1. `scripts/leakcheck.py --media <repository>/test_media --secret-file <each instance>/data/token <workspace>/drafts/*.md` (add `--media` for any other folder real films came from) - and read each draft once yourself; the script cannot recognise a name it has never seen.
 2. Read all the drafts as one set: merge duplicates, split what mixes two defects, drop what you would not defend to the maintainer.
-3. Unless the run is `drafts-only`, for every draft except `SECURITY-*`: `gh issue create --title "<title>" --label "<labels>" --body-file <body without the two header lines>` for each, and write the number into the ledger row and the draft's file name.
+3. Unless the run is `drafts-only`, post the `comment-*` drafts on their issues, and for every other draft except `SECURITY-*`: `gh issue create --title "<title>" --label "<labels>" --body-file <body without the two header lines>` for each, and write the number into the ledger row and the draft's file name.
 4. In this repository `gh issue view <N>` fails without `--json` (a retired Projects field); use `gh issue view <N> --json title,state,body` or `gh api repos/<owner>/<repo>/issues/<N>`.
 
 ## 6. Track

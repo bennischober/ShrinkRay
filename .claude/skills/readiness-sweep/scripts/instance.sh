@@ -39,7 +39,7 @@
 #                                             a --media other than NAME's library is refused
 #   instance.sh kill NAME                     SIGKILL (the interruption probe)
 #   instance.sh start NAME                    start it again after a kill or stop
-#   instance.sh down NAME | --all             graceful stop, remove the container;
+#   instance.sh down NAME | --all WORKSPACE   graceful stop, remove the container;
 #                                             the instance folder stays as evidence.
 #                                             --all means this workspace's instances:
 #                                             another sweep's are left running
@@ -87,8 +87,16 @@ require_container() {
 instance_dir() { printf '%s/instances/%s\n' "$(sweep_dir)" "$1"; }
 
 free_port() {
-    local taken
+    local taken folder ws
     taken="$(docker ps --format '{{.Ports}}' | grep -oE ':[0-9]+->' | tr -d ':->' | sort -u | tr '\n' ' ')"
+    # a killed or stopped sweep instance shows no ports but gets its own back
+    # on start: every sweep's recorded port counts while its container exists
+    for folder in "$SWEEP_ROOT"/*/instances/*/; do
+        [ -f "$folder/port" ] || continue
+        ws="$(basename "$(dirname "$(dirname "$folder")")")"
+        docker ps -aq --filter "name=^shrinkray-sweep-$ws-$(basename "$folder")\$" | grep -q . &&
+            taken="$taken $(cat "$folder/port")"
+    done
     python3 - "$taken" <<'PY'
 import socket
 import sys
@@ -183,8 +191,13 @@ check_reuse() { # check_reuse NAME up|run
         die "'$1' works on '$recorded_media', not '$media': use a new instance name"
     if [ -n "$recorded_image" ]; then
         [ "$2" = run ] || die "'$1' was started before and its folder is kept as evidence: use a new instance name"
-        [ "$recorded_image" = "$(docker image inspect "$image" --format '{{.Id}}')" ] ||
-            die "'$1' ran on another image: use a new instance name"
+        # runs share a NAME only with runs of the same image and mounts; the
+        # first run's meta stays as it is (record_meta skips it)
+        [ "$(sed -n 's/^kind=//p' "$meta")" = run ] ||
+            die "'$1' is a resident instance: a one-shot run needs its own name"
+        [ "$recorded_image" = "$(docker image inspect "$image" --format '{{.Id}}')" ] &&
+            [ "$(sed -n 's/^mount_src=//p' "$meta")" = "$mount_src" ] ||
+            die "'$1' ran on another image or with other mounts: use a new instance name"
     fi
 }
 
@@ -220,14 +233,22 @@ parse_common() {
     # judge where a link leads, not where it sits
     media="$(cd "$media" && pwd -P)"
     pristine="$(cd "$(sweep_dir)" && pwd -P)/media"
+    # Written to only inside a copy: <workspace>/media-<x>. Everything else is
+    # read-only at most - the staged library, any folder that contains it
+    # (the workspace root would expose every copy and every instance's token),
+    # and anything outside the workspace, which is where real films live.
+    local workspace
+    workspace="$(cd "$(sweep_dir)" && pwd -P)"
+    case "$pristine/" in
+        "$media"/*) [ "$ro_media" = 1 ] ||
+            die "'$media' is or contains the pristine staged library: copy it (cp -a '$pristine' '$workspace/media-<name>'), or pass --ro-media to only read it" ;;
+    esac
     case "$media/" in
+        "$workspace"/media-?*/*) ;;
         "$pristine"/*) [ "$ro_media" = 1 ] ||
-            die "'$media' is the pristine staged library: copy it (cp -a) for this instance, or pass --ro-media to only read it" ;;
-        "$(cd "$(sweep_dir)" && pwd -P)"/*) ;;
-        # Outside the workspace is where real films live (test_media itself).
-        # The resident mode encodes in place: they are only ever read.
+            die "'$media' is inside the pristine staged library: copy it (cp -a) for this instance, or pass --ro-media to only read it" ;;
         *) [ "$ro_media" = 1 ] ||
-            die "'$media' is outside the sweep's workspace: real media is only read (--ro-media), or copied in with stage_library.sh --real" ;;
+            die "'$media' is not a library copy (<workspace>/media-<name>): only those are mounted writable; real media is only read (--ro-media), or copied in with stage_library.sh --real" ;;
     esac
     if [ "$mount_src" = 1 ]; then
         check_mount_src "$image"
@@ -246,6 +267,7 @@ record_meta() {
     {
         echo "image=$image"
         echo "image_id=$(docker image inspect "$image" --format '{{.Id}}')"
+        echo "kind=$2"
         echo "mount_src=$mount_src"
         echo "dependency_drift=${drift:-none}"
         local binaries
@@ -274,7 +296,7 @@ case "$subcommand" in
         mkdir -p "$dir"/{data,scratch,output}
         [ -n "$port" ] || port="$(free_port)"
         [ -n "$port" ] || die "no free port between 8431 and 8499"
-        record_meta "$dir"
+        record_meta "$dir" up
         echo "$port" >"$dir/port"
         media_spec="$media:/media"
         [ "$ro_media" = 1 ] && media_spec="$media_spec:ro"
@@ -305,7 +327,7 @@ case "$subcommand" in
         check_reuse "$name" run
         dir="$(instance_dir "$name")"
         mkdir -p "$dir"/{data,scratch,output,cwd}
-        record_meta "$dir"
+        grep -q '^image_id=' "$dir/meta" 2>/dev/null || record_meta "$dir" run
         media_spec="$media:/media"
         [ "$ro_media" = 1 ] && media_spec="$media_spec:ro"
         # The working directory is a mounted empty folder, so that anything a
@@ -352,7 +374,7 @@ case "$subcommand" in
     truth)
         name="${1:?instance name}"; label="${2:?snapshot label}"
         given_media=""
-        [ "${3:-}" = "--media" ] && given_media="$(cd "${4:?--media needs a folder}" && pwd)"
+        [ "${3:-}" = "--media" ] && given_media="$(cd "${4:?--media needs a folder}" && pwd -P)"
         out="$(sweep_dir)/evidence/truth"
         mkdir -p "$out"
         [ ! -e "$out/$name-$label.json" ] || die "$out/$name-$label.json exists: a snapshot is taken once, choose another label"
@@ -398,6 +420,10 @@ case "$subcommand" in
         ;;
     down)
         if [ "${1:-}" = "--all" ]; then
+            # The workspace is named, not inferred: a call that lost its SWEEP=
+            # prefix would otherwise resolve to CURRENT - perhaps another sweep
+            [ "${2:-}" = "$(workspace_name)" ] ||
+                die "down --all needs this sweep's workspace name as a second argument (resolved: $(workspace_name)); take it from your ledger's Workspace line"
             ids="$(docker ps -a --filter "label=$LABEL" --filter "label=$(workspace_label)" --format '{{.ID}}')"
         else
             ids="$(require_container "${1:?instance name or --all}")"

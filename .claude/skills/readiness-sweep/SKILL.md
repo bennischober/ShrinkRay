@@ -25,7 +25,7 @@ A sweep is only worth running if its result can be trusted. An agent that reads 
 - **Real media is read from where it is and never risked.** The sweep works on a copy inside its workspace (`scripts/stage_library.sh --real`). A hard link is not a safe substitute: a defect that writes into a source in place would reach the original through it, and finding such defects is what the sweep is for.
 - **Nothing private leaves the machine.** Issues and comments describe media by its properties ("a 29 GiB 1080p h264 film with letterbox bars"), never by title or file name; no token, user name or local path. Run `scripts/leakcheck.py` over every draft before posting.
 - **A sweep changes no tracked file.** It observes and files; fixes are separate work under AGENTS.md's process. The one exception is this skill's own scripts when the code has moved under them - then say so in the report.
-- **The ledger is the sweep's memory.** A full sweep takes hours and outlives a context window. Write each result into `ledger.md` when you get it, with a pointer to its evidence file, so a resumed session continues instead of starting over or, worse, remembering results it never had.
+- **The ledger is the sweep's memory.** A full sweep takes hours and outlives a context window. Write each result into `ledger.md` when you get it, with a pointer to its evidence file, so a resumed session continues instead of starting over or, worse, remembering results it never had. A resumed session takes its workspace from the ledger's first line, never from `CURRENT` alone: when another sweep runs beside this one, `CURRENT` is that sweep's.
 
 ## Arguments
 
@@ -125,7 +125,7 @@ Every closed issue in `regressions/INDEX.md` needs a result: *still fixed* (its 
 
 Write `<workspace>/report.md` from `references/report-template.md`: verdict first, then the subject, the coverage table (`scripts/ledger.py --count` prints it from the ledger), findings, regressions, what was not covered, what held up. If the harness does not let you write the file, put the report in your reply and leak-check it through standard input (`leakcheck.py ... -`). Post the same text (leak-checked) as a comment on the readiness tracking issue, and update that issue's body with the new children.
 
-Then `scripts/instance.sh down --all`, remove step 4's install containers by their name and compose project, and tell the person what remains on disk and how large it is - the workspace stays as evidence until they delete it.
+Then `scripts/instance.sh down --all <workspace name from the ledger>`, remove step 4's install containers by their name and compose project, and tell the person what remains on disk and how large it is - the workspace stays as evidence until they delete it.
 
 ## The verdict
 

@@ -17,7 +17,7 @@ The ledger is written while the sweep runs, one result at a time, and is what a 
 ## How to read a row
 
 - **How**: `ran` (executed and observed), `read` (code read, not run), `-` (not done).
-- **Result**: `pass`, `issue #N` (or `draft NN`), `known #N` (already filed, still present), `not covered: <reason>`.
+- **Result**: `pass`, `issue #N` (or `draft NN`), `known #N` (already filed, still present), `not covered: <reason>`. An empty result, or one saying "cannot verify", counts as not covered in `ledger.py --count`.
 - **Evidence**: a path under `evidence/`, `instances/<name>/` or `drafts/`.
 
 ## Inventory rows
