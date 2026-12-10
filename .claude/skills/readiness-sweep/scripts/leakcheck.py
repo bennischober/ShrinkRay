@@ -206,6 +206,13 @@ def main() -> int:
     parser.add_argument("drafts", type=Path, nargs="+")
     args = parser.parse_args()
 
+    # a mistyped or relative --media would otherwise check against nothing
+    # and still say "clean"
+    missing = [str(directory) for directory in args.media if not directory.is_dir()]
+    if missing:
+        sys.exit(
+            f"leakcheck.py: --media folder not found: {', '.join(missing)} (give an absolute path)"
+        )
     phrases = media_phrases(args.media)
     secrets = []
     for path in args.secret_file:

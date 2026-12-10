@@ -10,7 +10,7 @@
 #
 # Usage: inventory.sh            (prints markdown checklist rows)
 set -uo pipefail
-case "${1:-}" in -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;; esac
 . "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 2
 

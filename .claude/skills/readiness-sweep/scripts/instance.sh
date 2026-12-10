@@ -21,7 +21,8 @@
 #                                             directory, instances/NAME/cwd, so
 #                                             whatever it writes there stays
 #                                             visible. /data is mounted only with
-#                                             --data. Parallel runs may share a NAME.
+#                                             --data. Runs may share a NAME (same
+#                                             library and image); up never reuses one.
 #   instance.sh ls                            the sweep's containers
 #   instance.sh url|token|dir NAME            base URL, dashboard token, instance folder
 #   instance.sh logs NAME [docker-logs args]
@@ -36,7 +37,6 @@
 #                                             --media names the library before
 #                                             NAME's first run (a "before" snapshot);
 #                                             a --media other than NAME's library is refused
-
 #   instance.sh kill NAME                     SIGKILL (the interruption probe)
 #   instance.sh start NAME                    start it again after a kill or stop
 #   instance.sh down NAME | --all             graceful stop, remove the container;
@@ -170,6 +170,24 @@ Running HEAD's source on them tests a mix nobody ships. Build an image from HEAD
         die "ui/dist was built before HEAD's dashboard was checked out: run 'npm ci && npm run build' in ui/"
 }
 
+# An instance name stands for one library, one image and one data folder.
+# Reusing it would start "fresh" on an earlier database and token, overwrite
+# the meta file the report quotes, or file two libraries under one name.
+check_reuse() { # check_reuse NAME up|run
+    local meta recorded_media recorded_image
+    meta="$(instance_dir "$1")/meta"
+    [ -f "$meta" ] || return 0
+    recorded_media="$(sed -n 's/^media=//p' "$meta")"
+    recorded_image="$(sed -n 's/^image_id=//p' "$meta")"
+    [ -z "$recorded_media" ] || [ "$recorded_media" = "$media" ] ||
+        die "'$1' works on '$recorded_media', not '$media': use a new instance name"
+    if [ -n "$recorded_image" ]; then
+        [ "$2" = run ] || die "'$1' was started before and its folder is kept as evidence: use a new instance name"
+        [ "$recorded_image" = "$(docker image inspect "$image" --format '{{.Id}}')" ] ||
+            die "'$1' ran on another image: use a new instance name"
+    fi
+}
+
 # Fills the docker-run argument array shared by `up` and `run`.
 parse_common() {
     image="" mount_src=0 accept_drift=0 drift="" media="" ro_media=0 port="" with_data=0
@@ -203,6 +221,11 @@ parse_common() {
     case "$media/" in
         "$pristine"/*) [ "$ro_media" = 1 ] ||
             die "'$media' is the pristine staged library: copy it (cp -a) for this instance, or pass --ro-media to only read it" ;;
+        "$(cd "$(sweep_dir)" && pwd)"/*) ;;
+        # Outside the workspace is where real films live (test_media itself).
+        # The resident mode encodes in place: they are only ever read.
+        *) [ "$ro_media" = 1 ] ||
+            die "'$media' is outside the sweep's workspace: real media is only read (--ro-media), or copied in with stage_library.sh --real" ;;
     esac
     if [ "$mount_src" = 1 ]; then
         check_mount_src "$image"
@@ -244,6 +267,7 @@ case "$subcommand" in
         name="${1:?instance name}"; shift
         [ -z "$(container_id "$name")" ] || die "'$name' already exists: instance.sh down $name first"
         parse_common "$@"
+        check_reuse "$name" up
         dir="$(instance_dir "$name")"
         mkdir -p "$dir"/{data,scratch,output}
         [ -n "$port" ] || port="$(free_port)"
@@ -276,6 +300,7 @@ case "$subcommand" in
         name="${1:?instance name}"; shift
         parse_common "$@"
         [ ${#command[@]} -gt 0 ] || die "run needs a command after --"
+        check_reuse "$name" run
         dir="$(instance_dir "$name")"
         mkdir -p "$dir"/{data,scratch,output,cwd}
         record_meta "$dir"
@@ -382,7 +407,7 @@ case "$subcommand" in
         echo "removed: ${ids:-nothing to remove}"
         ;;
     *)
-        sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'
+        awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
         exit 2
         ;;
 esac

@@ -36,7 +36,7 @@ set -euo pipefail
 dest="" long_minutes=20 many=0 hostile=0 fresh=0 real=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
         --dest) dest="$2"; shift 2 ;;
         --long-minutes) long_minutes="$2"; shift 2 ;;
         --many) many="$2"; shift 2 ;;

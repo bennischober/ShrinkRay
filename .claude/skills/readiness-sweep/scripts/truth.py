@@ -186,6 +186,11 @@ def dump_database(db: Path) -> dict[str, Any]:
 def snap(root: Path, db: Path | None) -> dict[str, Any]:
     files: dict[str, Any] = {}
     errors: list[str] = []
+    if shutil.which("ffprobe") is None:
+        # still a valid snapshot of bytes and identity, but streams cannot be
+        # compared from it; diff says so per file
+        print("truth.py: no ffprobe on PATH - this snapshot records no streams", file=sys.stderr)
+        errors.append("no ffprobe on PATH: streams were not recorded")
     for current, _dirs, names in os.walk(root):
         for name in sorted(names):
             path = Path(current) / name
@@ -346,8 +351,18 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
                 f"  kept aside     {path}\n                 bytes now at {home} ({same_file}, {strength} hash){replaced}"
             )
             if current:
-                for line in stream_changes(entry.get("probe") or {}, current.get("probe") or {}):
-                    print(f"                 {line}")
+                # The source's streams are read from its retained original in
+                # the same snapshot as the output - the same ffprobe described
+                # both. A "before" taken on a host without ffprobe has none.
+                source_probe = new[home].get("probe") or entry.get("probe")
+                if source_probe and current.get("probe"):
+                    for line in stream_changes(source_probe, current["probe"]):
+                        print(f"                 {line}")
+                else:
+                    print(
+                        "                 STREAMS NOT COMPARED: no ffprobe data for the source or the"
+                        " output (snapshot taken where ffprobe is missing) - compare them by hand"
+                    )
         else:
             alarms += 1
             elsewhere = by_print.get(entry["fingerprint"], [])

@@ -99,4 +99,16 @@ Covered by the documents section of `surfaces.md`.
 
 ## The edge cases AGENTS.md names
 
-Each should be a ledger row, hit by a probe above or by the walk: an empty folder or no eligible file; unicode, spaces and very long paths; Windows and POSIX paths; a crash or kill mid-write; a full disk; a missing or too-old binary; a multi-hour or multi-gigabyte file (real media); two encoders, or the watcher and a manual encode, at once; 10-bit sources; HDR sources; a file that changes while it is read.
+Each is a ledger row, hit by a probe above or by the walk:
+
+- An empty folder, and a folder with no eligible file.
+- Unicode, spaces and very long paths.
+- Windows and POSIX paths.
+- A crash or kill mid-write.
+- A full disk.
+- A missing or too-old binary.
+- A multi-hour or multi-gigabyte file (real media).
+- Two encoders, or the watcher and a manual encode, at once.
+- 10-bit sources.
+- HDR sources.
+- A file that changes while it is read.

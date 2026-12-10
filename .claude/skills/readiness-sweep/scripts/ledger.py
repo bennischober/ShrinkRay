@@ -137,8 +137,13 @@ def in_scope(scope: str | None, label: str, item: str = "") -> bool:
 def probe_in_scope(scope: str | None, group: str) -> bool:
     if scope is None or PROBE_GROUPS[scope] is None:
         return True
+    # numbered groups match by their number exactly ("1" is not "10"); named
+    # ones by their opening words
     head = group.split(".")[0]
-    return any(head == wanted or group.startswith(wanted) for wanted in PROBE_GROUPS[scope])
+    return any(
+        head == wanted or (not wanted[0].isdigit() and group.startswith(wanted))
+        for wanted in PROBE_GROUPS[scope]
+    )
 
 
 def count(ledger: Path) -> int:
