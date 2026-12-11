@@ -104,8 +104,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   paste-token prompt (issue #36) and carries no operator data; it is GET
   only, and every API route stays gated.
 - Auth off is loopback-only by construction: `run_app` raises `ValueError` for a
-  non-loopback bind with no token, and refuses to start at all on an
-  unusable toolchain (`service.all_problems()`).
+  non-loopback bind with no token, refuses to start at all on an unusable
+  toolchain (`service.all_problems()`), and refuses to start without at least one
+  `--root` (an empty or `.` root included), because the watcher re-encodes
+  eligible files under every named root in place.
 - `validate_path` realpaths and then requires an allowlisted root prefix
   (`app.py`); the asset route does its own realpath containment to
   `ui/dist/assets`. Both reject before touching the filesystem.

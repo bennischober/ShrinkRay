@@ -108,7 +108,7 @@ Installs uv, the GPL ffmpeg build, HandBrake and the repository to
 cd ~\.shrinkray
 uv run shrinkray encode 'D:\Movies' --dry-run        # preview what would change
 uv run shrinkray encode 'D:\Movies'
-uv run shrinkray serve        # the dashboard on http://127.0.0.1:8420
+uv run shrinkray serve --root 'D:\Movies'   # dashboard on http://127.0.0.1:8420; re-encodes eligible files there in place
 ```
 
 > A file, a folder or a glob all work as the input, and no database is created unless you
@@ -211,7 +211,7 @@ cd ~/.shrinkray && uv run shrinkray doctor
 
 # 5. try it
 uv run shrinkray encode /srv/media/movies --dry-run
-uv run shrinkray serve            # dashboard on http://localhost:8420
+uv run shrinkray serve --root /srv/media   # dashboard on http://localhost:8420; re-encodes eligible files there in place
 ```
 
 For a headless box that should run the app at boot, the supported path is
@@ -338,12 +338,13 @@ dashboard cannot do any of this: it only observes.
 ### `serve` — the resident application
 
 ```bash
-uv run shrinkray serve            # http://127.0.0.1:8420
+uv run shrinkray serve --root /srv/media   # http://127.0.0.1:8420; re-encodes eligible files there in place
 ```
 
 Starts the resident application: a local server owning the job queue and the
-watch loop, plus the **web dashboard** (open the printed URL). Terminal and
-browser are just two consumers of the same engine and database:
+watch loop over the `--root` folders you name (required - it re-encodes eligible
+files under them in place), plus the **web dashboard** (open the printed URL).
+Terminal and browser are just two consumers of the same engine and database:
 
 - the dashboard shows live job status (running/queued with progress and
   elapsed time), the scanned library with decision chips, plan/encode results
@@ -356,13 +357,14 @@ browser are just two consumers of the same engine and database:
   same row on the next start (issue #622), while a job the operator
   cancelled stays cancelled
 
-The server binds to localhost by default. **Authentication is opt-in**, and binding to a
+The server binds to localhost by default and requires at least one `--root`; it re-encodes
+eligible files under every named root in place. **Authentication is opt-in**, and binding to a
 non-loopback address without it is refused at startup: an open dashboard on a LAN is
 reachable by every device on that LAN, including guests' phones and any compromised
 IoT device. To expose it deliberately, set a token:
 
 ```sh
-SHRINKRAY_TOKEN='a-long-random-secret' uv run shrinkray serve --host 0.0.0.0
+SHRINKRAY_TOKEN='a-long-random-secret' uv run shrinkray serve --root /srv/media --host 0.0.0.0
 ```
 
 The token lives in the environment, never in `config.json` (which is a tracked file).
@@ -628,8 +630,8 @@ docker build --target dev     -t shrinkray:dev   .
 ```
 
 `dev` runs the seven gate commands inside the image. `runtime` is the deployment
-shape; see [docs/docker.md](docs/docker.md) for the volumes, the `--root`
-requirement on Linux, and the fact that publishing a port **requires** a token:
+shape; see [docs/docker.md](docs/docker.md) for the volumes, the
+platform-universal `--root` requirement, and the fact that publishing a port **requires** a token:
 the image generates one into `/data/token` when `SHRINKRAY_TOKEN` is unset (the
 app refuses to bind `0.0.0.0` without one, and there is no TLS - terminate it at
 a reverse proxy).

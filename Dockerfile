@@ -158,8 +158,8 @@ COPY container-config.json /app/config.json
 # arguments start the resident server below, any arguments are one CLI command,
 # e.g. `docker run --rm -v lib:/media <image> encode /media/film.mkv`.
 # `shrinkray-entrypoint` is the same wrapper, plus the PUID/PGID setup (#248).
-# --root is not optional on Linux: the default allowlist is the current
-# directory when no drive root exists, so without it every library path is a 403.
+# --root is required: serve refuses to start without it and re-encodes
+# eligible files under every named root in place (there is no default root).
 # serve is the resident mode's name (issue #202); `app` stays a hidden alias.
 # The config comes from $SHRINKRAY_CONFIG (compose points it at
 # /data/config.json, the operator's mount) with the baked /app/config.json as

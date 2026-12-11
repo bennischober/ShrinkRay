@@ -440,6 +440,20 @@ class TestReadmeInvocations(unittest.TestCase):
                     f"{flag} (on '{command_name}')",
                 )
 
+    def test_every_serve_invocation_names_a_root(self):
+        """`serve` re-encodes eligible files under every `--root` in place and
+        refuses to start without one (issue #771), so every documented serve
+        example must name a root."""
+        serve_invocations = [argv for argv in self._invocations() if argv[0] == "serve"]
+        self.assertTrue(serve_invocations, "the README stopped documenting serve?")
+        for argv in serve_invocations:
+            flags = {token.split("=", 1)[0] for token in argv if token.startswith("--")}
+            self.assertIn(
+                "--root",
+                flags,
+                f"README documents serve without --root: {' '.join(argv)}",
+            )
+
 
 class TestPresetConfigFallback(unittest.TestCase):
     """The CLI's preset flags fall back to the config keys (issue #328):

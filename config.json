@@ -1,22 +1,7 @@
 {
   "file": {
     "extensions": [
-      ".3gp",
-      ".amv",
-      ".avi",
-      ".m2v",
-      ".m4p",
-      ".m4v",
-      ".mkv",
-      ".mov",
-      ".mp4",
-      ".mpg",
-      ".mp2",
-      ".mpeg",
-      ".mpe",
-      ".mpv",
-      ".svi",
-      ".wmv"
+      ".mkv"
     ],
     "output": {
       "separator": ";"
