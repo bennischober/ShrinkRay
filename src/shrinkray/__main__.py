@@ -107,8 +107,9 @@ def app_command(
     root: list[Path] = typer.Option(
         [],
         "--root",
-        help="Folder the API may operate on (repeatable). Defaults to all "
-        "available drive roots (the app is localhost-only).",
+        help="Folder(s) the API may operate on; eligible files under them "
+        "are re-encoded in place by the watcher (repeatable; required). "
+        "Example: --root /media",
     ),
 ) -> None:
     """Runs the resident app: job queue, watch loop and the local HTTP API.
@@ -118,8 +119,8 @@ def app_command(
     """
     from shrinkray.server.app import run_app
 
-    # empty list = run_app computes its default (all drive roots); only an
-    # explicit --root narrows the allowlist down
+    # an empty list is refused by run_app: serve must name the folder(s) it
+    # may re-encode in place
     roots = [Path(r) for r in root] or None
     run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
 
