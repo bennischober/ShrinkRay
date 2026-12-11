@@ -1105,7 +1105,8 @@ def retained(
     directory: Path = typer.Option(
         None,
         "--dir",
-        help="recover: the directory to inspect (default: the whole allowlist is not scanned; pass a folder).",
+        help="recover: the directory to inspect, recursively (the boot recovery "
+        "walks the whole tree; pass a folder to redo it by hand).",
     ),
     db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
 ) -> None:

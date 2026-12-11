@@ -26,7 +26,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.logger import log_error
-from shrinkray.replace import SwapError
+from shrinkray.replace import SwapError, retained_path_for, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
@@ -745,6 +745,30 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     for row in rows.values():
         path = Path(row["path"])
         if not path.exists():
+            # the interrupted-swap states the boot recovery exists for
+            # (issue #774): a source missing between the swap's two renames
+            # has its original retained beside it, or an orphaned staging
+            # copy - both repaired by the recover command, which doctor
+            # names instead of reporting a generic dead path
+            recover_command = f"shrinkray retained recover --dir {path.parent}"
+            if retained_path_for(path).exists():
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="source missing, original retained",
+                        detail=f"restore it with: {recover_command}",
+                    )
+                )
+                continue
+            if staging_path_for(path).exists():
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="orphaned staging copy",
+                        detail=f"clean it up with: {recover_command}",
+                    )
+                )
+                continue
             findings.append(
                 DoctorFinding(
                     movie=row["path"],

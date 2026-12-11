@@ -236,3 +236,31 @@ class TestTheWatchLoopCrashIsRecorded(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertIsNotNone(watch_mod.WATCHER_ERROR)
         self.assertIn("the inbox vanished", watch_mod.WATCHER_ERROR or "")
+
+
+class TestBootRecoveryWalksTheTree(unittest.TestCase):
+    """Issue #774's acceptance test: the boot pass recovers an interrupted
+    swap two folders deep, not only files directly in the root."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.previous_roots = app_module.allowed_roots()
+        app_module.allow_roots([Path(self.tmp.name)])
+
+    def tearDown(self) -> None:
+        app_module.allow_roots(self.previous_roots)
+        self.tmp.cleanup()
+
+    def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
+        from shrinkray import replace
+
+        deep = Path(self.tmp.name) / "Movies" / "Title (2020)"
+        deep.mkdir(parents=True)
+        source = deep / "movie.mkv"
+        source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        source.unlink()
+        app_module._recover_interrupted_swaps()
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())

@@ -17,8 +17,10 @@ The swap is deliberately small and serial:
    staged file into the source's path.
 
 Both renames are same-directory `os.replace`/`os.rename` calls, so each one is
-atomic on any POSIX or Windows filesystem: after a crash at any instant the
-source path holds either the original or the new file, never neither.
+atomic on any POSIX or Windows filesystem. Between the two renames the source
+path holds neither file - that window is what `recover` resolves: a crash
+there leaves the original retained beside the empty source path, and recovery
+renames it back.
 """
 
 from __future__ import annotations
@@ -289,20 +291,31 @@ def recover(source: Path) -> str:
 
 
 def recover_directory(directory: Path) -> dict[str, str]:
-    """Resolves every interrupted swap in one directory.
+    """Resolves every interrupted swap under one directory.
+
+    Walks the tree recursively (issue #774): a library is one folder per
+    title, so a walk of the root's own files alone would leave every
+    interrupted swap below it unresolved - exactly the state boot recovery
+    exists to repair. ShrinkRay's own working directories (`.shrinkray-*`)
+    are never descended into, the same exclusion the scan applies.
 
     Args:
-        directory (Path): The directory to inspect (non-recursive).
+        directory (Path): The directory to inspect.
 
     Returns:
-        dict[str, str]: source name => what recovery did for it.
+        dict[str, str]: source path => what recovery did for it.
     """
     outcomes: dict[str, str] = {}
     if not directory.is_dir():
         return outcomes
-    for staged in directory.glob(f"*{STAGING_SUFFIX}"):
+    for staged in directory.rglob(f"*{STAGING_SUFFIX}"):
+        relative = staged.relative_to(directory)
+        if any(part.startswith(STAGING_DIR_PREFIX) for part in relative.parts[:-1]):
+            # debris inside a working directory is that encode's own state,
+            # not a library source's interrupted swap
+            continue
         source = staged.with_name(staged.name[: -len(STAGING_SUFFIX)])
         outcome = recover(source)
         if outcome != "clean":
-            outcomes[source.name] = outcome
+            outcomes[str(source)] = outcome
     return outcomes

@@ -2743,6 +2743,46 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].issue, "dead path")
             self.assertIn("missing_scans=3", findings[0].detail or "")
 
+    def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
+        """Issue #774: a source missing between the swap's two renames has
+        its original retained beside it - doctor names the exact command
+        that restores it instead of a generic dead path."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            retained = replace.retained_path_for(movie)
+            retained.write_bytes(b"ORIGINAL")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertEqual(findings[0].issue, "source missing, original retained")
+            self.assertIn(
+                f"shrinkray retained recover --dir {movie.parent}", findings[0].detail or ""
+            )
+
+    def test_doctor_points_at_the_recover_command_for_orphaned_staging(self):
+        """Issue #774: an orphaned staging copy beside a missing source is
+        the swap's other interrupted state; doctor names the command."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertEqual(findings[0].issue, "orphaned staging copy")
+            self.assertIn(
+                f"shrinkray retained recover --dir {movie.parent}", findings[0].detail or ""
+            )
+
     def test_doctor_reports_stale_scratch_workdirs(self):
         """Issue #440: crash debris in the configured scratch (stale probe
         workdirs) is a finding with its byte weight and age - and NOTHING

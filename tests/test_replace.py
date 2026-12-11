@@ -230,9 +230,36 @@ class TestRecovery(unittest.TestCase):
         second.unlink()
         self.staged.write_bytes(b"NEW")
         outcomes = replace.recover_directory(self.root)
-        self.assertEqual(outcomes["movie.mkv"], "discarded an orphaned staging copy")
-        self.assertEqual(outcomes["other.mkv"], "restored the original")
+        self.assertEqual(outcomes[str(self.source)], "discarded an orphaned staging copy")
+        self.assertEqual(outcomes[str(second)], "restored the original")
         self.assertEqual(second.read_bytes(), b"ORIGINAL")
+
+    def test_recover_directory_walks_subfolders(self) -> None:
+        """Issue #774: a library is one folder per title, so an interrupted
+        swap two folders deep must be recovered when the boot pass inspects
+        the root - a non-recursive walk leaves the source path missing."""
+        deep = self.root / "Movies" / "Title (2020)"
+        deep.mkdir(parents=True)
+        source = deep / "movie.mkv"
+        source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        source.unlink()
+        outcomes = replace.recover_directory(self.root)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertEqual(outcomes[str(source)], "restored the original")
+
+    def test_recover_directory_never_descends_into_a_working_directory(self) -> None:
+        """The scan never reads inside ShrinkRay's own working directories
+        (STAGING_DIR_PREFIX); the recovery walk applies the same exclusion."""
+        workdir = self.root / ".shrinkray-abc123"
+        workdir.mkdir()
+        debris = workdir / "movie.mkv.shrinkray-staging"
+        debris.write_bytes(b"NEW")
+        outcomes = replace.recover_directory(self.root)
+        self.assertTrue(debris.exists())
+        self.assertEqual(outcomes, {})
 
 
 class TestLedger(unittest.TestCase):
