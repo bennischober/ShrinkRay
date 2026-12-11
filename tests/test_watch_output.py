@@ -171,6 +171,12 @@ class TestServeForever(unittest.TestCase):
             log_level="info",
             # the SSE stream's graceful-wait bound (issue #431)
             timeout_graceful_shutdown=15,
+            # uvicorn's access line records the full request line, query
+            # string included, and /api/events must accept the token as
+            # ?token= (EventSource cannot set a header): every dashboard
+            # visit would write the token into the container log (issue
+            # #823). The middleware's own line keeps the path only.
+            access_log=False,
         )
         self.assertTrue(config.return_value.run_called)
 
