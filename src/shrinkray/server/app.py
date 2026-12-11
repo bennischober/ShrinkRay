@@ -1815,26 +1815,6 @@ def _recent_encodes(
     ]
 
 
-def _default_roots() -> list[Path]:
-    """Computes the default allowed roots: all available drive roots.
-
-    A localhost-only single-user tool can safely operate on whole drives;
-    the strict default (database folder only) made every real library path
-    a 403. Explicit --allow roots still narrow this down.
-
-    Returns:
-        list[Path]: The drive roots that exist (e.g. C:/, D:/, G:/).
-    """
-    import string
-
-    roots = []
-    for letter in string.ascii_uppercase:
-        drive = Path(f"{letter}:/")
-        if drive.exists():
-            roots.append(drive)
-    return roots or [Path.cwd()]
-
-
 def _recover_interrupted_swaps() -> None:
     """Resolves swaps interrupted by a crash, per allowlisted root.
 
@@ -1953,7 +1933,7 @@ def run_app(
         host (str): The bind address (localhost by default).
         port (int): The bind port.
         allowed_roots (list[Path] | None): Folders the API may operate on.
-            Defaults to all available drive roots (localhost-only app).
+            Required; there is no default.
         config_file (Path | None): The config.json path (None = next to
             the db, or $SHRINKRAY_CONFIG; the dashboard and the engine
             must read the same file, issue #58).
@@ -1967,6 +1947,10 @@ def run_app(
         ValueError: If the toolchain cannot measure VMAF or cannot encode AV1
             (issue #132). A resident process on such a host would accept jobs
             and fail them one by one; refusing at startup is the honest answer.
+        ValueError: If no allowed root is given (or one is empty,
+            whitespace-only or the working directory): the resident app
+            re-encodes eligible files in place, so it will not guess a default
+            (issue #771).
     """
     global _file_token
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
@@ -1989,7 +1973,20 @@ def run_app(
             + "\nRun the doctor command to see this without starting the app."
         )
     global state
-    allow_roots(allowed_roots or _default_roots())
+    if not allowed_roots or any(
+        not str(root).strip() or root.resolve() == Path.cwd().resolve() for root in allowed_roots
+    ):
+        raise ValueError(
+            "refusing to start without a root: the resident app re-encodes "
+            "eligible files in place under every root it watches, so it must "
+            "not guess a default (every drive on Windows, the working "
+            "directory elsewhere) and refuses an empty or '.' root. Pass "
+            "--root once per folder; --root is repeatable. Example: "
+            "shrinkray serve --root /media"
+        )
+    allow_roots(allowed_roots)
+    for root in allowed_roots:
+        log(f"Watching '{root}': eligible files under it are re-encoded in place.")
     state = AppState(db_file)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side

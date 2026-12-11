@@ -73,7 +73,11 @@ class TestWatchOutputEnv(unittest.TestCase):
             patch.object(app_module, "_serve_forever") as serve,
             patch("shrinkray.service.all_problems", return_value=[]),
         ):
-            app_module.run_app(Path(self.tmp.name) / "test.db", **kwargs)
+            app_module.run_app(
+                Path(self.tmp.name) / "test.db",
+                allowed_roots=[Path(self.tmp.name)],
+                **kwargs,
+            )
         # the seam must actually be reached: without this the tests stay green even
         # if run_app never calls the server (verified by deleting the call)
         self.assertIsNotNone(serve.call_args, "run_app must reach the ASGI server")
@@ -126,12 +130,114 @@ class TestWatchOutputEnv(unittest.TestCase):
             patch.object(app_module, "log") as log_mock,
             patch("shrinkray.service.all_problems", return_value=[]),
         ):
-            app_module.run_app(Path(self.tmp.name) / "test.db")
+            app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=[Path(self.tmp.name)])
         shutdown = state_cls.return_value.shutdown
         self.assertEqual(shutdown.call_count, 1, "the shutdown must run exactly once per stop")
         # the log lies were half the issue: "app stopped" must appear once
         stopped = [c for c in log_mock.call_args_list if c.args and c.args[0] == "app stopped"]
         self.assertEqual(len(stopped), 1, "the stop must be logged exactly once")
+
+
+class TestServeRequiresARoot(unittest.TestCase):
+    """The resident app must not guess the folder it may re-encode in place.
+
+    Issue #771: the old default (every drive on Windows, the working directory
+    elsewhere) turned the dashboard command into an unreviewed in-place encoder.
+    No root means no boot; `--root ""` reaches `Path(".")` through typer and is
+    refused as the same hazard; and every watched root is logged before the
+    server starts, so the operator reads what will happen first.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run_refused(self, **kwargs):
+        """Runs run_app with every boot seam mocked and asserts nothing booted."""
+        with (
+            patch.object(app_module, "allow_roots") as allow_roots,
+            patch.object(app_module, "AppState") as app_state,
+            patch.object(app_module, "auto_backlog") as auto_backlog,
+            patch.object(app_module, "_recover_interrupted_swaps") as recover,
+            patch.object(app_module, "start_watch") as start_watch,
+            patch.object(app_module, "_serve_forever") as serve,
+            patch("shrinkray.service.all_problems", return_value=[]),
+            self.assertRaises(ValueError) as caught,
+        ):
+            app_module.run_app(Path(self.tmp.name) / "test.db", **kwargs)
+        for name, seam in (
+            ("allow_roots", allow_roots),
+            ("AppState", app_state),
+            ("auto_backlog", auto_backlog),
+            ("_recover_interrupted_swaps", recover),
+            ("start_watch", start_watch),
+            ("_serve_forever", serve),
+        ):
+            self.assertFalse(seam.called, f"{name} ran before the refusal")
+        return caught.exception
+
+    def test_no_root_refuses_before_anything_boots(self) -> None:
+        error = self._run_refused()
+        self.assertIn("--root", str(error))
+
+    def test_an_empty_or_dot_root_refuses_before_anything_boots(self) -> None:
+        # typer turns `--root ""` into Path("."); an explicit `--root .` is
+        # the same hazard, and a whitespace-only entry names no folder either
+        for label, root in (
+            ("empty", Path("")),
+            ("dot", Path(".")),
+            ("whitespace", Path("   ")),
+        ):
+            with self.subTest(label=label):
+                error = self._run_refused(allowed_roots=[root])
+                self.assertIn("--root", str(error))
+
+    def test_each_watched_root_is_logged_before_the_server_runs(self) -> None:
+        root_a = Path(self.tmp.name) / "root-a"
+        root_b = Path(self.tmp.name) / "root-b"
+        root_a.mkdir()
+        root_b.mkdir()
+        serve_log_offsets = []
+        with (
+            patch.object(app_module, "allow_roots") as allow_roots,
+            patch.object(app_module, "AppState"),
+            patch.object(app_module, "auto_backlog"),
+            patch.object(app_module, "_recover_interrupted_swaps"),
+            patch.object(app_module, "start_watch"),
+            patch.object(app_module, "_serve_forever") as serve,
+            patch.object(app_module, "log") as log_mock,
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            serve.side_effect = lambda host, port: serve_log_offsets.append(
+                len(log_mock.call_args_list)
+            )
+            app_module.run_app(
+                Path(self.tmp.name) / "test.db",
+                allowed_roots=[root_a, root_b],
+            )
+        allow_roots.assert_called_once_with([root_a, root_b])
+        watched = [
+            call.args[0]
+            for call in log_mock.call_args_list
+            if call.args and "re-encoded in place" in str(call.args[0])
+        ]
+        self.assertEqual(
+            watched,
+            [
+                f"Watching '{root_a}': eligible files under it are re-encoded in place.",
+                f"Watching '{root_b}': eligible files under it are re-encoded in place.",
+            ],
+        )
+        self.assertEqual(len(serve_log_offsets), 1, "run_app must reach the ASGI server")
+        watched_indexes = [
+            index
+            for index, call in enumerate(log_mock.call_args_list)
+            if call.args and "re-encoded in place" in str(call.args[0])
+        ]
+        self.assertTrue(
+            all(index < serve_log_offsets[0] for index in watched_indexes),
+            "a watched-root line was logged after the server started",
+        )
 
 
 class TestServeForever(unittest.TestCase):
@@ -249,7 +355,10 @@ class TestServeForever(unittest.TestCase):
             patch.object(app_module, "_serve_forever", recording_serve),
             patch("shrinkray.service.all_problems", return_value=[]),
         ):
-            app_module.run_app(Path(self.tmp.name) / "umbrella.db")
+            app_module.run_app(
+                Path(self.tmp.name) / "umbrella.db",
+                allowed_roots=[Path(self.tmp.name)],
+            )
         self.assertIs(
             observed.get("during"),
             signal_module.SIG_IGN,
@@ -331,7 +440,7 @@ with (
     mock.patch.object(A, "_serve_forever", fake_serve),
     mock.patch.object(A, "AppState", lambda *a, **k: state),
 ):
-    A.run_app(Path(tmp) / "harness.db")
+    A.run_app(Path(tmp) / "harness.db", allowed_roots=[Path(tmp)])
 assert state.shutdown_calls == 1, "shutdown did not run exactly once"
 print("SURVIVED")
 """
@@ -347,6 +456,13 @@ print("SURVIVED")
                 "VIRTUAL_ENV": str(repo_root / ".venv"),
                 "PATH": str(repo_root / ".venv" / "bin") + os.pathsep + os.environ["PATH"],
             },
+        )
+        # a missing --root refuses to boot; that refusal is not a SIGTERM
+        # survival result and must fail with its own named reason
+        self.assertNotIn(
+            "refusing to start without a root",
+            r.stderr,
+            "the subprocess harness was refused for a missing root; pass allowed_roots",
         )
         self.assertEqual(
             r.returncode,
