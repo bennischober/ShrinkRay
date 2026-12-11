@@ -2001,7 +2001,6 @@ def run_app(
     # dependence on app.auto_backlog
     state.resume_interrupted_jobs()
     state.worker.start()
-    auto_backlog(state, list(_allowed_roots), enabled=load_config().auto_backlog)
     watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
         # fail loudly at boot, not on the first encode: a path the operator
@@ -2016,7 +2015,17 @@ def run_app(
             )
             sys.exit(1)
         log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
-    start_watch(state, list(_allowed_roots), Path(watch_output) if watch_output else None)
+    watch_output_path = Path(watch_output) if watch_output else None
+    # the folder must reach the JOBS, not only the watcher (issue #775): the
+    # backlog and the watcher enqueue encode jobs, and a job without the
+    # folder stages inside the library - which a read-only mount refuses
+    auto_backlog(
+        state,
+        list(_allowed_roots),
+        enabled=load_config().auto_backlog,
+        output_dir=watch_output_path,
+    )
+    start_watch(state, list(_allowed_roots), watch_output_path)
     log(f"ShrinkRay app listening on http://{host}:{port}")
 
     def monitor_memory() -> None:
@@ -2121,11 +2130,14 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         shows, and the queue's own retry semantics instead of the watcher's
         in-memory set. The encode job consults the database before it encodes
         (finished_movies), so a file that is already decided is skipped by the
-        job itself, not by a second decision here.
+        job itself, not by a second decision here. The payload carries the
+        watcher's output folder (issue #775): without it the job stages
+        inside the library, which a read-only mount refuses.
         """
-        state.queue.enqueue(
-            Job(kind=JobKind.ENCODE, payload={"paths": [str(movie)], "quality": True})
-        )
+        payload: dict = {"paths": [str(movie)], "quality": True}
+        if output_dir is not None:
+            payload["output_dir"] = str(output_dir)
+        state.queue.enqueue(Job(kind=JobKind.ENCODE, payload=payload))
         return True
 
     def run_watch() -> None:
@@ -2154,7 +2166,13 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
     state.watch_thread.start()
 
 
-def auto_backlog(state: "AppState", roots: list[Path], *, enabled: bool) -> list[str]:
+def auto_backlog(
+    state: "AppState",
+    roots: list[Path],
+    *,
+    enabled: bool,
+    output_dir: Path | None = None,
+) -> list[str]:
     """Enqueues the scan -> plan -> encode backlog on boot, in that order.
 
     This is a SCHEDULER, not an engine: the job kinds and the worker's chaining
@@ -2176,6 +2194,10 @@ def auto_backlog(state: "AppState", roots: list[Path], *, enabled: bool) -> list
         state (AppState): The app state (queue and validated roots).
         roots (list[Path]): The allowlisted folders to scan.
         enabled (bool): False when `app.auto_backlog` is off (the default).
+        output_dir (Path | None): Where the encodes go (issue #775, from
+            `$SHRINKRAY_WATCH_OUTPUT`), or None to encode in place. Rides
+            the encode job's payload: without it the job stages inside the
+            library, which a read-only mount refuses.
 
     Returns:
         list[str]: The enqueued job kinds, empty when disabled or when an
@@ -2184,6 +2206,8 @@ def auto_backlog(state: "AppState", roots: list[Path], *, enabled: bool) -> list
     if not enabled or not roots:
         return []
     payload: dict = {"paths": [str(root) for root in roots]}
+    if output_dir is not None:
+        payload["output_dir"] = str(output_dir)
     jobs = [
         Job(kind=JobKind.SCAN, payload=payload),
         Job(kind=JobKind.PLAN, payload={**payload, "quality": True}),

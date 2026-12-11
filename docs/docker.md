@@ -131,9 +131,12 @@ the killed run's encode lock left to its heartbeat.
    CLI flag and has nothing to do with the container; the compose file mounts `/media`
    writable (issue #198). For test containers and special setups that must keep
    `/media` read-only, `SHRINKRAY_WATCH_OUTPUT=/output` (issue #193, Zef-X's decision:
-   writable default, env var for the exceptions) points the watcher's encodes at a
-   writable volume instead - the app validates the path at boot and refuses to start
-   when it is not writable, so the failure is loud, never a silent dead watcher.
+   writable default, env var for the exceptions) points every encode job - the boot
+   backlog's and the watcher's alike (issue #775) - at a writable volume instead: the
+   app validates the path at boot and refuses to start when it is not writable, so
+   the failure is loud, never a silent dead watcher. Jobs already queued before the
+   variable was set keep the payload they were enqueued with and re-fail until they
+   are re-decided.
 
 ## The ask
 
