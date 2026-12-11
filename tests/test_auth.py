@@ -400,34 +400,96 @@ class TestStatusPollSilence(unittest.TestCase):
         self.assertNotIn("GET /api/status", text, text)
         self.assertIn("GET /api/library", text, text)
 
-    def test_the_uvicorn_access_filter_drops_status_polls(self) -> None:
-        """Issue #471: the filter drops uvicorn's own /api/status access line
-        (the second of the two lines per healthcheck poll) and keeps the rest."""
-        import logging
 
-        from shrinkray.server.app import _StatusAccessFilter
+class TestTokenNeverLogged(unittest.TestCase):
+    """Issue #823: the token reaches no log line. It leaked through uvicorn's
+    access log, which TestClient never starts: that log is switched off at the
+    config seam, and test_watch_output's access_log=False pin is the test that
+    fails without the fix. These tests hold the application's own lines to the
+    same rule - the request line, the crash line and the refused line all
+    carry the path only, never the query string."""
 
-        f = _StatusAccessFilter()
-        status = logging.LogRecord(
-            "uvicorn.access",
-            logging.INFO,
-            "p",
-            1,
-            '%s - "%s %s HTTP/1.1" %d',
-            ("x", "GET", "/api/status", 200),
-            None,
-        )
-        library = logging.LogRecord(
-            "uvicorn.access",
-            logging.INFO,
-            "p",
-            1,
-            '%s - "%s %s HTTP/1.1" %d',
-            ("x", "GET", "/api/library", 200),
-            None,
-        )
-        self.assertFalse(f.filter(status))
-        self.assertTrue(f.filter(library))
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ[AUTH_TOKEN_ENV] = TOKEN
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        if app_module.state is not None:
+            app_module.state.shutdown()
+        app_module.state = None
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _captured(self) -> tuple[list[str], int]:
+        from loguru import logger
+
+        captured: list[str] = []
+        return captured, logger.add(lambda message: captured.append(str(message)), level="INFO")
+
+    def test_the_request_line_of_a_live_update_carries_no_token(self) -> None:
+        from loguru import logger
+
+        captured, sink_id = self._captured()
+        try:
+            # end the stream deterministically: the generator checks the app
+            # shutdown flag right after the hello frame (issue #431), so the
+            # request completes instead of blocking on an open SSE connection
+            app_module.state.app_shutdown.set()
+            client = TestClient(fast_app)
+            response = client.get("/api/events", params={"token": TOKEN})
+            self.assertEqual(response.status_code, 200)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertNotIn(TOKEN, text, text)
+        # the request line is still written, without the query string
+        self.assertIn("GET /api/events", text, text)
+
+    def test_the_crash_line_carries_no_token(self) -> None:
+        from loguru import logger
+
+        captured, sink_id = self._captured()
+        try:
+            with mock.patch.object(app_module, "get_config", side_effect=RuntimeError("boom")):
+                client = TestClient(fast_app, raise_server_exceptions=False)
+                response = client.get(
+                    "/api/config",
+                    params={"token": TOKEN},
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                )
+            self.assertEqual(response.status_code, 500)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertIn("GET /api/config crashed", text, text)
+        self.assertNotIn(TOKEN, text, text)
+
+    def test_a_refused_request_is_logged_on_any_path_without_token_or_address(
+        self,
+    ) -> None:
+        """uvicorn's access line was the operator's trace of a device trying the
+        API without the token, /metrics included; with it off, the
+        application's own line carries the refusal - and neither the token nor
+        the client address, which can be personal data (hard invariant 11)."""
+        from loguru import logger
+
+        captured, sink_id = self._captured()
+        try:
+            client = TestClient(fast_app)
+            wrong = "wrong-" + TOKEN
+            self.assertEqual(client.get("/metrics", params={"token": wrong}).status_code, 401)
+            self.assertEqual(client.get("/api/events", params={"token": wrong}).status_code, 401)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        # the whole message, so the changelog's quoted line stays true
+        self.assertRegex(text, r"GET /metrics -> 401 refused \(\d+ms\)\n")
+        self.assertRegex(text, r"GET /api/events -> 401 refused \(\d+ms\)\n")
+        self.assertNotIn(TOKEN, text, text)
+        self.assertNotIn("testclient", text, text)
 
 
 class TestEncodeWindowStatusField(unittest.TestCase):
