@@ -402,12 +402,12 @@ class TestStatusPollSilence(unittest.TestCase):
 
 
 class TestTokenNeverLogged(unittest.TestCase):
-    """Issue #823: a request to /api/events?token=X leaves no X in any log
-    output. The token is the API's only guard on a NAS; the query string is
-    the EventSource workaround, so every dashboard visit carried the token
-    through uvicorn's access log into the container log. The application's
-    own lines use the path only; the uvicorn access log itself is switched
-    off at the config seam (test_watch_output pins access_log=False)."""
+    """Issue #823: the token reaches no log line. It leaked through uvicorn's
+    access log, which TestClient never starts: that log is switched off at the
+    config seam, and test_watch_output's access_log=False pin is the test that
+    fails without the fix. These tests hold the application's own lines to the
+    same rule - the request line, the crash line and the refused line all
+    carry the path only, never the query string."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -423,11 +423,16 @@ class TestTokenNeverLogged(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def test_a_live_update_request_leaves_no_token_in_any_log_line(self) -> None:
+    def _captured(self) -> tuple[list[str], int]:
         from loguru import logger
 
         captured: list[str] = []
-        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        return captured, logger.add(lambda message: captured.append(str(message)), level="INFO")
+
+    def test_the_request_line_of_a_live_update_carries_no_token(self) -> None:
+        from loguru import logger
+
+        captured, sink_id = self._captured()
         try:
             # end the stream deterministically: the generator checks the app
             # shutdown flag right after the hello frame (issue #431), so the
@@ -442,6 +447,46 @@ class TestTokenNeverLogged(unittest.TestCase):
         self.assertNotIn(TOKEN, text, text)
         # the request line is still written, without the query string
         self.assertIn("GET /api/events", text, text)
+
+    def test_the_crash_line_carries_no_token(self) -> None:
+        from loguru import logger
+
+        captured, sink_id = self._captured()
+        try:
+            with mock.patch.object(app_module, "get_config", side_effect=RuntimeError("boom")):
+                client = TestClient(fast_app, raise_server_exceptions=False)
+                response = client.get(
+                    "/api/config",
+                    params={"token": TOKEN},
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                )
+            self.assertEqual(response.status_code, 500)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertIn("GET /api/config crashed", text, text)
+        self.assertNotIn(TOKEN, text, text)
+
+    def test_a_refused_request_is_logged_on_any_path_with_its_source_not_its_token(
+        self,
+    ) -> None:
+        """uvicorn's access line was the operator's trace of a device trying the
+        API without the token, /metrics included; with it off, the
+        application's own line carries the refusal and the client address."""
+        from loguru import logger
+
+        captured, sink_id = self._captured()
+        try:
+            client = TestClient(fast_app)
+            wrong = "wrong-" + TOKEN
+            self.assertEqual(client.get("/metrics", params={"token": wrong}).status_code, 401)
+            self.assertEqual(client.get("/api/events", params={"token": wrong}).status_code, 401)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertIn("GET /metrics -> 401 refused, from testclient", text, text)
+        self.assertIn("GET /api/events -> 401 refused, from testclient", text, text)
+        self.assertNotIn(TOKEN, text, text)
 
 
 class TestEncodeWindowStatusField(unittest.TestCase):
