@@ -297,17 +297,18 @@ async def log_requests(
         )
         raise
     duration = (_time.perf_counter() - start) * 1000
-    # A refused request is logged on every path, with where it came from: on
-    # a NAS every device can reach, it is the operator's only trace of
-    # something trying the API or /metrics without the token. uvicorn's own
-    # access line used to carry the address; it is off because it logged the
-    # query string, and with it the token (issue #823). The address is the
-    # client's, never the token.
+    # A refused request is logged on every path: on a NAS every device can
+    # reach, it is the operator's only trace of something trying the API or
+    # /metrics without the token, and uvicorn's access line that used to show
+    # it is off because it logged the query string, and with it the token
+    # (issue #823). The line carries neither the query string nor the client
+    # address: an address can be personal data, and logs get pasted into
+    # public bug reports (hard invariant 11). Who it was is for the operator's
+    # router or proxy to say.
     if response.status_code in (401, 403):
-        source = request.client.host if request.client else "an unknown address"
         log_warning(
-            f"{request.method} {request.url.path} -> {response.status_code} "
-            f"refused, from {source} ({duration:.0f}ms)"
+            f"{request.method} {request.url.path} -> {response.status_code} refused "
+            f"({duration:.0f}ms)"
         )
     # the healthcheck polls /api/status every 30 s (issue #471): two lines
     # per poll carried no operator signal and dominated docker logs
@@ -1895,9 +1896,9 @@ def _serve_forever(host: str, port: int) -> None:
         # EventSource cannot set a header): every dashboard visit would write
         # the token into the container log (issue #823). log_requests (above)
         # logs every /api request with the path only, and every refused
-        # request on any path with its client address - what uvicorn's line
-        # carried that an operator needs. The second line per request of #782
-        # goes with it.
+        # request on any path - the trace of a device trying the API without
+        # the token, which uvicorn's line carried. The second line per request
+        # of #782 goes with it.
         access_log=False,
     )
     _ServerWithAppShutdown(config).run()

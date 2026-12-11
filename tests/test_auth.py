@@ -467,12 +467,13 @@ class TestTokenNeverLogged(unittest.TestCase):
         self.assertIn("GET /api/config crashed", text, text)
         self.assertNotIn(TOKEN, text, text)
 
-    def test_a_refused_request_is_logged_on_any_path_with_its_source_not_its_token(
+    def test_a_refused_request_is_logged_on_any_path_without_token_or_address(
         self,
     ) -> None:
         """uvicorn's access line was the operator's trace of a device trying the
         API without the token, /metrics included; with it off, the
-        application's own line carries the refusal and the client address."""
+        application's own line carries the refusal - and neither the token nor
+        the client address, which can be personal data (hard invariant 11)."""
         from loguru import logger
 
         captured, sink_id = self._captured()
@@ -484,9 +485,11 @@ class TestTokenNeverLogged(unittest.TestCase):
         finally:
             logger.remove(sink_id)
         text = "".join(captured)
-        self.assertIn("GET /metrics -> 401 refused, from testclient", text, text)
-        self.assertIn("GET /api/events -> 401 refused, from testclient", text, text)
+        # the whole message, so the changelog's quoted line stays true
+        self.assertRegex(text, r"GET /metrics -> 401 refused \(\d+ms\)\n")
+        self.assertRegex(text, r"GET /api/events -> 401 refused \(\d+ms\)\n")
         self.assertNotIn(TOKEN, text, text)
+        self.assertNotIn("testclient", text, text)
 
 
 class TestEncodeWindowStatusField(unittest.TestCase):
