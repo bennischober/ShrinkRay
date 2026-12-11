@@ -34,6 +34,22 @@ class TestMetrics(unittest.TestCase):
                 return line
         raise AssertionError(f"no sample for {name} in:\n{body}")
 
+    def test_the_liveness_gauges_render(self) -> None:
+        """Issue #773: worker and watcher liveness and the pause are exposed
+        as 0/1 gauges from the app state."""
+        body = render_metrics(self.connection, None, {"worker": 0, "watcher": 1, "paused": 1})
+        self.assertIn("shrinkray_worker_up 0", body)
+        self.assertIn("shrinkray_watcher_up 1", body)
+        self.assertIn("shrinkray_paused 1", body)
+
+    def test_the_liveness_gauges_are_omitted_without_a_value(self) -> None:
+        """None omits the families rather than reporting a misleading zero,
+        the same rule the disk-free gauge follows."""
+        body = render_metrics(self.connection, None)
+        self.assertNotIn("shrinkray_worker_up", body)
+        self.assertNotIn("shrinkray_watcher_up", body)
+        self.assertNotIn("shrinkray_paused", body)
+
     def test_every_sample_has_a_help_and_type_line(self) -> None:
         body = self._render()
         for line in body.splitlines():

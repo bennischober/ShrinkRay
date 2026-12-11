@@ -101,8 +101,20 @@ the killed run's encode lock left to its heartbeat.
 - **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
   endpoint was needed. It lives in `tools/healthcheck.py` and checks only a server:
   a one-shot CLI container reports healthy rather than turning `unhealthy` for the
-  hours an encode takes (issue #242). Docker still shows a *stopped* container as
-  `unhealthy`; that is Docker's bookkeeping, not a failed check.
+  hours an encode takes (issue #242). Since issue #773 it also reads the payload: a
+  status body that says the worker or the watcher is `stopped` fails the check, so a
+  resident instance that has stopped working turns `unhealthy` instead of showing
+  green for weeks. A deliberate pause is not a failure - the pause flag holds new
+  jobs back while both threads keep running. Docker still shows a *stopped* container
+  as `unhealthy`; that is Docker's bookkeeping, not a failed check.
+- **A dead worker or watcher thread is restarted with backoff** (issue #773). The
+  issue offered restart-with-backoff or exit-non-zero; restart was chosen because it
+  recovers the instance even when the container runs with `--restart no`, where an
+  exiting process would stay dead. A supervisor thread checks both threads every 30
+  seconds and restarts a dead one; a thread that dies again waits longer each time
+  (doubling, capped at 10 minutes) and the backoff resets after five healthy checks.
+  `/metrics` exposes `shrinkray_worker_up`, `shrinkray_watcher_up` and
+  `shrinkray_paused` so the same state is visible to monitoring.
 - **CPU quota is honoured.** `os.cpu_count()` reports the machine, not the
   container's share, so `resources.cpu_count()` prefers `os.process_cpu_count()`
   (3.13+) and falls back for 3.10-3.12. Without it a `--cpus=4` container would
