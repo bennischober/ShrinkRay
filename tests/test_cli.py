@@ -440,6 +440,72 @@ class TestReadmeInvocations(unittest.TestCase):
                     f"{flag} (on '{command_name}')",
                 )
 
+    def test_every_serve_invocation_names_a_root(self):
+        """`serve` re-encodes eligible files under every `--root` in place and
+        refuses to start without one (issue #771), so every documented serve
+        example must name a root."""
+        serve_invocations = [argv for argv in self._invocations() if argv[0] == "serve"]
+        self.assertTrue(serve_invocations, "the README stopped documenting serve?")
+        for argv in serve_invocations:
+            flags = {token.split("=", 1)[0] for token in argv if token.startswith("--")}
+            self.assertIn(
+                "--root",
+                flags,
+                f"README documents serve without --root: {' '.join(argv)}",
+            )
+
+
+class TestServeRefusalIsOneLine(unittest.TestCase):
+    """A run_app refusal is the CLI's one-line error, not a traceback (issue #771),
+    and only a refusal is: any other failure keeps its traceback (hard invariant 5)."""
+
+    def test_serve_without_a_root_logs_one_line_and_exits(self) -> None:
+        """The real run_app, reached through the serve command: only the
+        toolchain probe is mocked (a loopback bind needs no token), so the root
+        refusal's class and the CLI's handler are both under test."""
+        from loguru import logger
+
+        captured: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+            try:
+                result = CliRunner().invoke(app, ["serve", "--db", str(Path(tmp) / "x.db")])
+            finally:
+                logger.remove(sink_id)
+            self.assertEqual(list(Path(tmp).iterdir()), [], "the refusal created a file")
+        self.assertEqual(result.exit_code, 1, result.output)
+        # a typer.Exit, not the refusal escaping into typer's traceback renderer
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        self.assertEqual(captured[0].count("\n"), 1, "the refusal is one line")
+        self.assertIn("refusing to start without a root", captured[0])
+        self.assertIn("--root", captured[0])
+        self.assertNotIn("Traceback", result.output)
+
+    def test_a_plain_value_error_from_run_app_is_not_swallowed(self) -> None:
+        """A ValueError that is not a StartupRefusal (a config load, the server,
+        the teardown) must reach the operator with its traceback, not be
+        rendered as a one-line refusal."""
+        boom = ValueError("a real failure inside the resident app")
+        with (
+            patch("shrinkray.server.app.run_app", side_effect=boom),
+            patch("shrinkray.__main__.log_error") as log_error,
+        ):
+            result = CliRunner().invoke(app, ["serve", "--root", "/media"])
+        self.assertIs(result.exception, boom)
+        log_error.assert_not_called()
+
 
 class TestPresetConfigFallback(unittest.TestCase):
     """The CLI's preset flags fall back to the config keys (issue #328):

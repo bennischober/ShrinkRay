@@ -107,8 +107,9 @@ def app_command(
     root: list[Path] = typer.Option(
         [],
         "--root",
-        help="Folder the API may operate on (repeatable). Defaults to all "
-        "available drive roots (the app is localhost-only).",
+        help="Folder(s) the API may operate on; the watcher re-encodes eligible "
+        "files under them in place, or into $SHRINKRAY_WATCH_OUTPUT when that is "
+        "set (repeatable; required). Example: --root /media",
     ),
 ) -> None:
     """Runs the resident app: job queue, watch loop and the local HTTP API.
@@ -116,12 +117,20 @@ def app_command(
     The app owns long-running work; terminal and web UI are just consumers
     of the same engine and database. Stop with Ctrl+C.
     """
-    from shrinkray.server.app import run_app
+    from shrinkray.server.app import StartupRefusal, run_app
 
-    # empty list = run_app computes its default (all drive roots); only an
-    # explicit --root narrows the allowlist down
+    # an empty list is refused by run_app: serve must name the folder(s) it
+    # may re-encode in place
     roots = [Path(r) for r in root] or None
-    run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
+    try:
+        run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
+    except StartupRefusal as error:
+        # a refusal is the deliberate answer, not a crash: the root, token and
+        # toolchain refusals all reach the operator as one logged line (issue
+        # #771's "one line naming --root"; typer's renderer would show a
+        # traceback panel and read as a crash)
+        log_error(str(error))
+        raise typer.Exit(1) from None
 
 
 @contextlib.contextmanager

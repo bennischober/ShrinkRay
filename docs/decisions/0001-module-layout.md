@@ -48,7 +48,8 @@ db | config | logger | telemetry   foundation
   orchestration (`_record_encodes` vs `execute_encode`), which is why fixes like #25 had to be applied twice.
 - **`server/` ← AGENTS.md rule 1 "secure by construction"; "it's only on my LAN is not a security
   boundary".** One package owns the network surface, and one `security.py` owns path containment
-  (`allow_roots`, `validate_path`, `_default_roots`, today in `app.py:78-120`, `:1238`) and later auth (#36).
+  (`allow_roots`, `validate_path`, today in `app.py:78-120`, `:1238`; `run_app` refuses to start
+  without at least one `--root`) and later auth (#36).
   A new route cannot bypass what it has to import.
 - **Why not deeper:** ~10k lines do not justify more nesting; three packages map to three rules.
   **Why not flat:** a flat layout cannot make the layering visible or enforceable for a stranger

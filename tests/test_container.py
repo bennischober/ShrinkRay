@@ -159,7 +159,8 @@ class TestDockerfile(unittest.TestCase):
         self.assertIn(". /app/tools/container-console.sh' >> /etc/bash.bashrc", runtime)
 
     def test_the_entrypoint_passes_a_root(self) -> None:
-        """Without --root, every library path is a 403 on Linux."""
+        """`serve` refuses to start without --root (issue #771), so the
+        container's default command passes one."""
         self.assertIn("--root", self.text)
         self.assertIn("/media", self.text)
 

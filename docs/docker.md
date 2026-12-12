@@ -248,11 +248,13 @@ MEDIA_DIR=/path/to/library docker compose up -d   # SHRINKRAY_TOKEN=... to choos
 ```
 
 The healthcheck calls `GET /api/status` with the token. `--root /media` is in the
-default command because the default allowlist on Linux is the working directory, so
-without it every library path is a 403.
+default command because `serve` refuses to start without a root, and it re-encodes
+eligible files under every named root - in place, or into `SHRINKRAY_WATCH_OUTPUT`
+when that is set - there is no default root.
 
 The image's entrypoint is `shrinkray` and its default command is `serve --db
-/data/metadata.db --host 0.0.0.0 --root /media` (issue #242). Anything you pass after the
+/data/metadata.db --host 0.0.0.0 --root /media` (issue #242); `--root` is required
+and names the folder whose eligible files it re-encodes. Anything you pass after the
 image name **replaces that whole command**: to change a server flag, spell out the full
 `serve ...` command, e.g. `docker run ... <image> serve --db /data/metadata.db --host
 0.0.0.0 --root /media --port 9000`.
