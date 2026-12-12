@@ -2,10 +2,11 @@
 
 The image runs either mode: with no arguments it starts the resident server,
 with arguments it runs one CLI command and exits. Health only means something
-for the server - "/api/status answers" - so a one-shot container (no server,
-usually no token) reports healthy instead of turning `unhealthy` for the hours
-an encode takes. PID 1's argv tells the two apart: the server is the `serve`
-command (or its hidden `app` alias).
+for the server - "/api/status answers 200 and says the job worker and the
+watcher are both running" (issue #773; a deliberate pause is not a failure) -
+so a one-shot container (no server, usually no token) reports healthy instead
+of turning `unhealthy` for the hours an encode takes. PID 1's argv tells the
+two apart: the server is the `serve` command (or its hidden `app` alias).
 
 `/api/status` requires the token whenever one is configured (issue #36),
 and the container binds 0.0.0.0, so the check sends it: $SHRINKRAY_TOKEN

@@ -371,11 +371,29 @@ class TestAStoppedThreadFailsTheHealthcheck(unittest.TestCase):
 class TestTheSupervisorRestartsDeadThreads(unittest.TestCase):
     """Issue #773's recovery: a dead thread is restarted; a thread that dies
     again waits longer each time (capped), and a healthy streak resets the
-    backoff. The cycle body is driven directly, so no test pays a sleep."""
+    backoff. The cycle body is driven directly, so no test pays a sleep.
+
+    A cycle visits both components, so every test starts with a live fake
+    watcher, and start_watch fails loudly unless a test patches it: a real
+    watcher here would take the process-wide single-instance lock that every
+    other test points at a temp file (issue #176), and its refusal would
+    leave WATCHER_ERROR set for whichever test runs next (round 3, finding 1).
+    """
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        app_module.state.watch_thread = mock.Mock(is_alive=lambda: True)
+        for patcher in (
+            mock.patch.object(watch_mod, "WATCHER_ERROR", None),
+            mock.patch.object(
+                app_module,
+                "start_watch",
+                side_effect=AssertionError("a supervisor test started a real watcher"),
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         if app_module.state is not None:
