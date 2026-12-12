@@ -98,6 +98,23 @@ class EncodeSlotUnavailableError(EncodeBusyError):
     """
 
 
+class LockNotWritableError(EncodeSlotUnavailableError):
+    """Raised when the lock file itself could not be created or written.
+
+    A full disk or a read-only folder. The swap recovery tells this apart
+    from the other "nobody is coming" cases (issue #774 round 24): when no
+    lock file exists either, no encoder holds the folder, and a restore -
+    a rename, which needs no free space - may run without the slot.
+
+    Attributes:
+        lock: The lock file that could not be created or written.
+    """
+
+    def __init__(self, message: str, lock: Path) -> None:
+        super().__init__(message)
+        self.lock = lock
+
+
 class LockUnreadableError(RuntimeError):
     """Raised when a lock file exists but cannot be inspected.
 
@@ -211,7 +228,7 @@ def _claim(lock: Path, holder: str) -> str | None:
     except OSError as e:
         # a read-only or unmounted library: the same "cannot encode here" answer as
         # the directory checks, never a raw OSError (the watcher does not catch one)
-        raise EncodeSlotUnavailableError(f"could not create the encode lock '{lock}' ({e})") from e
+        raise LockNotWritableError(f"could not create the encode lock '{lock}' ({e})", lock) from e
     token = uuid.uuid4().hex[:12]
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
@@ -222,7 +239,7 @@ def _claim(lock: Path, holder: str) -> str | None:
             os.close(fd)
         with contextlib.suppress(OSError):
             lock.unlink()
-        raise EncodeSlotUnavailableError(f"could not write the encode lock '{lock}' ({e})") from e
+        raise LockNotWritableError(f"could not write the encode lock '{lock}' ({e})", lock) from e
     _OWNED.setdefault(lock, []).append(token)
     return token
 
@@ -472,18 +489,37 @@ def try_encode_slot(directory: Path, holder: str) -> Iterator[ClaimRefused | Non
     caller leaves the folder alone. No heartbeat: the body is a few renames
     and unlinks, far inside the stale window.
 
+    One refusal is not one (issue #774 round 24): when the lock file cannot
+    be created or written (a full disk) and no lock file exists in the
+    folder, the body runs without the slot. Every encoder that can be
+    mid-swap in a folder holds that folder's lock file, so with none there
+    nobody is, and the recovery's renames need no free space - refusing
+    would leave the source path empty exactly when the disk is full. It is
+    logged as a warning naming the folder and the error.
+
     Args:
         directory (Path): The directory to hold.
         holder (str): A short label naming the operation (shown to a rival).
 
     Yields:
-        ClaimRefused | None: None while the slot is held for the body;
+        ClaimRefused | None: None while the slot is held for the body, or
+            while the body may run without it (above);
             otherwise the reason, and whether a live encoder holds the slot
             (it will release it) or it cannot be taken here at all
             (`EncodeSlotUnavailableError`: nobody is coming).
     """
     try:
         lock = acquire_encode_slot(directory, holder)
+    except LockNotWritableError as e:
+        if os.path.lexists(e.lock):
+            yield ClaimRefused(reason=str(e), live_holder=False)
+            return
+        log_warning(
+            f"swap recovery in '{directory}' runs without the encode slot: {e}, "
+            "and no encoder holds the folder (no lock file there)"
+        )
+        yield None
+        return
     except EncodeSlotUnavailableError as e:
         yield ClaimRefused(reason=str(e), live_holder=False)
         return

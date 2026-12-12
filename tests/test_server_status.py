@@ -616,8 +616,15 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertFalse(source.exists())
         stop.wait.assert_not_called()
         errors = [call.args[0] for call in log_error.call_args_list]
+        # round 24: with no lock file there the restore is tried without the
+        # slot; the read-only folder refuses the rename, named as the step
+        # to do by hand
+        retained = replace.retained_path_for(source)
         self.assertTrue(
-            any(f"'{source}'" in line and "source path is empty" in line for line in errors),
+            any(
+                f"'{source}'" in line and f"rename '{retained}' back to '{source}' by hand" in line
+                for line in errors
+            ),
             errors,
         )
         warnings = " ".join(call.args[0] for call in log_warning.call_args_list)

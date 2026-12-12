@@ -340,8 +340,9 @@ def recover(source: Path) -> str:
         directory holds no interrupted swap).
 
     Raises:
-        OSError: A rename failed, or the staging copy could not be removed
-            (the message says whether the original was restored first).
+        OSError: A rename failed (the message names the rename to do by
+            hand), or the staging copy could not be removed (the message says
+            whether the original was restored first).
         StagingOnly: The source path is empty and only a staging copy
             remains; nothing was touched.
     """
@@ -357,7 +358,12 @@ def recover(source: Path) -> str:
             raise OSError(f"the staging copy '{staged}' could not be removed (logged above)")
         return "discarded an orphaned staging copy"
     if retained_exists and staged_exists:
-        os.rename(retained, source)
+        try:
+            os.rename(retained, source)
+        except OSError as error:
+            # the one step that puts the file back: name it, so the operator
+            # can do it by hand when it is refused (issue #774 round 24)
+            raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
         if not _discard(staged):
             raise OSError(
                 f"original restored, but the staging copy '{staged}' could not be "

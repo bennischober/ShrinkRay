@@ -778,7 +778,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                         movie=row["path"],
                         issue="source missing, original retained",
                         detail=(
-                            f"restore it with: {recover_command}"
+                            f"the original is retained at '{retained}' (if the command "
+                            f"fails, rename it back to '{path}' by hand); restore it "
+                            f"with: {recover_command}"
                             if restorable
                             else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
                         ),

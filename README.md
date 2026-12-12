@@ -393,7 +393,11 @@ file could not be moved). The resident app runs the same walk over its folders i
 background at every start, and every encode first resolves an interrupted swap in the
 folder it works in. Resolving means: an original whose swap stopped between its two
 renames is renamed back, and the unfinished copy of an interrupted staging step beside a
-present file is removed. A file whose path is empty with only its
+present file is removed. Each folder is resolved while holding its encode lock; on a full
+disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
+is working there) is still resolved - renaming needs no free space - and the log says so. A
+rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to
+`<name>`. A file whose path is empty with only its
 `<name>.shrinkray-staging` copy left (its original was deleted) is never touched: that
 copy may be the file's only content, so `recover` and `doctor` name it and leave the
 rename to you. Deleting an original is your own action, once you are satisfied with the

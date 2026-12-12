@@ -350,12 +350,16 @@ class TestRecovery(unittest.TestCase):
         self.assertFalse(sources[7].exists())
         self.assertTrue(replace.retained_path_for(sources[7]).exists())
         # the slot cannot be created in a read-only folder: nobody holds it
-        # and nobody can, so its source is a failure naming the empty path,
-        # never a "held" folder waiting for a holder (round 5, finding 1)
+        # and nobody can, so its source is a failure, never a "held" folder
+        # waiting for a holder (round 5, finding 1). With no lock file there
+        # the restore is tried without the slot (round 24); the read-only
+        # folder refuses the rename, and the failure names the manual step
         self.assertNotIn(str(stuck), report.held)
         self.assertNotIn(str(sources[7]), report.resolved)
-        self.assertIn("the source path is empty", report.failed[str(sources[7])])
-        self.assertIn("could not create the encode lock", report.failed[str(sources[7])])
+        retained = replace.retained_path_for(sources[7])
+        self.assertIn(
+            f"rename '{retained}' back to '{sources[7]}' by hand", report.failed[str(sources[7])]
+        )
 
     def test_an_unreadable_folder_is_reported_and_the_walk_goes_on(self) -> None:
         """A folder the walk cannot list is named in the report; the
@@ -521,6 +525,85 @@ class TestRecovery(unittest.TestCase):
             reason = lock_mod.restore_interrupted_source(source, "encode-job")
         guard.assert_not_called()
         self.assertIn("only a staging copy remains", reason or "")
+
+    def _lock_cannot_be_created(self) -> AbstractContextManager[object]:
+        """The lock file's creation fails as on a full disk; every other
+        open goes through."""
+        real_open = os.open
+
+        def full_disk(path: str, flags: int, *args: int) -> int:
+            if str(path).endswith(".shrinkray_encode.lock"):
+                raise OSError(28, "No space left on device")
+            return real_open(path, flags, *args)
+
+        return mock.patch.object(lock_mod.os, "open", side_effect=full_disk)
+
+    def test_a_full_disk_still_restores_when_no_encoder_holds_the_folder(self) -> None:
+        """Issue #774 round 24: the restore is a rename and needs no free
+        space, but taking the slot writes the lock file. With the lock not
+        creatable and no lock file in the folder, nobody can be mid-swap
+        there: the walk restores without the slot and says so."""
+        source = _interrupt(self.root / "Title")
+        with (
+            self._lock_cannot_be_created(),
+            mock.patch.object(lock_mod, "log_warning") as log_warning,
+        ):
+            report = replace.recover_directory(
+                self.root,
+                claim_folder=lambda folder: lock_mod.try_encode_slot(folder, "swap-recovery"),
+            )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertEqual(report.failed, {})
+        warning = log_warning.call_args.args[0]
+        self.assertIn(f"'{source.parent}'", warning)
+        self.assertIn("without the encode slot", warning)
+        self.assertIn("No space left on device", warning)
+
+    def test_a_full_disk_beside_a_lock_file_still_refuses(self) -> None:
+        """Round 24: a lock file in the folder means an encoder may hold it
+        (mid-swap, even); a lock that cannot be created does not change
+        that, so the folder is refused as before and nothing is renamed."""
+        source = _interrupt(self.root / "Title")
+        held = lock_mod.acquire_encode_slot(source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with self._lock_cannot_be_created():
+            report = replace.recover_directory(
+                self.root,
+                claim_folder=lambda folder: lock_mod.try_encode_slot(folder, "swap-recovery"),
+            )
+        self.assertFalse(source.exists())
+        self.assertEqual(report.resolved, {})
+        self.assertIn("could not create the encode lock", report.failed[str(source)])
+
+    def test_a_named_source_is_restored_on_a_full_disk(self) -> None:
+        """Round 24: the same through `restore_interrupted_source`, which a
+        job or `shrinkray encode` naming the file calls before reading it."""
+        source = _interrupt(self.root / "Title")
+        with self._lock_cannot_be_created():
+            reason = lock_mod.restore_interrupted_source(source, "encode-job")
+        self.assertIsNone(reason)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+
+    def test_a_refused_restore_names_the_rename_to_do_by_hand(self) -> None:
+        """Round 24: when the restoring rename itself is refused, the failure
+        names the manual step, through both the walk and a named source."""
+        source = _interrupt(self.root / "Title")
+        retained = replace.retained_path_for(source)
+        real_rename = os.rename
+
+        def refuse_the_original(src: str, dst: str) -> None:
+            if str(src).endswith(replace.RETAINED_SUFFIX):
+                raise PermissionError("the file is in use")
+            real_rename(src, dst)
+
+        manual = f"rename '{retained}' back to '{source}' by hand"
+        with mock.patch.object(replace.os, "rename", side_effect=refuse_the_original):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+            reason = lock_mod.restore_interrupted_source(source, "encode-job")
+        self.assertIn(manual, report.failed[str(source)])
+        self.assertIn(manual, reason or "")
+        self.assertEqual(retained.read_bytes(), b"ORIGINAL")
 
     def test_recover_folder_does_not_descend(self) -> None:
         """The slot holder's recovery covers its own folder only: a
