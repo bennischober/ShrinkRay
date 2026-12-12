@@ -783,11 +783,12 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
         self.assertIn("the job worker could not be started: no thread", log_error.call_args.args[0])
 
-    def test_a_pending_source_an_encode_restores_before_the_retry_is_queued(self) -> None:
-        """Round 11: with the worker started after the walk, the one way an
-        encode's slot restores a file is a held folder whose dead lock goes
-        stale before the retry. The source recorded as interrupted before the
-        wait is queued if it exists after the retry - whoever restored it."""
+    def test_a_source_another_encode_restores_before_the_retry_is_not_queued(self) -> None:
+        """Round 19: an encode whose slot takes the held folder once its dead
+        lock goes stale restores the file itself (`guard_encodes`), and the
+        retry finds nothing to restore. Only the retry's own restores are
+        queued: that encode's restore is logged by it, and the file is the
+        backlog's (when on) or the operator's - a documented limit."""
         source = self._interrupt(self.root / "Title")
         dead = source.parent / ".shrinkray_encode.lock"
         dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
@@ -803,7 +804,40 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = _running()
         stop.wait.side_effect = an_encode_takes_the_folder_first
         _recover(stop, mock.Mock(), requeue)
-        requeue.assert_called_once_with(source)
+        requeue.assert_not_called()
+
+    def test_a_resumed_job_that_restores_its_file_before_the_retry_gets_no_second_job(
+        self,
+    ) -> None:
+        """Round 19: the resumed job naming the file reaches it after the dead
+        lock went stale, restores it (`restore_interrupted_source`) and
+        encodes it. A requeue by the retry would be a second job for the same
+        file - one that re-encodes it after a cancel, failure or decline.
+        Through the real queue and requeue rule, nothing is queued."""
+        from shrinkray.config import Conf
+
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        state = AppState(Path(self.tmp.name) / "resumed.db")
+        self.addCleanup(state.shutdown)
+
+        def the_resumed_job_restores_it(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            self.assertIsNone(lock_mod.restore_interrupted_source(source, "encode-job"))
+            self.assertEqual(source.read_bytes(), b"ORIGINAL")
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = the_resumed_job_restores_it
+        with mock.patch.object(app_module, "load_config", return_value=Conf()):
+            _recover(
+                stop,
+                mock.Mock(),
+                lambda movie: app_module._requeue_restored(state, movie, resumed_targets=[source]),
+            )
+        self.assertEqual(state.queue.queued_jobs(), [])
 
     def test_a_late_start_never_follows_the_shutdown(self) -> None:
         """Round 11: the worker and the watcher start from the recovery

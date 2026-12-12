@@ -159,7 +159,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   without a product decision; job creation today is the boot backlog
   (`auto_backlog`, when `app.auto_backlog` is on), the watcher's
   discovered-file enqueue (`submit_watch_candidate`, `app.py`), and the boot
-  swap recovery's requeue of a file its held-folder retry found restored
+  swap recovery's requeue of a file its held-folder retry itself restored
   (`_requeue_restored`, the watcher's job via `watch_encode_job`) - only with
   `app.auto_backlog` on or for a file an encode job resumed at that start
-  names (issue #774); a file the first walk restores gets no job of its own.
+  names (issue #774); a file the first walk restores gets no job of its own,
+  nor one an encode restored in a held folder before the retry (the job
+  naming it encodes it; after another encode, the backlog or the operator
+  covers it).

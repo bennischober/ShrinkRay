@@ -563,10 +563,13 @@ Example [config.json](config.json):
 > at that start, see every source the walk restored, which gets no job of its own beside them; no
 > encode of the app runs beside the walk, and no watcher submission lands ahead of the backlog. A folder another encoder's lock still held at the walk (a quick
 > restart) is retried about five minutes later - that folder itself, not its subfolders. A source
-> restored there gets a job of its own (the jobs that would have listed it ran while the folder was
-> still locked) when this switch is on, or when an encode job resumed at that start names the file
-> or its folder; any other (one a crashed one-shot encode left) is logged as restored and not
-> queued, with the command that encodes it. This holds for the work of the resident app itself: a one-shot
+> the retry restores gets a job of its own (the jobs that would have listed it ran while the folder
+> was still locked) when this switch is on, or when an encode job resumed at that start names the
+> file or its folder; any other (one a crashed one-shot encode left) is logged as restored and not
+> queued, with the command that encodes it. An encode can take that folder first, once the dead
+> lock has gone stale, and restore the file itself: when that encode is the job naming the file,
+> it encodes it; when it is another encode, the restore is in its log, and the file gets no job of
+> its own - the backlog covers it when this switch is on, otherwise you do. This holds for the work of the resident app itself: a one-shot
 > `shrinkray encode` or `shrinkray retained recover` you run during the walk may restore a file
 > first. That file is safe, but the walk does not count it as its own: the backlog covers it when
 > this switch is on, a resumed encode job that names it covers it, otherwise you do. A restart
