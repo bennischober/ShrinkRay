@@ -5,8 +5,8 @@
 # the synthetic part is well under 200 MB.
 #
 # Usage: stage_library.sh [--dest DIR] [--long-minutes N] [--many N]
-#                         [--hostile-names] [--fresh] [--real FILE]...
-#        stage_library.sh --real-only --dest DIR --real FILE [--real FILE]...
+#                         [--hostile-names] [--fresh]
+#        stage_library.sh --real FILE [--real FILE]... --dest DIR [--fresh]
 #        stage_library.sh --help
 #
 # It starts generating as soon as it is called; --help only prints this.
@@ -20,14 +20,16 @@
 #   --fresh            leave modification times as they are. By default files
 #                      are backdated an hour, because the product treats a file
 #                      written in the last minute as still arriving and waits.
-#   --real FILE        copy a real film in as real/film-<n>/film-<n>.<ext>. A
-#                      copy, never a link: a defect that wrote into a source in
-#                      place would reach the original through a hard link. The
-#                      neutral name keeps the film's title out of every log,
-#                      capture and draft the sweep produces.
-#   --real-only        copy the --real films and nothing else: no synthetic
-#                      fixtures beside them (they would queue ahead of a film
-#                      whose timing is measured) and no ffmpeg on the host.
+#   --real FILE        copy a real film as DIR/real/film-<n>/film-<n>.<ext>, and
+#                      nothing else: no fixtures beside it (they would queue
+#                      ahead of a film whose timing is measured), no host
+#                      ffmpeg needed. DIR is given and is not the pristine
+#                      <workspace>/media, which every instance copies again;
+#                      make it one instance's own library (<workspace>/media-
+#                      <name>) and use it directly. A copy, never a link: a
+#                      defect that wrote into a source in place would reach the
+#                      original through a hard link. The neutral name keeps
+#                      the film's title out of every log, capture and draft.
 #
 # Why these recipes: the encode decision measures VMAF, and synthetic noise or
 # fine test patterns top out far below the target at any CRF (they are skipped
@@ -37,7 +39,7 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
-dest="" long_minutes=20 many=0 hostile=0 fresh=0 real=() real_only=0
+dest="" long_minutes=20 many=0 hostile=0 fresh=0 real=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
@@ -47,11 +49,17 @@ while [ $# -gt 0 ]; do
         --hostile-names) hostile=1; shift ;;
         --fresh) fresh=1; shift ;;
         --real) real+=("$2"); shift 2 ;;
-        --real-only) real_only=1; shift ;;
         *) echo "unknown option '$1'" >&2; exit 2 ;;
     esac
 done
-[ -n "$dest" ] || dest="$(sweep_dir)/media"
+guard_other_sweeps || exit 2
+pristine="$(sweep_dir)/media"
+if [ ${#real[@]} -gt 0 ]; then
+    [ -n "$dest" ] || { echo "--real needs --dest <workspace>/media-<name>: one instance's own library" >&2; exit 2; }
+    [ "$(realpath -m "$dest")" != "$(realpath -m "$pristine")" ] ||
+        { echo "--real never goes into the pristine library: every instance would copy the films again" >&2; exit 2; }
+fi
+[ -n "$dest" ] || dest="$pristine"
 # Confined to the workspace: the script writes fixtures beside whatever is
 # there and backdates every file under --dest, so pointing it at a folder of
 # real films would touch files the sweep did not create.
@@ -62,6 +70,9 @@ case "$(realpath -m "$dest")/" in
 esac
 mkdir -p "$dest"
 dest="$(cd "$dest" && pwd -P)"
+# beside the library, not in it: a leftover must not be scanned as media
+parts="$(mktemp -d "$(dirname "$dest")/.stage-parts.XXXXXX")"
+trap 'rm -rf "$parts"' EXIT
 
 copy_real() {
     local index=0 source size free extension target
@@ -78,13 +89,17 @@ copy_real() {
         extension="${source##*.}"
         target="$dest/real/film-$index/film-$index.$extension"
         mkdir -p "$(dirname "$target")"
-        [ -f "$target" ] || cp "$source" "$target"
+        # copied beside the library and moved in when complete, like every
+        # fixture: an interrupted copy must not stay as a finished film
+        if [ ! -f "$target" ]; then
+            cp "$source" "$parts/film-$index.partial"
+            mv "$parts/film-$index.partial" "$target"
+        fi
         [ "$(stat -c %s "$target")" = "$size" ] || { echo "--real: the copy of film $index is not the source's size" >&2; exit 1; }
     done
 }
 
-if [ "$real_only" = 1 ]; then
-    [ ${#real[@]} -gt 0 ] || { echo "--real-only needs at least one --real FILE" >&2; exit 2; }
+if [ ${#real[@]} -gt 0 ]; then
     copy_real
     [ "$fresh" = 1 ] || find "$dest/real" -type f -exec touch -d '1 hour ago' {} +
     echo "staged ${#real[@]} real film(s) under $dest/real, nothing else"
@@ -96,9 +111,6 @@ encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
 for encoder in libx264 libx265 libsvtav1; do
     grep -q " $encoder " <<<"$encoders" || { echo "this ffmpeg has no $encoder: generate the fixtures where one does" >&2; exit 2; }
 done
-# beside the library, not in it: a leftover must not be scanned as media
-parts="$(mktemp -d "$(dirname "$dest")/.stage-parts.XXXXXX")"
-trap 'rm -rf "$parts"' EXIT
 
 # SVT_LOG=1: the AV1 encoder prints its configuration past ffmpeg's log level
 ff() { SVT_LOG=1 ffmpeg -hide_banner -loglevel error -nostdin -y "$@"; }
@@ -117,8 +129,12 @@ BARS="smptehdbars=size=1920x800:rate=24,scroll=horizontal=0.002,pad=1920:1080:0:
 FULL="smptehdbars=size=1920x1080:rate=24,scroll=horizontal=0.002"
 
 # The gate fixtures the repository itself documents, generated fresh so that a
-# stale copy from an older generator cannot pass for today's.
-"$REPO/tools/generate-test-media.sh" "$dest/gates" >/dev/null
+# stale copy from an older generator cannot pass for today's. The generator
+# writes straight to its final names, so it writes beside the library and the
+# finished set is moved in: an interrupted run leaves no truncated fixture.
+"$REPO/tools/generate-test-media.sh" "$parts/gates" >/dev/null
+mkdir -p "$dest/gates"
+for fixture in "$parts/gates"/*; do mv -f "$fixture" "$dest/gates/"; done
 
 # Parts for the multi-track fixture.
 printf '1\n00:00:01,000 --> 00:00:04,000\nErste Zeile\n\n2\n00:00:10,000 --> 00:00:14,000\nZweite Zeile\n' >"$parts/de.srt"
@@ -209,7 +225,6 @@ if [ "$many" -gt 0 ]; then
     done
 fi
 
-copy_real
 
 [ "$fresh" = 1 ] || find "$dest" -type f -exec touch -d '1 hour ago' {} +
 

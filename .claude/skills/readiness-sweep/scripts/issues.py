@@ -41,7 +41,17 @@ REPO = Path(
 SWEEP_ROOT = REPO / "test_media" / "_sweep"
 
 
+def refuse_beside_another_sweep() -> None:
+    """lib.sh's guard: without SWEEP, never resolve CURRENT while another workspace may be in use."""
+    if os.environ.get("SWEEP"):
+        return
+    check = subprocess.run(["bash", str(Path(__file__).with_name("lib.sh")), "guard"], check=False)
+    if check.returncode:
+        sys.exit(check.returncode)
+
+
 def workspace() -> Path:
+    refuse_beside_another_sweep()
     if os.environ.get("SWEEP"):
         return Path(os.environ["SWEEP"])
     pointer = SWEEP_ROOT / "CURRENT"

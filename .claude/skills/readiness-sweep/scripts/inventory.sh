@@ -74,9 +74,11 @@ section "Dashboard hash routes (App.svelte's page list, plus routes the code lin
         grep -vE "^\s*(//|\*|/\*)" | grep -oE "#/[a-z]+"
 } | sort -u | rows
 
-section "Terminal UI (shrinkray setup): screens, key bindings, fields"
+section "Terminal UI (shrinkray setup): screens, key bindings, buttons, fields"
 grep -nE '^class .*(Screen|App)\b|\("[a-z+_]+", "[a-z_.]+", "[^"]+"\)' src/shrinkray/tui.py 2>/dev/null |
     sed -E 's/^([0-9]+):\s*/tui.py:\1 /' | rows
+# buttons are where the control actions live (pause has no key binding)
+grep -nE 'Button\("' src/shrinkray/tui.py 2>/dev/null | sed -E 's/^([0-9]+):\s*/tui.py:\1 /' | cut -c1-150 | rows
 grep -nE '^\s+Field\(' src/shrinkray/tui.py 2>/dev/null | sed -E 's/^([0-9]+):\s*/tui.py:\1 /' | cut -c1-150 | rows
 
 section "Config keys (ConfigModel): each one - default, bounds, and what refuses a bad value"

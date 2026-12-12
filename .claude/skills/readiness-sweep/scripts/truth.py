@@ -356,6 +356,33 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
             edges_only += strength == "edges"
             if show_all:
                 print(f"  untouched      {path} ({strength} hash)")
+        elif (
+            path.endswith(SIDECAR_SUFFIX)
+            and (restored := path.removesuffix(SIDECAR_SUFFIX)) in new
+            and new[restored]["fingerprint"] == entry["fingerprint"]
+        ):
+            # `retained` recover: the original went back to its own path, which
+            # held the encode before - own_home() does not accept a path that
+            # existed before, so this case is named here
+            claimed.add(restored)
+            same_file = (
+                "same inode, renamed"
+                if new[restored]["inode"] == entry["inode"]
+                else "DIFFERENT inode: copied, not renamed"
+            )
+            print(
+                f"  recovered      {path}\n                 bytes back at {restored} ({same_file}, {strength} hash)"
+            )
+        elif (
+            current
+            and path + SIDECAR_SUFFIX in old
+            and current["fingerprint"] == old[path + SIDECAR_SUFFIX]["fingerprint"]
+        ):
+            # the encode that stood here gave way to its retained original
+            print(
+                f"  recovered      {path}: its retained original is back at this path; the encode"
+                f" that stood here ({gib(entry['size'])}) is gone, as a recover intends"
+            )
         elif home := own_home(
             path, entry, by_print.get(entry["fingerprint"], []), old, new, claimed
         ):

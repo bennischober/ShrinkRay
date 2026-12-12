@@ -175,6 +175,10 @@ Running HEAD's source on them tests a mix nobody ships. Build an image from HEAD
     # before switching here would otherwise pass.
     [ -z "$(git -C "$REPO" status --porcelain -- ui)" ] ||
         die "ui/ has uncommitted changes: ui/dist would not be HEAD's dashboard"
+    # src/, tools/ and the config are mounted live: what the instance runs is
+    # the working tree, and the meta file records it as HEAD
+    [ -z "$(git -C "$REPO" status --porcelain -- src tools container-config.json)" ] ||
+        die "src/, tools/ or container-config.json has uncommitted changes: the instance would run code no commit names"
     built="$(stat -c %Y "$REPO/ui/dist/index.html")"
     newest="$(git -C "$REPO" log -1 --format=%ct -- ui)"
     moved="$(git -C "$REPO" reflog -1 --date=unix --format=%gd HEAD 2>/dev/null | tr -dc 0-9)"
@@ -313,15 +317,7 @@ subcommand="${1:-}"
 # which also counts a sweep with no container yet or only a killed one -
 # nothing here acts without an explicit SWEEP.
 case "$subcommand" in "" | ls | -h | --help) guard=0 ;; *) guard=1 ;; esac
-if [ -z "${SWEEP:-}" ] && [ "$guard" = 1 ]; then
-    resolved="$(workspace_name)" others=""
-    for folder in "$SWEEP_ROOT"/*/; do
-        [ -d "$folder" ] || continue
-        ws="$(basename "$folder")"
-        [ "$ws" != "$resolved" ] && workspace_in_use "$ws" && others+="$ws "
-    done
-    [ -z "$others" ] || die "another sweep may be in progress ($others): call with SWEEP='<your workspace>' so this cannot act on theirs"
-fi
+[ "$guard" = 0 ] || guard_other_sweeps || exit 2
 
 case "$subcommand" in
     up)
@@ -337,7 +333,10 @@ case "$subcommand" in
         echo "$port" >"$dir/port"
         media_spec="$media:/media"
         [ "$ro_media" = 1 ] && media_spec="$media_spec:ro"
+        # the entrypoint runs as PUID/PGID (default 1000): the sweeping user's
+        # ids, so the library copy is writable and the 0600 token readable
         docker run --detach --name "$(container_name "$name")" --label "$LABEL" --label "$(workspace_label)" \
+            --env "PUID=$(id -u)" --env "PGID=$(id -g)" \
             --publish "127.0.0.1:$port:8420" --stop-timeout 120 \
             --volume "$media_spec" --volume "$dir/data:/data" \
             "${scratch_mount[@]}" --volume "$dir/output:/output" \
@@ -389,6 +388,7 @@ case "$subcommand" in
         fi
         rc=0
         docker run --rm --name "$(container_name "$name-run-$$")" --label "$LABEL" --label "$(workspace_label)" \
+            --env "PUID=$(id -u)" --env "PGID=$(id -g)" \
             --volume "$media_spec" "${scratch_mount[@]}" --volume "$dir/output:/output" \
             --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}" || rc=$?
         if [ "$with_data" != 1 ]; then

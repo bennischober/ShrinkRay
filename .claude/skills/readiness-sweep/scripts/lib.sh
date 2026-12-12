@@ -43,3 +43,27 @@ workspace_in_use() {
     [ -n "$(docker ps -a --filter "label=$LABEL" --filter "label=shrinkray.sweep.workspace=$1" -q 2>/dev/null)" ] ||
         { [ ! -f "$SWEEP_ROOT/$1/report.md" ] && [ "$(workspace_idle_minutes "$1")" -lt 120 ]; }
 }
+
+# With two sweeps on the machine, a call that lost its SWEEP= prefix resolves
+# to CURRENT - perhaps the other sweep's workspace (preflight.sh --new leaves
+# CURRENT alone while that one is in use) - and would write into it. So while
+# any other workspace may be in use, a script that resolves the workspace
+# acts only with an explicit SWEEP. Python scripts run this file with "guard".
+guard_other_sweeps() {
+    [ -z "${SWEEP:-}" ] || return 0
+    local resolved others="" folder ws
+    resolved="$(basename "$(sweep_dir)")" || return 1
+    for folder in "$SWEEP_ROOT"/*/; do
+        [ -d "$folder" ] || continue
+        ws="$(basename "$folder")"
+        if [ "$ws" != "$resolved" ] && workspace_in_use "$ws"; then others+="$ws "; fi
+    done
+    [ -z "$others" ] || {
+        echo "readiness-sweep: another sweep may be in progress ($others): call with SWEEP='<your workspace>' so this cannot act on theirs" >&2
+        return 2
+    }
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${1:-}" = guard ]; then
+    guard_other_sweeps
+fi

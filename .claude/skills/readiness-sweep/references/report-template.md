@@ -36,5 +36,5 @@ Rules for the text:
 
 - Every number in it comes from the ledger. Count the rows; do not estimate.
 - "Verified" means run and observed. Anything else is called what it is.
-- No film titles, file names, tokens, user names or local paths. Run `leakcheck.py` on the file before posting.
+- No film titles, file names, tokens, user names or local paths. Run `leakcheck.py --media <repository>/test_media` on the file before posting.
 - If the sweep was partial, the first line says so and the verdict line reads "no verdict: partial sweep (<scope>)".

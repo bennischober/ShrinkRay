@@ -23,8 +23,11 @@ script. It cannot recognise a title it has never seen, so read the draft too.
 from __future__ import annotations
 
 import argparse
+import getpass
 import itertools
+import os
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -201,6 +204,21 @@ def media_phrases(directories: list[Path]) -> dict[str, str]:
     return phrases
 
 
+def local_group() -> str:
+    try:
+        import grp
+
+        return grp.getgrgid(os.getgid()).gr_name
+    except (ImportError, KeyError):  # no grp on Windows; an unnamed gid
+        return ""
+
+
+def git_config(key: str) -> str:
+    return subprocess.run(
+        ["git", "config", "--get", key], capture_output=True, text=True, check=False
+    ).stdout.strip()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -210,8 +228,12 @@ def main() -> int:
     parser.add_argument("drafts", type=Path, nargs="+")
     args = parser.parse_args()
 
-    # a mistyped or relative --media would otherwise check against nothing
-    # and still say "clean"
+    # a missing, mistyped or relative --media would otherwise check against
+    # nothing and still say "clean"
+    if not args.media:
+        sys.exit(
+            "leakcheck.py: give --media <absolute path of test_media> (and any other folder real media came from)"
+        )
     missing = [str(directory) for directory in args.media if not directory.is_dir()]
     if missing:
         sys.exit(
@@ -238,6 +260,16 @@ def main() -> int:
         "a home-directory path": re.compile(r"(/home/|/Users/|[A-Za-z]:\\Users\\)[^\s/\\]+"),
         "a drive-letter path": re.compile(r"\b[A-Za-z]:\\[^\s`]+"),
     }
+    # who and where this runs: an `ls -l` or `stat` line from an ownership
+    # check prints the login and group, a prompt or log the host name
+    for label, value in (
+        ("the local user name", getpass.getuser()),
+        ("the local group name", local_group()),
+        ("the host name", socket.gethostname().split(".")[0]),
+        ("the git user name", git_config("user.name")),
+    ):
+        if value and len(value) >= 3:
+            patterns[label] = re.compile(rf"(?<![\w-]){re.escape(value)}(?![\w-])", re.IGNORECASE)
     # noreply addresses are attribution, not personal data
     allowed_mail = re.compile(r"noreply@|@users\.noreply\.github\.com|@example\.(com|org)")
 
