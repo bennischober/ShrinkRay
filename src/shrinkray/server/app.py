@@ -1061,8 +1061,10 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
         "watcher_error": watch_mod.WATCHER_ERROR,
-        # the worker's liveness and, when it gave up, why (issue #649): a
-        # dead worker is never a silent one
+        # the worker's liveness and, when it gave up, why (issue #649). Both
+        # also read stopped with a null error before they start: at every
+        # start they wait for the interrupted-swap recovery walk (issue #774),
+        # a window nothing tells apart yet (issue #840)
         "worker": "running" if alive and not fatal else "stopped",
         "worker_error": fatal,
         "database": str(s.db_file),
@@ -1290,8 +1292,10 @@ def snapshot(
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs
             "watcher_error": watch_mod.WATCHER_ERROR,
-            # the worker's liveness and, when it gave up, why (issue #649): a
-            # dead worker is never a silent one
+            # the worker's liveness and, when it gave up, why (issue #649). Both
+            # also read stopped with a null error before they start: at every
+            # start they wait for the interrupted-swap recovery walk (issue #774),
+            # a window nothing tells apart yet (issue #840)
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
             "database": str(s.db_file),
