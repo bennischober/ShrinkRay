@@ -1031,6 +1031,38 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_a_staging_only_source_exits_1_and_is_kept(self) -> None:
+        """Round 7, finding 2: `retained recover --dir` never discards the
+        staging copy of a source whose retained original is gone."""
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).unlink()
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
+
+    def test_a_dry_run_touches_nothing_and_takes_no_slot(self) -> None:
+        """Round 7, finding 3: `encode --dry-run` on a file whose swap was
+        interrupted reports what a real run would do and leaves the staging
+        copy, the retained original and the lock state exactly as they were."""
+        from shrinkray import replace
+
+        folder = self.source.parent
+        before = sorted((p.name, p.read_bytes()) for p in folder.iterdir())
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.restore_interrupted_source") as restore,
+            patch("shrinkray.engine.lock.acquire_encode_slot") as acquire,
+        ):
+            result = CliRunner().invoke(app, ["encode", "--dry-run", str(self.source)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        restore.assert_not_called()
+        acquire.assert_not_called()
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in folder.iterdir()), before)
+        self.assertFalse((folder / ".shrinkray_encode.lock").exists())
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
     def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
         """Round 4, finding 4: a discard that failed is not a success."""
         from shrinkray import replace

@@ -251,6 +251,64 @@ def _discard(path: Path) -> bool:
     return True
 
 
+class StagingOnly(RuntimeError):
+    """The source path is empty and only its staging copy remains.
+
+    Recovery never decides this state: the staging copy may be the file's only
+    content. The message is `staging_only_reason`'s, telling the operator what
+    to inspect and rename by hand.
+    """
+
+
+def swap_interrupted(source: Path) -> bool:
+    """Tells whether a source is in the between-the-renames state.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when its path is empty while its retained original and
+        its staging copy are both beside it - the state `recover` restores.
+    """
+    return (
+        not source.exists()
+        and retained_path_for(source).exists()
+        and staging_path_for(source).exists()
+    )
+
+
+def staging_only(source: Path) -> bool:
+    """Tells whether a source's path is empty with only its staging copy left.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True for the state recovery never decides (`StagingOnly`).
+    """
+    return (
+        not source.exists()
+        and staging_path_for(source).exists()
+        and not retained_path_for(source).exists()
+    )
+
+
+def staging_only_reason(source: Path) -> str:
+    """Words the staging-only state for the operator (one wording everywhere).
+
+    Args:
+        source (Path): The library file whose path is empty.
+
+    Returns:
+        str: What remains, why it is left alone, and the manual step.
+    """
+    return (
+        "the source path is empty and only a staging copy remains; it may be the "
+        f"file's only content - inspect '{staging_path_for(source)}' and rename it to "
+        f"'{source}' by hand if complete"
+    )
+
+
 def recover(source: Path) -> str:
     """Resolves an interrupted swap in one source's directory.
 
@@ -266,8 +324,13 @@ def recover(source: Path) -> str:
     - source absent, retained present, no staging: the second rename
       succeeded but the ledger row is missing. Report it so the caller can
       record it; the library is consistent either way.
-    - staging present, no source, no retained: the staging copy is orphaned
-      debris from a failed copy. Discard it.
+    - staging present, no source, no retained: never left by ShrinkRay's
+      own swap (`stage` runs only while the source exists, and `swap`'s
+      first rename creates the retained original), so something outside
+      removed a file - most likely the retained original, deleted after a
+      crash between the renames. The staging copy is then the complete,
+      size-verified encode and possibly the only bytes left for that path:
+      it is never discarded (`StagingOnly`, issue #774 round 7).
 
     Args:
         source (Path): The library file.
@@ -279,6 +342,8 @@ def recover(source: Path) -> str:
     Raises:
         OSError: A rename failed, or the staging copy could not be removed
             (the message says whether the original was restored first).
+        StagingOnly: The source path is empty and only a staging copy
+            remains; nothing was touched.
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
@@ -300,9 +365,7 @@ def recover(source: Path) -> str:
             )
         return "restored the original"
     if staged_exists:
-        if not _discard(staged):
-            raise OSError(f"the staging copy '{staged}' could not be removed (logged above)")
-        return "discarded an orphaned staging copy"
+        raise StagingOnly(staging_only_reason(source))
     if retained_exists:
         return "source missing with its original retained"
     return "clean"
@@ -365,6 +428,9 @@ def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryRepor
         source = folder / name[: -len(STAGING_SUFFIX)]
         try:
             outcome = recover(source)
+        except StagingOnly as refusal:
+            report.failed[str(source)] = f"left alone: {refusal}"
+            continue
         except OSError as error:
             report.failed[str(source)] = f"recovery stopped: {error}"
             continue

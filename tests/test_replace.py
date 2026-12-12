@@ -240,6 +240,19 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(replace.recover(self.source), "discarded an orphaned staging copy")
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
 
+    def test_a_staging_only_source_is_never_discarded(self) -> None:
+        """Issue #774 round 7, finding 2: the source path empty and ONLY its
+        staging copy left is not a state ShrinkRay's own swap produces - the
+        retained original was removed from outside, and the staging copy may
+        be the file's only content. recover refuses and touches nothing."""
+        self.staged.write_bytes(b"NEW")
+        self.source.unlink()
+        with self.assertRaises(replace.StagingOnly) as ctx:
+            replace.recover(self.source)
+        self.assertEqual(self.staged.read_bytes(), b"NEW")
+        self.assertIn("may be the file's only content", str(ctx.exception))
+        self.assertIn(f"rename it to '{self.source}'", str(ctx.exception))
+
     def test_a_completed_swap_is_left_alone(self) -> None:
         """source and retained both present: the swap finished (or never
         started), so recovery must not touch either file."""
@@ -467,6 +480,46 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         self.assertIn("original restored", report.failed[str(source)])
         self.assertEqual(report.resolved, {})
+
+    def test_the_walk_files_a_staging_only_source_as_failed(self) -> None:
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        staged = replace.staging_path_for(source)
+        staged.write_bytes(b"NEW")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(staged.read_bytes(), b"NEW")
+        self.assertEqual(report.resolved, {})
+        self.assertIn("only a staging copy remains", report.failed[str(source)])
+
+    def test_taking_the_slot_never_discards_a_staging_only_source(self) -> None:
+        """guard_encodes' recovery on taking the slot - before every encode
+        in the folder - leaves the staging-only state alone and logs it."""
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        staged = replace.staging_path_for(source)
+        staged.write_bytes(b"NEW")
+        with (
+            mock.patch.object(lock_mod, "log_error") as log_error,
+            lock_mod.guard_encodes(folder, holder="watch"),
+        ):
+            self.assertEqual(staged.read_bytes(), b"NEW")
+        self.assertTrue(staged.exists())
+        self.assertIn(str(source), log_error.call_args.args[0])
+        self.assertIn("only a staging copy remains", log_error.call_args.args[0])
+
+    def test_a_named_staging_only_source_takes_no_slot(self) -> None:
+        """restore_interrupted_source returns the manual step for the
+        caller's visible skip, without taking the slot."""
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        with mock.patch.object(lock_mod, "guard_encodes") as guard:
+            reason = lock_mod.restore_interrupted_source(source, "encode-job")
+        guard.assert_not_called()
+        self.assertIn("only a staging copy remains", reason or "")
 
     def test_recover_folder_does_not_descend(self) -> None:
         """The slot holder's recovery covers its own folder only: a

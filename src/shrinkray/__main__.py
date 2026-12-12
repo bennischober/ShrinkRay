@@ -40,7 +40,12 @@ from shrinkray.engine.scan import (
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import file_scope, log, log_error, log_warning
-from shrinkray.replace import STAGING_DIR_PREFIX
+from shrinkray.replace import (
+    STAGING_DIR_PREFIX,
+    staging_only,
+    staging_only_reason,
+    swap_interrupted,
+)
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
 )
@@ -376,9 +381,21 @@ def encode(
         # would be re-encoded/re-probed)
         # a named file whose swap a crash interrupted is put back first, through
         # the folder's slot, or the resolution below reports it as missing
-        # (issue #774 round 6); a glob names no single file
+        # (issue #774 round 6); a glob names no single file. A dry run takes
+        # no slot and touches nothing: it says what a real run would do
         if not any(char in path for char in "*?"):
-            refused = restore_interrupted_source(Path(path), "encode-cli")
+            named = Path(path)
+            if dry_run and swap_interrupted(named):
+                log_warning(
+                    f"'{path}' has an interrupted swap (its original is retained beside "
+                    "the empty path); a real run restores it first - this dry run "
+                    "leaves it untouched"
+                )
+                raise typer.Exit(0)
+            if dry_run and staging_only(named):
+                log_error(f"'{path}': {staging_only_reason(named)}")
+                raise typer.Exit(1)
+            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
             if refused is not None:
                 log_error(f"'{path}': interrupted swap not recovered: {refused}")
                 raise typer.Exit(1)

@@ -52,8 +52,9 @@ from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import (
     ClaimRefused,
     recover_folder,
-    retained_path_for,
-    staging_path_for,
+    staging_only,
+    staging_only_reason,
+    swap_interrupted,
 )
 
 # how often the holder proves it is still alive (a touch of the lock file)
@@ -590,18 +591,23 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
     it; the caller then reads the restored file as usual.
 
     Args:
-        source (Path): The named file; nothing happens when it exists or no
-            interrupted-swap sibling (staging copy or retained original) does.
+        source (Path): The named file; the slot is taken only when its path
+            is empty with its retained original and staging copy beside it
+            (`replace.swap_interrupted`).
         holder (str): The label naming the caller in a rival's busy message.
 
     Returns:
         str | None: None when there was nothing to do or the slot was taken
-        (the recovery logged its outcome); otherwise why the slot could not
-        be taken, for the caller to report as a skip.
+        (the recovery logged its outcome); otherwise why the file was not
+        restored - the slot could not be taken, or only a staging copy
+        remains (`replace.staging_only_reason`) - for the caller to report
+        as a skip.
     """
-    if source.exists():
-        return None
-    if not (staging_path_for(source).exists() or retained_path_for(source).exists()):
+    if staging_only(source):
+        # recovery never decides this state (the staging copy may be the
+        # file's only content): no slot, the operator's manual step instead
+        return staging_only_reason(source)
+    if not swap_interrupted(source):
         return None
     try:
         with guard_encodes(source.parent, holder):

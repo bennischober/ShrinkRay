@@ -26,7 +26,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.logger import log_error
-from shrinkray.replace import SwapError, retained_path_for, staging_path_for
+from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
@@ -728,11 +728,11 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     no longer probe cleanly, orphaned outputs (an encode row's output
     file whose source row is gone), the interrupted-swap states (issue
     #774) - a missing source with its retained original AND staging copy,
-    a missing source with only a staging copy, and a staging copy silent
-    past the scratch floor beside a present source each name the recover
-    command; a missing source whose retained original has NO staging copy
-    names the original's path and no command, because the recover command
-    would not find it - and stale probe-scratch workdirs on the configured
+    and a staging copy silent past the scratch floor beside a present
+    source, name the recover command; a missing source whose retained
+    original has NO staging copy names the original's path, and a missing
+    source with ONLY a staging copy names the manual step (that copy may be
+    the file's only content), neither with a command - and stale probe-scratch workdirs on the configured
     scratch root (crash debris; ``stale_scratch_findings``).
     Read-only: doctor never repairs, delete-flagging stays the scan's job
     (grace period semantics).
@@ -753,14 +753,16 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         if not path.exists():
             # the interrupted-swap states the boot recovery exists for
             # (issue #774): a source missing between the swap's two renames
-            # has its original retained beside it and an orphaned staging
-            # copy - that state is repaired by the recover command, which
-            # doctor names instead of reporting a generic dead path. A
-            # retained original WITHOUT a staging copy is a completed swap
-            # whose new file is gone: the recover command discovers swaps
-            # via staging files and would restore nothing there, so the
-            # finding says what is on disk and leaves the decision to the
-            # operator (issue #774 review, finding 2)
+            # has its original retained beside it and its staging copy - that
+            # state is repaired by the recover command, which doctor names
+            # instead of reporting a generic dead path. A retained original
+            # WITHOUT a staging copy is a completed swap whose new file is
+            # gone: the recover command discovers swaps via staging files and
+            # would restore nothing there, so the finding says what is on disk
+            # and leaves the decision to the operator (issue #774 review,
+            # finding 2). A staging copy WITHOUT a retained original may be
+            # the file's only content (round 7, finding 2): no command, the
+            # manual step only
             recover_command = f'shrinkray retained recover --dir "{path.parent}"'
             retained = retained_path_for(path)
             if retained.exists():
@@ -780,8 +782,8 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 findings.append(
                     DoctorFinding(
                         movie=row["path"],
-                        issue="orphaned staging copy",
-                        detail=f"clean it up with: {recover_command}",
+                        issue="source missing, only a staging copy remains",
+                        detail=staging_only_reason(path),
                     )
                 )
                 continue

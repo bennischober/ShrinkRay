@@ -2786,25 +2786,32 @@ class TestDb(unittest.TestCase):
             self.assertIn(str(retained), findings[0].detail or "")
             self.assertNotIn("retained recover", findings[0].detail or "")
 
-    def test_doctor_points_at_the_recover_command_for_orphaned_staging(self):
-        """Issue #774: an orphaned staging copy beside a missing source is
-        the swap's other interrupted state; doctor names the command."""
+    def test_doctor_never_offers_to_clean_up_a_staging_only_source(self):
+        """Issue #774 round 7, finding 2: a missing source with ONLY its
+        staging copy left is never produced by ShrinkRay's own swap - the
+        retained original was removed from outside, and the staging copy may
+        be the file's only content. Doctor names the manual step, with no
+        command and no "orphaned" wording."""
 
         from shrinkray import replace, service
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             movie = root / "gone.mkv"  # never created
-            replace.staging_path_for(movie).write_bytes(b"NEW")
+            staged = replace.staging_path_for(movie)
+            staged.write_bytes(b"NEW")
             db.upsert_file(self.connection, self._record(str(movie)))
             findings = service.doctor(self.connection)
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].movie, str(movie))
-            self.assertEqual(findings[0].issue, "orphaned staging copy")
-            self.assertIn(
-                f'shrinkray retained recover --dir "{movie.parent}"',
-                findings[0].detail or "",
-            )
+            self.assertEqual(findings[0].issue, "source missing, only a staging copy remains")
+            detail = findings[0].detail or ""
+            self.assertIn("may be the file's only content", detail)
+            self.assertIn(str(staged), detail)
+            self.assertIn(f"rename it to '{movie}'", detail)
+            self.assertNotIn("retained recover", detail)
+            self.assertNotIn("orphaned", findings[0].issue + detail)
+            self.assertTrue(staged.exists())
 
     def test_doctor_reports_a_dead_staging_copy_beside_a_present_source(self):
         """Issue #774 round 3, finding 3: a crash during the stage's long

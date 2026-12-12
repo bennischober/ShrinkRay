@@ -391,8 +391,13 @@ swap a crash interrupted; a folder another encoder is working in is left alone a
 and the command then exits 1 (as it does when a folder could not be read or locked, or a
 file could not be moved). The resident app runs the same walk over its folders in the
 background at every start, and every encode first resolves an interrupted swap in the
-folder it works in. Deleting an original is your own action, once you are satisfied with
-the result.
+folder it works in. Resolving means: an original whose swap stopped between its two
+renames is renamed back, and the unfinished copy of an interrupted staging step beside a
+present file is removed. A file whose path is empty with only its
+`<name>.shrinkray-staging` copy left (its original was deleted) is never touched: that
+copy may be the file's only content, so `recover` and `doctor` name it and leave the
+rename to you. Deleting an original is your own action, once you are satisfied with the
+result.
 
 ### `doctor` — check the toolchain and the library
 
