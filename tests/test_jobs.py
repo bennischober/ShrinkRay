@@ -623,6 +623,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -689,6 +690,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -833,6 +835,7 @@ class TestJobs(unittest.TestCase):
         out_dir.mkdir()
         bus = jobs.ProgressBus()
         queue = jobs.JobQueue(self.connection, bus)
+        queue.output_folder = out_dir  # the folder this start validated
         job = queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -1025,6 +1028,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1095,6 +1099,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1144,6 +1149,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1904,6 +1910,7 @@ class TestJobs(unittest.TestCase):
         # never left RUNNING). On posix the missing-path case above completes
         # cleanly, so this is the only test of the crash path on every platform
         root = Path(self.tmp.name)
+        self.queue.output_folder = root / "out"  # the folder this start validated
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,

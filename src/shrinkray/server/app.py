@@ -448,7 +448,7 @@ class AppState:
     blocking each other across processes.
     """
 
-    def __init__(self, db_file: Path) -> None:
+    def __init__(self, db_file: Path, output_folder: Path | None = None) -> None:
         """Initializes the app state.
 
         Jobs left 'running' by a previous app instance are marked interrupted
@@ -457,6 +457,11 @@ class AppState:
 
         Args:
             db_file (Path): The sqlite database file.
+            output_folder (Path | None): The output folder this start
+                validated ($SHRINKRAY_WATCH_OUTPUT), or None to encode in
+                place. A restored encode job naming another folder is
+                refused, never written into a folder this start did not
+                check (issue #775 round 29).
         """
         self.db_file = db_file
         self.db_lock = threading.RLock()
@@ -464,6 +469,7 @@ class AppState:
         try:
             self.bus = ProgressBus()
             self.queue = JobQueue(self.connection, bus=self.bus, connection_lock=self.db_lock)
+            self.queue.output_folder = output_folder
             # the db file's folder is the data folder the terminal UI shares
             # its cancel requests in (issue #621); the same folder the pause
             # flag lives in
@@ -1994,7 +2000,7 @@ def run_app(
     # every refusal of the output folder happens before the database opens,
     # before swap recovery, the worker, the backlog and the watcher
     watch_output_path = _watch_output_folder()
-    state = AppState(db_file)
+    state = AppState(db_file, output_folder=watch_output_path)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side
     # effect

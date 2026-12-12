@@ -106,6 +106,7 @@ class TestWatchOutputEnv(unittest.TestCase):
         start_watch = self._boot()
         args = start_watch.call_args[0]
         self.assertIsNone(args[2], "no env var must mean in-place (None)")
+        self.assertIsNone(self.app_state.call_args.kwargs["output_folder"])
 
     def test_a_set_var_is_threaded_to_the_watcher(self) -> None:
         out = Path(self.tmp.name) / "out"
@@ -115,6 +116,8 @@ class TestWatchOutputEnv(unittest.TestCase):
         args = start_watch.call_args[0]
         self.assertEqual(args[2], out.resolve())
         self.assertTrue(out.is_dir(), "the output dir is created at boot")
+        # the queue learns the folder this start validated (round 29)
+        self.assertEqual(self.app_state.call_args.kwargs["output_folder"], out.resolve())
 
     def test_a_missing_dir_is_created_at_boot(self) -> None:
         out = Path(self.tmp.name) / "made" / "by" / "boot"
@@ -1197,6 +1200,52 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         )
         self.assertIn("remove it to have the file re-encoded", outcome["error"])
         self.assertEqual(target.read_bytes(), b"AA")
+
+    def test_a_restored_job_for_another_output_folder_writes_nothing(self) -> None:
+        """Round 29: a queued job keeps the folder it was queued with; after
+        a restart that unset the variable or named another folder, the job is
+        refused per file with the reason, and nothing is created in the old
+        folder (which this start never checked)."""
+        gone = self.base / "unmounted-output"
+        job = self.state.queue.enqueue(
+            jobs_module.Job(
+                kind=jobs_module.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.movies[0])],
+                    "roots": [str(self.library)],
+                    "output_dir": str(gone),
+                    "quality": True,
+                },
+            )
+        )
+        for current, expected in ((None, "encodes in place"), (self.out, f"uses '{self.out}'")):
+            with self.subTest(current=current):
+                self.state.queue.output_folder = current
+                with contextlib.ExitStack() as stack:
+                    for seam in _encode_seams(AssertionError("no encode for a stale folder")):
+                        stack.enter_context(seam)
+                    result = jobs_module.execute_encode(
+                        job, self.state.connection, threading.Event(), queue=self.state.queue
+                    )
+                outcome = result["outcomes"][0]
+                self.assertEqual(outcome["movie"], str(self.movies[0]))
+                self.assertEqual(outcome["state"], "skipped")
+                self.assertIn(f"queued for the output folder '{gone}'", outcome["error"])
+                self.assertIn(expected, outcome["error"])
+                self.assertFalse(gone.exists(), "nothing is created in the old folder")
+
+    def test_a_job_for_this_starts_output_folder_runs(self) -> None:
+        """The check lets a job through when its folder is the one this start
+        validated."""
+        job = self._watcher_jobs()[0]
+        self.state.queue.output_folder = self.out
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(_encoded):
+                stack.enter_context(seam)
+            result = jobs_module.execute_encode(
+                job, self.state.connection, threading.Event(), queue=self.state.queue
+            )
+        self.assertEqual(result["outcomes"][0]["state"], "encoded")
 
     def test_a_turned_away_run_removes_nothing_outside_the_slot(self) -> None:
         """Rounds 18-19: the resident pipeline can turn the file away before

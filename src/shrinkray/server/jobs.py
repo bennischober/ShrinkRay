@@ -343,6 +343,12 @@ class JobQueue:
         """
         self._connection = connection
         self._bus = bus
+        # the output folder THIS start validated ($SHRINKRAY_WATCH_OUTPUT,
+        # issue #775 round 29), set by the app at boot. A restored encode job
+        # keeps the folder it was queued with, which this start may have
+        # dropped or never checked (unset, unmounted, now overlapping a
+        # root), so execute_encode refuses a job naming another one.
+        self.output_folder: Path | None = None
         self._connection_lock = connection_lock
         self._lock = threading.Lock()
         self._pending: list[Job] = []
@@ -1506,6 +1512,31 @@ def execute_plan(
     return {"plans": plans, "cancelled": cancel.is_set()}
 
 
+def _stale_output_folder(output_dir: Path | None, queue: "JobQueue | None") -> str | None:
+    """Why a job's output folder is not the one this start validated.
+
+    Args:
+        output_dir (Path | None): The folder the job was queued with, or None
+            for an in-place job (kept as queued; docs/docker.md).
+        queue (JobQueue | None): The resident queue, which carries the folder
+            this start validated; None outside the worker.
+
+    Returns:
+        str | None: The skip reason, or None when the job may run.
+    """
+    if output_dir is None or queue is None:
+        return None
+    current = queue.output_folder
+    if current is not None and os.path.normcase(str(current)) == os.path.normcase(str(output_dir)):
+        return None
+    now = f"uses '{current}'" if current is not None else "encodes in place"
+    return (
+        f"queued for the output folder '{output_dir}', which this start does not use "
+        f"(it {now}): the file is left alone; queue it again to encode it with this "
+        "start's setting"
+    )
+
+
 def execute_encode(
     job: Job,
     connection: sqlite3.Connection,
@@ -1553,6 +1584,13 @@ def execute_encode(
     raw_output_dir = payload.get("output_dir")
     output_dir = Path(raw_output_dir) if raw_output_dir else None
     first = payload_paths(payload)
+    stale = _stale_output_folder(output_dir, queue)
+    if stale is not None:
+        return {
+            "outcomes": [{"movie": str(path), "state": "skipped", "error": stale} for path in first]
+            or [{"movie": "*", "state": "skipped", "error": stale}],
+            "cancelled": False,
+        }
     layout: MirroredLayout | None = None
     root: Path | None = None
     if output_dir is not None:

@@ -159,7 +159,10 @@ the killed run's encode lock left to its heartbeat.
    and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it
    was enqueued with: it fails once and stays failed (a failed job is never retried),
    and the file is covered only by a fresh job, such as the next boot's backlog or a
-   later watcher submission.
+   later watcher submission. The reverse holds too: a queued job that names an output
+   folder this start does not use (the variable was unset or changed across a restart)
+   skips each of its files with that reason and writes nothing into the old folder,
+   which this start never checked.
 
 ## The ask
 
