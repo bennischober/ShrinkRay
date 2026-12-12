@@ -149,8 +149,10 @@ the killed run's encode lock left to its heartbeat.
    file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
    `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
    only once recorded, never over a file that appeared there meanwhile: a failed
-   encode removes its partial, and the next run of a file whose encode was killed
-   (a crash or power loss) removes the partial it left. A file
+   encode removes its partial. A killed encode's partial (a crash or power loss) is
+   removed when that file next reaches its encode; a file turned away before its
+   encode, or whose source is gone, leaves it as a hidden `.shrinkray-partial-*` file
+   that may be deleted by hand. A file
    matching that file's last recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it
