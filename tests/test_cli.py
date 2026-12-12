@@ -460,10 +460,14 @@ class TestServeRefusalIsOneLine(unittest.TestCase):
 
     def test_a_value_error_is_logged_and_exits_without_a_traceback(self) -> None:
         runner = CliRunner()
+        from shrinkray.server.app import StartupRefusal
+
         with (
             patch(
                 "shrinkray.server.app.run_app",
-                side_effect=ValueError("refusing to start without a root: no --root was given."),
+                side_effect=StartupRefusal(
+                    "refusing to start without a root: no --root was given."
+                ),
             ),
             patch("shrinkray.__main__.log_error") as log_error,
         ):

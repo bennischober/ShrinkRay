@@ -117,14 +117,14 @@ def app_command(
     The app owns long-running work; terminal and web UI are just consumers
     of the same engine and database. Stop with Ctrl+C.
     """
-    from shrinkray.server.app import run_app
+    from shrinkray.server.app import StartupRefusal, run_app
 
     # an empty list is refused by run_app: serve must name the folder(s) it
     # may re-encode in place
     roots = [Path(r) for r in root] or None
     try:
         run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
-    except ValueError as error:
+    except StartupRefusal as error:
         # a refusal is the deliberate answer, not a crash: the root, token and
         # toolchain refusals all reach the operator as one logged line (issue
         # #771's "one line naming --root"; typer's renderer would show a

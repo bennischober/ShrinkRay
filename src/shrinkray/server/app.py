@@ -1919,6 +1919,15 @@ def _stop_signal_umbrella() -> Iterator[None]:
             signal.signal(sig, handler)
 
 
+class StartupRefusal(ValueError):
+    """A deliberate startup refusal, not a bug in the resident app.
+
+    The token, toolchain and root checks raise this so the CLI can render the
+    answer as one logged line; every other ``ValueError`` keeps its traceback
+    (hard invariant 5: a real failure must not read as a refusal).
+    """
+
+
 def run_app(
     db_file: Path,
     host: str = "127.0.0.1",
@@ -1957,7 +1966,7 @@ def run_app(
     if not os.environ.get(AUTH_TOKEN_ENV) and token_file:
         _file_token = ensure_token_file(Path(token_file))
     if not _is_loopback(host) and _configured_token() is None:
-        raise ValueError(
+        raise StartupRefusal(
             f"refusing to bind {host} without authentication: set "
             f"${AUTH_TOKEN_ENV} to a secret token, or bind 127.0.0.1. "
             "A published port with no auth is reachable by every device "
@@ -1967,7 +1976,7 @@ def run_app(
 
     problems = all_problems()
     if problems:
-        raise ValueError(
+        raise StartupRefusal(
             "refusing to start on an unusable toolchain:\n  "
             + "\n  ".join(problems)
             + "\nRun the doctor command to see this without starting the app."
@@ -1986,7 +1995,7 @@ def run_app(
             reason = f"--root '{refused_root}' is empty"
         else:
             reason = f"--root '{refused_root}' resolves to the working directory"
-        raise ValueError(
+        raise StartupRefusal(
             f"refusing to start without a root: {reason}. The resident app "
             "re-encodes eligible files in place under every root it watches, "
             "so it must not guess a default (every drive on Windows, the "
