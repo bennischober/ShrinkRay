@@ -26,3 +26,20 @@ sweep_dir() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Minutes since anything in workspace $1 was written.
+workspace_idle_minutes() {
+    local newest
+    newest="$(find "$SWEEP_ROOT/$1" -printf '%T@\n' 2>/dev/null | sort -n | tail -1)"
+    echo $(( ($(date +%s) - ${newest%.*}) / 60 ))
+}
+
+# Whether workspace $1 may belong to a sweep still going on: while any of its
+# containers exists (a killed instance is a stopped one, so not only running
+# ones), or, with no report yet, while anything in it was written in the last
+# two hours - a sweep is busy without containers too (before its first up,
+# staging, snapshots, drafts).
+workspace_in_use() {
+    [ -n "$(docker ps -a --filter "label=$LABEL" --filter "label=shrinkray.sweep.workspace=$1" -q 2>/dev/null)" ] ||
+        { [ ! -f "$SWEEP_ROOT/$1/report.md" ] && [ "$(workspace_idle_minutes "$1")" -lt 120 ]; }
+}

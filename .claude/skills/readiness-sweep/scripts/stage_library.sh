@@ -6,6 +6,7 @@
 #
 # Usage: stage_library.sh [--dest DIR] [--long-minutes N] [--many N]
 #                         [--hostile-names] [--fresh] [--real FILE]...
+#        stage_library.sh --real-only --dest DIR --real FILE [--real FILE]...
 #        stage_library.sh --help
 #
 # It starts generating as soon as it is called; --help only prints this.
@@ -24,6 +25,9 @@
 #                      place would reach the original through a hard link. The
 #                      neutral name keeps the film's title out of every log,
 #                      capture and draft the sweep produces.
+#   --real-only        copy the --real films and nothing else: no synthetic
+#                      fixtures beside them (they would queue ahead of a film
+#                      whose timing is measured) and no ffmpeg on the host.
 #
 # Why these recipes: the encode decision measures VMAF, and synthetic noise or
 # fine test patterns top out far below the target at any CRF (they are skipped
@@ -33,7 +37,7 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
-dest="" long_minutes=20 many=0 hostile=0 fresh=0 real=()
+dest="" long_minutes=20 many=0 hostile=0 fresh=0 real=() real_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
@@ -43,15 +47,11 @@ while [ $# -gt 0 ]; do
         --hostile-names) hostile=1; shift ;;
         --fresh) fresh=1; shift ;;
         --real) real+=("$2"); shift 2 ;;
+        --real-only) real_only=1; shift ;;
         *) echo "unknown option '$1'" >&2; exit 2 ;;
     esac
 done
 [ -n "$dest" ] || dest="$(sweep_dir)/media"
-have ffmpeg || { echo "ffmpeg is needed to generate the fixtures" >&2; exit 2; }
-encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
-for encoder in libx264 libx265 libsvtav1; do
-    grep -q " $encoder " <<<"$encoders" || { echo "this ffmpeg has no $encoder: generate the fixtures where one does" >&2; exit 2; }
-done
 # Confined to the workspace: the script writes fixtures beside whatever is
 # there and backdates every file under --dest, so pointing it at a folder of
 # real films would touch files the sweep did not create.
@@ -62,6 +62,40 @@ case "$(realpath -m "$dest")/" in
 esac
 mkdir -p "$dest"
 dest="$(cd "$dest" && pwd -P)"
+
+copy_real() {
+    local index=0 source size free extension target
+    for source in "${real[@]}"; do
+        index=$((index + 1))
+        [ -f "$source" ] || { echo "--real: '$source' is not a file" >&2; exit 2; }
+        size="$(stat -c %s "$source")"
+        free="$(df --output=avail -B1 "$dest" | tail -1)"
+        # the copy, the encode's output and its staging file can all exist at once
+        if [ "$free" -lt $((size * 5 / 2)) ]; then
+            echo "--real: not enough room for film $index: $((size / 1073741824)) GiB needs $((size * 5 / 2 / 1073741824)) GiB free, $((free / 1073741824)) GiB are" >&2
+            exit 1
+        fi
+        extension="${source##*.}"
+        target="$dest/real/film-$index/film-$index.$extension"
+        mkdir -p "$(dirname "$target")"
+        [ -f "$target" ] || cp "$source" "$target"
+        [ "$(stat -c %s "$target")" = "$size" ] || { echo "--real: the copy of film $index is not the source's size" >&2; exit 1; }
+    done
+}
+
+if [ "$real_only" = 1 ]; then
+    [ ${#real[@]} -gt 0 ] || { echo "--real-only needs at least one --real FILE" >&2; exit 2; }
+    copy_real
+    [ "$fresh" = 1 ] || find "$dest/real" -type f -exec touch -d '1 hour ago' {} +
+    echo "staged ${#real[@]} real film(s) under $dest/real, nothing else"
+    exit 0
+fi
+
+have ffmpeg || { echo "ffmpeg is needed to generate the fixtures" >&2; exit 2; }
+encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"
+for encoder in libx264 libx265 libsvtav1; do
+    grep -q " $encoder " <<<"$encoders" || { echo "this ffmpeg has no $encoder: generate the fixtures where one does" >&2; exit 2; }
+done
 # beside the library, not in it: a leftover must not be scanned as media
 parts="$(mktemp -d "$(dirname "$dest")/.stage-parts.XXXXXX")"
 trap 'rm -rf "$parts"' EXIT
@@ -175,23 +209,7 @@ if [ "$many" -gt 0 ]; then
     done
 fi
 
-index=0
-for source in "${real[@]}"; do
-    index=$((index + 1))
-    [ -f "$source" ] || { echo "--real: '$source' is not a file" >&2; exit 2; }
-    size="$(stat -c %s "$source")"
-    free="$(df --output=avail -B1 "$dest" | tail -1)"
-    # the copy, the encode's output and its staging file can all exist at once
-    if [ "$free" -lt $((size * 5 / 2)) ]; then
-        echo "--real: not enough room for film $index: $((size / 1073741824)) GiB needs $((size * 5 / 2 / 1073741824)) GiB free, $((free / 1073741824)) GiB are" >&2
-        exit 1
-    fi
-    extension="${source##*.}"
-    target="$dest/real/film-$index/film-$index.$extension"
-    mkdir -p "$(dirname "$target")"
-    [ -f "$target" ] || cp "$source" "$target"
-    [ "$(stat -c %s "$target")" = "$size" ] || { echo "--real: the copy of film $index is not the source's size" >&2; exit 1; }
-done
+copy_real
 
 [ "$fresh" = 1 ] || find "$dest" -type f -exec touch -d '1 hour ago' {} +
 

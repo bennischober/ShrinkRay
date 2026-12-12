@@ -82,10 +82,11 @@ else
     row "synthetic fixtures" "none - tools/generate-test-media.sh makes them (a few MB each)"
 fi
 # Real media is counted and sized, never named: this output gets pasted.
-# Anywhere below test_media, except the sweep's own workspaces, the synthetic
-# fixtures and other generated folders (a leading underscore): a library kept
+# Anywhere below test_media except the sweep's own workspaces and the
+# synthetic fixtures: everything else is the operator's, sorted as they like
+# (a folder with a leading underscore included), and a library kept
 # folder-per-title is the layout the product is made for.
-real="$(find "$REPO/test_media" \( -name synthetic -o -name '_*' \) -prune -o -type f \
+real="$(find "$REPO/test_media" \( -path "$SWEEP_ROOT" -o -path "$REPO/test_media/synthetic" \) -prune -o -type f \
     \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.ts' -o -iname '*.m2ts' -o -iname '*.webm' -o -iname '*.avi' \) \
     -printf '%s\n' 2>/dev/null | sort -n)"
 if [ -n "$real" ]; then
@@ -98,19 +99,11 @@ section "Workspace"
 # Which workspaces exist and what state each is in: a sweep still running
 # beside this one must not be mistaken for an earlier, finished one.
 running_in() { docker ps --filter "label=$LABEL" --filter "label=shrinkray.sweep.workspace=$1" -q 2>/dev/null | wc -l; }
-# minutes since anything in a workspace was written (a sweep can be busy
-# without a container: fetching issues, staging, writing drafts)
-idle_minutes() {
-    local newest
-    newest="$(find "$SWEEP_ROOT/$1" -printf '%T@\n' 2>/dev/null | sort -n | tail -1)"
-    echo $(( ($(date +%s) - ${newest%.*}) / 60 ))
-}
-in_use() { [ "$(running_in "$1")" -gt 0 ] || { [ ! -f "$SWEEP_ROOT/$1/report.md" ] && [ "$(idle_minutes "$1")" -lt 120 ]; }; }
 for folder in "$SWEEP_ROOT"/*/; do
     [ -d "$folder" ] || continue
     ws="$(basename "$folder")"
     live="$(running_in "$ws")"
-    idle="$(idle_minutes "$ws")"
+    idle="$(workspace_idle_minutes "$ws")"
     if [ "$live" -gt 0 ]; then state="IN PROGRESS ($live container(s) running) - another sweep, leave it alone"
     elif [ -f "$folder/report.md" ]; then state="finished: read its ledger's not-covered rows first"
     elif [ "$idle" -lt 120 ]; then state="PROBABLY IN PROGRESS (written $idle min ago, no report) - leave it alone"
@@ -130,7 +123,7 @@ if [ "${1:-}" = "--new" ]; then
     # CURRENT is how the scripts find the workspace when $SWEEP is not set. It
     # is repointed only when no other sweep is using it: a second sweep that
     # repointed it would send the first one's commands to the wrong instances.
-    if [ -n "$current" ] && [ "$current" != "$name" ] && [ -d "$SWEEP_ROOT/$current" ] && in_use "$current"; then
+    if [ -n "$current" ] && [ "$current" != "$name" ] && [ -d "$SWEEP_ROOT/$current" ] && workspace_in_use "$current"; then
         row "CURRENT" "left on $current, which looks in progress"
         echo
         echo "  Another sweep is running. Prefix EVERY script call of this sweep with:"

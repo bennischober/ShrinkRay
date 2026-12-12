@@ -163,15 +163,19 @@ def words(name: str) -> list[str]:
     return [word for word in re.split(r"[\W_]+", name) if word]
 
 
+GENERATED = {"_sweep", "synthetic"}
+
+
 def media_phrases(directories: list[Path]) -> dict[str, str]:
     """Phrases that identify a media file, mapped to a redacted description of their source."""
     phrases: dict[str, str] = {}
     for directory in directories:
         for path in directory.rglob("*"):
-            inside = path.relative_to(directory).parts[:-1]
-            if any(part == "synthetic" or part.startswith("_") for part in inside):
-                continue
-            if path.is_dir() and (path.name == "synthetic" or path.name.startswith("_")):
+            # only the sweep's own folder and the generated fixtures are not
+            # the operator's; any other folder, an underscore one included,
+            # may hold real media
+            parts = path.relative_to(directory).parts
+            if any(part in GENERATED for part in parts):
                 continue
             name = path.name.removesuffix(".shrinkray-original")
             if path.is_file() and Path(name).suffix.lower() not in MEDIA_SUFFIXES:

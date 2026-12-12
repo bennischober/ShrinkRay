@@ -282,10 +282,21 @@ record_meta() {
         echo "dependency_drift=${drift:-none}"
         local binaries
         binaries="$(sweep_dir)/instances/.binaries-$(docker image inspect "$image" --format '{{.Id}}' | cut -c8-19)"
-        [ -f "$binaries" ] || helper_run --entrypoint sh "$image" -c \
-            'ffmpeg -version | head -1 | cut -d" " -f3; HandBrakeCLI --version 2>/dev/null | head -1' 2>/dev/null |
-            tr '\n' ' ' >"$binaries"
-        echo "image_binaries=$(cat "$binaries")"
+        # cached per image only once read: a failed read must neither end the
+        # script silently halfway through this meta nor leave an empty cache
+        # that every later instance would quote as the binaries' versions
+        local versions
+        if [ -f "$binaries" ]; then
+            versions="$(cat "$binaries")"
+        elif versions="$(helper_run --entrypoint sh "$image" -c \
+            'ffmpeg -version | head -1 | cut -d" " -f3; HandBrakeCLI --version 2>/dev/null | head -1' | tr '\n' ' ')" &&
+            [ -n "${versions// /}" ]; then
+            printf '%s' "$versions" >"$binaries"
+        else
+            echo "instance.sh: could not read the image's ffmpeg and HandBrake versions; recorded as unknown" >&2
+            versions="UNKNOWN (read failed)"
+        fi
+        echo "image_binaries=$versions"
         echo "head=$(git -C "$REPO" rev-parse HEAD)"
         echo "media=$media"
         echo "ro_media=$ro_media"
@@ -298,15 +309,18 @@ subcommand="${1:-}"
 
 # With two sweeps on the machine, a call that lost its SWEEP= prefix resolves
 # to CURRENT - perhaps the other sweep - and both derive the same instance
-# names. So while another workspace has running instances, nothing here acts
-# without an explicit SWEEP.
+# names. So while any other workspace may be in use - by preflight's measure,
+# which also counts a sweep with no container yet or only a killed one -
+# nothing here acts without an explicit SWEEP.
 case "$subcommand" in "" | ls | -h | --help) guard=0 ;; *) guard=1 ;; esac
 if [ -z "${SWEEP:-}" ] && [ "$guard" = 1 ]; then
-    # grep finds nothing in the normal case - no other sweep running - and
-    # exits 1; under pipefail that must not end the script (|| true)
-    others="$(docker ps --filter "label=$LABEL" --format '{{.Label "shrinkray.sweep.workspace"}}' |
-        { grep -vxF "$(workspace_name)" || true; } | sort -u | tr '\n' ' ')"
-    [ -z "$others" ] || die "another sweep's instances are running ($others): call with SWEEP='<your workspace>' so this cannot act on theirs"
+    resolved="$(workspace_name)" others=""
+    for folder in "$SWEEP_ROOT"/*/; do
+        [ -d "$folder" ] || continue
+        ws="$(basename "$folder")"
+        [ "$ws" != "$resolved" ] && workspace_in_use "$ws" && others+="$ws "
+    done
+    [ -z "$others" ] || die "another sweep may be in progress ($others): call with SWEEP='<your workspace>' so this cannot act on theirs"
 fi
 
 case "$subcommand" in

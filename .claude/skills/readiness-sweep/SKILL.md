@@ -113,7 +113,7 @@ Independent reviewers help on the read-only surfaces, because your own framing h
 
 ### 7. Real media
 
-Start this early, on an instance of its own: a film takes tens of minutes to plan and encode, and the rest of the walk can go on meanwhile. With a copy of at least one real film in the workspace library (`stage_library.sh --real`, into its own `--dest`): plan it, encode it, and compare - the predicted size and finish time with the actual ones, every stream of the source with the output's (audio, subtitles, chapters, attachments), the duration, the crop with the bars a frame grab shows, and the VMAF the search claims with a plain `libvmaf` measurement of one window. Record how long each stage took; an operator with 2 000 films multiplies that number.
+Start this early, on an instance of its own: a film takes tens of minutes to plan and encode, and the rest of the walk can go on meanwhile. With a copy of at least one real film in the workspace library (`stage_library.sh --real-only --dest <workspace>/media-film --real <file>`: the film alone, so no fixture queues ahead of it and skews its timing): plan it, encode it, and compare - the predicted size and finish time with the actual ones, every stream of the source with the output's (audio, subtitles, chapters, attachments), the duration, the crop with the bars a frame grab shows, and the VMAF the search claims with a plain `libvmaf` measurement of one window. Record how long each stage took; an operator with 2 000 films multiplies that number.
 
 ### 8. Finish the regression rows
 
