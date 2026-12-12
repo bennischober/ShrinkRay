@@ -1513,27 +1513,41 @@ def execute_plan(
 
 
 def _stale_output_folder(output_dir: Path | None, queue: "JobQueue | None") -> str | None:
-    """Why a job's output folder is not the one this start validated.
+    """Why a job's output setting is not the one this start validated.
+
+    A restored job keeps the setting it was queued with (issue #775 rounds
+    29-30): an output folder this start dropped or never checked, or in place
+    while this start writes to an output folder (a writable library would
+    otherwise be swapped although the operator asked to leave it alone).
 
     Args:
         output_dir (Path | None): The folder the job was queued with, or None
-            for an in-place job (kept as queued; docs/docker.md).
+            for an in-place job.
         queue (JobQueue | None): The resident queue, which carries the folder
             this start validated; None outside the worker.
 
     Returns:
         str | None: The skip reason, or None when the job may run.
     """
-    if output_dir is None or queue is None:
+    if queue is None:
         return None
     current = queue.output_folder
-    if current is not None and os.path.normcase(str(current)) == os.path.normcase(str(output_dir)):
+    if current is None and output_dir is None:
         return None
+    if (
+        current is not None
+        and output_dir is not None
+        and os.path.normcase(str(current)) == os.path.normcase(str(output_dir))
+    ):
+        return None
+    queued = f"for the output folder '{output_dir}'" if output_dir is not None else "in place"
     now = f"uses '{current}'" if current is not None else "encodes in place"
+    # nothing lets the operator queue a job (the dashboard reports, the CLI
+    # never reaches the queue): the reason names what queues the file again
     return (
-        f"queued for the output folder '{output_dir}', which this start does not use "
-        f"(it {now}): the file is left alone; queue it again to encode it with this "
-        "start's setting"
+        f"queued {queued}, which this start does not use (it {now}): the file is left "
+        "alone; it is queued again by the boot backlog (app.auto_backlog) or by the "
+        "watcher once the file changes"
     )
 
 

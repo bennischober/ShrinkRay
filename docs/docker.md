@@ -156,13 +156,14 @@ the killed run's encode lock left to its heartbeat.
    matching that file's last recorded encode that the run does not accept as
    finished (the output folder moved, its duration does not verify, or the source was
    replaced since its encode) is kept,
-   and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it
-   was enqueued with: it fails once and stays failed (a failed job is never retried),
-   and the file is covered only by a fresh job, such as the next boot's backlog or a
-   later watcher submission. The reverse holds too: a queued job that names an output
-   folder this start does not use (the variable was unset or changed across a restart)
-   skips each of its files with that reason and writes nothing into the old folder,
-   which this start never checked.
+   and the skip names the path the encode was recorded at. A queued job keeps the setting
+   it was enqueued with, so a job restored after a restart that set, unset or changed the
+   variable - one queued in place while this start writes to an output folder, or one
+   naming an output folder this start does not use - skips each of its files with that
+   reason: nothing is swapped in the library and nothing is written into a folder this
+   start never checked. Nothing lets an operator queue a job by hand, so such a file is
+   encoded again only by the next boot's backlog (`app.auto_backlog`) or by the watcher
+   once the file changes.
 
 ## The ask
 

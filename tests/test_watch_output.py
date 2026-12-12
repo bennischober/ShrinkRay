@@ -1234,6 +1234,36 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertIn(expected, outcome["error"])
                 self.assertFalse(gone.exists(), "nothing is created in the old folder")
 
+    def test_a_restored_in_place_job_never_swaps_the_library_under_an_output_folder(
+        self,
+    ) -> None:
+        """Round 30: a job queued in place by an earlier start is refused when
+        this start writes to an output folder; a writable library is never
+        swapped, and the reason names what queues the file again."""
+        job = self.state.queue.enqueue(
+            jobs_module.Job(
+                kind=jobs_module.JobKind.ENCODE,
+                payload={"paths": [str(self.movies[0])], "quality": True},
+            )
+        )
+        self.state.queue.output_folder = self.out
+        before = sorted(p.name for p in self.movies[0].parent.iterdir())
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(AssertionError("no in-place encode")):
+                stack.enter_context(seam)
+            result = jobs_module.execute_encode(
+                job, self.state.connection, threading.Event(), queue=self.state.queue
+            )
+        outcome = result["outcomes"][0]
+        self.assertEqual(outcome["state"], "skipped")
+        self.assertIn(
+            f"queued in place, which this start does not use (it uses '{self.out}')",
+            outcome["error"],
+        )
+        self.assertIn("app.auto_backlog", outcome["error"])
+        self.assertNotIn("queue it again", outcome["error"])
+        self.assertEqual(sorted(p.name for p in self.movies[0].parent.iterdir()), before)
+
     def test_a_job_for_this_starts_output_folder_runs(self) -> None:
         """The check lets a job through when its folder is the one this start
         validated."""
