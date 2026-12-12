@@ -512,8 +512,49 @@ def save_skip(
     db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
 
 
+def mirrored_output(output_dir: Path, library_root: Path, movie: Path) -> Path:
+    """Returns where the resident jobs write a movie's encode in an output folder.
+
+    The output folder mirrors the library (issue #775, the maintainer's
+    decision): `/media/A/x.mkv` encodes to `/output/A/x.mkv`, so two library
+    files with the same name never share one output path - a shared path let
+    the second encode overwrite the first, and its not-smaller unlink delete
+    it. The movie's FOLDER is resolved (the allowed roots are realpaths, so a
+    lexical comparison would refuse a library reached through a symlink); its
+    name is kept, so a symlinked file maps to its own path, not its target's.
+
+    Args:
+        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT).
+        library_root (Path): The folder the layout mirrors.
+        movie (Path): The source file.
+
+    Returns:
+        Path: `output_dir / <the movie's path below library_root>`.
+
+    Raises:
+        ValueError: The movie's folder is not inside library_root, the
+            target folder resolves outside output_dir (a symlinked subfolder
+            would carry the write elsewhere), or the target is the source.
+    """
+    folder = movie.parent.resolve()
+    root = library_root.resolve()
+    if not folder.is_relative_to(root):
+        raise ValueError(f"'{movie}' is not inside the library root '{library_root}'")
+    target = output_dir / folder.relative_to(root) / movie.name
+    if not target.parent.resolve().is_relative_to(output_dir.resolve()):
+        raise ValueError(f"the output path '{target}' resolves outside '{output_dir}'")
+    if target.parent.resolve() == folder:
+        # an output folder that IS the library root maps every file onto
+        # itself: the encode would write over its own source (invariant 1)
+        raise ValueError(f"the output path of '{movie}' is the source itself")
+    return target
+
+
 def finished_movies(
-    connection: sqlite3.Connection, movies: list[Path], output_dir: Path
+    connection: sqlite3.Connection,
+    movies: list[Path],
+    output_dir: Path,
+    library_root: Path | None = None,
 ) -> set[str]:
     """Determines which movies are already encoded (batch resume check).
 
@@ -535,6 +576,10 @@ def finished_movies(
         connection: The database connection.
         movies (list[Path]): The movie files of the run.
         output_dir (Path): The output directory of the run.
+        library_root (Path | None): The folder the output layout mirrors (the
+            resident jobs, issue #775: see mirrored_output), or None for the
+            flat `output_dir / name` the CLI's two-folder mode still writes
+            (issue #837).
 
     Returns:
         set[str]: The movie paths (as strings) that can be skipped.
@@ -552,7 +597,17 @@ def finished_movies(
         # the movie's path - not against a per-run staging directory, which
         # never matched anything and made every in-place batch re-encode.
         recorded = db.get_latest_encode_output(connection, int(file_row["id"]))
-        output_file = recorded if recorded is not None else output_dir / movie.name
+        if recorded is not None:
+            output_file = recorded
+        elif library_root is None:
+            output_file = output_dir / movie.name
+        else:
+            # a row without a recorded path is looked for where THIS run
+            # writes (issue #775): the flat name may hold another file's encode
+            try:
+                output_file = mirrored_output(output_dir, library_root, movie)
+            except ValueError:
+                continue  # outside the layout: the job skips it with the reason
         if not db.has_output_for_latest_encode(connection, int(file_row["id"]), output_file):
             continue
         # the db says encoded and the file is non-empty: verify it is whole

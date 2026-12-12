@@ -10,6 +10,7 @@ not crash the watch thread hours later (the issue's silent-loss failure
 mode).
 """
 
+import contextlib
 import os
 import tempfile
 import threading
@@ -112,6 +113,22 @@ class TestWatchOutputEnv(unittest.TestCase):
             self._boot()
         self.assertEqual(caught.exception.code, 1)
         out.chmod(0o755)
+
+    def test_roots_with_no_common_folder_refuse_to_start(self) -> None:
+        """The output folder mirrors the library below the roots' common
+        folder (issue #775): roots on different Windows drives have none, so
+        the app refuses at boot instead of failing every encode job. The
+        drive split is faked (a POSIX host has one root); the refusal is the
+        unit under test."""
+        out = Path(self.tmp.name) / "out"
+        os.environ[WATCH_OUTPUT_ENV] = str(out)
+        with (
+            patch.object(app_module, "_allowed_roots", [Path(self.tmp.name)]),
+            patch.object(app_module, "library_root_of", side_effect=ValueError("drives")),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            self._boot()
+        self.assertEqual(caught.exception.code, 1)
 
     def test_the_shutdown_runs_exactly_once(self) -> None:
         """Issue #386: a copy-paste had run_app's finally block shut the app
@@ -462,6 +479,9 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         queued = self.state.queue.queued_jobs()
         self.assertEqual(len(queued), 1)
         self.assertEqual(queued[0].payload.get("output_dir"), str(out))
+        # the payload names one file: the root it is relative to rides along
+        # (issue #775), so the job mirrors the library instead of flattening
+        self.assertEqual(queued[0].payload.get("library_root"), str(Path(self.tmp.name).resolve()))
 
     def test_the_boot_backlog_payload_carries_the_output_dir(self) -> None:
         """run_app threads the validated output folder into auto_backlog, so
@@ -539,12 +559,206 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         ):
             result = jobs_module.execute_encode(job, self.state.connection, threading.Event())
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
-        self.assertTrue((out / "movie.mkv").exists(), "the encode landed in the output folder")
+        # the watcher's root is the tmp folder, so the file's library-relative
+        # path is library/movie.mkv (issue #775)
+        self.assertTrue(
+            (out / "library" / "movie.mkv").exists(), "the encode landed in the output folder"
+        )
         self.assertEqual(
             [p.name for p in library.iterdir()],
             ["movie.mkv"],
             "nothing may be written under the read-only library",
         )
+
+
+def _encode_seams(encode):
+    """The stage seams of one measured encode job, with `encode` standing in
+    for the engine (eligible decision, passing search, recording faked)."""
+    return (
+        patch(
+            "shrinkray.engine.plan.decide_quality",
+            side_effect=lambda movie, *a, **k: _eligible_decision(movie),
+        ),
+        patch("shrinkray.engine.plan.stored_plan_row", return_value=None),
+        patch(
+            "shrinkray.engine.plan.search_quality",
+            side_effect=lambda decision, *a, **k: _prediction(decision.input),
+        ),
+        patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=encode),
+        patch(
+            "shrinkray.service.record_quality_results",
+            lambda *a, **k: SimpleNamespace(encoded=True, skipped=False, error=None),
+        ),
+        patch("shrinkray.server.jobs.cap_threads", return_value=1),
+    )
+
+
+def _encoded(movie, output, *args, **kwargs):
+    """A smaller encode whose bytes name its source's folder."""
+    output.write_bytes(movie.parent.name.encode() * 2)
+    return SimpleNamespace(
+        input_size=16,
+        output_size=8,
+        chosen_crf=21,
+        achieved_vmaf=95.4,
+        error=None,
+        input_mtime=None,
+    )
+
+
+class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
+    """Issue #775, the maintainer's decision on review round 3: with
+    $SHRINKRAY_WATCH_OUTPUT set, each encode lands at its library-relative
+    path in the output folder (/media/A/x.mkv -> /output/A/x.mkv), so two
+    library files with the same name never share an output path."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.state = app_module.AppState(self.base / "test.db")
+        self.library = self.base / "media"
+        self.out = self.base / "out"
+        self.out.mkdir()
+        self.movies = []
+        for folder in ("A", "B"):
+            (self.library / folder).mkdir(parents=True)
+            movie = self.library / folder / "movie.mkv"
+            movie.write_bytes(b"x" * 16)
+            os.utime(movie, (0, 0))  # old enough for the witness (#586)
+            self.movies.append(movie)
+
+    def tearDown(self) -> None:
+        self.state.shutdown()
+        self.tmp.cleanup()
+
+    def _watcher_jobs(self):
+        """Submits both files through the watcher's builder (roots: the
+        library) and returns the queued encode jobs."""
+        captured = {}
+
+        def fake_watch(roots, output, **kwargs):
+            captured["submit"] = kwargs["submit"]
+
+        with patch.object(watch_mod, "watch", side_effect=fake_watch):
+            app_module.start_watch(self.state, [self.library], self.out)
+        thread = self.state.watch_thread
+        assert thread is not None
+        thread.join(timeout=10.0)
+        for movie in self.movies:
+            captured["submit"](movie)
+        return self.state.queue.queued_jobs()
+
+    def _run(self, job, encode=_encoded):
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(encode):
+                stack.enter_context(seam)
+            return jobs_module.execute_encode(job, self.state.connection, threading.Event())
+
+    def test_same_named_watcher_files_each_keep_their_own_output(self) -> None:
+        for job in self._watcher_jobs():
+            self.assertEqual(self._run(job)["outcomes"][0]["state"], "encoded")
+        self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
+        self.assertEqual((self.out / "B" / "movie.mkv").read_bytes(), b"BB")
+        self.assertFalse((self.out / "movie.mkv").exists(), "no flat output")
+
+    def test_the_backlog_job_mirrors_the_library_below_its_roots(self) -> None:
+        """The backlog's payload names the roots themselves, so the job takes
+        their common folder as the library root without a separate key."""
+        app_module.auto_backlog(self.state, [self.library], enabled=True, output_dir=self.out)
+        job = next(
+            j for j in self.state.queue.queued_jobs() if j.kind == jobs_module.JobKind.ENCODE
+        )
+        self.assertNotIn("library_root", job.payload)
+        with patch.object(jobs_module, "resolve_movies", return_value=list(self.movies)):
+            result = self._run(job)
+        self.assertEqual([o["state"] for o in result["outcomes"]], ["encoded", "encoded"])
+        self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
+        self.assertEqual((self.out / "B" / "movie.mkv").read_bytes(), b"BB")
+
+    def test_a_not_smaller_result_unlinks_only_its_own_output(self) -> None:
+        """The engine's not-smaller gate unlinks the path it was handed
+        (pipeline.encode_with_quality): with a flat name that was A's
+        verified encode. Each file is handed its own path, so B's discard
+        leaves A's output alone."""
+        job_a, job_b = self._watcher_jobs()
+        self._run(job_a)
+        self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
+        handed = []
+
+        def not_smaller(movie, output, *args, **kwargs):
+            # the engine's own sequence: write the output, find it is not
+            # smaller, unlink it, report the skip
+            handed.append(output)
+            output.write_bytes(b"z" * 32)
+            output.unlink(missing_ok=True)
+            return SimpleNamespace(
+                input_size=16,
+                output_size=None,
+                chosen_crf=21,
+                achieved_vmaf=95.4,
+                error="output not smaller",
+                input_mtime=None,
+            )
+
+        self._run(job_b, encode=not_smaller)
+        self.assertEqual(handed, [self.out / "B" / "movie.mkv"])
+        self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
+
+    def test_a_symlinked_output_subfolder_is_refused(self) -> None:
+        """Containment (invariant 3): a subfolder of the output folder that
+        resolves elsewhere must not carry the write out of it."""
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (self.out / "A").symlink_to(elsewhere, target_is_directory=True)
+        job_a = self._watcher_jobs()[0]
+        result = self._run(job_a, encode=AssertionError("a refused target must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("resolves outside", result["outcomes"][0]["error"])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
+        """A file standing where the mirrored subfolder belongs: the file is
+        skipped with the reason, and the next file still encodes."""
+        (self.out / "A").write_bytes(b"in the way")
+        job_a, job_b = self._watcher_jobs()
+        result = self._run(job_a, encode=AssertionError("no folder, no encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
+        self.assertEqual((self.out / "A").read_bytes(), b"in the way")
+
+    def test_an_output_folder_that_is_the_library_root_never_targets_the_source(self) -> None:
+        """Invariant 1: with the output folder set to the library root, the
+        mirrored path of every file is the file itself - refused, never
+        handed to the engine as its output."""
+        from shrinkray.service import mirrored_output
+
+        with self.assertRaises(ValueError):
+            mirrored_output(self.library, self.library, self.movies[0])
+
+    def test_a_file_outside_the_library_root_is_refused(self) -> None:
+        from shrinkray.service import mirrored_output
+
+        with self.assertRaises(ValueError):
+            mirrored_output(self.out, self.library / "A", self.movies[1])
+
+    def test_finished_movies_looks_for_a_pathless_row_at_the_mirrored_output(self) -> None:
+        """A row that records no output path is looked for where the job
+        writes: B's same-named flat file is not A's encode, and A's mirrored
+        output is (issue #775 - the check and the write agree)."""
+        from shrinkray import db, service
+
+        movie_a, movie_b = self.movies
+        (self.out / "movie.mkv").write_bytes(b"f" * 500)  # a flat foreign file
+        (self.out / "A").mkdir()
+        (self.out / "A" / "movie.mkv").write_bytes(b"y" * 500)
+        for movie in (movie_a, movie_b):
+            file_id = service.ensure_file_row(self.state.connection, movie)
+            db.add_encode(self.state.connection, file_id, "VMAF>95", "svt_av1", 1000, 500, 50.0)
+        with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            finished = service.finished_movies(
+                self.state.connection, [movie_a, movie_b], self.out, self.library
+            )
+        self.assertEqual(finished, {str(movie_a)})
 
 
 if __name__ == "__main__":

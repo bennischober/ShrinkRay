@@ -53,6 +53,7 @@ from shrinkray.server.jobs import (
     JobState,
     JobWorker,
     ProgressBus,
+    library_root_of,
     merge_job_result,
     utc_timestamp,
 )
@@ -2014,6 +2015,18 @@ def run_app(
                 "process; the watcher cannot stage encodes there."
             )
             sys.exit(1)
+        if _allowed_roots:
+            # the output folder mirrors the library below the roots' common
+            # folder (issue #775); roots on different Windows drives have none
+            try:
+                library_root_of(list(_allowed_roots))
+            except ValueError:
+                log_error(
+                    f"${WATCH_OUTPUT_ENV} mirrors the library under one folder, but the "
+                    f"allowed roots {[str(r) for r in _allowed_roots]} share no common "
+                    "folder (different drives); pass --root folders on one drive."
+                )
+                sys.exit(1)
         log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
     watch_output_path = Path(watch_output) if watch_output else None
     # the folder must reach the JOBS, not only the watcher (issue #775): the
@@ -2071,6 +2084,8 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         return
     if not roots:
         return
+    # run_app refused roots with no common folder at boot (issue #775)
+    library_root = library_root_of(roots) if output_dir is not None else None
     from shrinkray.config import refresh_config
     from shrinkray.engine.plan import QualityResult
     from shrinkray.engine.watch import WatchSettings, watch
@@ -2132,11 +2147,14 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         (finished_movies), so a file that is already decided is skipped by the
         job itself, not by a second decision here. The payload carries the
         watcher's output folder (issue #775): without it the job stages
-        inside the library, which a read-only mount refuses.
+        inside the library, which a read-only mount refuses. It carries the
+        library root too: the payload names one file, and the encode lands
+        at the file's path below that root in the output folder.
         """
         payload: dict = {"paths": [str(movie)], "quality": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
+            payload["library_root"] = str(library_root)
         state.queue.enqueue(Job(kind=JobKind.ENCODE, payload=payload))
         return True
 
@@ -2197,7 +2215,9 @@ def auto_backlog(
         output_dir (Path | None): Where the encodes go (issue #775, from
             `$SHRINKRAY_WATCH_OUTPUT`), or None to encode in place. Rides
             the encode job's payload: without it the job stages inside the
-            library, which a read-only mount refuses.
+            library, which a read-only mount refuses. The payload's paths
+            are the roots, so the job mirrors the library below their common
+            folder without a separate library_root key.
 
     Returns:
         list[str]: The enqueued job kinds, empty when disabled or when an

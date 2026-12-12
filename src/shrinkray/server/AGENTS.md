@@ -145,7 +145,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
   unreadable filesystem omits the disk gauge instead of reporting a misleading zero.
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot and exits loudly when unwritable
-  (`app.py`) — never deferred to the first encode.
+  or when the roots share no common folder (`app.py`) — never deferred to the first
+  encode. The encode jobs write each file at its path below that common folder
+  (`service.mirrored_output`, issue #775), never at a flat name.
 
 ## ANTI-PATTERNS
 

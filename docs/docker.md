@@ -132,11 +132,17 @@ the killed run's encode lock left to its heartbeat.
    writable (issue #198). For test containers and special setups that must keep
    `/media` read-only, `SHRINKRAY_WATCH_OUTPUT=/output` (issue #193, Zef-X's decision:
    writable default, env var for the exceptions) points every encode job - the boot
-   backlog's and the watcher's alike (issue #775) - at a writable volume instead: the
-   app validates the path at boot and refuses to start when it is not writable, so
-   the failure is loud, never a silent dead watcher. Jobs already queued before the
-   variable was set keep the payload they were enqueued with and re-fail until they
-   are re-decided.
+   backlog's and the watcher's alike (issue #775) - at a writable volume instead. Each
+   encode lands at the source's path below the library, inside that folder:
+   `/media/A/x.mkv` encodes to `/output/A/x.mkv`, subfolders are created as needed, and
+   two files with the same name in different folders never share an output. With
+   several `--root` folders the layout mirrors their common folder. The app validates
+   the path at boot and refuses to start when it is not writable, or when the roots
+   share no common folder (different Windows drives), so the failure is loud, never a
+   silent dead watcher. A job queued before the variable was set keeps the payload it
+   was enqueued with: it fails once and stays failed (a failed job is never retried),
+   and the file is covered only by a fresh job, such as the next boot's backlog or a
+   later watcher submission.
 
 ## The ask
 
