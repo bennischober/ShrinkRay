@@ -449,9 +449,12 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         return captured["submit"]
 
     def test_the_watcher_submitted_payload_carries_the_output_dir(self) -> None:
+        # no env var here: the env reaches start_watch only through run_app
+        # (pinned by test_a_set_var_is_threaded_to_the_watcher); this test
+        # pins the builder given the folder directly (issue #775 review,
+        # finding 2 - the env set here was a fixture nothing read)
         out = Path(self.tmp.name) / "out"
         out.mkdir()
-        os.environ[WATCH_OUTPUT_ENV] = str(out)
         submit = self._captured_submit(out)
         movie = Path(self.tmp.name) / "movie.mkv"
         movie.write_bytes(b"x")
@@ -477,6 +480,21 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
             app_module.run_app(Path(self.tmp.name) / "test.db")
         self.assertEqual(auto_backlog.call_args.kwargs.get("output_dir"), out)
 
+    def test_the_backlog_attaches_the_output_dir_to_the_encode_job_only(self) -> None:
+        """The scan and plan read paths/quality and ignore the key: the
+        output folder rides the encode payload only, so their payloads - and
+        the restart dedupe's keys - stay free of it (issue #775 review,
+        finding 1)."""
+        from shrinkray.server.jobs import JobKind
+
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        app_module.auto_backlog(self.state, [Path(self.tmp.name)], enabled=True, output_dir=out)
+        by_kind = {job.kind: job for job in self.state.queue.queued_jobs()}
+        self.assertEqual(by_kind[JobKind.ENCODE].payload.get("output_dir"), str(out))
+        self.assertNotIn("output_dir", by_kind[JobKind.SCAN].payload)
+        self.assertNotIn("output_dir", by_kind[JobKind.PLAN].payload)
+
     def test_a_watcher_job_runs_against_a_read_only_library(self) -> None:
         """The end-to-end shape: the payload the watcher's builder produced
         runs through execute_encode against a READ-ONLY source folder - the
@@ -484,7 +502,6 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         under the library (the pre-fix job died with [Errno 30] here)."""
         out = Path(self.tmp.name) / "out"
         out.mkdir()
-        os.environ[WATCH_OUTPUT_ENV] = str(out)
         library = Path(self.tmp.name) / "library"
         library.mkdir()
         movie = library / "movie.mkv"

@@ -2206,12 +2206,16 @@ def auto_backlog(
     if not enabled or not roots:
         return []
     payload: dict = {"paths": [str(root) for root in roots]}
+    encode_payload: dict = {**payload, "quality": True}
     if output_dir is not None:
-        payload["output_dir"] = str(output_dir)
+        # only the encode job stages (issue #775): the scan and plan read
+        # paths/quality and ignore the key, so their payloads - and the
+        # restart dedupe's keys - stay free of it
+        encode_payload["output_dir"] = str(output_dir)
     jobs = [
         Job(kind=JobKind.SCAN, payload=payload),
         Job(kind=JobKind.PLAN, payload={**payload, "quality": True}),
-        Job(kind=JobKind.ENCODE, payload={**payload, "quality": True}),
+        Job(kind=JobKind.ENCODE, payload=encode_payload),
     ]
     # issue #626: a restart must not stack a second identical triple beside the
     # one the queue just restored from the database. The comparison reads the
