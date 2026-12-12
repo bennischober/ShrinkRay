@@ -1036,11 +1036,11 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("will be re-encoded", text)
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
-    def test_a_removed_partial_takes_its_marker_along(self) -> None:
+    def test_a_turned_away_run_never_parts_a_partial_from_its_marker(self) -> None:
         """Round 18: the resident pipeline can turn the file away after the
-        old partial is removed (here an ineligible decision); the marker
-        must not outlive its partial, or a later job would remove a file
-        ShrinkRay did not write."""
+        pre-check (here an ineligible decision); the marker must never be
+        left beside a free path, or a later job would remove a file
+        ShrinkRay did not write. The partial is removed only under the slot."""
         (self.out / "A").mkdir()
         partial = self.out / "A" / self.movies[0].name
         partial.write_bytes(b"trunc")
@@ -1065,12 +1065,13 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             jobs_module.execute_encode(
                 job_a, self.state.connection, threading.Event(), queue=self.state.queue
             )
-        self.assertFalse(partial.exists())
-        self.assertFalse(marker.exists(), "the marker went with its partial")
-        partial.write_bytes(b"USERFILE")
-        result = self._run(job_a, encode=AssertionError("a foreign file must not be replaced"))
-        self.assertEqual(result["outcomes"][0]["state"], "skipped")
-        self.assertEqual(partial.read_bytes(), b"USERFILE")
+        # round 19: nothing is removed outside the encode slot, so the
+        # turned-away run leaves the partial and its marker as they were
+        self.assertEqual(partial.read_bytes(), b"trunc")
+        self.assertTrue(marker.exists(), "the marker stays beside its partial")
+        result = self._run(job_a)
+        self.assertEqual(result["outcomes"][0]["state"], "encoded")
+        self.assertFalse(marker.exists())
 
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
         """Round 14: an OSError removing a marked partial (here a directory
@@ -1095,6 +1096,31 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         marker = self.out / "A" / (self.movies[0].name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
         self.assertFalse(marker.exists(), "an encode that never started leaves no marker")
+
+    def test_a_busy_slot_never_marks_another_writers_file(self) -> None:
+        """Round 19: the marker is made and a partial removed only under the
+        encode slot, so another encoder writing into the output folder
+        while this job waits keeps its file, now and on the next run."""
+        from shrinkray.engine.lock import EncodeBusyError
+
+        target = self.out / "A" / self.movies[0].name
+
+        @contextlib.contextmanager
+        def other_writer_holds(*args, **kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"OTHER WRITER")
+            raise EncodeBusyError("another encoder is busy")
+            yield  # pragma: no cover
+
+        job_a = self._watcher_jobs()[0]
+        with patch("shrinkray.engine.lock.guard_encodes", side_effect=other_writer_holds):
+            result = self._run(job_a, encode=AssertionError("a busy slot must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        marker = target.with_name(target.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
+        self.assertFalse(marker.exists(), "no marker beside another writer's file")
+        result = self._run(job_a, encode=AssertionError("another writer's file must stay"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertEqual(target.read_bytes(), b"OTHER WRITER")
 
     def test_a_target_that_is_the_source_itself_is_refused(self) -> None:
         """Round 11: the output folder as the library under another mount maps

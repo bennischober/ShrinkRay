@@ -1612,6 +1612,95 @@ def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: P
     return db.get_latest_encode_output(connection, int(file_row["id"])) or target
 
 
+class _TargetOccupied(Exception):
+    """The mirrored output path holds a file this job must not write over."""
+
+
+def _occupied_reason(
+    connection: sqlite3.Connection, movie: Path, target: Path, marker: Path
+) -> str | None:
+    """Why the job must not write `target`, or None (issue #775).
+
+    This movie's own finished output was filtered out before, so a file at
+    `target` is one of three things: a file matching this movie's last
+    recorded encode that the finished check did not accept (kept: deleting
+    an output the operator may keep is never implicit, invariant 3), this
+    job's own interrupted partial (its marker beside it; the caller may
+    replace it, under the encode slot only), or a file ShrinkRay never wrote
+    (a user's copy, another source under a second mount).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+        marker (Path): The partial marker beside `target`.
+
+    Returns:
+        str | None: The skip reason, or None when `target` is free or holds a
+            marked partial.
+    """
+    if not os.path.lexists(target):
+        return None
+    recorded = _recorded_output_path(connection, movie, target)
+    if recorded is not None:
+        return (
+            f"the output path '{target}' holds a file matching this file's "
+            f"last recorded encode (recorded at '{recorded}') that this run "
+            "did not accept as finished; it is kept, never overwritten"
+        )
+    if marker.is_file() and not marker.is_symlink():
+        return None
+    return (
+        f"the output path '{target}' already holds a file that is not "
+        "this file's recorded output; it is never overwritten"
+    )
+
+
+def _claim_target(
+    connection: sqlite3.Connection,
+    movie: Path,
+    target: Path,
+    marker: Path,
+    *,
+    overwrite: bool,
+) -> None:
+    """Makes `target` this encode's own, under the encode slot (issue #775).
+
+    Runs inside `guard_encodes`, so nothing another encoder writes into the
+    output folder is classified as debris (engine/AGENTS.md: the slot before
+    the debris filter). A marked partial is removed; the marker is then set,
+    and stays until the result is recorded, so a retry after a kill can tell
+    its own partial from a file it must never overwrite.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+        marker (Path): The partial marker beside `target`.
+        overwrite (bool): The payload's explicit opt-in to write over `target`.
+
+    Raises:
+        _TargetOccupied: `target` holds a file this job must not replace, or
+            the partial or the marker cannot be handled.
+    """
+    if not overwrite:
+        reason = _occupied_reason(connection, movie, target, marker)
+        if reason is not None:
+            raise _TargetOccupied(reason)
+        if os.path.lexists(target):
+            try:
+                target.unlink()
+            except OSError as e:
+                raise _TargetOccupied(
+                    f"the interrupted partial output '{target}' cannot be removed: {e}"
+                ) from e
+            log(f"Removed the interrupted partial output '{target}'")
+    try:
+        marker.touch()
+    except OSError as e:
+        raise _TargetOccupied(f"the partial marker '{marker}' cannot be made: {e}") from e
+
+
 def _drop_unused_marker(marker: Path | None, target: Path) -> None:
     """Removes a partial marker whose encode left no output (issue #775).
 
@@ -1752,43 +1841,11 @@ def _encode_measured(
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             partial_marker = target.with_name(target.name + PARTIAL_OUTPUT_SUFFIX)
-            if os.path.lexists(target) and not payload.get("overwrite"):
-                # this movie's own finished output was filtered out above, so
-                # an existing file here is either this job's own debris (a
-                # kill mid-encode leaves the partial and its marker) or one
-                # ShrinkRay never wrote - a user's copy, another source under
-                # a second mount - which the engine would write over
-                recorded = _recorded_output_path(connection, movie, target)
-                if recorded is not None:
-                    # this file's last recorded encode by its size, which
-                    # finished_movies did not accept (its recorded path
-                    # differs, or its duration did not verify): kept, even
-                    # with a stale marker beside it - deleting an output the
-                    # operator may keep is never implicit (invariant 3)
-                    reason = (
-                        f"the output path '{target}' holds a file matching this file's "
-                        f"last recorded encode (recorded at '{recorded}') that this run "
-                        "did not accept as finished; it is kept, never overwritten"
-                    )
-                    outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
-                    continue
-                if partial_marker.is_file() and not partial_marker.is_symlink():
-                    try:
-                        target.unlink()
-                    except OSError as e:
-                        reason = f"the interrupted partial output '{target}' cannot be removed: {e}"
-                        outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
-                        continue
-                    # the marker guarded that partial alone; it is made afresh
-                    # just before this run's encode, so no exit between here
-                    # and there leaves it beside a free path
-                    partial_marker.unlink(missing_ok=True)
-                    log(f"Removed the interrupted partial output '{target}'")
-                else:
-                    reason = (
-                        f"the output path '{target}' already holds a file that is not "
-                        "this file's recorded output; it is never overwritten"
-                    )
+            if not payload.get("overwrite"):
+                # refused early, before any CRF search; a marked partial is
+                # removed only later, under the encode slot (_claim_target)
+                reason = _occupied_reason(connection, movie, target, partial_marker)
+                if reason is not None:
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
                     continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
@@ -1969,11 +2026,6 @@ def _encode_measured(
             # decision and the search; a busy slot or a stop may leave it empty
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                # marks the output as this job's until the result is recorded,
-                # so a retry after a kill can tell its own partial from a
-                # file it must never overwrite
-                if partial_marker is not None:  # set with the layout above
-                    partial_marker.touch()
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
@@ -1994,6 +2046,14 @@ def _encode_measured(
                 file_scope(index + 1, total),
                 guard_encodes(lock_target, holder="encode-job"),
             ):
+                if partial_marker is not None:
+                    _claim_target(
+                        connection,
+                        movie,
+                        target,
+                        partial_marker,
+                        overwrite=bool(payload.get("overwrite")),
+                    )
                 result = encode_with_quality(
                     movie,
                     target,
@@ -2071,6 +2131,11 @@ def _encode_measured(
                     )
                 else:
                     declined = False
+        except _TargetOccupied as e:
+            if queue is not None and encode_row is not None:
+                queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+            outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+            continue
         except EncodeBusyError as e:
             _drop_unused_marker(partial_marker, target)
             # a busy slot is routine contention, not a failure (issue #602):
