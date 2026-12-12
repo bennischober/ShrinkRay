@@ -443,6 +443,25 @@ def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryRepor
             report.resolved[str(source)] = outcome
 
 
+def _staged_names_in(folder: Path) -> list[str]:
+    """Lists the staging files directly in one folder, sorted.
+
+    Args:
+        folder (Path): The folder (not walked below).
+
+    Returns:
+        list[str]: The staging file names.
+
+    Raises:
+        OSError: The folder cannot be listed.
+    """
+    return sorted(
+        entry.name
+        for entry in os.scandir(folder)
+        if entry.name.endswith(STAGING_SUFFIX) and not entry.is_dir()
+    )
+
+
 def recover_folder(folder: Path) -> RecoveryReport:
     """Resolves the interrupted swaps directly in one folder (not below it).
 
@@ -461,11 +480,7 @@ def recover_folder(folder: Path) -> RecoveryReport:
     """
     report = RecoveryReport()
     try:
-        names = sorted(
-            entry.name
-            for entry in os.scandir(folder)
-            if entry.name.endswith(STAGING_SUFFIX) and not entry.is_dir()
-        )
+        names = _staged_names_in(folder)
     except OSError as error:
         report.unreadable[str(folder)] = f"could not be read: {error}"
         return report
@@ -517,22 +532,63 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     for folder, subfolders, files in os.walk(directory, onerror=unreadable):
         subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
         staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
-        if not staged_names:
-            continue
-        with claim_folder(Path(folder)) as refused:
-            if refused is None:
-                _recover_staged(Path(folder), staged_names, report)
-            elif refused.live_holder:
-                report.held[folder] = refused.reason
-            else:
-                # nobody holds the slot and nobody can: every source here is
-                # named as a failure now, never left to a retry that cannot
-                # succeed (issue #774 round 5, finding 1)
-                for name in staged_names:
-                    source = Path(folder) / name[: -len(STAGING_SUFFIX)]
-                    empty = "" if source.exists() else "the source path is empty; "
-                    report.failed[str(source)] = (
-                        f"not recovered: {empty}the folder's encode slot cannot be "
-                        f"taken ({refused.reason})"
-                    )
+        if staged_names:
+            _recover_under_claim(Path(folder), staged_names, claim_folder, report)
     return report
+
+
+def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
+    """Resolves the interrupted swaps directly in one folder, under its slot.
+
+    The per-folder step of `recover_directory`, for a folder named on its
+    own: the boot recovery's retry of a folder a live lock held at the
+    walk (issue #774 round 12). Its subfolders are not entered - the walk
+    already covered them, and a running encode may hold them by now.
+
+    Args:
+        folder (Path): The folder (not walked below).
+        claim_folder (FolderClaim): Holds the folder's encode slot for the
+            recovery (`engine.lock.try_encode_slot`).
+
+    Returns:
+        RecoveryReport: What was resolved, held, failed and unreadable, by
+        full path.
+    """
+    report = RecoveryReport()
+    try:
+        staged_names = _staged_names_in(folder)
+    except OSError as error:
+        report.unreadable[str(folder)] = f"could not be read: {error}"
+        return report
+    if staged_names:
+        _recover_under_claim(folder, staged_names, claim_folder, report)
+    return report
+
+
+def _recover_under_claim(
+    folder: Path, staged_names: list[str], claim_folder: FolderClaim, report: RecoveryReport
+) -> None:
+    """Recovers one folder's staged sources while holding its slot.
+
+    Args:
+        folder (Path): The folder.
+        staged_names (list[str]): Its staging file names.
+        claim_folder (FolderClaim): Holds the folder's encode slot.
+        report (RecoveryReport): Collects the outcomes.
+    """
+    with claim_folder(folder) as refused:
+        if refused is None:
+            _recover_staged(folder, staged_names, report)
+        elif refused.live_holder:
+            report.held[str(folder)] = refused.reason
+        else:
+            # nobody holds the slot and nobody can: every source here is
+            # named as a failure now, never left to a retry that cannot
+            # succeed (issue #774 round 5, finding 1)
+            for name in staged_names:
+                source = folder / name[: -len(STAGING_SUFFIX)]
+                empty = "" if source.exists() else "the source path is empty; "
+                report.failed[str(source)] = (
+                    f"not recovered: {empty}the folder's encode slot cannot be "
+                    f"taken ({refused.reason})"
+                )

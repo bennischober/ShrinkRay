@@ -46,6 +46,7 @@ from shrinkray.engine.pause import (
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error, log_warning
+from shrinkray.replace import RecoveryReport
 from shrinkray.server.jobs import (
     Job,
     JobKind,
@@ -1860,22 +1861,11 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
-def _recover_swaps_under(
-    directories: list[Path], *, report_unreadable: bool
-) -> tuple[list[Path], list[Path]]:
-    """Runs the swap recovery over each directory and logs every outcome.
-
-    Every path recovery touched, and every path it could not, is logged with
-    its full path (issue #774's criterion): an operator reading the log must
-    be able to find each file without guessing its folder. A folder the walk
-    cannot list (a system folder on a drive root, another user's trash) is a
-    warning, logged once per boot: the scan skips such folders silently, and
-    repeating them at the retry would bury the lines that matter.
+def _recover_swaps_under(directories: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Runs the first swap-recovery walk over each directory and logs it.
 
     Args:
         directories (list[Path]): The trees to walk.
-        report_unreadable (bool): Whether to log the folders that could not
-            be listed.
 
     Returns:
         tuple[list[Path], list[Path]]: The folders left alone because a live
@@ -1884,7 +1874,7 @@ def _recover_swaps_under(
         original was restored.
     """
     from shrinkray.engine.lock import try_encode_slot
-    from shrinkray.replace import RESTORED_THE_ORIGINAL, recover_directory
+    from shrinkray.replace import recover_directory
 
     held: list[Path] = []
     restored: list[Path] = []
@@ -1892,19 +1882,66 @@ def _recover_swaps_under(
         report = recover_directory(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
-        for source, outcome in report.resolved.items():
-            log(f"swap recovery: '{source}' {outcome}")
-            if outcome == RESTORED_THE_ORIGINAL:
-                restored.append(Path(source))
-        for source, reason in report.failed.items():
-            log_error(f"swap recovery: '{source}' {reason}")
-        if report_unreadable:
-            for path, reason in report.unreadable.items():
-                log_warning(f"swap recovery skipped '{path}': {reason}")
-        for folder, reason in report.held.items():
-            log_warning(f"swap recovery left '{folder}' alone: {reason}")
-            held.append(Path(folder))
+        _log_recovery(report, held, restored)
     return held, restored
+
+
+def _retry_held_folders(folders: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Retries each folder a live lock held at the first walk, itself only.
+
+    Not the subtree below it (issue #774 round 12): the first walk already
+    recovered or reported every subfolder, and the worker runs by now and
+    may hold one - the retry neither repeats the walk's lines nor claims a
+    folder it has no business in.
+
+    Args:
+        folders (list[Path]): The held folders.
+
+    Returns:
+        tuple[list[Path], list[Path]]: The folders still held by a live
+        encoder, and the sources whose original was restored.
+    """
+    from shrinkray.engine.lock import try_encode_slot
+    from shrinkray.replace import recover_claimed_folder
+
+    held: list[Path] = []
+    restored: list[Path] = []
+    for folder in folders:
+        report = recover_claimed_folder(
+            folder, claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery")
+        )
+        _log_recovery(report, held, restored)
+    return held, restored
+
+
+def _log_recovery(report: RecoveryReport, held: list[Path], restored: list[Path]) -> None:
+    """Logs one recovery report by full path and collects what it left.
+
+    Every path recovery touched, and every path it could not, is logged with
+    its full path (issue #774's criterion): an operator reading the log must
+    be able to find each file without guessing its folder. A folder that
+    cannot be listed (a system folder on a drive root, another user's
+    trash) is a warning, not an error: the scan skips such folders silently.
+
+    Args:
+        report (RecoveryReport): The outcomes.
+        held (list[Path]): Collects the folders a live encoder held.
+        restored (list[Path]): Collects the sources whose original was
+            restored.
+    """
+    from shrinkray.replace import RESTORED_THE_ORIGINAL
+
+    for source, outcome in report.resolved.items():
+        log(f"swap recovery: '{source}' {outcome}")
+        if outcome == RESTORED_THE_ORIGINAL:
+            restored.append(Path(source))
+    for source, reason in report.failed.items():
+        log_error(f"swap recovery: '{source}' {reason}")
+    for path, reason in report.unreadable.items():
+        log_warning(f"swap recovery skipped '{path}': {reason}")
+    for folder, reason in report.held.items():
+        log_warning(f"swap recovery left '{folder}' alone: {reason}")
+        held.append(Path(folder))
 
 
 def _interrupted_sources(folder: Path) -> list[Path]:
@@ -1950,13 +1987,20 @@ def _recover_interrupted_swaps(
     this thread starts (#622); then here the first walk, the boot backlog
     (`after_walk`), a job for each source the walk restored (`requeue`), the
     job worker (`start_worker`) and the watcher (`start_watcher`); the retry
-    of held folders comes later. So no encode can restore a file in the
-    middle of the walk unseen, and no watcher submission lands ahead of the
-    backlog. What runs beside the walk is read-only or the server's own:
-    the dashboard and the API. Every WRITE to a swap's siblings happens under
-    the folder's encode slot: the walk takes it per folder
-    (`try_encode_slot`), and every encode takes it before it stages or swaps
-    and first recovers the folder (`guard_encodes`).
+    of held folders comes later. So no encode of THIS app can restore a file
+    in the middle of the walk unseen, and no watcher submission lands ahead
+    of the backlog; within the app, what runs beside the walk is the
+    dashboard and the API, which do not write to the library. Another
+    process can: a one-shot `shrinkray encode` or `shrinkray retained
+    recover` the operator runs during the walk may take a folder's slot and
+    restore a file there first (issue #774 round 12). That file is safe -
+    restored, under the slot - but this walk does not see it as its own
+    restore and queues no job for it: the backlog's scan covers it when
+    `app.auto_backlog` is on, otherwise the next start or the operator does.
+    Every WRITE to a swap's siblings happens under the folder's encode slot:
+    the walk takes it per folder (`try_encode_slot`), and every encode takes
+    it before it stages or swaps and first recovers the folder
+    (`guard_encodes`).
 
     Every source this recovery restores is queued for encode with the
     watcher's own single-file job (`requeue`), because a folder-wide job - a
@@ -1983,7 +2027,10 @@ def _recover_interrupted_swaps(
     gate skip is re-decided from one probe.
 
     A folder a live holder has at boot is retried once, after the lock's
-    stale window. A folder whose slot cannot be taken at all (a read-only
+    stale window - that folder itself, under its slot, never the subtree
+    below it (`_retry_held_folders`, round 12): the first walk already
+    recovered or reported every subfolder, and the worker runs by the retry
+    and may hold one. A folder whose slot cannot be taken at all (a read-only
     folder, an uninspectable lock) is not retried - nothing will release it
     - and its sources are logged as errors at once. A folder held at the
     retry has a live holder, which recovered it on taking the slot; it is
@@ -2014,7 +2061,7 @@ def _recover_interrupted_swaps(
     held: list[Path] = []
     restored: list[Path] = []
     try:
-        held, restored = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
+        held, restored = _recover_swaps_under(list(_allowed_roots))
     except Exception as e:
         # a defect in the walk must not silently disable the boot backlog:
         # the failure is logged and the backlog still starts (no retry - the
@@ -2050,7 +2097,7 @@ def _recover_interrupted_swaps(
         return
     still_held: list[Path] = []
     try:
-        still_held, _ = _recover_swaps_under(held, report_unreadable=False)
+        still_held, _ = _retry_held_folders(held)
     except Exception as e:
         # broad on purpose, as for the backlog above: the thread's exception
         # would reach stderr only, and a source restored meanwhile by another

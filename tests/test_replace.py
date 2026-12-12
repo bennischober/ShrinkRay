@@ -531,6 +531,23 @@ class TestRecovery(unittest.TestCase):
         self.assertFalse(below.exists())
         self.assertEqual(report.resolved, {str(top): "restored the original"})
 
+    def test_recover_claimed_folder_claims_and_recovers_its_own_folder_only(self) -> None:
+        """Issue #774 round 12: the boot retry's per-folder step takes the
+        named folder's slot alone and does not descend."""
+        top = _interrupt(self.root / "Title")
+        below = _interrupt(self.root / "Title" / "Extras")
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_claimed_folder(self.root / "Title", claim_folder=claim)
+        self.assertEqual(claimed, [self.root / "Title"])
+        self.assertEqual(top.read_bytes(), b"ORIGINAL")
+        self.assertFalse(below.exists())
+        self.assertEqual(report.resolved, {str(top): "restored the original"})
+
 
 class TestLedger(unittest.TestCase):
     def setUp(self) -> None:

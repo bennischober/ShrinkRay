@@ -540,11 +540,15 @@ Example [config.json](config.json):
 > watcher wait for the swap recovery's first walk over the roots, which runs in the background
 > while the dashboard already answers: once the walk is done, the backlog is enqueued, then a job
 > for each source the walk restored, and only then do the job worker and the watcher start. So
-> the backlog's scan sees every source an interrupted swap had left missing, no encode runs
-> beside the walk, and no watcher submission lands ahead of the backlog. A folder another
-> encoder's lock still held at the walk (a quick restart) is retried about five minutes later,
-> and each source back by then is queued for encode on its own; a second job reaching the same
-> file records a skip, never a second encode. A restart does not stack a second
+> the backlog's scan sees every source an interrupted swap had left missing, no encode of the
+> app runs beside the walk, and no watcher submission lands ahead of the backlog. A folder another
+> encoder's lock still held at the walk (a quick restart) is retried about five minutes later -
+> that folder itself, not its subfolders - and each source back by then is queued for encode on
+> its own; a second job reaching the same file records a skip, never a second encode. This holds
+> for the work of the resident app itself: a one-shot `shrinkray encode` or `shrinkray retained recover`
+> you run during the walk may restore a file first. That file is safe, but it gets no job of its
+> own: the backlog covers it when this switch is on, otherwise the next start or you do. A
+> restart does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.

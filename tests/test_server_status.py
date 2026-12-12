@@ -453,9 +453,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = threading.Event()
         backlog = mock.Mock()
 
-        def walk(
-            directories: list[Path], *, report_unreadable: bool
-        ) -> tuple[list[Path], list[Path]]:
+        def walk(directories: list[Path]) -> tuple[list[Path], list[Path]]:
             stop.set()  # the shutdown arrives while the walk runs
             return [], []
 
@@ -664,10 +662,8 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
         real_walk = app_module._recover_swaps_under
 
-        def walk(
-            directories: list[Path], *, report_unreadable: bool
-        ) -> tuple[list[Path], list[Path]]:
-            result = real_walk(directories, report_unreadable=report_unreadable)
+        def walk(directories: list[Path]) -> tuple[list[Path], list[Path]]:
+            result = real_walk(directories)
             order.append("walk")  # recorded once the walk has returned
             return result
 
@@ -741,6 +737,42 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertFalse(state.start_unless_shutting_down(late))
         late.assert_not_called()
         state.shutdown()
+
+    def test_the_retry_recovers_the_held_folder_itself_not_its_subtree(self) -> None:
+        """Round 12, finding 1: the retry of a held folder recovers that
+        folder only. Its subfolders were covered by the first walk, and the
+        worker runs by the retry and may hold one - so the retry neither
+        claims them nor logs their failures a second time."""
+        loose = self.root / "movie.mkv"
+        replace.retained_path_for(loose).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(loose).write_bytes(b"NEW")
+        dead = self.root / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        sub = self.root / "Sub"
+        sub.mkdir()
+        staged_only = sub / "other.mkv"
+        replace.staging_path_for(staged_only).write_bytes(b"NEW")
+        requeue = mock.Mock()
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with (
+            mock.patch.object(lock_mod, "try_encode_slot", wraps=lock_mod.try_encode_slot) as claim,
+            mock.patch.object(app_module, "log_error") as log_error,
+        ):
+            _recover(stop, mock.Mock(), requeue)
+        self.assertEqual(loose.read_bytes(), b"ORIGINAL")
+        requeue.assert_called_once_with(loose)
+        about_sub = [c for c in log_error.call_args_list if str(staged_only) in c.args[0]]
+        self.assertEqual(len(about_sub), 1, log_error.call_args_list)
+        self.assertEqual(replace.staging_path_for(staged_only).read_bytes(), b"NEW")
+        claimed = [c.args[0] for c in claim.call_args_list]
+        self.assertEqual(claimed.count(sub), 1, claimed)  # by the first walk only
 
     def test_a_source_the_first_walk_restores_is_requeued_after_the_backlog(self) -> None:
         """Round 9: a folder-wide job may have listed the folder before the
