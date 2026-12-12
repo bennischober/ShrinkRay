@@ -17,8 +17,9 @@ from shrinkray import db, replace
 from shrinkray.engine import lock as lock_mod
 
 
-def _claim(folder: Path) -> AbstractContextManager[str | None]:
-    """The real slot claim the two production callers pass in."""
+def _claim(folder: Path) -> AbstractContextManager[replace.ClaimRefused | None]:
+    """The real slot claim the three production callers pass in (the boot
+    walk, the boot retry and `retained recover`)."""
     return lock_mod.try_encode_slot(folder, "test-recovery")
 
 

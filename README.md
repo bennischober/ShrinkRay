@@ -413,6 +413,26 @@ knows but the disk lost and encode rows whose output vanished; `--probe-all` ffp
 every file row in that database, so it needs one. It is read-only: it reports, it never
 repairs.
 
+For a catalogued file, `doctor` also reports what an interrupted swap left:
+
+- **source missing, original retained**, with the staging copy beside it: the swap
+  stopped between its two renames; the finding names the recover command
+  (`shrinkray retained recover --dir <folder>`) that restores the original.
+- **source missing, original retained**, without a staging copy: the swap completed and
+  the new file is gone since; the finding names where the original is, and restoring it
+  is your decision (no command).
+- **source missing, only a staging copy remains**: most likely the original was deleted
+  after the swap stopped; the staging copy may be the file's only content, so the finding names it
+  and the rename to do by hand once you have checked it (no command).
+- **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
+  for more than an hour (an interrupted staging step); the finding names the recover
+  command that removes it.
+
+Each command is repeated after the table on a line of its own, ready to paste. These
+findings cover the files the database knows: a crash during a stateless
+`shrinkray encode` without `--db` leaves no row, so `doctor` cannot see it -
+`shrinkray retained recover --dir` on the folder finds and resolves it.
+
 > [!NOTE]
 > VMAF scores are only comparable within the same libvmaf version: the same
 > encode scored 95.76 on ffmpeg 5 (libvmaf v2) and 94.40 on ffmpeg 9 (libvmaf v3).

@@ -378,8 +378,6 @@ def encode(
         raise typer.Exit(1)
     connection = db.connect(db_file) if db_file is not None else None
     try:
-        # the output directory must never be a scan target (previous outputs
-        # would be re-encoded/re-probed)
         # a named file whose swap a crash interrupted is put back first, through
         # the folder's slot, or the resolution below reports it as missing
         # (issue #774 round 6); a glob names no single file. A dry run takes
@@ -400,6 +398,8 @@ def encode(
             if refused is not None:
                 log_error(f"'{path}': interrupted swap not recovered: {refused}")
                 raise typer.Exit(1)
+        # the output directory must never be a scan target (previous outputs
+        # would be re-encoded/re-probed)
         try:
             root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
         except FileNotFoundError as e:
