@@ -666,7 +666,9 @@ def _encode_seams(encode):
         patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=encode),
         patch(
             "shrinkray.service.record_quality_results",
-            lambda *a, **k: SimpleNamespace(encoded=True, skipped=False, error=None),
+            lambda *a, **k: SimpleNamespace(
+                encoded=True, skipped=False, error=None, encode_id=None
+            ),
         ),
         patch("shrinkray.server.jobs.cap_threads", return_value=1),
     )
@@ -780,7 +782,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             )
 
         self._run(job_b, encode=not_smaller)
-        self.assertEqual(handed, [self.out / "B" / "movie.mkv"])
+        self.assertEqual(handed, [jobs_module.partial_output_path(self.out / "B" / "movie.mkv")])
         self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
 
     def test_a_symlinked_output_subfolder_is_refused(self) -> None:
@@ -857,23 +859,22 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
 
     def test_a_killed_runs_partial_is_replaced_by_the_retry(self) -> None:
-        """Round 12: a kill mid-encode leaves the partial output and the job's
-        marker; the retry removes its own partial and encodes, instead of
-        refusing it as a file it must never overwrite."""
-        (self.out / "A").mkdir()
-        partial = self.out / "A" / self.movies[0].name
+        """Rounds 12 and 20: a kill mid-encode leaves the partial under
+        ShrinkRay's own partial name; the retry removes it under the slot and
+        encodes, and the output name only ever holds a recorded encode."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        partial = jobs_module.partial_output_path(target)
         partial.write_bytes(b"trunc")
-        marker = partial.with_name(partial.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        marker.touch()
         job_a = self._watcher_jobs()[0]
         self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
-        self.assertEqual(partial.read_bytes(), b"AA")
-        self.assertFalse(marker.exists(), "the marker goes once the result is recorded")
+        self.assertEqual(target.read_bytes(), b"AA")
+        self.assertFalse(partial.exists(), "the encode moved onto the output name")
 
     def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
         """Round 12: a failed or truncated encode writes a partial the engine
-        does not unlink; the job removes it with its marker, so the next run
-        encodes instead of finding an unrecorded file in the way."""
+        does not unlink; the job removes it, so nothing unrecorded is left in
+        the output folder."""
 
         def truncated(movie, output, *args, **kwargs):
             output.write_bytes(b"trunc")
@@ -902,7 +903,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             result = jobs_module.execute_encode(job_a, self.state.connection, threading.Event())
         self.assertEqual(result["outcomes"][0]["state"], "failed")
         self.assertFalse(target.exists(), "a partial never passes for an encode")
-        self.assertEqual(list((self.out / "A").iterdir()), [], "no marker left")
+        self.assertEqual(list((self.out / "A").iterdir()), [], "no partial left")
         self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
 
     def test_an_unverified_recorded_output_is_kept_with_an_honest_reason(self) -> None:
@@ -936,33 +937,22 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn(str(target), result["outcomes"][0]["error"])
         self.assertEqual(target.read_bytes(), b"ZZ", "the earlier output is kept")
 
-    def test_a_stale_marker_never_costs_a_recorded_output(self) -> None:
-        """Round 15: a kill between the record and the marker's removal leaves
-        a recorded output with its marker; the record is checked first, so
-        the output is kept, never removed as a partial."""
-        from shrinkray import db
-        from shrinkray import service as service_module
-
-        movie_a = self.movies[0]
+    def test_a_file_at_the_output_name_is_never_removed(self) -> None:
+        """Round 20: nothing vouches for a file at the output name, so even
+        beside an interrupted partial a file ShrinkRay did not record there
+        is kept and the file skipped, never removed."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        jobs_module.partial_output_path(target).write_bytes(b"trunc")
+        # the round-20 reproduction: the former marker's name beside a file
+        # the job never wrote; nothing at the output name is ever removed
+        target.with_name(target.name + ".shrinkray-partial").touch()
+        target.write_bytes(b"FOREIGN FINISHED FILE")
         job_a = self._watcher_jobs()[0]
-        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
-        target = self.out / "A" / movie_a.name
-        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
-        db.add_encode(
-            self.state.connection,
-            file_id,
-            "VMAF>95",
-            "svt_av1",
-            16,
-            target.stat().st_size,
-            50.0,
-            output_file=str(target),
-        )
-        (target.parent / (target.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)).touch()
-        with patch("shrinkray.engine.pipeline.durations_match", return_value=False):
-            result = self._run(job_a, encode=AssertionError("a kept output must not encode"))
+        result = self._run(job_a, encode=AssertionError("a foreign file must not be replaced"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
-        self.assertEqual(target.read_bytes(), b"AA", "the recorded output is kept")
+        self.assertIn("never overwritten", result["outcomes"][0]["error"])
+        self.assertEqual(target.read_bytes(), b"FOREIGN FINISHED FILE")
 
     def test_a_moved_output_folder_names_the_recorded_path(self) -> None:
         """Round 15: a row recording an old output path and a same-size file
@@ -994,15 +984,19 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("duration", result["outcomes"][0]["error"])
         self.assertEqual(target.read_bytes(), b"AA")
 
-    def test_a_raising_encode_leaves_no_marker_behind(self) -> None:
+    def test_a_raising_encode_never_claims_the_output_name(self) -> None:
         """Round 16: an engine that raises before writing anything (a missing
-        binary) leaves no marker, so a later file at the target is never
-        removed as this job's partial."""
+        binary) leaves nothing at the output name, so a file that later sits
+        there is kept by the next run."""
         job_a = self._watcher_jobs()[0]
         with self.assertRaises(RuntimeError):
             self._run(job_a, encode=RuntimeError("'HandBrakeCLI' not found!"))
-        marker = self.out / "A" / (self.movies[0].name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        self.assertFalse(marker.exists())
+        target = self.out / "A" / self.movies[0].name
+        self.assertFalse(os.path.lexists(target))
+        target.write_bytes(b"USERFILE")
+        result = self._run(job_a, encode=AssertionError("a foreign file must not be replaced"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertEqual(target.read_bytes(), b"USERFILE")
 
     def test_the_finished_check_warning_matches_the_mirrored_skip(self) -> None:
         """Round 16: with the mirrored layout a recorded output whose duration
@@ -1036,16 +1030,15 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("will be re-encoded", text)
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
-    def test_a_turned_away_run_never_parts_a_partial_from_its_marker(self) -> None:
-        """Round 18: the resident pipeline can turn the file away after the
-        pre-check (here an ineligible decision); the marker must never be
-        left beside a free path, or a later job would remove a file
-        ShrinkRay did not write. The partial is removed only under the slot."""
-        (self.out / "A").mkdir()
-        partial = self.out / "A" / self.movies[0].name
+    def test_a_turned_away_run_removes_nothing_outside_the_slot(self) -> None:
+        """Rounds 18-19: the resident pipeline can turn the file away before
+        the encode slot (here an ineligible decision); nothing is removed
+        there, and the next run removes the interrupted partial under the
+        slot and encodes."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        partial = jobs_module.partial_output_path(target)
         partial.write_bytes(b"trunc")
-        marker = partial.with_name(partial.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        marker.touch()
         job_a = self._watcher_jobs()[0]
 
         def ineligible(movie, *a, **k):
@@ -1065,42 +1058,39 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             jobs_module.execute_encode(
                 job_a, self.state.connection, threading.Event(), queue=self.state.queue
             )
-        # round 19: nothing is removed outside the encode slot, so the
-        # turned-away run leaves the partial and its marker as they were
         self.assertEqual(partial.read_bytes(), b"trunc")
-        self.assertTrue(marker.exists(), "the marker stays beside its partial")
+        self.assertFalse(os.path.lexists(target))
         result = self._run(job_a)
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
-        self.assertFalse(marker.exists())
+        self.assertFalse(partial.exists())
 
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
-        """Round 14: an OSError removing a marked partial (here a directory
-        at the target name) is a per-file skip, never a failed job."""
-        (self.out / "A" / self.movies[0].name).mkdir(parents=True)
-        marker = self.out / "A" / (self.movies[0].name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        marker.touch()
+        """Round 14: an OSError removing an interrupted partial (here a
+        directory at the partial name) is a per-file skip, never a failed
+        job."""
+        jobs_module.partial_output_path(self.out / "A" / self.movies[0].name).mkdir(parents=True)
         job_a, job_b = self._watcher_jobs()
         result = self._run(job_a, encode=AssertionError("an unremovable partial must not encode"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertIn("cannot be removed", result["outcomes"][0]["error"])
         self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
 
-    def test_a_busy_slot_leaves_no_marker_behind(self) -> None:
-        """Round 13: an encode that never started (a busy slot) leaves no
-        marker, so no later job mistakes a file at the target for its own
-        partial."""
+    def test_a_busy_slot_leaves_nothing_behind(self) -> None:
+        """Round 13: an encode that never started (a busy slot) writes
+        nothing at the output name or the partial name."""
         from shrinkray.engine.lock import EncodeBusyError
 
         job_a = self._watcher_jobs()[0]
         result = self._run(job_a, encode=EncodeBusyError("another encoder is busy"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
-        marker = self.out / "A" / (self.movies[0].name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        self.assertFalse(marker.exists(), "an encode that never started leaves no marker")
+        folder = self.out / "A"
+        self.assertEqual(list(folder.iterdir()) if folder.exists() else [], [])
 
-    def test_a_busy_slot_never_marks_another_writers_file(self) -> None:
-        """Round 19: the marker is made and a partial removed only under the
-        encode slot, so another encoder writing into the output folder
-        while this job waits keeps its file, now and on the next run."""
+    def test_a_busy_slot_never_costs_another_writers_file(self) -> None:
+        """Round 19: nothing is removed outside the encode slot, and a file
+        at the output name is never removed, so another encoder writing into
+        the output folder while this job waits keeps its file, now and on
+        the next run."""
         from shrinkray.engine.lock import EncodeBusyError
 
         target = self.out / "A" / self.movies[0].name
@@ -1116,11 +1106,62 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         with patch("shrinkray.engine.lock.guard_encodes", side_effect=other_writer_holds):
             result = self._run(job_a, encode=AssertionError("a busy slot must not encode"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
-        marker = target.with_name(target.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
-        self.assertFalse(marker.exists(), "no marker beside another writer's file")
         result = self._run(job_a, encode=AssertionError("another writer's file must stay"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertEqual(target.read_bytes(), b"OTHER WRITER")
+
+    def test_a_file_appearing_during_the_encode_is_kept(self) -> None:
+        """Round 20: the encode is moved onto the output name only if the
+        name is still free; a file that appeared meanwhile is kept, the
+        encode discarded and its row cleared, so the record never claims an
+        output that is not there."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        target = self.out / "A" / movie_a.name
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        encode_id = db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            16,
+            2,
+            50.0,
+            output_file=str(target),
+        )
+
+        def encode_while_another_appears(movie, output, *args, **kwargs):
+            result = _encoded(movie, output, *args, **kwargs)
+            target.write_bytes(b"APPEARED")
+            return result
+
+        job_a = self._watcher_jobs()[0]
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(encode_while_another_appears):
+                stack.enter_context(seam)
+            stack.enter_context(
+                patch(
+                    "shrinkray.service.record_quality_results",
+                    lambda *a, **k: SimpleNamespace(
+                        encoded=True, skipped=False, error=None, encode_id=encode_id
+                    ),
+                )
+            )
+            result = jobs_module.execute_encode(job_a, self.state.connection, threading.Event())
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("appeared", result["outcomes"][0]["error"])
+        self.assertEqual(target.read_bytes(), b"APPEARED")
+        self.assertFalse(jobs_module.partial_output_path(target).exists(), "the encode is removed")
+        self.assertIsNone(db.get_latest_encode_output(self.state.connection, file_id))
+
+    def test_a_source_in_the_partial_namespace_is_refused(self) -> None:
+        """Round 20: a source whose output name lies in ShrinkRay's partial
+        namespace could collide with another file's partial; it is refused."""
+        target = self.out / "A" / ("x" + jobs_module.PARTIAL_OUTPUT_INFIX + ".mkv")
+        reason = jobs_module._occupied_reason(self.state.connection, self.movies[0], target)
+        self.assertIn("namespace", reason or "")
 
     def test_a_target_that_is_the_source_itself_is_refused(self) -> None:
         """Round 11: the output folder as the library under another mount maps

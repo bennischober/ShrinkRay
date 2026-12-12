@@ -371,6 +371,11 @@ class TestEncodeJobInPlace(unittest.TestCase):
             fake_record.return_value = SimpleNamespace(
                 encoded=True, skipped=False, error=None, encode_id=None
             )
+            # the engine writes the path it is handed (#775: a partial name)
+            fake_encode.side_effect = lambda movie, output, **kw: (
+                output.write_bytes(b"e"),
+                fake_encode.return_value,
+            )[1]
             result = jobs.execute_encode(
                 self._job(output_dir=str(out)), self.connection, threading.Event()
             )

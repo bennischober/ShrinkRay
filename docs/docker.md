@@ -146,9 +146,11 @@ the killed run's encode lock left to its heartbeat.
    and `/output`), or when the roots share no common folder (different Windows
    drives), so the failure is loud, never a silent dead watcher. A file already at an
    output path that is not that file's recorded output is never overwritten; the
-   file is skipped with the reason. While a file encodes, a `<name>.shrinkray-partial`
-   marker sits beside its output: a failed encode removes its partial, and the retry
-   after a kill or power loss replaces the partial its marker identifies. A file
+   file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
+   `<stem>.shrinkray-partial<ext>` beside its output, and is moved onto the output name
+   only once recorded, never over a file that appeared there meanwhile: a failed
+   encode removes its partial, and the next run of a file whose encode was killed
+   (a crash or power loss) removes the partial it left. A file
    matching that file's last recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it

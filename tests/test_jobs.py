@@ -1309,6 +1309,7 @@ class TestJobs(unittest.TestCase):
 
         def fake_encode_with_quality(movie, *args, **kwargs):
             outcomes.append({"movie": movie.name, "state": "encoded"})
+            args[0].write_bytes(b"x")  # the engine writes the path it is handed
             from types import SimpleNamespace
 
             return SimpleNamespace(
@@ -1365,9 +1366,14 @@ class TestJobs(unittest.TestCase):
         def fake_encode(movie_in, output_file, **kwargs):
             captured["sample_every"] = kwargs.get("sample_every")
             captured["sample_count"] = kwargs.get("sample_count")
+            output_file.write_bytes(b"x")  # the engine writes the path it is handed
             return _NS(input_size=1, output_size=1, chosen_crf=20, achieved_vmaf=95.0, error=None)
 
         def run(config):
+            # each run encodes afresh: the previous run's output (the
+            # recording is faked, so it is no recorded output) is cleared
+            for previous in (_Path(self.tmp.name) / "out").rglob("*.mkv"):
+                previous.unlink()
             job = self.queue.enqueue(
                 jobs.Job(
                     kind=jobs.JobKind.ENCODE,
