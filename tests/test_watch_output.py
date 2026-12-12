@@ -856,6 +856,55 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(theirs.read_bytes(), b"not ours")
         self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
 
+    def test_a_killed_runs_partial_is_replaced_by_the_retry(self) -> None:
+        """Round 12: a kill mid-encode leaves the partial output and the job's
+        marker; the retry removes its own partial and encodes, instead of
+        refusing it as a file it must never overwrite."""
+        (self.out / "A").mkdir()
+        partial = self.out / "A" / self.movies[0].name
+        partial.write_bytes(b"trunc")
+        marker = partial.with_name(partial.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
+        marker.touch()
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        self.assertEqual(partial.read_bytes(), b"AA")
+        self.assertFalse(marker.exists(), "the marker goes once the result is recorded")
+
+    def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
+        """Round 12: a failed or truncated encode writes a partial the engine
+        does not unlink; the job removes it with its marker, so the next run
+        encodes instead of finding an unrecorded file in the way."""
+
+        def truncated(movie, output, *args, **kwargs):
+            output.write_bytes(b"trunc")
+            return SimpleNamespace(
+                input_size=16,
+                output_size=5,
+                chosen_crf=21,
+                achieved_vmaf=95.4,
+                error="output is truncated (duration mismatch)",
+                input_mtime=None,
+            )
+
+        job_a = self._watcher_jobs()[0]
+        target = self.out / "A" / self.movies[0].name
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(truncated):
+                stack.enter_context(seam)
+            stack.enter_context(
+                patch(
+                    "shrinkray.service.record_quality_results",
+                    lambda *a, **k: SimpleNamespace(
+                        encoded=False, skipped=False, error="output is truncated"
+                    ),
+                )
+            )
+            result = jobs_module.execute_encode(job_a, self.state.connection, threading.Event())
+        self.assertEqual(result["outcomes"][0]["state"], "failed")
+        self.assertFalse(target.exists(), "a partial never passes for an encode")
+        self.assertEqual(list((self.out / "A").iterdir()), [], "no marker left")
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+
     def test_a_target_that_is_the_source_itself_is_refused(self) -> None:
         """Round 11: the output folder as the library under another mount maps
         a movie onto its own inode with one name; identity, not the path,

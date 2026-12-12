@@ -39,6 +39,11 @@ from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_conf
 if TYPE_CHECKING:
     from shrinkray.service import MirroredLayout
 
+# beside a mirrored output while its encode runs (issue #775): a file at the
+# output path with this marker is the job's own interrupted partial
+PARTIAL_OUTPUT_SUFFIX = ".shrinkray-partial"
+
+
 # how many terminated (done/failed/cancelled) job rows the history keeps.
 # Terminated rows are the job trail (outcomes, errors, retry affordances);
 # anything beyond the cap is hard-deleted on the next terminal write. The
@@ -1692,6 +1697,7 @@ def _encode_measured(
             )
             continue
         target = output_dir / movie.name
+        partial_marker: Path | None = None
         if layout is not None:
             # each file writes its OWN path below the output folder (issue
             # #775): the engine overwrites that path and its not-smaller gate
@@ -1702,17 +1708,23 @@ def _encode_measured(
             except ValueError as e:
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
+            partial_marker = target.with_name(target.name + PARTIAL_OUTPUT_SUFFIX)
             if os.path.lexists(target) and not payload.get("overwrite"):
                 # this movie's own finished output was filtered out above, so
-                # an existing file here is one ShrinkRay did not record - a
-                # user's copy, another source under a second mount - and the
-                # engine writes over its output path (round 11 of #828)
-                reason = (
-                    f"the output path '{target}' already holds a file that is not "
-                    "this file's recorded output; it is never overwritten"
-                )
-                outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
-                continue
+                # an existing file here is either this job's own debris (a
+                # kill mid-encode leaves the partial and its marker) or one
+                # ShrinkRay never wrote - a user's copy, another source under
+                # a second mount - which the engine would write over
+                if partial_marker.is_file() and not partial_marker.is_symlink():
+                    target.unlink()
+                    log(f"Removed the interrupted partial output '{target}'")
+                else:
+                    reason = (
+                        f"the output path '{target}' already holds a file that is not "
+                        "this file's recorded output; it is never overwritten"
+                    )
+                    outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
+                    continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
         # Jobs page shows a decision row, a CRF-search row and an encode row per
         # file. A direct executor call (the one-shot CLI, tests) has no queue
@@ -1891,6 +1903,10 @@ def _encode_measured(
             # never for one the decision or the search turned away
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
+                # marks the output as this job's until the result is recorded,
+                # so a retry after a kill can tell its own partial from a
+                # file it must never overwrite
+                partial_marker.touch()
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
@@ -2007,6 +2023,13 @@ def _encode_measured(
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
             raise
+        if partial_marker is not None:
+            if not outcome.encoded:
+                # a failed or truncated encode leaves its partial at the
+                # output path (only cancel, stall and not-smaller unlink it);
+                # a partial must never pass for a finished encode
+                target.unlink(missing_ok=True)
+            partial_marker.unlink(missing_ok=True)
         if queue is not None and encode_row is not None:
             queue.finish_stage(
                 encode_row,
