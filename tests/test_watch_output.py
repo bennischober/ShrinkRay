@@ -812,6 +812,23 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         with self.assertRaises(ValueError):
             MirroredLayout.of(self.base, [self.library]).target(nested)
 
+    def test_a_relative_output_folder_is_returned_resolved(self) -> None:
+        """Round 7: the boot validates the resolved folder, so it must also
+        hand that folder on; the value as typed would be persisted in job
+        payloads and resolved against a later working directory."""
+        previous = os.getcwd()
+        os.chdir(self.base)
+        try:
+            with (
+                patch.dict(os.environ, {WATCH_OUTPUT_ENV: "out"}),
+                patch.object(app_module, "_allowed_roots", [self.library.resolve()]),
+            ):
+                returned = app_module._watch_output_folder()
+        finally:
+            os.chdir(previous)
+        self.assertEqual(returned, (self.base / "out").resolve())
+        self.assertTrue(returned.is_absolute())
+
     def test_two_roots_with_an_output_folder_beside_them_boot_and_encode(self) -> None:
         """Round 5's NAS layout: roots user/movies and user/tv, output
         user/out. The output folder lies outside every watched folder, so

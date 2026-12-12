@@ -2051,8 +2051,8 @@ def _watch_output_folder() -> Path | None:
     later (issue #193's silent-loss failure mode). Runs after allow_roots.
 
     Returns:
-        Path | None: The folder as configured, or None when the variable is
-            unset (the encodes go in place).
+        Path | None: The validated folder, resolved, or None when the
+            variable is unset (the encodes go in place).
 
     Raises:
         SystemExit: The folder is not writable, overlaps an allowed root, or
@@ -2102,7 +2102,10 @@ def _watch_output_folder() -> Path | None:
             )
             sys.exit(1)
     log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
-    return Path(watch_output)
+    # the resolved folder, not the value as typed: it is persisted in job
+    # payloads, and a relative value would resolve against a later working
+    # directory that this boot never validated
+    return resolved
 
 
 def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -> None:
