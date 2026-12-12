@@ -622,6 +622,12 @@ class MirroredLayout:
             # a hard link shares the inode, so the write would truncate the
             # linked file too
             raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
+        if entry is not None and os.path.samestat(entry, os.stat(movie)):
+            # the output folder is the library under another mount (a bind
+            # mount or a second share of one folder): the path differs, the
+            # file is the source itself, which the encode would truncate and
+            # a not-smaller result unlink
+            raise ValueError(f"the output path '{target}' is the source file itself")
         for root in self.roots:
             # an output path inside a scanned root can be the source itself
             # or ANOTHER source, which the encode would overwrite and a

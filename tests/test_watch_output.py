@@ -162,6 +162,16 @@ class TestWatchOutputEnv(unittest.TestCase):
         # a refused folder is never created inside the library (round 6)
         self.assertEqual(out.exists(), existed)
 
+    def test_the_watched_folder_under_another_path_refuses_to_start(self) -> None:
+        """Round 11: `-v lib:/media:ro -v lib:/output` gives two disjoint paths
+        to one folder; the boot compares identity too. A bind mount cannot be
+        made here, so samefile reports the two as one."""
+        library = Path(self.tmp.name) / "media"
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        with patch.object(app_module.os.path, "samefile", return_value=True):
+            self._assert_overlap_refused(out, library)
+
     def test_an_output_inside_a_watched_folder_refuses_to_start(self) -> None:
         """Issue #775 round 4: an output folder inside the library lets a
         mirrored output path be another source file."""
@@ -831,6 +841,36 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertIn("cannot be inspected", result["outcomes"][0]["error"])
         self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
+
+    def test_an_existing_file_at_the_target_is_never_overwritten(self) -> None:
+        """Round 11: a file ShrinkRay did not record as this file's output (a
+        user's copy, another source under a second mount) is never written
+        over; the job skips that file and the next one still encodes."""
+        (self.out / "A").mkdir()
+        theirs = self.out / "A" / self.movies[0].name
+        theirs.write_bytes(b"not ours")
+        job_a, job_b = self._watcher_jobs()
+        result = self._run(job_a, encode=AssertionError("an occupied target must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("never overwritten", result["outcomes"][0]["error"])
+        self.assertEqual(theirs.read_bytes(), b"not ours")
+        self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
+
+    def test_a_target_that_is_the_source_itself_is_refused(self) -> None:
+        """Round 11: the output folder as the library under another mount maps
+        a movie onto its own inode with one name; identity, not the path,
+        catches it. A bind mount cannot be made here, so the movie's stat is
+        the target's."""
+        (self.out / "A").mkdir()
+        target = self.out / "A" / self.movies[0].name
+        target.write_bytes(b"x" * 16)
+        layout = MirroredLayout.of(self.out, [self.library])
+        with (
+            patch("shrinkray.service.os.stat", return_value=os.lstat(target)),
+            self.assertRaises(ValueError) as caught,
+        ):
+            layout.target(self.movies[0])
+        self.assertIn("the source file itself", str(caught.exception))
 
     def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
         """A file standing where the mirrored subfolder belongs: the file is

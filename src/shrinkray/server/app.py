@@ -2075,6 +2075,15 @@ def _watch_output_folder() -> Path | None:
                 f"'{root}'; the output folder must be outside every watched folder."
             )
             sys.exit(1)
+    for root in _allowed_roots:
+        # the same folder under another path (a bind mount, a second share)
+        # passes the path comparison above; identity does not
+        if resolved.is_dir() and root.is_dir() and os.path.samefile(resolved, root):
+            log_error(
+                f"${WATCH_OUTPUT_ENV}='{watch_output}' is the watched folder '{root}' "
+                "under another path; the output folder must be outside every watched folder."
+            )
+            sys.exit(1)
     try:
         resolved.mkdir(parents=True, exist_ok=True)
     except OSError as error:

@@ -141,9 +141,12 @@ the killed run's encode lock left to its heartbeat.
    `/mnt/user/tv` writes `/mnt/user/out/movies/...` and `/mnt/user/out/tv/...`). The
    output folder must lie outside every watched folder: one inside `/media`, equal to
    it or above it could map an output onto another source file. The app validates the path at boot
-   and refuses to start when it is not writable, when it overlaps a watched folder, or
-   when the roots share no common folder (different Windows drives), so the failure is
-   loud, never a silent dead watcher. A job queued before the variable was set keeps the payload it
+   and refuses to start when it is not writable, when it overlaps a watched folder (by
+   path, or as the same folder mounted twice, e.g. one host folder at both `/media`
+   and `/output`), or when the roots share no common folder (different Windows
+   drives), so the failure is loud, never a silent dead watcher. A file already at an
+   output path that is not that file's recorded output is never overwritten; the
+   file is skipped with the reason. A job queued before the variable was set keeps the payload it
    was enqueued with: it fails once and stays failed (a failed job is never retried),
    and the file is covered only by a fresh job, such as the next boot's backlog or a
    later watcher submission.

@@ -13,6 +13,7 @@ and the worker talk to it through JobQueue's methods only.
 
 import contextlib
 import json
+import os
 import queue
 import sqlite3
 import tempfile
@@ -1700,6 +1701,17 @@ def _encode_measured(
                 target = layout.target(movie)
             except ValueError as e:
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                continue
+            if os.path.lexists(target) and not payload.get("overwrite"):
+                # this movie's own finished output was filtered out above, so
+                # an existing file here is one ShrinkRay did not record - a
+                # user's copy, another source under a second mount - and the
+                # engine writes over its output path (round 11 of #828)
+                reason = (
+                    f"the output path '{target}' already holds a file that is not "
+                    "this file's recorded output; it is never overwritten"
+                )
+                outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
                 continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
         # Jobs page shows a decision row, a CRF-search row and an encode row per
