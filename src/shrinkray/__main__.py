@@ -1126,8 +1126,8 @@ def retained(
         if not outcomes:
             console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
             return
-        for name, outcome in outcomes.items():
-            console.print(f"{name}: {outcome}")
+        for source, outcome in outcomes.items():
+            console.print(f"{source}: {outcome}")
         return
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")

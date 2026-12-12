@@ -2745,8 +2745,32 @@ class TestDb(unittest.TestCase):
 
     def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
         """Issue #774: a source missing between the swap's two renames has
-        its original retained beside it - doctor names the exact command
-        that restores it instead of a generic dead path."""
+        its original retained beside it and the staging copy on disk -
+        doctor names the exact command that restores it instead of a generic
+        dead path, with the path quoted (folders hold spaces and parens)."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertEqual(findings[0].issue, "source missing, original retained")
+            self.assertIn(
+                f'shrinkray retained recover --dir "{movie.parent}"',
+                findings[0].detail or "",
+            )
+
+    def test_doctor_tells_the_truth_about_a_retained_original_without_staging(self):
+        """Issue #774 review, finding 2: a retained original with NO staging
+        copy is a completed swap whose new file is gone - the recover command
+        would discover nothing, so the finding says what is on disk instead
+        of promising a restore."""
 
         from shrinkray import replace, service
 
@@ -2758,11 +2782,9 @@ class TestDb(unittest.TestCase):
             db.upsert_file(self.connection, self._record(str(movie)))
             findings = service.doctor(self.connection)
             self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0].movie, str(movie))
             self.assertEqual(findings[0].issue, "source missing, original retained")
-            self.assertIn(
-                f"shrinkray retained recover --dir {movie.parent}", findings[0].detail or ""
-            )
+            self.assertIn(str(retained), findings[0].detail or "")
+            self.assertNotIn("retained recover", findings[0].detail or "")
 
     def test_doctor_points_at_the_recover_command_for_orphaned_staging(self):
         """Issue #774: an orphaned staging copy beside a missing source is
@@ -2780,7 +2802,8 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].movie, str(movie))
             self.assertEqual(findings[0].issue, "orphaned staging copy")
             self.assertIn(
-                f"shrinkray retained recover --dir {movie.parent}", findings[0].detail or ""
+                f'shrinkray retained recover --dir "{movie.parent}"',
+                findings[0].detail or "",
             )
 
     def test_doctor_reports_stale_scratch_workdirs(self):

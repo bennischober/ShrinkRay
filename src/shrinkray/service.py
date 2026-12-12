@@ -747,16 +747,26 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         if not path.exists():
             # the interrupted-swap states the boot recovery exists for
             # (issue #774): a source missing between the swap's two renames
-            # has its original retained beside it, or an orphaned staging
-            # copy - both repaired by the recover command, which doctor
-            # names instead of reporting a generic dead path
-            recover_command = f"shrinkray retained recover --dir {path.parent}"
-            if retained_path_for(path).exists():
+            # has its original retained beside it and an orphaned staging
+            # copy - that state is repaired by the recover command, which
+            # doctor names instead of reporting a generic dead path. A
+            # retained original WITHOUT a staging copy is a completed swap
+            # whose new file is gone: the recover command discovers swaps
+            # via staging files and would restore nothing there, so the
+            # finding says what is on disk and leaves the decision to the
+            # operator (issue #774 review, finding 2)
+            recover_command = f'shrinkray retained recover --dir "{path.parent}"'
+            retained = retained_path_for(path)
+            if retained.exists():
                 findings.append(
                     DoctorFinding(
                         movie=row["path"],
                         issue="source missing, original retained",
-                        detail=f"restore it with: {recover_command}",
+                        detail=(
+                            f"restore it with: {recover_command}"
+                            if staging_path_for(path).exists()
+                            else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
+                        ),
                     )
                 )
                 continue

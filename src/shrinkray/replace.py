@@ -184,8 +184,8 @@ def swap(source: Path, staged: Path) -> Path:
 
     A crash between them leaves the original under its retained name and the
     new file staged; `recover` resolves that state. A crash before the first
-    rename leaves the source untouched. There is no instant at which the source
-    path is missing.
+    rename leaves the source untouched. Between the two renames the source
+    path holds neither file - that window is what `recover` exists to close.
 
     Args:
         source (Path): The library file to replace.
@@ -296,8 +296,11 @@ def recover_directory(directory: Path) -> dict[str, str]:
     Walks the tree recursively (issue #774): a library is one folder per
     title, so a walk of the root's own files alone would leave every
     interrupted swap below it unresolved - exactly the state boot recovery
-    exists to repair. ShrinkRay's own working directories (`.shrinkray-*`)
-    are never descended into, the same exclusion the scan applies.
+    exists to repair. Matches inside ShrinkRay's own working directories
+    (`.shrinkray-*`) are filtered out; no swap ever happens inside one
+    (the scan and the watch loop skip dot-directories), so the filter is
+    belt and braces, and a library's own dot-directories hold no swaps for
+    the same reason.
 
     Args:
         directory (Path): The directory to inspect.

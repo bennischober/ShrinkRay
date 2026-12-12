@@ -1851,8 +1851,8 @@ def _recover_interrupted_swaps() -> None:
         except OSError as error:
             log_error(f"swap recovery could not inspect '{root}': {error}")
             continue
-        for name, outcome in outcomes.items():
-            log(f"swap recovery: '{name}' {outcome}")
+        for source, outcome in outcomes.items():
+            log(f"swap recovery: '{source}' {outcome}")
 
 
 def _serve_forever(host: str, port: int) -> None:
