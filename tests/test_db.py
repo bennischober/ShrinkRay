@@ -2585,9 +2585,7 @@ class TestDb(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             movie = root / "movie.mkv"
-            # the source at the size the encode was made from (input_size):
-            # a source changed since its encode is re-decided (#775 round 25)
-            movie.write_bytes(b"x" * 1000)
+            movie.write_bytes(b"x")
             out_dir = root / "enc"
             out_dir.mkdir()
             (out_dir / "movie.mkv").write_bytes(b"x" * 500)

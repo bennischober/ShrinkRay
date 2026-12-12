@@ -712,13 +712,15 @@ def finished_movies(
             if layout is None
             else "it is kept; the file is encoded again only if its mirrored output path is free"
         )
-        if os.path.normcase(os.path.abspath(output_file)) != os.path.normcase(
-            os.path.abspath(movie)
-        ):
-            # out of place the output's own identity says nothing about the
-            # source: a source replaced at its path (another release, same
-            # running time) must be re-decided (invariant 9), so its size is
-            # compared with the one the encode was made from (#775 round 25)
+        if layout is not None:
+            # with the mirrored layout the output's own identity says nothing
+            # about the source: a source replaced at its path (another
+            # release, same running time) must not stay finished (invariant
+            # 9), so its size is compared with the one the encode was made
+            # from (#775 rounds 25-27); the job then never writes over the
+            # earlier output. The CLI's flat mode is left as it was: there
+            # the finished set is the only guard before the engine writes
+            # over the output (issue #837)
             latest = db.get_latest_encode(connection, int(file_row["id"]))
             try:
                 current_size = movie.stat().st_size
@@ -760,9 +762,11 @@ def record_quality_results(
             path, which a successful swap gives the encoded file. The row must
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
-            as vanished and broke the generation chain. None when the run
-            writes into a real output directory (the engine's output path IS
-            the artifact's location).
+            as vanished and broke the generation chain. The resident jobs'
+            mirrored output (issue #775) passes its output name too: the
+            engine writes a partial name that is moved there once recorded.
+            None when the engine's output path IS the artifact's location
+            (the CLI's two-folder mode).
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).

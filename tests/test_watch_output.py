@@ -1097,9 +1097,10 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
     def test_a_source_replaced_with_the_same_duration_is_not_finished(self) -> None:
-        """Round 25: out of place the output's identity says nothing about the
-        source; a source replaced at its path (other bytes, same running
-        time) is not reported finished, and the warning says why."""
+        """Round 25: with the mirrored layout the output's identity says
+        nothing about the source; a source replaced at its path (other bytes,
+        same running time) is not reported finished, and the warning says
+        why. The CLI's flat mode is out of scope (round 27, issue #837)."""
         from shrinkray import db
         from shrinkray import service as service_module
 
@@ -1129,14 +1130,9 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 finished = service_module.finished_movies(
                     self.state.connection, [movie_a], self.out, layout
                 )
-                flat = service_module.finished_movies(
-                    self.state.connection, [movie_a], self.out, None
-                )
         self.assertEqual(finished, set())
-        self.assertEqual(flat, set(), "the CLI's flat mode re-decides it too")
-        self.assertIn("changed since its encode", warn.call_args_list[0][0][0])
-        self.assertIn("it is kept", warn.call_args_list[0][0][0])
-        self.assertIn("will be re-encoded", warn.call_args_list[1][0][0])
+        self.assertIn("changed since its encode", warn.call_args[0][0])
+        self.assertIn("it is kept", warn.call_args[0][0])
 
     def test_a_replaced_sources_skip_says_the_source_changed(self) -> None:
         """Round 26: with the mirrored layout the earlier output is never
