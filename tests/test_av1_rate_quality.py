@@ -440,6 +440,29 @@ class TestTuneBanner(unittest.TestCase):
             self.sweep.ensure_distinct_tunes(vq, vq)
         self.assertIn("same SVT-AV1 tune", str(raised.exception))
 
+    def test_a_tune_stop_is_recorded_in_the_results_file(self) -> None:
+        # main stops the whole run on a tune-check failure; the results file
+        # must say so instead of ending on the source's partial rows
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp) / "results.md"
+            with (
+                mock.patch.object(self.sweep, "RESULT_FILE", results),
+                mock.patch.object(self.sweep, "expand_sources", return_value=[Path(tmp) / "a.mkv"]),
+                mock.patch.object(self.sweep, "find_handbrake", return_value="HandBrakeCLI"),
+                mock.patch.object(self.sweep.shutil, "which", return_value="/usr/bin/ffmpeg"),
+                mock.patch.object(self.sweep.signal, "signal"),
+                mock.patch.object(
+                    self.sweep,
+                    "sweep_source",
+                    side_effect=self.sweep.TuneCheckError("both HandBrake arms ran tune VQ"),
+                ),
+            ):
+                code = self.sweep.main(["--source", tmp, "--label", "role"])
+            self.assertEqual(code, 2)
+            text = results.read_text(encoding="utf-8")
+            self.assertIn("## role", text)
+            self.assertIn("**SKIPPED:** run stopped: both HandBrake arms ran tune VQ", text)
+
     def test_an_unreadable_tune_stops_the_run(self) -> None:
         with self.assertRaises(self.sweep.TuneCheckError):
             self.sweep.ensure_distinct_tunes(

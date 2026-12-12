@@ -1042,7 +1042,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 sweep_source(movie, label, options, handbrake, cancel)
                 measured += 1
-            except TuneCheckError:
+            except TuneCheckError as error:
+                # the run stops here: record why, so the results file never
+                # ends on a source's rows with no banners, BD-rates or marker
+                _append_skip(label, f"run stopped: {error}")
                 raise
             except Cancelled:
                 print("cancelled; measured rows are in the results file")

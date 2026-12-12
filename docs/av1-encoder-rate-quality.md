@@ -17,7 +17,7 @@ This sweep measures rate-quality curves on five real films, for three configurat
 The product's decision is the measurement: a file is skipped when the CRF search, over the product's own sampled windows, finds no CRF in `(14, 70)` that reaches the required VMAF and still shrinks the file by the configured minimum (15 % by default). This spike's acceptance is a candidate test, not a verdict:
 
 - **A candidate for flipping a skip** is a configuration whose 8-window sweep reaches VMAF >= 96 at a CRF >= 14, the product's floor (`DEFAULT_CRF_RANGE = (14, 70)`, `engine/search.py:61`). The crossing CRF and its VMAF are read from the canonical results file.
-- **A crossing only at CRF 10** (below the floor) is not a candidate without a floor change. **No crossing at all** is not a candidate either: the arm's ceiling is below the target.
+- **A crossing only at CRF 10** (below the floor) is not a candidate without a floor change. **No crossing at all** on the ladder (CRF >= 10) is not a candidate either; whether the arm would cross below CRF 10 is not measured.
 - **The verdict itself comes only from the product's own `plan` at target 96.** A candidate flips a skip only if that plan picks a CRF >= 14 and the predicted saving clears the 15 % minimum. The #820 re-check below is that test for the two films.
 - **A different measurement is not a verdict.** The sweep's 8-window means and the product's per-film window means (one window per 240 s of runtime) are different measurements; the sweep mean is never substituted for the product's decision number. The measured divergence is in "The sampling divergence".
 - **Measurement sanity:** every film/configuration has all eight ladder points, video bytes strictly fall as CRF rises, and VMAF never rises by more than 0.3 between ladder steps. The monotonicity check printed `PASS: 5 sources x 3 configs x 8 CRFs; bytes strictly fall and VMAF never rises by > 0.3`.
@@ -307,7 +307,7 @@ Negative means the first-named configuration needs fewer bytes at equal quality.
 
 **Headline findings from the 8-window sweep (not the product's decision path).**
 
-- On the grainy 2011 film only ffmpeg's SVT-AV1 4.2 reaches VMAF 96 in the sweep: **96.6883 (96.69) at CRF 14**, with a **-62.32%** BD-rate against `hb-vq` over VMAF 90.7538-95.2684 (entirely below the target 96). Both HandBrake arms ceiling below 96: **95.2684** (`hb-vq`) and **94.8983** (`hb-psnr`), both at CRF 10. The version/pipeline gap dominates there.
+- On the grainy 2011 film only ffmpeg's SVT-AV1 4.2 reaches VMAF 96 in the sweep: **96.6883 (96.69) at CRF 14**, with a **-62.32%** BD-rate against `hb-vq` over VMAF 90.7538-95.2684 (entirely below the target 96). Both HandBrake arms stay below 96 on the ladder (CRF >= 10): **95.2684** (`hb-vq`) and **94.8983** (`hb-psnr`), both at CRF 10, the ladder's lowest point; CRF values below 10 were not measured. The version/pipeline gap dominates there.
 - On the grainy 2015 film all three arms cross 96 at CRF 14 in the sweep: `hb-vq` **96.6621**, `hb-psnr` **96.1341**, ffmpeg **96.9403**. The product's own 33-window path reads **95.87** for `hb-vq` at CRF 14 and still skips; see "The sampling divergence".
 - On the 4K 10-bit epic film all three cross 96 at CRF 26-30; HandBrake is slightly ahead (ffmpeg vs `hb-vq` **+2.03%** BD-rate).
 - On the clean-digital 1080p film all three cross 96 at CRF 14; the tune effect is largest there (`hb-psnr` vs `hb-vq` **-10.93%**, ffmpeg vs `hb-vq` **+10.57%**), under all three interpolations (see Method).
@@ -322,7 +322,7 @@ The product's search bottom is CRF 14 (`DEFAULT_CRF_RANGE = (14, 70)`, `engine/s
 |---|---|---|---|---|
 | the grainy 2015 WEBDL 1080p film | CRF 14 (96.6621) | CRF 14 (96.1341) | CRF 14 (96.9403) | no arm needs CRF < 14 |
 | the 4K 10-bit epic film | CRF 30 (96.0940) | CRF 26 (96.8214) | CRF 30 (96.0008) | no arm needs CRF < 14 |
-| the grainy 2011 WEBDL 1080p film | none (best 95.2684 at CRF 10) | none (best 94.8983 at CRF 10) | CRF 14 (96.6883) | ffmpeg crosses at the floor; HandBrake arms never reach 96 |
+| the grainy 2011 WEBDL 1080p film | none (best 95.2684 at CRF 10) | none (best 94.8983 at CRF 10) | CRF 14 (96.6883) | ffmpeg crosses at the floor; HandBrake arms stay below 96 on the ladder (CRF >= 10) |
 | the clean-digital 1080p film (the replacement) | CRF 14 (96.8844) | CRF 14 (96.5351) | CRF 14 (96.0432) | no arm needs CRF < 14 |
 | the low-bitrate 1080p 10-bit HEVC film | CRF 22 (96.0861) | CRF 22 (96.1038) | CRF 30 (96.1475) | no arm needs CRF < 14 |
 
@@ -354,7 +354,7 @@ The numbers reproduce #820's recorded curve exactly (the re-check ran in the ima
 **Established by measurement:**
 
 1. Complete 8-window curves on five real films (120 points), monotonic and within the 0.3 VMAF sanity bound; versions and tunes pinned from each run's SVT banner, and the two HandBrake arms verified to differ in tune.
-2. On the grainy 2011 film, only ffmpeg's SVT-AV1 4.2 reaches 96 in the sweep (96.6883 at CRF 14), while both HandBrake arms ceiling below it (95.2684 / 94.8983 at CRF 10); the version/pipeline gap dominates there (-62.32 % BD-rate against `hb-vq`, integrated over VMAF 90.7538-95.2684).
+2. On the grainy 2011 film, only ffmpeg's SVT-AV1 4.2 reaches 96 in the sweep (96.6883 at CRF 14), while both HandBrake arms stay below it on the ladder (95.2684 / 94.8983 at CRF 10, its lowest point; below CRF 10 is not measured); the version/pipeline gap dominates there (-62.32 % BD-rate against `hb-vq`, integrated over VMAF 90.7538-95.2684).
 3. On the grainy 2015 film all three arms cross 96 at CRF 14 in the sweep (`hb-vq` 96.6621, `hb-psnr` 96.1341, ffmpeg 96.9403), but the product's own 33-window path reads 95.87 for `hb-vq` at CRF 14 and skips.
 4. On the 4K 10-bit epic film HandBrake is slightly ahead (ffmpeg vs `hb-vq` +2.03 % BD-rate); on the low-bitrate 10-bit HEVC film ffmpeg is ahead (ffmpeg vs `hb-vq` -40.12 %); on the clean-digital film HandBrake is ahead (ffmpeg vs `hb-vq` +10.57 %).
 5. The tune effect is small on both grainy films (-1.03 % and -1.87 % BD-rate for `hb-psnr` vs `hb-vq`) but content-dependent (-10.93 % on the clean-digital film, +0.83 % on the 4K epic film, -5.56 % on the low-bitrate film). The magnitudes are the spline's; a single cubic polynomial moves only the 2015 film's by more than a point (-2.37 %), and changes neither a sign nor which film shows the largest effect (see Method).
