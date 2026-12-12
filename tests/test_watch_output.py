@@ -61,7 +61,7 @@ class TestWatchOutputEnv(unittest.TestCase):
         ffprobe/HandBrake).
         """
 
-        def recovery_starts_at_once(stop, after_walk, requeue, *, start_worker, start_watcher):
+        def recovery_starts_at_once(stop, after_walk, *, start_worker, start_watcher):
             # the watcher starts from the recovery thread once its walk is
             # done (issue #774 round 11); here that thread runs inline
             start_watcher()

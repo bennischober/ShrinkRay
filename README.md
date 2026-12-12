@@ -560,21 +560,18 @@ Example [config.json](config.json):
 > watcher wait for the swap recovery's first walk over the roots, which runs in the background
 > while the dashboard already answers: once the walk is done, the backlog is enqueued, and only
 > then do the job worker and the watcher start. So the backlog's scan, and an encode job resumed
-> at that start, see every source the walk restored, which gets no job of its own beside them; no
-> encode of the app runs beside the walk, and no watcher submission lands ahead of the backlog. A folder another encoder's lock still held at the walk (a quick
-> restart) is retried about five minutes later - that folder itself, not its subfolders. A source
-> the retry restores gets a job of its own (the jobs that would have listed it ran while the folder
-> was still locked) when this switch is on, or when an encode job resumed at that start names the
-> file or its folder; any other (one a crashed one-shot encode left) is logged as restored and not
-> queued, with the command that encodes it. An encode can take that folder first, once the dead
-> lock has gone stale, and restore the file itself: when that encode is the job naming the file,
-> it encodes it; when it is another encode, the restore is in its log by full path, and the file
-> gets no job in this start, because that encode (even the backlog's own) listed the folder while
-> the path was empty - a later start's backlog encodes it when this switch is on, the watcher
-> once the file changes, otherwise you do. The file is safe either way: restored, nothing deleted. This holds for the work of the resident app itself: a one-shot
-> `shrinkray encode` or `shrinkray retained recover` you run during the walk may restore a file
-> first. That file is safe, but the walk does not count it as its own: the backlog covers it when
-> this switch is on, a resumed encode job that names it covers it, otherwise you do. A restart
+> at that start, see every source the walk restored; no encode of the app runs beside the walk,
+> and no watcher submission lands ahead of the backlog. A folder another encoder's lock still held
+> at the walk (a quick restart) is retried about five minutes later - that folder itself, not its
+> subfolders. The recovery never queues an encode job of its own: a file it restores - at the
+> walk, at the retry, or one an encode restored first on taking a folder - is logged by its full
+> path and encoded by whichever job lists it afterwards: a backlog (this start's, if its encode
+> lists the folder once the file is back, or a later start's when this switch is on), an encode
+> job resumed at that start, the watcher once the file changes - otherwise you do. A file restored
+> after those jobs have listed its folder (after a quick restart, typically) is not encoded in
+> that start; it is safe either way: restored, nothing deleted. A one-shot `shrinkray encode` or
+> `shrinkray retained recover` you run during the walk may restore a file first; that file is
+> safe and is listed by the same jobs. A restart
 > does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already

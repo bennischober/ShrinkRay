@@ -882,21 +882,6 @@ def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -
     return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
 
 
-def encode_command(movie: Path, *, windows: bool = os.name == "nt") -> str:
-    """Spells the `encode` command for one file, quoted like
-    `retained_recover_command` (issue #774 round 13).
-
-    Args:
-        movie (Path): The file to encode.
-        windows (bool): Quote for PowerShell instead of a POSIX shell; the
-            host's shell by default.
-
-    Returns:
-        str: The full command line.
-    """
-    return f"shrinkray encode {_shell_quoted(movie, windows=windows)}"
-
-
 _POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 

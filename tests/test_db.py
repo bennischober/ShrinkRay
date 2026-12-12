@@ -2789,18 +2789,6 @@ class TestDb(unittest.TestCase):
             self.assertEqual(argv[:4], ["shrinkray", "retained", "recover", "--dir"])
             self.assertEqual(argv[4:], [str(folder)])
 
-    def test_the_encode_command_survives_shell_metacharacters(self):
-        """Issue #774 round 13: the boot log's "restored, not queued" line
-        names an encode command quoted the same way."""
-        import shlex
-
-        from shrinkray import service
-
-        with tempfile.TemporaryDirectory() as tmp:
-            movie = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s.mkv'
-            argv = shlex.split(service.encode_command(movie, windows=False))
-            self.assertEqual(argv, ["shrinkray", "encode", str(movie)])
-
     def test_the_recover_command_quotes_for_powershell_on_windows(self):
         """PowerShell expands `$` and backticks inside double quotes too; a
         single-quoted string is literal, with an embedded `'` doubled."""
@@ -2814,7 +2802,7 @@ class TestDb(unittest.TestCase):
             )
             self.assertIn("it''s'", service.retained_recover_command(folder, windows=True))
 
-    def test_the_powershell_commands_double_every_single_quote_character(self):
+    def test_the_powershell_command_doubles_every_single_quote_character(self):
         """Issue #774 round 17: PowerShell's single-quoted string also ends at
         the typographic quotes U+2018, U+2019, U+201A and U+201B (its
         tokenizer's single-quote set), so each one is doubled like `'`. One
@@ -2829,10 +2817,6 @@ class TestDb(unittest.TestCase):
             self.assertEqual(
                 service.retained_recover_command(folder, windows=True),
                 f"shrinkray retained recover --dir '{tmp}{os.sep}{doubled}'",
-            )
-            self.assertEqual(
-                service.encode_command(folder / "film.mkv", windows=True),
-                f"shrinkray encode '{tmp}{os.sep}{doubled}{os.sep}film.mkv'",
             )
 
     def test_doctor_tells_the_truth_about_a_retained_original_without_staging(self):
