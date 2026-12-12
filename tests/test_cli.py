@@ -1630,14 +1630,14 @@ class TestStartupBacklog(unittest.TestCase):
     def test_a_running_backlog_counts_as_pending(self) -> None:
         """A RUNNING row is pending for the dedupe (issue #626).
 
-        A real running row can exist at backlog time: in run_app's boot
-        order the worker starts before auto_backlog, so the first restored
-        job is often already running when the dedupe reads the queue, and
-        queued_jobs() returns queued and running rows alike.
-        `_recover_stale_jobs` only marks the previous instance's leftover
-        running rows failed; it cannot prevent this one. The mocked
-        JobWorker keeps no real worker alive here, so the patched
-        queued_jobs() models that database read.
+        At boot no running row exists any more when the backlog reads the
+        queue: since issue #774 round 11 the worker starts after the backlog,
+        and `_recover_stale_jobs` turns the previous instance's running rows
+        into interrupted ones. The dedupe still counts a running row, because
+        queued_jobs() returns queued and running rows alike; this pins that
+        contract for a backlog read while the worker runs, which no caller
+        makes today. The mocked JobWorker keeps no real worker alive here, so
+        the patched queued_jobs() models that database read.
         """
         from shrinkray.server import app as app_module
         from shrinkray.server.jobs import Job, JobState

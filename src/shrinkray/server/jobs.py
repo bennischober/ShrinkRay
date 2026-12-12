@@ -863,11 +863,13 @@ class JobQueue:
     def queued_jobs(self) -> list[Job]:
         """Returns the pending backlog: every queued and running job, oldest first.
 
-        This is a database read, not the in-memory `_pending` snapshot: after a
-        restart the worker is started before the boot backlog runs, so the first
-        restored job is usually already taken (`take_next` removed it from
-        `_pending`) but still `running` in the database — a caller deciding
-        whether work is already pending must see it (issue #626).
+        This is a database read, not the in-memory `_pending` snapshot, so it
+        also returns a job the worker has already taken (`take_next` removed it
+        from `_pending`) while the database still says `running` (issue #626).
+        Its one caller, the boot backlog's dedupe, now reads the queue before
+        the worker starts (issue #774 round 11), so at boot no row is running
+        yet; the running rows still count, so a read made while the worker
+        runs cannot miss the job in progress.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
