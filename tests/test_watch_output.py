@@ -25,6 +25,7 @@ from shrinkray.engine import watch as watch_mod
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs as jobs_module
 from shrinkray.server.app import WATCH_OUTPUT_ENV
+from shrinkray.service import MirroredLayout, library_root_of
 
 
 class FakeHookServer(uvicorn.Server):
@@ -520,7 +521,7 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         self.assertEqual(queued[0].payload.get("output_dir"), str(out))
         # the payload names one file: the root it is relative to rides along
         # (issue #775), so the job mirrors the library instead of flattening
-        self.assertEqual(queued[0].payload.get("library_root"), str(Path(self.tmp.name).resolve()))
+        self.assertEqual(queued[0].payload.get("roots"), [self.tmp.name])
 
     def test_the_boot_backlog_payload_carries_the_output_dir(self) -> None:
         """run_app threads the validated output folder into auto_backlog, so
@@ -706,7 +707,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         job = next(
             j for j in self.state.queue.queued_jobs() if j.kind == jobs_module.JobKind.ENCODE
         )
-        self.assertNotIn("library_root", job.payload)
+        self.assertNotIn("roots", job.payload)
         with patch.object(jobs_module, "resolve_movies", return_value=list(self.movies)):
             result = self._run(job)
         self.assertEqual([o["state"] for o in result["outcomes"]], ["encoded", "encoded"])
@@ -768,41 +769,97 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         """Invariant 1: with the output folder set to the library root, the
         mirrored path of every file is the file itself - refused, never
         handed to the engine as its output."""
-        from shrinkray.service import mirrored_output
-
         with self.assertRaises(ValueError):
-            mirrored_output(self.library, self.library, self.movies[0])
+            MirroredLayout.of(self.library, [self.library]).target(self.movies[0])
 
     def test_an_output_folder_inside_the_library_never_targets_another_source(self) -> None:
         """Round 4's case: root media/, output media/A/, source media/movie.mkv
         maps onto media/A/movie.mkv - an existing OTHER source, which the
         encode would overwrite and a not-smaller result unlink."""
-        from shrinkray.service import mirrored_output
-
         top = self.library / "movie.mkv"
         top.write_bytes(b"x" * 16)
         with self.assertRaises(ValueError):
-            mirrored_output(self.library / "A", self.library, top)
+            MirroredLayout.of(self.library / "A", [self.library]).target(top)
         self.assertEqual(self.movies[0].read_bytes(), b"x" * 16)
 
     def test_an_output_folder_above_the_library_never_targets_a_source(self) -> None:
         """The ancestor case: root base/media, output base/, so the source
         base/media/media/movie.mkv maps onto base/media/movie.mkv - inside
         the library, refused."""
-        from shrinkray.service import mirrored_output
-
         nested = self.library / "media" / "movie.mkv"
         nested.parent.mkdir()
         nested.write_bytes(b"x" * 16)
         (self.library / "movie.mkv").write_bytes(b"x" * 16)
         with self.assertRaises(ValueError):
-            mirrored_output(self.base, self.library, nested)
+            MirroredLayout.of(self.base, [self.library]).target(nested)
+
+    def test_two_roots_with_an_output_folder_beside_them_boot_and_encode(self) -> None:
+        """Round 5's NAS layout: roots user/movies and user/tv, output
+        user/out. The output folder lies outside every watched folder, so
+        the boot accepts it, and each file lands at its path below the
+        roots' common folder (user/) - inside that common folder, but never
+        inside a scanned root."""
+        user = self.base / "user"
+        movies = user / "movies" / "film" / "x.mkv"
+        shows = user / "tv" / "show" / "x.mkv"
+        for movie in (movies, shows):
+            movie.parent.mkdir(parents=True)
+            movie.write_bytes(b"x" * 16)
+            os.utime(movie, (0, 0))  # old enough for the witness (#586)
+        roots = [user / "movies", user / "tv"]
+        out = user / "out"
+        with (
+            patch.dict(os.environ, {WATCH_OUTPUT_ENV: str(out)}),
+            patch.object(app_module, "_allowed_roots", roots),
+        ):
+            self.assertEqual(app_module._watch_output_folder(), out)
+        captured = {}
+
+        def fake_watch(watched, output, **kwargs):
+            captured["submit"] = kwargs["submit"]
+
+        with patch.object(watch_mod, "watch", side_effect=fake_watch):
+            app_module.start_watch(self.state, roots, out)
+        thread = self.state.watch_thread
+        assert thread is not None
+        thread.join(timeout=10.0)
+        captured["submit"](movies)
+        captured["submit"](shows)
+        for job in self.state.queue.queued_jobs():
+            self.assertEqual(self._run(job)["outcomes"][0]["state"], "encoded")
+        self.assertEqual((out / "movies" / "film" / "x.mkv").read_bytes(), b"filmfilm")
+        self.assertEqual((out / "tv" / "show" / "x.mkv").read_bytes(), b"showshow")
+
+    def test_a_root_absent_at_boot_is_a_folder(self) -> None:
+        """Round 5, finding 2: a root is a folder by its role. The watcher
+        creates a missing root after boot; computing the layout from it as
+        if it were a file made its parent the library root, so the watcher
+        and the backlog wrote one library in two layouts."""
+        root = self.base / "srv" / "media"
+        self.assertEqual(library_root_of([root]), root)
+        captured = {}
+
+        def fake_watch(watched, output, **kwargs):
+            captured["submit"] = kwargs["submit"]
+
+        with patch.object(watch_mod, "watch", side_effect=fake_watch):
+            app_module.start_watch(self.state, [root], self.out)
+        thread = self.state.watch_thread
+        assert thread is not None
+        thread.join(timeout=10.0)
+        # the watch loop creates the root and a file arrives in it
+        movie = root / "movie.mkv"
+        root.mkdir(parents=True)
+        movie.write_bytes(b"x" * 16)
+        os.utime(movie, (0, 0))
+        captured["submit"](movie)
+        result = self._run(self.state.queue.queued_jobs()[0])
+        self.assertEqual(result["outcomes"][0]["state"], "encoded")
+        self.assertTrue((self.out / "movie.mkv").exists(), "the backlog's layout, not media/")
 
     def test_a_file_outside_the_library_root_is_refused(self) -> None:
-        from shrinkray.service import mirrored_output
-
         with self.assertRaises(ValueError):
-            mirrored_output(self.out, self.library / "A", self.movies[1])
+            MirroredLayout.of(self.out, [self.library / "A"]).target(self.movies[1])
 
     def test_finished_movies_looks_for_a_pathless_row_at_the_mirrored_output(self) -> None:
         """A row that records no output path is looked for where the job
@@ -819,7 +876,10 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             db.add_encode(self.state.connection, file_id, "VMAF>95", "svt_av1", 1000, 500, 50.0)
         with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
             finished = service.finished_movies(
-                self.state.connection, [movie_a, movie_b], self.out, self.library
+                self.state.connection,
+                [movie_a, movie_b],
+                self.out,
+                MirroredLayout.of(self.out, [self.library]),
             )
         self.assertEqual(finished, {str(movie_a)})
 

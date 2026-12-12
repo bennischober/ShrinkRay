@@ -53,11 +53,11 @@ from shrinkray.server.jobs import (
     JobState,
     JobWorker,
     ProgressBus,
-    library_root_of,
     merge_job_result,
     utc_timestamp,
 )
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
+from shrinkray.service import library_root_of
 from shrinkray.tools.process import apply_config, apply_reloaded_config
 
 app = FastAPI(title="ShrinkRay", version=__version__)
@@ -2112,8 +2112,6 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         return
     if not roots:
         return
-    # run_app refused roots with no common folder at boot (issue #775)
-    library_root = library_root_of(roots) if output_dir is not None else None
     from shrinkray.config import refresh_config
     from shrinkray.engine.plan import QualityResult
     from shrinkray.engine.watch import WatchSettings, watch
@@ -2176,13 +2174,14 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         job itself, not by a second decision here. The payload carries the
         watcher's output folder (issue #775): without it the job stages
         inside the library, which a read-only mount refuses. It carries the
-        library root too: the payload names one file, and the encode lands
-        at the file's path below that root in the output folder.
+        watched roots too: the payload names one file, and the job mirrors
+        it below the roots' common folder and refuses a target inside any
+        of them (issue #775).
         """
         payload: dict = {"paths": [str(movie)], "quality": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
-            payload["library_root"] = str(library_root)
+            payload["roots"] = [str(root) for root in roots]
         state.queue.enqueue(Job(kind=JobKind.ENCODE, payload=payload))
         return True
 
@@ -2244,8 +2243,8 @@ def auto_backlog(
             `$SHRINKRAY_WATCH_OUTPUT`), or None to encode in place. Rides
             the encode job's payload: without it the job stages inside the
             library, which a read-only mount refuses. The payload's paths
-            are the roots, so the job mirrors the library below their common
-            folder without a separate library_root key.
+            are the roots, so the job builds its output layout from them
+            without a separate roots key.
 
     Returns:
         list[str]: The enqueued job kinds, empty when disabled or when an

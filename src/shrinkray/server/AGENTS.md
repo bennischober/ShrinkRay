@@ -147,8 +147,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
   exits loudly when unwritable, when it overlaps an allowed root (the output folder
   must lie outside every watched folder) or when the roots share no common folder
-  (`app.py` `_watch_output_folder`) — never deferred to the first encode. The encode jobs write each file at its path below that common folder
-  (`service.mirrored_output`, issue #775), never at a flat name.
+  (`app.py` `_watch_output_folder`) — never deferred to the first encode. The encode
+  jobs write each file at its path below that common folder and refuse a target
+  inside any scanned root (`service.MirroredLayout`, issue #775), never at a flat name.
 
 ## ANTI-PATTERNS
 

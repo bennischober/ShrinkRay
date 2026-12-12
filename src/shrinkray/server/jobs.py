@@ -13,7 +13,6 @@ and the worker talk to it through JobQueue's methods only.
 
 import contextlib
 import json
-import os
 import queue
 import sqlite3
 import tempfile
@@ -23,6 +22,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from shrinkray.config import Conf, encode_window_open, refresh_config
 from shrinkray.engine.pause import read_pending_cancel_requests, remove_cancel_request
@@ -34,6 +34,9 @@ from shrinkray.engine.progress import provenance as progress_provenance
 from shrinkray.logger import file_scope, log, log_error
 from shrinkray.replace import STAGING_DIR_PREFIX
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
+
+if TYPE_CHECKING:
+    from shrinkray.service import MirroredLayout
 
 # how many terminated (done/failed/cancelled) job rows the history keeps.
 # Terminated rows are the job trail (outcomes, errors, retry affordances);
@@ -958,26 +961,6 @@ def payload_paths(payload: dict) -> list[Path]:
     return resolved
 
 
-def library_root_of(paths: list[Path]) -> Path:
-    """Returns the folder an output folder mirrors for these library paths.
-
-    The deepest folder holding every path (a file counts as its folder), so
-    each library file keeps a distinct relative path below it (issue #775):
-    the one root in the container, the common parent of several roots.
-
-    Args:
-        paths (list[Path]): The allowed roots, or an encode payload's paths.
-
-    Returns:
-        Path: The resolved common folder.
-
-    Raises:
-        ValueError: No paths, or paths with no common folder (Windows drives).
-    """
-    folders = [str(path.resolve() if path.is_dir() else path.parent.resolve()) for path in paths]
-    return Path(os.path.commonpath(folders))
-
-
 def resolve_movies(
     payload: dict,
     config: Conf,
@@ -1506,8 +1489,8 @@ def execute_encode(
     """Executes an encode job (the measured quality path - the only mode).
 
     Args:
-        job (Job): The job (payload: path, output_dir, library_root,
-            quality, target_vmaf, overwrite).
+        job (Job): The job (payload: path, output_dir, roots, quality,
+            target_vmaf, overwrite).
         connection (sqlite3.Connection): The database connection.
         cancel (threading.Event): Cooperative cancellation signal.
         progress (callable | None): Callback progress(dict) for live updates.
@@ -1521,6 +1504,7 @@ def execute_encode(
         ValueError: The payload does not ask for the measured quality path.
     """
     from shrinkray.config import load_config
+    from shrinkray.service import MirroredLayout
 
     payload = job.payload
     # One encode mode (invariant 6, issue #329): there is no unmeasured branch
@@ -1542,18 +1526,18 @@ def execute_encode(
     raw_output_dir = payload.get("output_dir")
     output_dir = Path(raw_output_dir) if raw_output_dir else None
     first = payload_paths(payload)
-    library_root: Path | None = None
+    layout: MirroredLayout | None = None
     root: Path | None = None
     if output_dir is not None:
         # the output folder mirrors the library (issue #775): a payload naming
-        # one discovered file carries its root (the watcher's); a payload
-        # naming the roots themselves (the backlog's) is its own root. A
-        # payload with no common folder fails here, before anything is written.
-        raw_root = payload.get("library_root")
-        if raw_root:
-            library_root = Path(raw_root)
-        elif first:
-            library_root = library_root_of(first)
+        # one discovered file carries the scanned roots (the watcher's); a
+        # payload naming the roots themselves (the backlog's) is its own set.
+        # Built here, when the job runs, so the watcher's missing roots exist
+        # by then; roots with no common folder fail the job before any write.
+        raw_roots = payload.get("roots")
+        roots = [Path(raw) for raw in raw_roots] if raw_roots else first
+        if roots:
+            layout = MirroredLayout.of(output_dir, roots)
     else:
         if not first:
             return {
@@ -1589,7 +1573,7 @@ def execute_encode(
             payload,
             output_dir=write_dir,
             in_place=output_dir is None,
-            library_root=library_root,
+            layout=layout,
             queue=queue,
         )
     return outcomes
@@ -1604,7 +1588,7 @@ def _encode_measured(
     payload: dict,
     output_dir: Path,
     in_place: bool,
-    library_root: Path | None = None,
+    layout: "MirroredLayout | None" = None,
     queue: "JobQueue | None" = None,
 ) -> dict:
     """Runs one encode job's body (the measured quality path) against write_dir.
@@ -1623,9 +1607,10 @@ def _encode_measured(
             directory when the job encodes in place).
         in_place (bool): True when the payload named no output directory: a
             verified output is swapped into the source's path (issue #192).
-        library_root (Path | None): The folder the output folder mirrors
-            (issue #775); None in place, where the per-run staging directory
-            takes the bare name and the swap moves it into the library.
+        layout (MirroredLayout | None): Where each file lands in the output
+            folder (issue #775); None in place, where the per-run staging
+            directory takes the bare name and the swap moves it into the
+            library.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -1642,7 +1627,6 @@ def _encode_measured(
     from shrinkray.engine.watch import check_stability
     from shrinkray.service import (
         finished_movies,
-        mirrored_output,
         record_plan,
         record_quality_results,
         swap_encode_into_place,
@@ -1666,7 +1650,7 @@ def _encode_measured(
     encoded_paths: set[str] = (
         set()
         if payload.get("overwrite")
-        else finished_movies(connection, movies, output_dir, library_root)
+        else finished_movies(connection, movies, output_dir, layout)
     )
     for index, movie in enumerate(movies):
         if cancel.is_set():
@@ -1707,13 +1691,13 @@ def _encode_measured(
             )
             continue
         target = output_dir / movie.name
-        if library_root is not None:
+        if layout is not None:
             # each file writes its OWN path below the output folder (issue
             # #775): the engine overwrites that path and its not-smaller gate
             # unlinks it, so a shared flat name cost another file its encode.
             # Formed before the stages, so a refused path costs no CRF search.
             try:
-                target = mirrored_output(output_dir, library_root, movie)
+                target = layout.target(movie)
             except ValueError as e:
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
@@ -1890,7 +1874,7 @@ def _encode_measured(
                     continue
             encode_row = queue.stage(JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"})
             active_row[0] = encode_row
-        if library_root is not None:
+        if layout is not None:
             # the mirrored subfolder is made only for a file that will encode,
             # never for one the decision or the search turned away
             try:
