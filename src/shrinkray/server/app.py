@@ -1835,24 +1835,80 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
+def _recover_swaps_under(directories: list[Path]) -> list[Path]:
+    """Runs the swap recovery over each directory and logs every outcome.
+
+    Every path recovery touched, and every path it could not, is logged with
+    its full path (issue #774's criterion): an operator reading the boot log
+    must be able to find each file without guessing its folder.
+
+    Args:
+        directories (list[Path]): The trees to walk.
+
+    Returns:
+        list[Path]: The folders left alone because their encode slot was held.
+    """
+    from shrinkray.engine.lock import try_encode_slot
+    from shrinkray.replace import recover_directory
+
+    held: list[Path] = []
+    for directory in directories:
+        report = recover_directory(
+            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        for source, outcome in report.resolved.items():
+            log(f"swap recovery: '{source}' {outcome}")
+        for path, reason in report.failed.items():
+            log_error(f"swap recovery: '{path}' {reason}")
+        for folder, reason in report.held.items():
+            log_warning(f"swap recovery left '{folder}' alone: {reason}")
+            held.append(Path(folder))
+    return held
+
+
 def _recover_interrupted_swaps() -> None:
     """Resolves swaps interrupted by a crash, per allowlisted root.
 
     An unattended daemon will be killed mid-swap eventually, so the recovery
-    path is part of the feature, not a follow-up. Each root is inspected once
-    at startup; `replace.recover_directory` restores an interrupted original
-    and discards only its own orphaned staging copies.
-    """
-    from shrinkray.replace import recover_directory
+    path is part of the feature, not a follow-up. Each root's tree is walked
+    once at startup; `replace.recover_directory` restores an interrupted
+    original and discards only its own orphaned staging copies, never in a
+    folder whose encode slot is held.
 
-    for root in _allowed_roots:
-        try:
-            outcomes = recover_directory(root)
-        except OSError as error:
-            log_error(f"swap recovery could not inspect '{root}': {error}")
-            continue
-        for source, outcome in outcomes.items():
-            log(f"swap recovery: '{source}' {outcome}")
+    A folder held at boot is retried once, after the lock's stale window: the
+    run a crash interrupted mid-swap held that very folder's slot, and its
+    lock stays live for that window after the restart (a hard kill leaves the
+    lock to its heartbeat). Recovering through it at boot could equally hit a
+    live encoder in another process, so the retry waits for the lock module's
+    own death rule instead of guessing. A folder still held then belongs to a
+    running encoder and is reported with the command that redoes it.
+    """
+    from shrinkray.engine.lock import stale_window_seconds
+
+    held = _recover_swaps_under(list(_allowed_roots))
+    if not held:
+        return
+    log_warning(
+        f"swap recovery retries {len(held)} held folder(s) in "
+        f"{stale_window_seconds() / 60:.0f} min, once their encode locks can be judged"
+    )
+    retry = threading.Timer(stale_window_seconds(), _retry_held_swap_recovery, args=(held,))
+    retry.name = "swap-recovery-retry"
+    retry.daemon = True
+    retry.start()
+
+
+def _retry_held_swap_recovery(folders: list[Path]) -> None:
+    """The one deferred retry of the folders the boot recovery left alone.
+
+    Args:
+        folders (list[Path]): The folders whose slot was held at boot.
+    """
+    for folder in _recover_swaps_under(folders):
+        log_error(
+            f"swap recovery gave up on '{folder}' after its retry (the reason is "
+            f'the line above); redo it once that is resolved: shrinkray retained recover --dir "{folder}"'
+        )
 
 
 def _serve_forever(host: str, port: int) -> None:

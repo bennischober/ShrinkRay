@@ -726,8 +726,11 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     Composes existing primitives into one report (B6): dead paths,
     soft-missing counters, encode rows whose output vanished, sources that
     no longer probe cleanly, orphaned outputs (an encode row's output
-    file whose source row is gone), and stale probe-scratch workdirs on
-    the configured scratch root (crash debris; ``stale_scratch_findings``).
+    file whose source row is gone), the interrupted-swap states with the
+    command that resolves them (a missing source's retained original or
+    staging copy, a dead staging copy beside a present source; issue #774),
+    and stale probe-scratch workdirs on the configured scratch root (crash
+    debris; ``stale_scratch_findings``).
     Read-only: doctor never repairs, delete-flagging stays the scan's job
     (grace period semantics).
 
@@ -789,6 +792,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 )
             )
             continue
+        stale_staging = _stale_staging_finding(row["path"], path)
+        if stale_staging is not None:
+            findings.append(stale_staging)
         if not probe_all:
             continue
         duration = probe_duration(path)
@@ -841,6 +847,43 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         # vanished output - silence-only per the maintainer's decision.
     findings.extend(stale_scratch_findings())
     return findings
+
+
+def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
+    """Reports a dead staging copy beside a present source (issue #774).
+
+    A crash during `replace.stage` - the long copy of the verified output
+    next to the source - leaves a partial `<name>.shrinkray-staging` beside an
+    untouched source. A live copy writes continuously and the swap follows
+    it at once, so its mtime is a heartbeat: past the probe scratch's floor
+    (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
+    younger it may be a running encode's, which must not exit doctor 1.
+
+    Args:
+        movie (str): The row's path, as the finding names it.
+        path (Path): The source, present on disk.
+
+    Returns:
+        DoctorFinding | None: The finding, or None when there is no staging
+        copy or it may still be live.
+    """
+    staged = staging_path_for(path)
+    try:
+        staged_stat = staged.stat()
+    except OSError:
+        # absent (the healthy case) or vanished mid-check: nothing to report
+        return None
+    silence = time.time() - staged_stat.st_mtime
+    if silence < SCRATCH_STALE_SECONDS:
+        return None
+    return DoctorFinding(
+        movie=movie,
+        issue="orphaned staging copy",
+        detail=(
+            f"'{staged}', {staged_stat.st_size} bytes, mtime {silence / 3600.0:.1f} h ago; "
+            f'clean it up with: shrinkray retained recover --dir "{path.parent}"'
+        ),
+    )
 
 
 def scratch_root() -> Path | None:

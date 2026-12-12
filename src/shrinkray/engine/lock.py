@@ -425,6 +425,53 @@ def release_encode_slot(lock: Path, token: str | None = None) -> None:
         log_error(f"Could not release the encode lock '{lock}' ({e}).")
 
 
+def stale_window_seconds() -> float:
+    """Returns how long a lock must be silent before it is reclaimed.
+
+    A caller that has to wait out a crashed holder's lock (the boot swap
+    recovery, issue #774) waits this long; after it, a lock that is still live
+    belongs to a running encoder, never to the dead one.
+
+    Returns:
+        float: The silence window in seconds.
+    """
+    return _LOCK_STALE_SECONDS
+
+
+@contextlib.contextmanager
+def try_encode_slot(directory: Path, holder: str) -> Iterator[str | None]:
+    """Holds a directory's encode slot for a short operation, or says why not.
+
+    For maintenance that must never run beside a live encoder in the same folder
+    but must not fail when one is there: the swap recovery (issue #774) renames
+    and unlinks the swap's siblings, which a running stage or swap owns. Taking
+    the slot, rather than peeking at the lock, makes the exclusion atomic - an
+    encoder that starts meanwhile gets "busy" instead of losing its staging
+    copy. A busy or unusable directory is an answer, not an exception: the
+    reason is yielded and the caller leaves the folder alone. No heartbeat: the
+    body is a few renames and unlinks, far inside the stale window.
+
+    Args:
+        directory (Path): The directory to hold.
+        holder (str): A short label naming the operation (shown to a rival).
+
+    Yields:
+        str | None: None while the slot is held for the body; otherwise why it
+            could not be taken (`EncodeBusyError`'s message, which names a
+            live holder).
+    """
+    try:
+        lock = acquire_encode_slot(directory, holder)
+    except EncodeBusyError as e:
+        yield str(e)
+        return
+    token = _OWNED[lock][-1]
+    try:
+        yield None
+    finally:
+        release_encode_slot(lock, token)
+
+
 @contextlib.contextmanager
 def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     """Context manager around a whole encode run (all entry points).

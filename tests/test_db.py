@@ -2806,6 +2806,44 @@ class TestDb(unittest.TestCase):
                 findings[0].detail or "",
             )
 
+    def test_doctor_reports_a_dead_staging_copy_beside_a_present_source(self):
+        """Issue #774 round 3, finding 3: a crash during the stage's long
+        copy leaves a partial staging file beside an untouched source - the
+        most common orphan. Past the scratch floor (one hour of silence; a
+        live copy writes continuously) doctor names it and the command."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "present.mkv"
+            movie.write_bytes(b"ORIGINAL")
+            staged = replace.staging_path_for(movie)
+            staged.write_bytes(b"PARTIAL")
+            long_ago = time.time() - service.SCRATCH_STALE_SECONDS - 60
+            os.utime(staged, (long_ago, long_ago))
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual([f.issue for f in findings], ["orphaned staging copy"])
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertIn(str(staged), findings[0].detail or "")
+            self.assertIn(
+                f'shrinkray retained recover --dir "{movie.parent}"',
+                findings[0].detail or "",
+            )
+
+    def test_doctor_stays_silent_on_a_fresh_staging_copy(self):
+        """A staging copy younger than the floor may be a running encode's
+        stage: reporting it would exit doctor 1 on a healthy host."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "present.mkv"
+            movie.write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"COPYING")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            self.assertEqual(service.doctor(self.connection), [])
+
     def test_doctor_reports_stale_scratch_workdirs(self):
         """Issue #440: crash debris in the configured scratch (stale probe
         workdirs) is a finding with its byte weight and age - and NOTHING

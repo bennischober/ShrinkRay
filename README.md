@@ -385,9 +385,12 @@ uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an int
 ShrinkRay never deletes a source: a replaced original is renamed to
 `<name>.shrinkray-original` next to the new file. `list` shows the swaps recorded in the
 database (the resident app's, or a run with `--db`); a stateless one-shot run records
-nothing, so its originals are found by that suffix on disk. `recover` inspects one
-folder (not recursively) and resolves a swap a crash interrupted. Deleting an original is
-your own action, once you are satisfied with the result.
+nothing, so its originals are found by that suffix on disk. `recover` walks the folder
+and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
+swap a crash interrupted; a folder another encoder is working in is left alone and named,
+and the command then exits 1. The resident app runs the same walk over its folders at
+every start. Deleting an original is your own action, once you are satisfied with the
+result.
 
 ### `doctor` — check the toolchain and the library
 

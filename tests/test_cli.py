@@ -964,6 +964,39 @@ class TestCancelOnTerminalClose(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
 
 
+class TestRetainedRecover(unittest.TestCase):
+    """`shrinkray retained recover --dir` (issue #774): full paths, and a
+    folder left unrecovered is a failure exit, never a quiet success."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "Title" / "movie.mkv"
+        self.source.parent.mkdir()
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(self.source).write_bytes(b"NEW")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a_restored_source_is_printed_by_its_full_path(self) -> None:
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertIn(str(self.source), result.output.replace("\n", ""))
+
+    def test_a_folder_another_encoder_holds_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 

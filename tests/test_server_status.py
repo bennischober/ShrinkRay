@@ -8,7 +8,9 @@ job worker's analogue (alive; why it gave up). The dashboard reads the
 module pins the routes and the wiring so no field can silently disappear.
 """
 
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +18,8 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
+from shrinkray import replace
+from shrinkray.engine import lock as lock_mod
 from shrinkray.engine import watch as watch_mod
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
@@ -244,23 +248,76 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
         self.previous_roots = app_module.allowed_roots()
-        app_module.allow_roots([Path(self.tmp.name)])
+        app_module.allow_roots([self.root])
 
     def tearDown(self) -> None:
         app_module.allow_roots(self.previous_roots)
         self.tmp.cleanup()
 
-    def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
-        from shrinkray import replace
-
-        deep = Path(self.tmp.name) / "Movies" / "Title (2020)"
-        deep.mkdir(parents=True)
-        source = deep / "movie.mkv"
-        source.write_bytes(b"ORIGINAL")
+    def _interrupt(self, folder: Path) -> Path:
+        folder.mkdir(parents=True)
+        source = folder / "movie.mkv"
         replace.retained_path_for(source).write_bytes(b"ORIGINAL")
         replace.staging_path_for(source).write_bytes(b"NEW")
-        source.unlink()
-        app_module._recover_interrupted_swaps()
+        return source
+
+    def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
+        source = self._interrupt(self.root / "Movies" / "Title (2020)")
+        with mock.patch.object(app_module.threading, "Timer") as timer:
+            app_module._recover_interrupted_swaps()
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         self.assertFalse(replace.staging_path_for(source).exists())
+        timer.assert_not_called()
+
+    def test_every_outcome_is_logged_by_its_full_path(self) -> None:
+        """Round 3, finding 1: restores AND discards are logged with the
+        full path - a name alone cannot be found in a library."""
+        restored = self._interrupt(self.root / "A" / "Title")
+        kept = self.root / "B" / "movie.mkv"
+        kept.parent.mkdir()
+        kept.write_bytes(b"ORIGINAL")
+        replace.staging_path_for(kept).write_bytes(b"PARTIAL")
+        with mock.patch.object(app_module, "log") as log:
+            app_module._recover_interrupted_swaps()
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertIn(f"swap recovery: '{restored}' restored the original", lines)
+        self.assertIn(f"swap recovery: '{kept}' discarded an orphaned staging copy", lines)
+
+    def test_a_held_folder_is_left_alone_and_retried_after_the_stale_window(self) -> None:
+        """Round 3, finding 2: a folder whose encode slot is held is not
+        touched at boot. The run a crash killed mid-swap held that very
+        folder, so its lock looks live for the stale window after a quick
+        restart: one retry once the window has passed resolves it."""
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")  # fresh mtime
+        with (
+            mock.patch.object(app_module.threading, "Timer") as timer,
+            mock.patch.object(app_module, "log_warning") as log_warning,
+        ):
+            app_module._recover_interrupted_swaps()
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn(f"left '{source.parent}' alone", warnings)
+        delay, retry = timer.call_args.args[0], timer.call_args.args[1]
+        self.assertEqual(delay, lock_mod.stale_window_seconds())
+        timer.return_value.start.assert_called_once()
+        # the window passes: the dead run's lock is now stale by the lock
+        # module's own rule, and the retry takes the slot
+        long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+        os.utime(dead, (long_ago, long_ago))
+        retry(*timer.call_args.kwargs["args"])
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+
+    def test_a_folder_still_held_at_the_retry_is_reported_with_the_command(self) -> None:
+        source = self._interrupt(self.root / "Title")
+        held = lock_mod.acquire_encode_slot(source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with mock.patch.object(app_module, "log_error") as log_error:
+            app_module._retry_held_swap_recovery([source.parent])
+        self.assertTrue(replace.staging_path_for(source).exists())
+        errors = " ".join(call.args[0] for call in log_error.call_args_list)
+        self.assertIn(f'shrinkray retained recover --dir "{source.parent}"', errors)

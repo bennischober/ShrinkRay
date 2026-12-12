@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from shrinkray.logger import log, log_error
+from shrinkray.logger import log_error
 
 # the suffix of a retained original. Fixed, not configurable: it works on any
 # mount, needs no configuration and is impossible to get wrong. The leading dot
@@ -280,7 +282,6 @@ def recover(source: Path) -> str:
     if retained_exists and staged_exists:
         os.rename(retained, source)
         _discard(staged)
-        log(f"recovered an interrupted swap of '{source.name}': original restored")
         return "restored the original"
     if staged_exists:
         _discard(staged)
@@ -290,37 +291,82 @@ def recover(source: Path) -> str:
     return "clean"
 
 
-def recover_directory(directory: Path) -> dict[str, str]:
+# holds one folder's encode slot around the recovery of its swaps, yielding
+# None when held or the reason it could not be (`engine.lock.try_encode_slot`;
+# passed in because this module sits below the engine and may not import it)
+FolderClaim = Callable[[Path], AbstractContextManager[str | None]]
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """What one recovery walk did, and what it left alone and why.
+
+    Attributes:
+        resolved: source path => what recovery did for it ("restored the
+            original", "discarded an orphaned staging copy").
+        held: folder path => why its swaps were left untouched: another
+            encoder holds the folder's slot, or the slot could not be taken.
+        failed: path => the error that stopped the recovery of that source,
+            or the read of that folder; the walk went on past it.
+    """
+
+    resolved: dict[str, str] = field(default_factory=dict)
+    held: dict[str, str] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+
+
+def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
     """Resolves every interrupted swap under one directory.
 
     Walks the tree recursively (issue #774): a library is one folder per
     title, so a walk of the root's own files alone would leave every
     interrupted swap below it unresolved - exactly the state boot recovery
-    exists to repair. Matches inside ShrinkRay's own working directories
-    (`.shrinkray-*`) are filtered out; no discovery-driven swap ever happens
-    inside one (the scan and the watch loop skip dot-directories). An
-    explicitly named Mode A file inside such a directory is never
-    second-guessed by the scan and CAN swap there - such a swap is still
-    recovered, because the filter only drops matches whose ANCESTORS are
-    working directories, never the source's own location.
+    exists to repair. The walk applies the scan's dot-directory rule (issue
+    #439, `engine.scan.find_movies`), scoped to the walk root: a dot-directory
+    below the root (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
+    working directory) is never entered, because no discovery-driven swap
+    happens inside one. A swap there (an explicitly named one-shot file) is
+    recovered by naming that folder itself as the directory.
+
+    Each folder is recovered under its encode slot (`claim_folder`): the
+    swap's siblings belong to a running stage or swap while one holds the
+    folder, and discarding its staging copy or restoring its original
+    mid-swap would destroy work or a file. A held folder is left alone and
+    reported. One failure - an unreadable folder, a rename the filesystem
+    refuses - is reported with its path and the walk goes on, so one bad
+    folder never strands the recoverable swaps after it.
 
     Args:
         directory (Path): The directory to inspect.
+        claim_folder (FolderClaim): Holds a folder's encode slot for the
+            recovery of its swaps (`engine.lock.try_encode_slot`).
 
     Returns:
-        dict[str, str]: source path => what recovery did for it.
+        RecoveryReport: What was resolved, held and failed, by full path.
     """
-    outcomes: dict[str, str] = {}
+    report = RecoveryReport()
     if not directory.is_dir():
-        return outcomes
-    for staged in directory.rglob(f"*{STAGING_SUFFIX}"):
-        relative = staged.relative_to(directory)
-        if any(part.startswith(STAGING_DIR_PREFIX) for part in relative.parts[:-1]):
-            # debris inside a working directory is that encode's own state,
-            # not a library source's interrupted swap
+        return report
+
+    def unreadable(error: OSError) -> None:
+        report.failed[str(error.filename or directory)] = f"could not be read: {error}"
+
+    for folder, subfolders, files in os.walk(directory, onerror=unreadable):
+        subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
+        staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
+        if not staged_names:
             continue
-        source = staged.with_name(staged.name[: -len(STAGING_SUFFIX)])
-        outcome = recover(source)
-        if outcome != "clean":
-            outcomes[str(source)] = outcome
-    return outcomes
+        with claim_folder(Path(folder)) as held_because:
+            if held_because is not None:
+                report.held[folder] = held_because
+                continue
+            for name in staged_names:
+                source = Path(folder) / name[: -len(STAGING_SUFFIX)]
+                try:
+                    outcome = recover(source)
+                except OSError as error:
+                    report.failed[str(source)] = f"could not be recovered: {error}"
+                    continue
+                if outcome != "clean":
+                    report.resolved[str(source)] = outcome
+    return report

@@ -29,7 +29,7 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes
+from shrinkray.engine.lock import guard_encodes, try_encode_slot
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
@@ -1105,8 +1105,9 @@ def retained(
     directory: Path = typer.Option(
         None,
         "--dir",
-        help="recover: the directory to inspect, recursively (the boot recovery "
-        "walks the whole tree; pass a folder to redo it by hand).",
+        help="recover: the directory to inspect, recursively, skipping dot-folders "
+        "below it as the scan does (the boot recovery walks the whole tree; pass a "
+        "folder to redo it by hand).",
     ),
     db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
 ) -> None:
@@ -1122,12 +1123,20 @@ def retained(
             raise typer.Exit(1)
         from shrinkray.replace import recover_directory
 
-        outcomes = recover_directory(directory)
-        if not outcomes:
-            console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
-            return
-        for source, outcome in outcomes.items():
+        report = recover_directory(
+            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        for source, outcome in report.resolved.items():
             console.print(f"{source}: {outcome}")
+        for folder, reason in report.held.items():
+            log_error(f"left '{folder}' alone: {reason}")
+        for path, reason in report.failed.items():
+            log_error(f"'{path}' {reason}")
+        if report.held or report.failed:
+            # a folder left unrecovered is not success, whatever was resolved
+            raise typer.Exit(1)
+        if not report.resolved:
+            console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
         return
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
