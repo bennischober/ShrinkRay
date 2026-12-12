@@ -1007,6 +1007,30 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_encode_naming_the_file_restores_it_before_resolving(self) -> None:
+        """Round 6: `shrinkray encode <file>` on a file whose swap a crash
+        interrupted puts it back through the folder's slot instead of
+        refusing it as missing."""
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", side_effect=RuntimeError("resolved")),
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        # it got past the resolution (which raises "does not exist" on a
+        # missing file) to the scan, stubbed here
+        self.assertIsInstance(result.exception, RuntimeError, result.output)
+
+    def test_encode_naming_a_held_file_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with patch("shrinkray.service.all_problems", return_value=[]):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
     def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
         """Round 4, finding 4: a discard that failed is not a success."""
         from shrinkray import replace

@@ -49,7 +49,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from shrinkray.logger import log, log_error, log_warning
-from shrinkray.replace import ClaimRefused, recover_folder
+from shrinkray.replace import (
+    ClaimRefused,
+    recover_folder,
+    retained_path_for,
+    staging_path_for,
+)
 
 # how often the holder proves it is still alive (a touch of the lock file)
 _HEARTBEAT_SECONDS = 60.0
@@ -570,3 +575,37 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
         if refresher.is_alive():
             log_warning(f"The encode-lock heartbeat for '{output_dir}' did not stop.")
         release_encode_slot(lock, token)
+
+
+def restore_interrupted_source(source: Path, holder: str) -> str | None:
+    """Puts back a named source whose swap a crash interrupted, before it is used.
+
+    An encode that is handed one file by path (a resumed or watcher-submitted
+    job, `shrinkray encode <file>`) reads it before it takes the folder's slot:
+    the file's existence, its stability, its probe. When the source path is
+    empty because a crash hit between the swap's two renames, that first read
+    would drop or skip the file before `guard_encodes`' recovery on taking
+    the slot could run (issue #774 round 6). This takes the slot through
+    `guard_encodes` - so the one recovery implementation runs - and releases
+    it; the caller then reads the restored file as usual.
+
+    Args:
+        source (Path): The named file; nothing happens when it exists or no
+            interrupted-swap sibling (staging copy or retained original) does.
+        holder (str): The label naming the caller in a rival's busy message.
+
+    Returns:
+        str | None: None when there was nothing to do or the slot was taken
+        (the recovery logged its outcome); otherwise why the slot could not
+        be taken, for the caller to report as a skip.
+    """
+    if source.exists():
+        return None
+    if not (staging_path_for(source).exists() or retained_path_for(source).exists()):
+        return None
+    try:
+        with guard_encodes(source.parent, holder):
+            pass
+    except EncodeBusyError as e:
+        return str(e)
+    return None

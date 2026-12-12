@@ -29,7 +29,7 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes, try_encode_slot
+from shrinkray.engine.lock import guard_encodes, restore_interrupted_source, try_encode_slot
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
@@ -374,6 +374,14 @@ def encode(
     try:
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
+        # a named file whose swap a crash interrupted is put back first, through
+        # the folder's slot, or the resolution below reports it as missing
+        # (issue #774 round 6); a glob names no single file
+        if not any(char in path for char in "*?"):
+            refused = restore_interrupted_source(Path(path), "encode-cli")
+            if refused is not None:
+                log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                raise typer.Exit(1)
         try:
             root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
         except FileNotFoundError as e:

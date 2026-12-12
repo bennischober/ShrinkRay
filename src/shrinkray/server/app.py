@@ -1883,13 +1883,26 @@ def _recover_interrupted_swaps(stop: threading.Event) -> None:
     path is part of the feature, not a follow-up. `run_app` runs this in a
     background thread: a walk of a large library on a slow mount takes
     minutes (issue #774 round 4, finding 2), and the dashboard must answer -
-    and the container's healthcheck pass - meanwhile. Running beside the
-    worker and the watcher is safe because neither side touches a folder
-    without its encode slot: the walk recovers each folder under
-    `try_encode_slot`, and every encode recovers its folder on taking the slot
-    (`engine.lock.guard_encodes`). A scan that reaches a file before the walk
-    does counts it missing once; the scan's grace (`db.MISSING_GRACE`) keeps
-    the row, and the next scan that sees the file resets the counter.
+    and the container's healthcheck pass - meanwhile.
+
+    Running beside the worker and the watcher is safe because every WRITE to
+    a swap's siblings happens under the folder's encode slot: the walk takes
+    it per folder (`try_encode_slot`), and every encode takes it before it
+    stages or swaps and first recovers the folder (`guard_encodes`). What
+    touches files before any slot is read-only: the scan's stat and probe,
+    the watcher's discovery, an encode job's stability check and decision
+    probe - and those only see a source that exists. A source that is
+    missing because its swap was interrupted is not seen by a folder scan
+    (the siblings are excluded) and so counts missing once; the scan's grace
+    (`db.MISSING_GRACE`) keeps the row and the next sighting resets the
+    counter. A job or `shrinkray encode` that NAMES that file restores it
+    through the slot before its first read (`engine.lock.
+    restore_interrupted_source`, issue #774 round 6), so a resumed job is not
+    used up on an empty path. What remains is a folder-payload encode job
+    whose scan reaches the folder before this walk does: the file is restored
+    but not encoded in this run, and the watcher does not re-submit it
+    (its path, mtime and size still match its row) - it waits for the next
+    backlog or a manual encode, with no file at risk.
 
     A folder a live holder has at boot is retried once, after the lock's
     stale window: the run a crash interrupted mid-swap held that very
