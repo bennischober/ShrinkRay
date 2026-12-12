@@ -224,8 +224,8 @@ class TestServeRequiresARoot(unittest.TestCase):
         self.assertEqual(
             watched,
             [
-                f"Watching '{root_a}': eligible files under it are re-encoded in place.",
-                f"Watching '{root_b}': eligible files under it are re-encoded in place.",
+                f"Watching '{root_a.resolve()}': eligible files under it are re-encoded in place.",
+                f"Watching '{root_b.resolve()}': eligible files under it are re-encoded in place.",
             ],
         )
         self.assertEqual(len(serve_log_offsets), 1, "run_app must reach the ASGI server")

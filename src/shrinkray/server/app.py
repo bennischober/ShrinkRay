@@ -1973,20 +1973,29 @@ def run_app(
             + "\nRun the doctor command to see this without starting the app."
         )
     global state
-    if not allowed_roots or any(
-        not str(root).strip() or root.resolve() == Path.cwd().resolve() for root in allowed_roots
-    ):
+    refused_root: Path | None = None
+    if allowed_roots:
+        for root in allowed_roots:
+            if not str(root).strip() or root.resolve() == Path.cwd().resolve():
+                refused_root = root
+                break
+    if not allowed_roots or refused_root is not None:
+        if not allowed_roots:
+            reason = "no --root was given"
+        elif not str(refused_root).strip():
+            reason = f"--root '{refused_root}' is empty"
+        else:
+            reason = f"--root '{refused_root}' resolves to the working directory"
         raise ValueError(
-            "refusing to start without a root: the resident app re-encodes "
-            "eligible files in place under every root it watches, so it must "
-            "not guess a default (every drive on Windows, the working "
-            "directory elsewhere) and refuses an empty or '.' root. Pass "
-            "--root once per folder; --root is repeatable. Example: "
-            "shrinkray serve --root /media"
+            f"refusing to start without a root: {reason}. The resident app "
+            "re-encodes eligible files in place under every root it watches, "
+            "so it must not guess a default (every drive on Windows, the "
+            "working directory elsewhere). Pass --root once per folder; --root "
+            "is repeatable. Example: shrinkray serve --root /media"
         )
     allow_roots(allowed_roots)
     for root in allowed_roots:
-        log(f"Watching '{root}': eligible files under it are re-encoded in place.")
+        log(f"Watching '{root.resolve()}': eligible files under it are re-encoded in place.")
     state = AppState(db_file)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side
