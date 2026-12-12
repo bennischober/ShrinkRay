@@ -1007,8 +1007,8 @@ def _reveal_available() -> bool:
 def _worker_state(s: "AppState") -> tuple[bool, str | None]:
     """Reads the worker's liveness and give-up reason in one fixed order.
 
-    The order is the #660 contract: alive first, then fatal_error - a thread
-    is only not-alive after fatal_error is set, so this pair always renders
+    The order is the #660 contract: alive first, then fatal_error - a give-up
+    records fatal_error before the thread exits, so this pair always renders
     consistently, and both routes and /metrics must read it through here
     instead of restating the reads.
 
@@ -2034,7 +2034,10 @@ def _supervise_cycle(
         else:
             start_watch(state, roots, output_dir)
             if state.watch_thread is None or not state.watch_thread.is_alive():
-                log("Supervisor: the watcher did not restart (no roots configured?)")
+                log(
+                    "Supervisor: the watcher did not restart; the reason is in"
+                    " WATCHER_ERROR and the log line above"
+                )
         entry.last_restart = now
         entry.streak = 0
         entry.backoff = min(entry.backoff * 2.0, SUPERVISOR_MAX_BACKOFF_SECONDS)
