@@ -2179,15 +2179,26 @@ def _encode_measured(
             # is the one key the CLI, the watcher and this job can all agree on.
             # A library root is not an identity - a job on /media and a watcher
             # on /media/Movies take two different locks for one file (#379).
-            # Two-directory mode keys on the output directory it writes into.
-            # Per movie, never nested.
-            lock_target = movie.parent if in_place else output_dir
+            # Two-directory mode keys on the output directory it writes into,
+            # and the mirrored resident mode (issue #775 round 31) ALSO on the
+            # movie's folder when that folder is writable: a manual in-place
+            # CLI run of the same file keys there, and would otherwise swap
+            # the source under this read. A read-only library takes no slot
+            # there (its lock file cannot be written, and no in-place run can
+            # stage or swap in it). Sorted, as the CLI's --replace takes its
+            # two, so the two lock orders agree. Per movie, never nested.
+            lock_targets = (
+                [movie.parent]
+                if in_place
+                else sorted({output_dir.resolve(), movie.parent.resolve()})
+                if layout is not None and os.access(movie.parent, os.W_OK)
+                else [output_dir]
+            )
             # the [i/N] prefix covers the record and swap lines too (issue
             # #471 round 1, finding 4): they are per-file lines
-            with (
-                file_scope(index + 1, total),
-                guard_encodes(lock_target, holder="encode-job"),
-            ):
+            with file_scope(index + 1, total), contextlib.ExitStack() as slots:
+                for lock_target in lock_targets:
+                    slots.enter_context(guard_encodes(lock_target, holder="encode-job"))
                 if partial_output is not None:
                     _claim_target(
                         connection, movie, target, overwrite=bool(payload.get("overwrite"))

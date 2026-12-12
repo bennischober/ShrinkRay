@@ -1264,6 +1264,26 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("queue it again", outcome["error"])
         self.assertEqual(sorted(p.name for p in self.movies[0].parent.iterdir()), before)
 
+    def test_a_mirrored_job_waits_for_an_in_place_run_in_the_source_folder(self) -> None:
+        """Round 31: a manual in-place CLI run keys its slot on the movie's
+        folder; the mirrored job takes that slot too when the folder is
+        writable, so the two never run on one source at once. A read-only
+        library folder (no lock file can be written there) is not keyed."""
+        from shrinkray.engine.lock import acquire_encode_slot, release_encode_slot
+
+        job = self._watcher_jobs()[0]
+        movie_a = self.movies[0]
+        cli = acquire_encode_slot(movie_a.parent.resolve(), "encode-cli")
+        try:
+            busy = self._run(job, encode=AssertionError("no encode beside a live in-place run"))
+            with patch("shrinkray.server.jobs.os.access", return_value=False):
+                read_only = self._run(job)
+        finally:
+            release_encode_slot(cli)
+        self.assertEqual(busy["outcomes"][0]["state"], "skipped")
+        self.assertIn(str(movie_a.parent.resolve()), busy["outcomes"][0]["error"])
+        self.assertEqual(read_only["outcomes"][0]["state"], "encoded")
+
     def test_a_job_for_this_starts_output_folder_runs(self) -> None:
         """The check lets a job through when its folder is the one this start
         validated."""
