@@ -270,33 +270,6 @@ class TestCommandBuilders(unittest.TestCase):
         self.assertEqual(command, expected)
         self.assertNotIn("--encopts", command)
 
-    def test_hb_psnr_merges_tune_into_the_pin(self) -> None:
-        base = self.sweep.build_encode_command(
-            "HandBrakeCLI",
-            self.window,
-            self.output,
-            22,
-            "svt_av1",
-            "5",
-            crop=self.crop,
-            encoder_threads=4,
-        )
-        expected = list(base)
-        index = expected.index("--encopts")
-        expected[index + 1] = "pin=4:tune=1"
-        command = self.sweep.build_hb_encode_command(
-            "HandBrakeCLI",
-            self.window,
-            self.output,
-            22,
-            "svt_av1",
-            self.crop,
-            tune="1",
-            threads=4,
-        )
-        self.assertEqual(command, expected)
-        self.assertEqual(command.count("--encopts"), 1)
-
     def test_hb_psnr_without_a_pin_gets_one_encopts(self) -> None:
         base = self.sweep.build_encode_command(
             "HandBrakeCLI", self.window, self.output, 22, "svt_av1", "5", crop=self.crop

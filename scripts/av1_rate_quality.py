@@ -10,9 +10,8 @@ recipe over the sweep's own windows (not the product's per-film window count):
 
 - ``hb-vq``: ``build_encode_command`` exactly as the product's probe runs it
   (SVT-AV1 preset 5, HandBrake's default tune).
-- ``hb-psnr``: the same command with ONE combined ``--encopts`` value - ``tune=1``
-  merged with the ``pin=N`` thread cap the builder may already emit (never a
-  second ``--encopts`` flag).
+- ``hb-psnr``: the same command plus ``--encopts tune=1`` after ``--quality``; the
+  sweep passes no thread cap, so that is the command's only ``--encopts``.
 - ``ffmpeg``: ffmpeg's own ``libsvtav1``, ``-preset 5 -crf <crf>``, the same
   detected crop as the HandBrake arms and the source's own pixel depth.
 
@@ -492,7 +491,6 @@ def build_hb_encode_command(
     encoder: str,
     crop: tuple[int, int, int, int] | None,
     tune: str | None = None,
-    threads: int | None = None,
 ) -> list[str]:
     """Builds one HandBrake encode, exactly the product's command plus a tune.
 
@@ -505,8 +503,6 @@ def build_hb_encode_command(
         crop (tuple | None): The product's detected crop.
         tune (str | None): ``"1"`` for HandBrake's PSNR tune; None keeps the
             product's command untouched.
-        threads (int | None): The thread cap the product builder may emit as
-            ``pin=N``.
 
     Returns:
         list[str]: The command as argument list.
@@ -519,14 +515,11 @@ def build_hb_encode_command(
         encoder,
         PRESET,
         crop=crop,
-        encoder_threads=threads,
     )
     if tune is None:
         return command
-    if "--encopts" in command:
-        index = command.index("--encopts")
-        merged = f"{command[index + 1]}:tune={tune}"
-        return [*command[: index + 1], merged, *command[index + 2 :]]
+    # the sweep passes no thread cap, so the product command carries no
+    # --encopts of its own and the tune is the only one
     quality = command.index("--quality")
     return [*command[: quality + 2], "--encopts", f"tune={tune}", *command[quality + 2 :]]
 
