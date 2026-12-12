@@ -568,6 +568,51 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         requeue.assert_called_once_with(source)
 
+    def test_a_failing_backlog_still_lets_the_requeue_and_the_retry_run(self) -> None:
+        """Round 10, finding 1: the steps after the walk are guarded one by
+        one. A backlog that cannot be enqueued (a locked database) is an
+        error naming it; the first walk's restore is still queued, and the
+        held folder is still retried and its source restored and queued."""
+        import sqlite3
+
+        restored_now = self._interrupt(self.root / "Free")
+        held_source = self._interrupt(self.root / "Held")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        backlog = mock.Mock(side_effect=sqlite3.OperationalError("database is locked"))
+        requeue = mock.Mock()
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_error") as log_error:
+            app_module._recover_interrupted_swaps(stop, backlog, requeue)
+        self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(requeue.call_args_list, [mock.call(restored_now), mock.call(held_source)])
+        errors = " ".join(call.args[0] for call in log_error.call_args_list)
+        self.assertIn("boot backlog could not be enqueued: database is locked", errors)
+
+    def test_one_failing_requeue_does_not_cost_the_next_source_its_job(self) -> None:
+        first = self._interrupt(self.root / "A")
+        second = self._interrupt(self.root / "B")
+        queued: list[Path] = []
+
+        def requeue(movie: Path) -> None:
+            if movie == first:
+                raise RuntimeError("queue full")
+            queued.append(movie)
+
+        with mock.patch.object(app_module, "log_error") as log_error:
+            app_module._recover_interrupted_swaps(_running(), mock.Mock(), requeue)
+        self.assertEqual(queued, [second])
+        log_error.assert_called_once()
+        self.assertIn(f"could not queue '{first}'", log_error.call_args.args[0])
+        self.assertIn("queue full", log_error.call_args.args[0])
+
     def test_a_source_the_first_walk_restores_is_requeued_after_the_backlog(self) -> None:
         """Round 9: a folder-wide job may have listed the folder before the
         walk restored the file, so the first walk's restores are queued too -
@@ -597,4 +642,6 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
         self.assertTrue(replace.staging_path_for(source).exists())
         warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
-        self.assertIn(f'shrinkray retained recover --dir "{source.parent}"', warnings)
+        from shrinkray.service import retained_recover_command
+
+        self.assertIn(retained_recover_command(source.parent), warnings)

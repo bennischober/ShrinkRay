@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import time
@@ -763,7 +764,7 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
             # finding 2). A staging copy WITHOUT a retained original may be
             # the file's only content (round 7, finding 2): no command, the
             # manual step only
-            recover_command = f'shrinkray retained recover --dir "{path.parent}"'
+            recover_command = retained_recover_command(path.parent)
             retained = retained_path_for(path)
             if retained.exists():
                 findings.append(
@@ -854,6 +855,28 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     return findings
 
 
+def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained recover` command for one folder, ready to paste.
+
+    A library path carries anything a file name may (`$`, a backtick, quotes,
+    spaces), and a command wrapped in plain double quotes expands `$` and
+    backticks in a POSIX shell and in PowerShell, so the operator would run
+    it against another folder (issue #774 round 10).
+
+    Args:
+        folder (Path): The folder to recover.
+        windows (bool): Quote for PowerShell (single quotes, an embedded `'`
+            doubled) instead of a POSIX shell (`shlex.quote`); the host's
+            shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    text = str(folder)
+    quoted = "'" + text.replace("'", "''") + "'" if windows else shlex.quote(text)
+    return f"shrinkray retained recover --dir {quoted}"
+
+
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     """Reports a dead staging copy beside a present source (issue #774).
 
@@ -886,7 +909,7 @@ def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
         issue="orphaned staging copy",
         detail=(
             f"'{staged}', {staged_stat.st_size} bytes, mtime {silence / 3600.0:.1f} h ago; "
-            f'clean it up with: shrinkray retained recover --dir "{path.parent}"'
+            f"clean it up with: {retained_recover_command(path.parent)}"
         ),
     )
 

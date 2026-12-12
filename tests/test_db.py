@@ -2762,9 +2762,44 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].movie, str(movie))
             self.assertEqual(findings[0].issue, "source missing, original retained")
             self.assertIn(
-                f'shrinkray retained recover --dir "{movie.parent}"',
+                service.retained_recover_command(movie.parent),
                 findings[0].detail or "",
             )
+
+    def test_the_printed_recover_command_survives_shell_metacharacters(self):
+        """Issue #774 round 10, finding 2: a folder name may hold `$`, a
+        backtick, `"`, a space and `'`; inside plain double quotes a POSIX
+        shell expands the first two. The printed command's argument, split as
+        a shell would, is the exact folder."""
+        import shlex
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s'
+            folder.mkdir()
+            movie = folder / "gone.mkv"  # never created
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            detail = service.doctor(self.connection)[0].detail or ""
+            command = detail.split("restore it with: ", 1)[1]
+            argv = shlex.split(command)
+            self.assertEqual(argv[:4], ["shrinkray", "retained", "recover", "--dir"])
+            self.assertEqual(argv[4:], [str(folder)])
+
+    def test_the_recover_command_quotes_for_powershell_on_windows(self):
+        """PowerShell expands `$` and backticks inside double quotes too; a
+        single-quoted string is literal, with an embedded `'` doubled."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "a $HOME `id` it's"
+            self.assertEqual(
+                service.retained_recover_command(folder, windows=True),
+                "shrinkray retained recover --dir '" + str(folder).replace("'", "''") + "'",
+            )
+            self.assertIn("it''s'", service.retained_recover_command(folder, windows=True))
 
     def test_doctor_tells_the_truth_about_a_retained_original_without_staging(self):
         """Issue #774 review, finding 2: a retained original with NO staging
@@ -2834,7 +2869,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].movie, str(movie))
             self.assertIn(str(staged), findings[0].detail or "")
             self.assertIn(
-                f'shrinkray retained recover --dir "{movie.parent}"',
+                service.retained_recover_command(movie.parent),
                 findings[0].detail or "",
             )
 

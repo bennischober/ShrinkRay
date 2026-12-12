@@ -1963,6 +1963,13 @@ def _recover_interrupted_swaps(
     still named, with the command, in case that holder is a build that
     predates the recovery on acquisition.
 
+    Each step after the walk is guarded on its own (issue #774 round 10): a
+    backlog that cannot be enqueued, a source that cannot be queued or a
+    retry that crashes is logged as an error naming what failed, and the
+    remaining steps still run - above all the retry, which restores the held
+    folders' sources. An exception escaping this daemon thread would reach
+    stderr only.
+
     Args:
         stop (threading.Event): Set on shutdown; skips the backlog and the
             requeue when set during the walk, and ends the wait for the retry.
@@ -1972,6 +1979,7 @@ def _recover_interrupted_swaps(
             encode (the watcher's submission).
     """
     from shrinkray.engine.lock import stale_window_seconds
+    from shrinkray.service import retained_recover_command
 
     held: list[Path] = []
     restored: list[Path] = []
@@ -1984,10 +1992,15 @@ def _recover_interrupted_swaps(
         log_error(f"swap recovery crashed: {e}")
     if stop.is_set():
         return
-    after_walk()
+    try:
+        after_walk()
+    except Exception as e:
+        # broad on purpose: this is a daemon thread, where an escaping
+        # exception reaches stderr only - and the requeue and the retry below
+        # must still run, or a held folder's source stays missing
+        log_error(f"swap recovery: the boot backlog could not be enqueued: {e}")
     for source in restored:
-        requeue(source)
-        log(f"swap recovery: '{source}' queued for encode")
+        _queue_restored(source, requeue)
     if not held:
         return
     # the sources the backlog just missed: restored later, they need a job
@@ -1998,18 +2011,41 @@ def _recover_interrupted_swaps(
     )
     if stop.wait(stale_window_seconds()):
         return
-    still_held, _ = _recover_swaps_under(held, report_unreadable=False)
+    still_held: list[Path] = []
+    try:
+        still_held, _ = _recover_swaps_under(held, report_unreadable=False)
+    except Exception as e:
+        # broad on purpose, as for the backlog above: the thread's exception
+        # would reach stderr only, and a source restored meanwhile by another
+        # encode is still queued below
+        log_error(f"swap recovery: the retry crashed: {e}")
     for folder in still_held:
         log_warning(
             f"swap recovery: '{folder}' is still held by a live encoder after the "
             "retry; that holder recovers it on taking the slot - if a source there "
-            "is still missing, "
-            f'run: shrinkray retained recover --dir "{folder}"'
+            f"is still missing, run: {retained_recover_command(folder)}"
         )
     for source in pending:
         if source.exists():
-            requeue(source)
-            log(f"swap recovery: '{source}' queued for encode")
+            _queue_restored(source, requeue)
+
+
+def _queue_restored(source: Path, requeue: Callable[[Path], object]) -> None:
+    """Queues one restored source for encode and logs the outcome.
+
+    Args:
+        source (Path): The restored library file.
+        requeue (Callable[[Path], object]): The watcher's submission.
+    """
+    try:
+        requeue(source)
+    except Exception as e:
+        # broad on purpose: the recovery thread is a daemon, whose exception
+        # reaches stderr only, and one failed enqueue must not cost the other
+        # restored sources their jobs or the held folders their retry
+        log_error(f"swap recovery: could not queue '{source}' after recovery: {e}")
+        return
+    log(f"swap recovery: '{source}' queued for encode")
 
 
 def _serve_forever(host: str, port: int) -> None:

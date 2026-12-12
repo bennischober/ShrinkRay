@@ -1146,6 +1146,11 @@ def retained(
         if directory is None:
             log_error("recover needs --dir: the folder to inspect.")
             raise typer.Exit(1)
+        if not directory.is_dir():
+            # a mistyped path walks nothing: "No interrupted swap" would read
+            # as a clean folder that was never looked at
+            log_error(f"'{directory}' is not a folder: nothing to recover.")
+            raise typer.Exit(1)
         from shrinkray.replace import recover_directory
 
         report = recover_directory(

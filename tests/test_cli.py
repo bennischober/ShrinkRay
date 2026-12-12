@@ -1031,6 +1031,18 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_a_path_that_is_not_a_folder_exits_1(self) -> None:
+        """Round 10: a mistyped --dir walks nothing and must not read as a
+        clean folder ("No interrupted swap", exit 0)."""
+        for path in (self.root / "missing", self.source.parent / "file.mkv"):
+            if path.name == "file.mkv":
+                path.write_bytes(b"x")
+            with patch("shrinkray.__main__.log_error") as log_error:
+                result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(path)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertNotIn("No interrupted swap", result.output)
+            self.assertIn("is not a folder", log_error.call_args.args[0])
+
     def test_a_staging_only_source_exits_1_and_is_kept(self) -> None:
         """Round 7, finding 2: `retained recover --dir` never discards the
         staging copy of a source whose retained original is gone."""
