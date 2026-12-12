@@ -1906,7 +1906,8 @@ def _encode_measured(
                 # marks the output as this job's until the result is recorded,
                 # so a retry after a kill can tell its own partial from a
                 # file it must never overwrite
-                partial_marker.touch()
+                if partial_marker is not None:  # set with the layout above
+                    partial_marker.touch()
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
