@@ -12,6 +12,7 @@ mode).
 
 import contextlib
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -140,18 +141,36 @@ class TestWatchOutputEnv(unittest.TestCase):
         """The boot refuses `out` against the allowed root `root` before the
         database opens or any recovery, backlog or watcher starts."""
         root.mkdir(parents=True, exist_ok=True)
+        existed = out.exists()
         os.environ[WATCH_OUTPUT_ENV] = str(out)
         with self.assertRaises(SystemExit) as caught:
             self._boot(roots=[root.resolve()])
         self.assertEqual(caught.exception.code, 1)
         self.app_state.assert_not_called()
         self.recover.assert_not_called()
+        # a refused folder is never created inside the library (round 6)
+        self.assertEqual(out.exists(), existed)
 
     def test_an_output_inside_a_watched_folder_refuses_to_start(self) -> None:
         """Issue #775 round 4: an output folder inside the library lets a
         mirrored output path be another source file."""
         library = Path(self.tmp.name) / "media"
         self._assert_overlap_refused(library / "A", library)
+
+    @unittest.skipIf(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "POSIX permission bits do not bind on Windows or as root",
+    )
+    def test_an_output_inside_a_read_only_library_refuses_with_one_line(self) -> None:
+        """Issue #775 round 6: the overlap refusal comes before the mkdir, so
+        a read-only library gets the refusal line, not a PermissionError."""
+        library = Path(self.tmp.name) / "media"
+        library.mkdir()
+        library.chmod(0o555)
+        try:
+            self._assert_overlap_refused(library / "encoded", library)
+        finally:
+            library.chmod(0o755)
 
     def test_an_output_above_a_watched_folder_refuses_to_start(self) -> None:
         base = Path(self.tmp.name) / "data"

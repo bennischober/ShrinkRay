@@ -2062,15 +2062,11 @@ def _watch_output_folder() -> Path | None:
     if watch_output is None:
         return None
     resolved = Path(watch_output).resolve()
-    resolved.mkdir(parents=True, exist_ok=True)
-    if not os.access(resolved, os.W_OK):
-        log_error(
-            f"${WATCH_OUTPUT_ENV}='{watch_output}' is not writable by this "
-            "process; the watcher cannot stage encodes there."
-        )
-        sys.exit(1)
     for root in _allowed_roots:
-        # an output folder inside a watched folder, or above one, lets a
+        # checked before the folder is made: a refused folder must not be
+        # created inside the library, and a read-only library must get this
+        # line, not a traceback from mkdir. An output folder inside a watched
+        # folder, or above one, lets a
         # mirrored output path be ANOTHER source file, which the encode would
         # overwrite and a not-smaller result unlink (issue #775 review)
         if resolved.is_relative_to(root) or root.is_relative_to(resolved):
@@ -2079,6 +2075,20 @@ def _watch_output_folder() -> Path | None:
                 f"'{root}'; the output folder must be outside every watched folder."
             )
             sys.exit(1)
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        log_error(
+            f"${WATCH_OUTPUT_ENV}='{watch_output}' cannot be created: {error}; "
+            "the watcher cannot stage encodes there."
+        )
+        sys.exit(1)
+    if not os.access(resolved, os.W_OK):
+        log_error(
+            f"${WATCH_OUTPUT_ENV}='{watch_output}' is not writable by this "
+            "process; the watcher cannot stage encodes there."
+        )
+        sys.exit(1)
     if _allowed_roots:
         # the output folder mirrors the library below the roots' common
         # folder (issue #775); roots on different Windows drives have none
