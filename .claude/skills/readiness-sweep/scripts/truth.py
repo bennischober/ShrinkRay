@@ -376,9 +376,14 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
         elif (
             current
             and path + SIDECAR_SUFFIX in old
+            and path + SIDECAR_SUFFIX not in new
             and current["fingerprint"] == old[path + SIDECAR_SUFFIX]["fingerprint"]
+            and ((entry.get("probe") or {}).get("video") or {}).get("codec") == "av1"
         ):
-            # the encode that stood here gave way to its retained original
+            # the encode that stood here gave way to its retained original. Only
+            # when the bytes that went were shown to be ShrinkRay's output (AV1,
+            # invariant 6) and the sidecar is gone: a restore over a live source
+            # destroys that source, and must stay an ALARM
             print(
                 f"  recovered      {path}: its retained original is back at this path; the encode"
                 f" that stood here ({gib(entry['size'])}) is gone, as a recover intends"
@@ -415,6 +420,12 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
         else:
             alarms += 1
             elsewhere = by_print.get(entry["fingerprint"], [])
+            if path + SIDECAR_SUFFIX in old:
+                print(
+                    f"  ALARM          {path}: a retained original stood beside it, and the bytes"
+                    " here were not shown to be its AV1 encode - a restore over a live source"
+                    " destroys it; compare by hand before calling this a recover"
+                )
             print(
                 f"  ALARM          {path}: its bytes ({gib(entry['size'])}) have no home of their own"
                 + (

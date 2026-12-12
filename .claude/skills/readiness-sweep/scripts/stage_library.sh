@@ -56,8 +56,13 @@ guard_other_sweeps || exit 2
 pristine="$(sweep_dir)/media"
 if [ ${#real[@]} -gt 0 ]; then
     [ -n "$dest" ] || { echo "--real needs --dest <workspace>/media-<name>: one instance's own library" >&2; exit 2; }
-    [ "$(realpath -m "$dest")" != "$(realpath -m "$pristine")" ] ||
-        { echo "--real never goes into the pristine library: every instance would copy the films again" >&2; exit 2; }
+    # in it or anywhere below it, as instance.sh's own rule reads
+    case "$(realpath -m "$dest")/" in
+        "$(realpath -m "$pristine")"/*)
+            echo "--real never goes into the pristine library or below it: every instance would copy the films again" >&2
+            exit 2
+            ;;
+    esac
 fi
 [ -n "$dest" ] || dest="$pristine"
 # Confined to the workspace: the script writes fixtures beside whatever is

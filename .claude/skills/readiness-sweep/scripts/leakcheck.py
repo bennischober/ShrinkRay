@@ -7,14 +7,20 @@ machine, and none of that belongs in them: media is described by its
 properties ("a 29 GiB 1080p h264 film with letterbox bars"), never by title or
 file name.
 
-    leakcheck.py [--media DIR]... [--secret-file FILE]... DRAFT...   (DRAFT "-" is stdin)
+    leakcheck.py --media DIR [--media DIR]... [--secret-file FILE]... DRAFT...
+                                                       (DRAFT "-" is stdin)
+
+--media is required (the repository's test_media, plus any other folder real
+media came from): without it there would be nothing to check names against.
 
 It reports, per draft:
   - a media file or folder name (or two consecutive words of one) from DIR.
-    Folders named synthetic or starting with "_" are skipped: generated
-    fixtures and the sweep's own workspace carry no private names.
+    Only folders named _sweep (the sweep's own workspaces) or synthetic
+    (generated fixtures) are skipped; any other folder, an underscore one
+    included, may hold the operator's real media.
   - the content of a secret file (an instance's token)
   - an e-mail address, a home-directory path, the repository's local path
+  - the local user name, group name and host name, and git's user.name
 
 Exits 1 on any hit. A hit is a reason to rewrite the sentence, not to tune this
 script. It cannot recognise a title it has never seen, so read the draft too.
