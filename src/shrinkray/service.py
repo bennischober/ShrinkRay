@@ -702,21 +702,38 @@ def finished_movies(
                 continue  # outside the layout: the job skips it with the reason
         if not db.has_output_for_latest_encode(connection, int(file_row["id"]), output_file):
             continue
+        from shrinkray.logger import log_warning
+
+        # the flat two-folder mode writes over it; the mirrored layout
+        # never overwrites a file, so the job encodes only into a free
+        # mirrored path - which may differ from the recorded one (#775)
+        consequence = (
+            "it will be re-encoded"
+            if layout is None
+            else "it is kept; the file is encoded again only if its mirrored output path is free"
+        )
+        if os.path.normcase(os.path.abspath(output_file)) != os.path.normcase(
+            os.path.abspath(movie)
+        ):
+            # out of place the output's own identity says nothing about the
+            # source: a source replaced at its path (another release, same
+            # running time) must be re-decided (invariant 9), so its size is
+            # compared with the one the encode was made from (#775 round 25)
+            latest = db.get_latest_encode(connection, int(file_row["id"]))
+            try:
+                current_size = movie.stat().st_size
+            except OSError:
+                continue
+            if latest is not None and int(latest["input_size"]) != current_size:
+                log_warning(
+                    f"'{movie.name}' changed since its encode ({current_size} bytes now, "
+                    f"{int(latest['input_size'])} when encoded) => {consequence}."
+                )
+                continue
         # the db says encoded and the file is non-empty: verify it is whole
         if durations_match(movie, output_file):
             finished.add(str(movie))
         else:
-            from shrinkray.logger import log_warning
-
-            # the flat two-folder mode writes over it; the mirrored layout
-            # never overwrites a file, so the job encodes only into a free
-            # mirrored path - which may differ from the recorded one (#775)
-            consequence = (
-                "it will be re-encoded"
-                if layout is None
-                else "it is kept; the file is encoded again only if its mirrored "
-                "output path is free"
-            )
             log_warning(
                 f"Output of '{movie.name}' exists at the recorded size but its "
                 f"duration does not verify (a replaced or corrupt file?) => {consequence}."

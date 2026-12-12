@@ -1096,6 +1096,48 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("will be re-encoded", text)
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
+    def test_a_source_replaced_with_the_same_duration_is_re_decided(self) -> None:
+        """Round 25: out of place the output's identity says nothing about the
+        source; a source replaced at its path (other bytes, same running
+        time) is not reported finished, and the warning says why."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        (self.out / "A").mkdir()
+        target = self.out / "A" / movie_a.name
+        target.write_bytes(b"AA")
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            movie_a.stat().st_size,
+            2,
+            50.0,
+            output_file=str(target),
+        )
+        layout = MirroredLayout.of(self.out, [self.library])
+        with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            self.assertEqual(
+                service_module.finished_movies(self.state.connection, [movie_a], self.out, layout),
+                {str(movie_a)},
+            )
+            movie_a.write_bytes(b"y" * (movie_a.stat().st_size + 5))  # another release
+            with patch("shrinkray.logger.log_warning") as warn:
+                finished = service_module.finished_movies(
+                    self.state.connection, [movie_a], self.out, layout
+                )
+                flat = service_module.finished_movies(
+                    self.state.connection, [movie_a], self.out, None
+                )
+        self.assertEqual(finished, set())
+        self.assertEqual(flat, set(), "the CLI's flat mode re-decides it too")
+        self.assertIn("changed since its encode", warn.call_args_list[0][0][0])
+        self.assertIn("it is kept", warn.call_args_list[0][0][0])
+        self.assertIn("will be re-encoded", warn.call_args_list[1][0][0])
+
     def test_a_turned_away_run_removes_nothing_outside_the_slot(self) -> None:
         """Rounds 18-19: the resident pipeline can turn the file away before
         the encode slot (here an ineligible decision); nothing is removed
@@ -1438,7 +1480,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         (self.out / "A" / "movie.mkv").write_bytes(b"y" * 500)
         for movie in (movie_a, movie_b):
             file_id = service.ensure_file_row(self.state.connection, movie)
-            db.add_encode(self.state.connection, file_id, "VMAF>95", "svt_av1", 1000, 500, 50.0)
+            db.add_encode(self.state.connection, file_id, "VMAF>95", "svt_av1", 16, 500, 50.0)
         with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
             finished = service.finished_movies(
                 self.state.connection,
