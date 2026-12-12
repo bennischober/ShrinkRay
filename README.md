@@ -544,7 +544,7 @@ Example [config.json](config.json):
 > records them as done.
 >
 > A job a shutdown interrupted does not depend on this switch: every start re-queues the same
-> row before the worker starts, with or without `app.auto_backlog` (issue #622). The row keeps its
+> row before the worker starts and before the backlog is enqueued, with or without `app.auto_backlog` (issue #622). The row keeps its
 > id, so an interrupted scan -> plan -> encode chain runs in its original order, and the work
 > already recorded in the database is skipped. An operator cancel is never resumed, and a crash loop
 > stops after three resumes with the row left `interrupted`.

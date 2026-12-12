@@ -315,6 +315,63 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(queued.payload, app_module.watch_encode_job(movie).payload)
         self.assertEqual(queued.kind, app_module.watch_encode_job(movie).kind)
 
+    def test_the_boot_backlog_never_stacks_beside_an_interrupted_one(self) -> None:
+        """Round 8, finding 1: the backlog's dedupe (#626) sees only queued and
+        running rows, so it must run after the boot resume (#622) has
+        re-queued an interrupted backlog row - or the restart stacks a second
+        folder-wide encode. The recovery thread here runs its target the
+        moment it is started, which is the earliest the real thread could run:
+        the real AppState, queue, resume, walk and backlog decide the order."""
+        from shrinkray import db
+        from shrinkray.config import Conf
+        from shrinkray.server import jobs as jobs_mod
+
+        db_file = Path(self.tmp.name) / "boot.db"
+        roots = [self.root]
+        payload = {"paths": [str(root) for root in roots], "quality": True}
+        seeded = AppState(db_file)
+        interrupted = seeded.queue.enqueue(
+            jobs_mod.Job(kind=jobs_mod.JobKind.ENCODE, payload=payload)
+        )
+        seeded.connection.execute(
+            "UPDATE jobs SET state = 'interrupted' WHERE id = ?", (interrupted.id,)
+        )
+        seeded.connection.commit()
+        seeded.shutdown()
+
+        class StartedAtOnce:
+            """The recovery thread runs on start(); any other is not started
+            (the memory monitor loops forever)."""
+
+            def __init__(self, *, target, args=(), name=None, daemon=None) -> None:
+                self.target, self.args, self.name = target, args, name
+
+            def start(self) -> None:
+                if self.name == "swap-recovery":
+                    self.target(*self.args)
+
+        conf = Conf()
+        conf.auto_backlog = True
+        with (
+            mock.patch.object(app_module, "load_config", return_value=conf),
+            mock.patch.object(app_module, "apply_config"),
+            mock.patch.object(app_module, "start_watch"),
+            mock.patch.object(app_module, "_serve_forever"),
+            mock.patch.object(app_module.JobWorker, "start"),
+            mock.patch.object(app_module.threading, "Thread", StartedAtOnce),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(db_file, allowed_roots=roots)
+        # run_app shuts its state down when the server returns: read the rows
+        reopened = db.connect(db_file)
+        self.addCleanup(reopened.close)
+        encodes = [
+            job
+            for job in jobs_mod.JobQueue(reopened).queued_jobs()
+            if job.kind is jobs_mod.JobKind.ENCODE and job.payload == payload
+        ]
+        self.assertEqual([job.id for job in encodes], [interrupted.id])
+
     def test_the_backlog_starts_only_after_the_walk_has_restored(self) -> None:
         """Round 6 follow-up: a folder-wide backlog job would not list a file
         the walk has not restored yet, and the watcher never re-submits it -

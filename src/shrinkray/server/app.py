@@ -2131,6 +2131,13 @@ def run_app(
     # phase 2): loading config.py no longer mutates process state as a side
     # effect
     apply_config(load_config(config_file=config_file))
+    # the resume runs before the worker and before the backlog (issue #622):
+    # an interrupted row is re-queued as the first work of this start, with no
+    # dependence on app.auto_backlog. It runs before the recovery thread starts,
+    # because that thread enqueues the backlog, and the backlog's dedupe (issue
+    # #626) sees only queued and running rows - an interrupted row not yet
+    # resumed would be stacked a second time (issue #774 round 8)
+    state.resume_interrupted_jobs()
     # off the boot path: the walk can take minutes on a large library, and it
     # is safe beside the worker and the watcher (see the function). The boot
     # backlog waits for it: its scan must see every source the walk restores
@@ -2147,10 +2154,6 @@ def run_app(
         name="swap-recovery",
         daemon=True,
     ).start()
-    # the resume runs before the worker and before the backlog (issue #622):
-    # an interrupted row is re-queued as the first work of this start, with no
-    # dependence on app.auto_backlog
-    state.resume_interrupted_jobs()
     state.worker.start()
     watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
