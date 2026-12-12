@@ -28,9 +28,9 @@ The method mirrors the product, not a second scoring path:
   post-crop size and the source's bit depth. A row's VMAF is the mean of the
   windows' pooled means (the product's mean-of-means statistic).
 - Video bytes are the sum of the video stream's packet sizes (ffprobe
-  ``packet=size``) for the encoded output and for the source windows; the source
-  sum is the same quantity the gate's ratio is built from, measured over the
-  sweep's own windows.
+  ``packet=size``) for the encoded output and for the source windows; the
+  product's gate reads the windows' file sizes instead, which differ by
+  container overhead only (its windows are video-only).
 - A frame-count mismatch between an encoded window and its reference is refused
   before scoring (the ``scripts/vmaf_parity.py`` gate): a misaligned pair's score
   is meaningless however closely the tools agree. The two short ffprobe reads (a
