@@ -1036,6 +1036,42 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("will be re-encoded", text)
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
+    def test_a_removed_partial_takes_its_marker_along(self) -> None:
+        """Round 18: the resident pipeline can turn the file away after the
+        old partial is removed (here an ineligible decision); the marker
+        must not outlive its partial, or a later job would remove a file
+        ShrinkRay did not write."""
+        (self.out / "A").mkdir()
+        partial = self.out / "A" / self.movies[0].name
+        partial.write_bytes(b"trunc")
+        marker = partial.with_name(partial.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
+        marker.touch()
+        job_a = self._watcher_jobs()[0]
+
+        def ineligible(movie, *a, **k):
+            return SimpleNamespace(
+                **{**vars(_eligible_decision(movie)), "eligible": False, "skipped_reason": "x"}
+            )
+
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(AssertionError("an ineligible file must not encode")):
+                stack.enter_context(seam)
+            stack.enter_context(
+                patch("shrinkray.engine.plan.decide_quality", side_effect=ineligible)
+            )
+            stack.enter_context(
+                patch("shrinkray.engine.plan.skipped_result", return_value=SimpleNamespace())
+            )
+            jobs_module.execute_encode(
+                job_a, self.state.connection, threading.Event(), queue=self.state.queue
+            )
+        self.assertFalse(partial.exists())
+        self.assertFalse(marker.exists(), "the marker went with its partial")
+        partial.write_bytes(b"USERFILE")
+        result = self._run(job_a, encode=AssertionError("a foreign file must not be replaced"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertEqual(partial.read_bytes(), b"USERFILE")
+
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
         """Round 14: an OSError removing a marked partial (here a directory
         at the target name) is a per-file skip, never a failed job."""

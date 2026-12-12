@@ -1779,6 +1779,10 @@ def _encode_measured(
                         reason = f"the interrupted partial output '{target}' cannot be removed: {e}"
                         outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
                         continue
+                    # the marker guarded that partial alone; it is made afresh
+                    # just before this run's encode, so no exit between here
+                    # and there leaves it beside a free path
+                    partial_marker.unlink(missing_ok=True)
                     log(f"Removed the interrupted partial output '{target}'")
                 else:
                     reason = (
