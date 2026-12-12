@@ -1862,32 +1862,30 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
-def _recover_swaps_under(directories: list[Path]) -> tuple[list[Path], list[Path]]:
+def _recover_swaps_under(directories: list[Path]) -> list[Path]:
     """Runs the first swap-recovery walk over each directory and logs it.
 
     Args:
         directories (list[Path]): The trees to walk.
 
     Returns:
-        tuple[list[Path], list[Path]]: The folders left alone because a live
-        encoder held their slot (a folder whose slot cannot be taken at all is
-        a failure, logged here, and not returned), and the sources whose
-        original was restored.
+        list[Path]: The folders left alone because a live encoder held their
+        slot (a folder whose slot cannot be taken at all is a failure, logged
+        here, and not returned).
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_directory
 
     held: list[Path] = []
-    restored: list[Path] = []
     for directory in directories:
         report = recover_directory(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
-        _log_recovery(report, held, restored)
-    return held, restored
+        _log_recovery(report, held)
+    return held
 
 
-def _retry_held_folders(folders: list[Path]) -> tuple[list[Path], list[Path]]:
+def _retry_held_folders(folders: list[Path]) -> list[Path]:
     """Retries each folder a live lock held at the first walk, itself only.
 
     Not the subtree below it (issue #774 round 12): the first walk already
@@ -1899,23 +1897,21 @@ def _retry_held_folders(folders: list[Path]) -> tuple[list[Path], list[Path]]:
         folders (list[Path]): The held folders.
 
     Returns:
-        tuple[list[Path], list[Path]]: The folders still held by a live
-        encoder, and the sources whose original was restored.
+        list[Path]: The folders still held by a live encoder.
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_claimed_folder
 
     held: list[Path] = []
-    restored: list[Path] = []
     for folder in folders:
         report = recover_claimed_folder(
             folder, claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery")
         )
-        _log_recovery(report, held, restored)
-    return held, restored
+        _log_recovery(report, held)
+    return held
 
 
-def _log_recovery(report: RecoveryReport, held: list[Path], restored: list[Path]) -> None:
+def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
     """Logs one recovery report by full path and collects what it left.
 
     Every path recovery touched, and every path it could not, is logged with
@@ -1927,15 +1923,9 @@ def _log_recovery(report: RecoveryReport, held: list[Path], restored: list[Path]
     Args:
         report (RecoveryReport): The outcomes.
         held (list[Path]): Collects the folders a live encoder held.
-        restored (list[Path]): Collects the sources whose original was
-            restored.
     """
-    from shrinkray.replace import RESTORED_THE_ORIGINAL
-
     for source, outcome in report.resolved.items():
         log(f"swap recovery: '{source}' {outcome}")
-        if outcome == RESTORED_THE_ORIGINAL:
-            restored.append(Path(source))
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
     for path, reason in report.unreadable.items():
@@ -1986,9 +1976,8 @@ def _recover_interrupted_swaps(
     Encodes and the watcher wait for the first walk (issue #774 round 11).
     The order is: the interrupted jobs are resumed on the main thread before
     this thread starts (#622); then here the first walk, the boot backlog
-    (`after_walk`), a job for each source the walk restored that the app
-    meant to encode (`requeue`), the job worker (`start_worker`) and the watcher (`start_watcher`); the retry
-    of held folders comes later. So no encode of THIS app can restore a file
+    (`after_walk`), the job worker (`start_worker`) and the watcher
+    (`start_watcher`); the retry of held folders comes later. So no encode of THIS app can restore a file
     in the middle of the walk unseen, and no watcher submission lands ahead
     of the backlog; within the app, what runs beside the walk is the
     dashboard and the API, which do not write to the library. Another
@@ -2004,35 +1993,29 @@ def _recover_interrupted_swaps(
     it before it stages or swaps and first recovers the folder
     (`guard_encodes`).
 
-    A source this recovery restores is queued for encode with the watcher's
-    own single-file job when the app already meant to work on it (`requeue`
-    → `_requeue_restored`, round 13): with `app.auto_backlog` on, or when an
-    encode job resumed at this start names it or a folder holding it. The
-    watcher never re-submits a restored file (its path, mtime and size still
-    match its row), and a resumed job that met a dead run's live lock was
-    used up on a skip - the requeue is what still encodes it. Any other
-    restored source (one a crashed one-shot encode left) is logged as
-    restored and not queued, with the command that encodes it:
-    `app.auto_backlog` is off by default so that a started app does not
-    begin encoding a library nobody handed it. When it is decided:
+    A source the first walk restores gets no job of its own (round 18): no
+    job runs before the walk has returned, so the backlog's scan and any
+    encode job resumed at this start list the file already back - a second
+    job would encode it again after the first was cancelled or failed. A job
+    or `shrinkray encode` that names the file later restores it through the
+    slot before its first read and goes on with it
+    (`engine.lock.restore_interrupted_source`, round 6) - when the slot can
+    be taken, which a dead run's lock prevents for the stale window.
 
-    - restored by the first walk: after the backlog, before the worker
-      starts (round 9);
-    - in a folder a live lock held at the first walk (a quick restart): for
-      each source that was missing there before the wait and exists after
-      the retry - whoever restored it, the retry or an encode whose slot
-      took the folder once its dead lock went stale (rounds 7 and 11);
-    - a job or `shrinkray encode` that names the file restores it through
-      the slot before its first read and goes on with it
-      (`engine.lock.restore_interrupted_source`, round 6) - when the slot can
-      be taken, which a dead run's lock prevents for the stale window.
-
-    A second job reaching the same file is a skip, never a second encode:
-    after an encode the encode job's finished-file filter
-    (`service.finished_movies`) reports it as already encoded, and its output
-    is AV1, outside the source codecs; after a "not worth encoding" search
-    the stored plan carries the verdict and is reused without probing; a
-    gate skip is re-decided from one probe.
+    A folder a live lock held at the first walk (a quick restart) is the one
+    case a job is queued for (`requeue` → `_requeue_restored`, rounds 7, 11
+    and 13): the resumed job that named the file met the dead run's live
+    lock and was used up on a skip, and the watcher never re-submits a
+    restored file (its path, mtime and size still match its row). Each
+    source that was missing there before the wait and exists after the
+    retry - whoever restored it, the retry or an encode whose slot took the
+    folder once its dead lock went stale - is queued with the watcher's own
+    single-file job when the app already meant to work on it: with
+    `app.auto_backlog` on, or when an encode job resumed at this start names
+    it or a folder holding it. Any other such source (one a crashed one-shot
+    encode left) is logged as restored and not queued, with the command that
+    encodes it: `app.auto_backlog` is off by default so that a started app
+    does not begin encoding a library nobody handed it.
 
     A folder a live holder has at boot is retried once, after the lock's
     stale window - that folder itself, under its slot, never the subtree
@@ -2046,7 +2029,7 @@ def _recover_interrupted_swaps(
     predates the recovery on acquisition.
 
     Each step after the walk is guarded on its own (issue #774 round 10): a
-    backlog that cannot be enqueued, a source that cannot be queued, a start
+    backlog that cannot be enqueued, a start
     that fails or a retry that crashes is logged as an error naming what
     failed, and the remaining steps still run - above all the retry, which
     restores the held folders' sources. An exception escaping this daemon
@@ -2054,13 +2037,14 @@ def _recover_interrupted_swaps(
 
     Args:
         stop (threading.Event): Set on shutdown; when set during the walk,
-            nothing after it runs (no backlog, no requeue, and the worker
-            and the watcher never start); ends the wait for the retry.
+            nothing after it runs (no backlog, and the worker and the
+            watcher never start); ends the wait for the retry.
         after_walk (Callable[[], object]): The boot backlog, started once
             the walk has returned.
-        requeue (Callable[[Path], bool]): Queues one restored source for
-            encode with the watcher's job when the app would encode it
-            anyway (`_requeue_restored`), and says whether it did.
+        requeue (Callable[[Path], bool]): Queues one source the held-folder
+            retry found restored for encode with the watcher's job when the
+            app would encode it anyway (`_requeue_restored`), and says
+            whether it did.
         start_worker (Callable[[], object]): Starts the job worker.
         start_watcher (Callable[[], object]): Starts the watcher.
     """
@@ -2068,9 +2052,8 @@ def _recover_interrupted_swaps(
     from shrinkray.service import retained_recover_command
 
     held: list[Path] = []
-    restored: list[Path] = []
     try:
-        held, restored = _recover_swaps_under(list(_allowed_roots))
+        held = _recover_swaps_under(list(_allowed_roots))
     except Exception as e:
         # a defect in the walk must not silently disable the boot backlog:
         # the failure is logged and the backlog still starts (no retry - the
@@ -2085,8 +2068,6 @@ def _recover_interrupted_swaps(
         # exception reaches stderr only - and the requeue and the retry below
         # must still run, or a held folder's source stays missing
         log_error(f"swap recovery: the boot backlog could not be enqueued: {e}")
-    for source in restored:
-        _queue_restored(source, requeue)
     for name, start in (("the job worker", start_worker), ("the watcher", start_watcher)):
         try:
             start()
@@ -2106,7 +2087,7 @@ def _recover_interrupted_swaps(
         return
     still_held: list[Path] = []
     try:
-        still_held, _ = _retry_held_folders(held)
+        still_held = _retry_held_folders(held)
     except Exception as e:
         # broad on purpose, as for the backlog above: the thread's exception
         # would reach stderr only, and a source restored meanwhile by another

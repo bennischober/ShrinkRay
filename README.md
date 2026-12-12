@@ -558,16 +558,15 @@ Example [config.json](config.json):
 > plan, then an encode of everything the plan marked worth encoding. The queue is FIFO and the
 > worker single-threaded, so the order holds by construction. At every start, encodes and the
 > watcher wait for the swap recovery's first walk over the roots, which runs in the background
-> while the dashboard already answers: once the walk is done, the backlog is enqueued, then a job
-> for each source the walk restored that the app meant to encode, and only then do the job worker
-> and the watcher start. So the backlog's scan sees every source an interrupted swap had left
-> missing, no encode of the app runs beside the walk, and no watcher submission lands ahead of the
-> backlog. A folder another encoder's lock still held at the walk (a quick restart) is retried
-> about five minutes later - that folder itself, not its subfolders. A restored source gets a job
-> of its own when this switch is on, or when an encode job resumed at that start names the file or
-> its folder; any other (one a crashed one-shot encode left) is logged as restored and not queued,
-> with the command that encodes it. A second job reaching the same file records a skip, never a
-> second encode. This holds for the work of the resident app itself: a one-shot
+> while the dashboard already answers: once the walk is done, the backlog is enqueued, and only
+> then do the job worker and the watcher start. So the backlog's scan, and an encode job resumed
+> at that start, see every source the walk restored, which gets no job of its own beside them; no
+> encode of the app runs beside the walk, and no watcher submission lands ahead of the backlog. A folder another encoder's lock still held at the walk (a quick
+> restart) is retried about five minutes later - that folder itself, not its subfolders. A source
+> restored there gets a job of its own (the jobs that would have listed it ran while the folder was
+> still locked) when this switch is on, or when an encode job resumed at that start names the file
+> or its folder; any other (one a crashed one-shot encode left) is logged as restored and not
+> queued, with the command that encodes it. This holds for the work of the resident app itself: a one-shot
 > `shrinkray encode` or `shrinkray retained recover` you run during the walk may restore a file
 > first. That file is safe, but the walk does not count it as its own: the backlog covers it when
 > this switch is on, a resumed encode job that names it covers it, otherwise you do. A restart

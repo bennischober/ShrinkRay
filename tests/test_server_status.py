@@ -420,56 +420,84 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         ]
         self.assertEqual([job.id for job in encodes], [interrupted])
 
-    def test_a_source_the_first_walk_restores_is_queued_beside_a_resumed_backlog(
-        self,
-    ) -> None:
-        """Round 9, finding 1: the resumed folder-wide encode starts with the
-        worker while the walk runs, so its scan may list the folder before the
-        file is back, and the backlog's dedupe keeps that row. The source the
-        first walk restores is queued with the watcher's own single-file job -
-        exactly that source, once."""
+    def test_a_source_the_first_walk_restores_gets_no_second_job(self) -> None:
+        """Round 18: the worker starts only after the walk (round 11), so the
+        resumed folder-wide encode lists the folder with the file already
+        back. A single-file job beside it was a second job for the same
+        file - one that re-encoded it after the first was cancelled."""
+        from shrinkray.server import jobs as jobs_mod
+
         source = self._interrupt(self.root / "Title")
         (self.root / "Title" / "kept.mkv").write_bytes(b"PRESENT")
-        _, queued = self._boot_resuming_a_backlog_encode()
+        interrupted, queued = self._boot_resuming_a_backlog_encode()
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
-        single_file = [
-            job.payload for job in queued if job.payload.get("paths") != [str(self.root)]
-        ]
-        self.assertEqual(single_file, [app_module.watch_encode_job(source).payload])
+        encodes = [job.id for job in queued if job.kind is jobs_mod.JobKind.ENCODE]
+        self.assertEqual(encodes, [interrupted])
 
-    def test_with_the_backlog_off_a_resumed_jobs_source_is_still_requeued(self) -> None:
-        """Round 13, finding 2: the requeue follows the app's own work. An
-        encode job resumed at this start names the folder the source is in,
-        so the restored source is queued even with app.auto_backlog off."""
+    def test_with_the_backlog_off_a_resumed_job_naming_the_file_is_its_only_job(self) -> None:
+        """Round 18: an encode job resumed at this start names the file, and
+        it runs after the walk has put the file back - so it is the one job
+        for that file, never joined by a second."""
         source = self._interrupt(self.root / "Title")
-        _, queued = self._boot_resuming_a_backlog_encode(
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[source]
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(
+            [(job.id, job.payload) for job in queued],
+            [(interrupted, {"paths": [str(source)], "quality": True})],
+        )
+
+    def test_with_the_backlog_off_a_resumed_job_naming_the_folder_is_its_only_job(self) -> None:
+        """Round 13, finding 2, and round 18: a resumed encode job naming the
+        source's folder lists it once the walk has restored it - no second
+        job is queued beside it."""
+        source = self._interrupt(self.root / "Title")
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
             auto_backlog=False, resumed_paths=[source.parent]
         )
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
-        self.assertIn(app_module.watch_encode_job(source).payload, [job.payload for job in queued])
+        self.assertEqual(
+            [(job.id, job.payload) for job in queued],
+            [(interrupted, {"paths": [str(source.parent)], "quality": True})],
+        )
 
-    def test_with_the_backlog_off_a_source_nobody_queued_is_logged_not_queued(self) -> None:
+    def test_with_the_backlog_off_a_source_nobody_named_gets_no_job(self) -> None:
         """A source a crashed one-shot encode left (no resumed job names it)
-        is restored but not queued with app.auto_backlog off - a started app
-        must not begin encoding a library nobody handed it - and the log
-        says so, with the command that encodes it."""
-        from shrinkray.service import encode_command
-
+        is restored but not queued with app.auto_backlog off: a started app
+        must not begin encoding a library nobody handed it."""
         source = self._interrupt(self.root / "Title")
         other = self.root / "Elsewhere"
         other.mkdir()
-        with mock.patch.object(app_module, "log_warning") as log_warning:
-            _, queued = self._boot_resuming_a_backlog_encode(
-                auto_backlog=False, resumed_paths=[other]
-            )
-        self.assertEqual(source.read_bytes(), b"ORIGINAL")
-        self.assertNotIn(
-            app_module.watch_encode_job(source).payload, [job.payload for job in queued]
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[other]
         )
-        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
-        self.assertIn(f"'{source}' restored, not queued for encode", warnings)
-        self.assertIn(encode_command(source), warnings)
-        self.assertIn("app.auto_backlog", warnings)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual([job.id for job in queued], [interrupted])
+
+    def test_a_retry_restore_nobody_named_is_logged_with_the_encode_command(self) -> None:
+        """Round 13: the retry's restore of a source no resumed job names is
+        not queued with app.auto_backlog off, and the log says so, with the
+        command that encodes it."""
+        from shrinkray.config import Conf
+        from shrinkray.service import encode_command
+
+        source = self.root / "Title" / "movie.mkv"
+        state = AppState(Path(self.tmp.name) / "requeue.db")
+        self.addCleanup(state.shutdown)
+        with (
+            mock.patch.object(app_module, "load_config", return_value=Conf()),
+            mock.patch.object(app_module, "log_warning") as log_warning,
+        ):
+            queued = app_module._requeue_restored(
+                state, source, resumed_targets=[self.root / "Elsewhere"]
+            )
+        self.assertFalse(queued)
+        self.assertEqual(state.queue.queued_jobs(), [])
+        warning = log_warning.call_args.args[0]
+        self.assertIn(f"'{source}' restored, not queued for encode", warning)
+        self.assertIn(encode_command(source), warning)
+        self.assertIn("app.auto_backlog", warning)
 
     def test_the_backlog_starts_only_after_the_walk_has_restored(self) -> None:
         """Round 6 follow-up: a folder-wide backlog job would not list a file
@@ -492,9 +520,9 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = threading.Event()
         backlog = mock.Mock()
 
-        def walk(directories: list[Path]) -> tuple[list[Path], list[Path]]:
+        def walk(directories: list[Path]) -> list[Path]:
             stop.set()  # the shutdown arrives while the walk runs
-            return [], []
+            return []
 
         start_worker, start_watcher = mock.Mock(), mock.Mock()
         with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
@@ -646,11 +674,12 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         requeue.assert_called_once_with(source)
 
-    def test_a_failing_backlog_still_lets_the_requeue_and_the_retry_run(self) -> None:
+    def test_a_failing_backlog_still_lets_the_retry_run_and_queue(self) -> None:
         """Round 10, finding 1: the steps after the walk are guarded one by
         one. A backlog that cannot be enqueued (a locked database) is an
-        error naming it; the first walk's restore is still queued, and the
-        held folder is still retried and its source restored and queued."""
+        error naming it, and the held folder is still retried and its source
+        restored and queued. The first walk's restore is never queued
+        (round 18): the backlog or a resumed job covers it."""
         import sqlite3
 
         restored_now = self._interrupt(self.root / "Free")
@@ -670,22 +699,34 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         with mock.patch.object(app_module, "log_error") as log_error:
             _recover(stop, backlog, requeue)
         self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
-        self.assertEqual(requeue.call_args_list, [mock.call(restored_now), mock.call(held_source)])
+        self.assertEqual(restored_now.read_bytes(), b"ORIGINAL")
+        self.assertEqual(requeue.call_args_list, [mock.call(held_source)])
         errors = " ".join(call.args[0] for call in log_error.call_args_list)
         self.assertIn("boot backlog could not be enqueued: database is locked", errors)
 
     def test_one_failing_requeue_does_not_cost_the_next_source_its_job(self) -> None:
         first = self._interrupt(self.root / "A")
         second = self._interrupt(self.root / "B")
+        dead_locks = [source.parent / ".shrinkray_encode.lock" for source in (first, second)]
+        for dead in dead_locks:
+            dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
         queued: list[Path] = []
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            for dead in dead_locks:
+                os.utime(dead, (long_ago, long_ago))
+            return False
 
         def requeue(movie: Path) -> None:
             if movie == first:
                 raise RuntimeError("queue full")
             queued.append(movie)
 
+        stop = _running()
+        stop.wait.side_effect = window_passes
         with mock.patch.object(app_module, "log_error") as log_error:
-            _recover(_running(), mock.Mock(), requeue)
+            _recover(stop, mock.Mock(), requeue)
         self.assertEqual(queued, [second])
         log_error.assert_called_once()
         self.assertIn(f"could not queue '{first}'", log_error.call_args.args[0])
@@ -693,15 +734,15 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
     def test_the_worker_and_the_watcher_start_only_after_the_walk(self) -> None:
         """Round 11: encodes and the watcher run beside the walk no more. The
-        order is walk, backlog, the walk's restores queued, worker, watcher -
-        so no encode restores a file mid-walk unseen and no watcher
-        submission lands ahead of the backlog."""
+        order is walk, backlog, worker, watcher - so no encode restores a
+        file mid-walk unseen and no watcher submission lands ahead of the
+        backlog. The walk's restores get no job of their own (round 18)."""
         source = self._interrupt(self.root / "Title")
         order: list[str] = []
 
         real_walk = app_module._recover_swaps_under
 
-        def walk(directories: list[Path]) -> tuple[list[Path], list[Path]]:
+        def walk(directories: list[Path]) -> list[Path]:
             result = real_walk(directories)
             order.append("walk")  # recorded once the walk has returned
             return result
@@ -714,7 +755,8 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
                 start_worker=lambda: order.append("worker"),
                 start_watcher=lambda: order.append("watcher"),
             )
-        self.assertEqual(order, ["walk", "backlog", f"requeue {source}", "worker", "watcher"])
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(order, ["walk", "backlog", "worker", "watcher"])
 
     def test_a_failing_worker_start_still_starts_the_watcher_and_the_retry(self) -> None:
         held_source = self._interrupt(self.root / "Held")
@@ -813,16 +855,50 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         claimed = [c.args[0] for c in claim.call_args_list]
         self.assertEqual(claimed.count(sub), 1, claimed)  # by the first walk only
 
-    def test_a_source_the_first_walk_restores_is_requeued_after_the_backlog(self) -> None:
-        """Round 9: a folder-wide job may have listed the folder before the
-        walk restored the file, so the first walk's restores are queued too -
-        once the backlog has been enqueued."""
+    def test_a_source_the_first_walk_restores_is_never_requeued(self) -> None:
+        """Round 18: no job runs before the first walk has returned (round
+        11), so a backlog or resumed job lists the restored file itself; a
+        requeue would be a second job for it."""
         source = self._interrupt(self.root / "Title")
-        order: list[str] = []
-        backlog = mock.Mock(side_effect=lambda: order.append("backlog"))
-        requeue = mock.Mock(side_effect=lambda movie: order.append(f"requeue {movie}"))
+        backlog, requeue = mock.Mock(), mock.Mock()
         _recover(_running(), backlog, requeue)
-        self.assertEqual(order, ["backlog", f"requeue {source}"])
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        backlog.assert_called_once_with()
+        requeue.assert_not_called()
+
+    def test_the_retry_queues_its_restored_source_exactly_once(self) -> None:
+        """Round 18: the retry's restore is the one the requeue is for - the
+        resumed job that named it met the dead run's live lock and was used
+        up on a skip. Through the real queue and requeue rule, it is queued
+        exactly once."""
+        from shrinkray.config import Conf
+
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        state = AppState(Path(self.tmp.name) / "retry.db")
+        self.addCleanup(state.shutdown)
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "load_config", return_value=Conf()):
+            _recover(
+                stop,
+                mock.Mock(),
+                lambda movie: app_module._requeue_restored(
+                    state, movie, resumed_targets=[source.parent]
+                ),
+            )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(
+            [job.payload for job in state.queue.queued_jobs()],
+            [app_module.watch_encode_job(source).payload],
+        )
 
     def test_a_shutdown_during_the_wait_skips_the_retry(self) -> None:
         source = self._interrupt(self.root / "Title")
