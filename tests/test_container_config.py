@@ -73,10 +73,6 @@ class TestContainerConfig(unittest.TestCase):
             self.assertEqual(resolve_config_path(config_file=None), Path("config.json"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRepositoryConfig(unittest.TestCase):
     def test_the_repository_config_keeps_the_documented_extensions(self) -> None:
         """The tracked ./config.json lists exactly the code default, and that
@@ -85,3 +81,7 @@ class TestRepositoryConfig(unittest.TestCase):
         tracked = json.loads(REPOSITORY_CONFIG_FILE.read_text(encoding="utf-8"))
         self.assertEqual(tracked["file"]["extensions"], DEFAULT_EXTENSIONS)
         self.assertEqual(DEFAULT_EXTENSIONS, [".mkv"])
+
+
+if __name__ == "__main__":
+    unittest.main()
