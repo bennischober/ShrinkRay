@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -604,17 +605,23 @@ class MirroredLayout:
         target_folder = target.parent.resolve()
         if not target_folder.is_relative_to(self.output_dir.resolve()):
             raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
-        if target.is_symlink():
-            # the engine writes straight to its output path, so a link at the
-            # target name would carry the write to whatever it points at -
-            # possibly another source (invariants 1 and 3)
+        # the engine writes straight to its output path, so an existing link
+        # at the target name would carry the write to whatever it points at -
+        # possibly another source (invariants 1 and 3). os.lstat, not
+        # Path.is_symlink: before Python 3.14 pathlib raises PermissionError
+        # for an unsearchable folder, which must stay a per-file refusal
+        try:
+            entry = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            entry = None
+        except OSError as error:
+            raise ValueError(f"the output path '{target}' cannot be inspected: {error}") from error
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"the output path '{target}' is a symbolic link")
-        if target.is_file() and target.stat().st_nlink > 1:
-            # a hard link shares the inode, so the engine's write would
-            # truncate the linked file too - possibly another source
-            raise ValueError(
-                f"the output path '{target}' is a hard link ({target.stat().st_nlink} names)"
-            )
+        if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+            # a hard link shares the inode, so the write would truncate the
+            # linked file too
+            raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
         for root in self.roots:
             # an output path inside a scanned root can be the source itself
             # or ANOTHER source, which the encode would overwrite and a

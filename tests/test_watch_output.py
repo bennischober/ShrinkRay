@@ -29,6 +29,17 @@ from shrinkray.server.app import WATCH_OUTPUT_ENV
 from shrinkray.service import MirroredLayout, library_root_of
 
 
+def _symlink_or_skip(test, link, target, *, target_is_directory=False):
+    """Creates a symlink, or skips where the host cannot (Windows without
+    symlink privilege), as tests/test_jobs.py's symlink test does."""
+    if not hasattr(os, "symlink"):
+        test.skipTest("symlinks unavailable on this platform")
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:  # e.g. no symlink privilege on Windows
+        test.skipTest("cannot create symlinks on this platform")
+
+
 class FakeHookServer(uvicorn.Server):
     """Records the hook's behaviour for the exit-hook test (module-level so
     the class statement itself keeps exercising the real subclassing)."""
@@ -102,7 +113,7 @@ class TestWatchOutputEnv(unittest.TestCase):
         os.environ[WATCH_OUTPUT_ENV] = str(out)
         start_watch = self._boot()
         args = start_watch.call_args[0]
-        self.assertEqual(args[2], out)
+        self.assertEqual(args[2], out.resolve())
         self.assertTrue(out.is_dir(), "the output dir is created at boot")
 
     def test_a_missing_dir_is_created_at_boot(self) -> None:
@@ -186,7 +197,7 @@ class TestWatchOutputEnv(unittest.TestCase):
         out = Path(self.tmp.name) / "out"
         os.environ[WATCH_OUTPUT_ENV] = str(out)
         start_watch = self._boot(roots=[library.resolve()])
-        self.assertEqual(start_watch.call_args[0][2], out)
+        self.assertEqual(start_watch.call_args[0][2], out.resolve())
 
     def test_the_shutdown_runs_exactly_once(self) -> None:
         """Issue #386: a copy-paste had run_app's finally block shut the app
@@ -558,7 +569,7 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
             patch("shrinkray.service.all_problems", return_value=[]),
         ):
             app_module.run_app(Path(self.tmp.name) / "test.db")
-        self.assertEqual(auto_backlog.call_args.kwargs.get("output_dir"), out)
+        self.assertEqual(auto_backlog.call_args.kwargs.get("output_dir"), out.resolve())
 
     def test_the_backlog_attaches_the_output_dir_to_the_encode_job_only(self) -> None:
         """The scan and plan read paths/quality and ignore the key: the
@@ -767,7 +778,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         resolves elsewhere must not carry the write out of it."""
         elsewhere = self.base / "elsewhere"
         elsewhere.mkdir()
-        (self.out / "A").symlink_to(elsewhere, target_is_directory=True)
+        _symlink_or_skip(self, self.out / "A", elsewhere, target_is_directory=True)
         job_a = self._watcher_jobs()[0]
         result = self._run(job_a, encode=AssertionError("a refused target must not encode"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
@@ -780,7 +791,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         other = self.movies[1]
         before = other.read_bytes()
         (self.out / "A").mkdir()
-        (self.out / "A" / self.movies[0].name).symlink_to(other)
+        _symlink_or_skip(self, self.out / "A" / self.movies[0].name, other)
         job_a = self._watcher_jobs()[0]
         result = self._run(job_a, encode=AssertionError("a refused target must not encode"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
@@ -799,6 +810,27 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertIn("hard link", result["outcomes"][0]["error"])
         self.assertEqual(other.read_bytes(), before)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
+    def test_an_unsearchable_output_subfolder_skips_only_that_file(self) -> None:
+        """Round 10: inspecting the target in a folder the process cannot
+        search is a per-file refusal, never an exception that fails the job
+        (pathlib raises PermissionError there before Python 3.14)."""
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root ignores permission bits")
+        blocked = self.out / "A"
+        blocked.mkdir()
+        job_a, job_b = self._watcher_jobs()
+        blocked.chmod(0)
+        try:
+            result = self._run(
+                job_a, encode=AssertionError("an uninspectable target must not encode")
+            )
+        finally:
+            blocked.chmod(0o755)  # before tearDown removes the tree
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("cannot be inspected", result["outcomes"][0]["error"])
+        self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
 
     def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
         """A file standing where the mirrored subfolder belongs: the file is
