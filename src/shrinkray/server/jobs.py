@@ -1619,8 +1619,6 @@ def _drop_unused_marker(marker: Path | None, target: Path) -> None:
     """
     if marker is not None and not target.exists() and not target.is_symlink():
         marker.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            target.parent.rmdir()  # only when empty: made for this encode alone
 
 
 def _encode_measured(
@@ -1754,18 +1752,24 @@ def _encode_measured(
                 # ShrinkRay never wrote - a user's copy, another source under
                 # a second mount - which the engine would write over
                 if partial_marker.is_file() and not partial_marker.is_symlink():
-                    target.unlink()
+                    try:
+                        target.unlink()
+                    except OSError as e:
+                        reason = f"the interrupted partial output '{target}' cannot be removed: {e}"
+                        outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
+                        continue
                     log(f"Removed the interrupted partial output '{target}'")
-                elif _is_recorded_output(connection, movie, target):
-                    # this file's own recorded output that finished_movies
-                    # did not accept (its duration no longer verifies, a
-                    # changed source): ShrinkRay's file, re-encoded
-                    target.unlink()
-                    log(f"Replacing the unverified earlier output '{target}'")
                 else:
+                    # this file's own earlier output that finished_movies did
+                    # not accept (its duration no longer verifies) is kept:
+                    # deleting an output the operator may keep is never
+                    # implicit, and a re-encode may decline (invariant 3)
                     reason = (
-                        f"the output path '{target}' already holds a file that is not "
-                        "this file's recorded output; it is never overwritten"
+                        f"the output path '{target}' holds this file's earlier encode, "
+                        "whose duration no longer verifies; remove it to re-encode"
+                        if _is_recorded_output(connection, movie, target)
+                        else f"the output path '{target}' already holds a file that is "
+                        "not this file's recorded output; it is never overwritten"
                     )
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
                     continue
@@ -1943,8 +1947,8 @@ def _encode_measured(
             encode_row = queue.stage(JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"})
             active_row[0] = encode_row
         if layout is not None:
-            # the mirrored subfolder is made only for a file that will encode,
-            # never for one the decision or the search turned away
+            # the mirrored subfolder is made only for a file that passed the
+            # decision and the search; a busy slot or a stop may leave it empty
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 # marks the output as this job's until the result is recorded,
