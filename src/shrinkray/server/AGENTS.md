@@ -164,5 +164,6 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `app.auto_backlog` on or for a file an encode job resumed at that start
   names (issue #774); a file the first walk restores gets no job of its own,
   nor one an encode restored in a held folder before the retry (the job
-  naming it encodes it; after another encode, the backlog or the operator
-  covers it).
+  naming it encodes it; after another encode it gets no job in this start -
+  a later start's backlog, the watcher once the file changes, or the
+  operator encodes it).

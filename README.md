@@ -568,8 +568,10 @@ Example [config.json](config.json):
 > file or its folder; any other (one a crashed one-shot encode left) is logged as restored and not
 > queued, with the command that encodes it. An encode can take that folder first, once the dead
 > lock has gone stale, and restore the file itself: when that encode is the job naming the file,
-> it encodes it; when it is another encode, the restore is in its log, and the file gets no job of
-> its own - the backlog covers it when this switch is on, otherwise you do. This holds for the work of the resident app itself: a one-shot
+> it encodes it; when it is another encode, the restore is in its log by full path, and the file
+> gets no job in this start, because that encode (even the backlog's own) listed the folder while
+> the path was empty - a later start's backlog encodes it when this switch is on, the watcher
+> once the file changes, otherwise you do. The file is safe either way: restored, nothing deleted. This holds for the work of the resident app itself: a one-shot
 > `shrinkray encode` or `shrinkray retained recover` you run during the walk may restore a file
 > first. That file is safe, but the walk does not count it as its own: the backlog covers it when
 > this switch is on, a resumed encode job that names it covers it, otherwise you do. A restart

@@ -2009,9 +2009,14 @@ def _recover_interrupted_swaps(
     by the retry (round 19), which finds nothing left to restore there. When
     that encode is the job that names the file, it encodes the file itself;
     a second job would encode it again after a cancel, failure or decline.
-    When it is another encode in that folder, that encode logs the restore,
-    and the file is covered by the backlog when `app.auto_backlog` is on,
-    otherwise by the operator - a limit, not a guarantee.
+    When it is another encode in that folder, that encode logs the restore
+    by full path and the file gets no job in this start (round 22): that
+    encode may be the backlog's own job or a resumed folder-wide one, which
+    listed the folder while the path was empty, and the watcher does not
+    re-submit a file whose identity matches its row. A later start's backlog
+    (with `app.auto_backlog` on) encodes it, the watcher once the file
+    changes, otherwise the operator. The data is safe - restored, nothing deleted - and not encoding
+    is the safe direction; it is a limit, not a guarantee.
 
     A folder a live holder has at boot is retried once, after the lock's
     stale window - that folder itself, under its slot, never the subtree
