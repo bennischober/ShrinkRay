@@ -455,6 +455,25 @@ class TestReadmeInvocations(unittest.TestCase):
             )
 
 
+class TestServeRefusalIsOneLine(unittest.TestCase):
+    """A run_app refusal is the CLI's one-line error, not a traceback (issue #771)."""
+
+    def test_a_value_error_is_logged_and_exits_without_a_traceback(self) -> None:
+        runner = CliRunner()
+        with (
+            patch(
+                "shrinkray.server.app.run_app",
+                side_effect=ValueError("refusing to start without a root: no --root was given."),
+            ),
+            patch("shrinkray.__main__.log_error") as log_error,
+        ):
+            result = runner.invoke(app, ["serve"])
+        self.assertEqual(result.exit_code, 1)
+        log_error.assert_called_once()
+        self.assertIn("refusing to start without a root", log_error.call_args.args[0])
+        self.assertNotIn("Traceback", result.output)
+
+
 class TestPresetConfigFallback(unittest.TestCase):
     """The CLI's preset flags fall back to the config keys (issue #328):
     the TUI saves handbrake.encoder_preset/probe_encoder_preset, the

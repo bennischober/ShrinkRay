@@ -122,7 +122,15 @@ def app_command(
     # an empty list is refused by run_app: serve must name the folder(s) it
     # may re-encode in place
     roots = [Path(r) for r in root] or None
-    run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
+    try:
+        run_app(db_file, host=host, port=port, allowed_roots=roots, config_file=config_file)
+    except ValueError as error:
+        # a refusal is the deliberate answer, not a crash: the root, token and
+        # toolchain refusals all reach the operator as one logged line (issue
+        # #771's "one line naming --root"; typer's renderer would show a
+        # traceback panel and read as a crash)
+        log_error(str(error))
+        raise typer.Exit(1) from None
 
 
 @contextlib.contextmanager
