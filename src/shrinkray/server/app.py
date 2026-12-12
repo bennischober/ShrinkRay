@@ -18,8 +18,10 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import TypeVar
@@ -915,7 +917,15 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
     """
     s = get_state()
     root = _allowed_roots[0] if _allowed_roots else None
-    body = s.with_lock(lambda c: render_metrics(c, root))
+    # the gauges answer the same three questions /api/status does (issue
+    # #773): is the worker serving, is the watcher watching, is the pause on
+    alive, fatal = _worker_state(s)
+    liveness = {
+        "worker": 1 if alive and not fatal else 0,
+        "watcher": 1 if _watcher_running(s) else 0,
+        "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
+    }
+    body = s.with_lock(lambda c: render_metrics(c, root, liveness))
     return Response(content=body, media_type=CONTENT_TYPE)
 
 
@@ -994,6 +1004,31 @@ def _reveal_available() -> bool:
     return _shutil.which(opener) is not None
 
 
+def _worker_state(s: "AppState") -> tuple[bool, str | None]:
+    """Reads the worker's liveness and give-up reason in one fixed order.
+
+    The order is the #660 contract: alive first, then fatal_error - a give-up
+    records fatal_error before the thread exits, so this pair always renders
+    consistently, and both routes and /metrics must read it through here
+    instead of restating the reads.
+
+    Args:
+        s (AppState): The app state.
+
+    Returns:
+        tuple[bool, str | None]: (thread alive, give-up reason or None).
+    """
+    worker = s.worker
+    alive = bool(worker and worker._thread and worker._thread.is_alive())
+    fatal = worker.fatal_error if worker else None
+    return alive, fatal
+
+
+def _watcher_running(s: "AppState") -> bool:
+    """Tells whether the resident watch loop's thread is alive."""
+    return bool(s.watch_thread and s.watch_thread.is_alive())
+
+
 @app.get("/api/status")
 def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     """Returns the app status: queue depth, running job, watcher state.
@@ -1026,11 +1061,10 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # round 13, finding 2 / round 14, finding 2): a give-up landing between
     # the reads would render either running-with-error or
     # stopped-without-reason - both fields come from the same pair
-    alive = bool(s.worker and s.worker._thread and s.worker._thread.is_alive())
-    fatal = s.worker.fatal_error if s.worker else None
+    alive, fatal = _worker_state(s)
     return {
         "queue": [j.to_dict() for j in running],
-        "watcher": "running" if s.watch_thread and s.watch_thread.is_alive() else "stopped",
+        "watcher": "running" if _watcher_running(s) else "stopped",
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
         "watcher_error": watch_mod.WATCHER_ERROR,
@@ -1254,12 +1288,11 @@ def snapshot(
         )
     # the same fixed-order read pair as /api/status (issue #660 round 14,
     # finding 2)
-    alive = bool(s.worker and s.worker._thread and s.worker._thread.is_alive())
-    fatal = s.worker.fatal_error if s.worker else None
+    alive, fatal = _worker_state(s)
     return {
         "status": {
             "queue": [j.to_dict() for j in data["running"]],
-            "watcher": "running" if s.watch_thread and s.watch_thread.is_alive() else "stopped",
+            "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs
             "watcher_error": watch_mod.WATCHER_ERROR,
@@ -1939,6 +1972,108 @@ def _stop_signal_umbrella() -> Iterator[None]:
             signal.signal(sig, handler)
 
 
+# the supervisor's cadence and restart backoff (issue #773): a dead worker
+# or watcher thread is restarted, and a thread that dies again quickly waits
+# longer each time so a persistent crash cannot become a hot restart loop
+SUPERVISOR_INTERVAL_SECONDS = 30.0
+SUPERVISOR_MAX_BACKOFF_SECONDS = 600.0
+# healthy checks before a component's backoff resets to the base interval
+SUPERVISOR_BACKOFF_RESET_CHECKS = 5
+
+
+@dataclass
+class _RestartMemory:
+    """One supervised component's restart bookkeeping (issue #773)."""
+
+    backoff: float = SUPERVISOR_INTERVAL_SECONDS
+    streak: int = 0
+    last_restart: float | None = None
+
+
+def _supervise_cycle(
+    state: "AppState",
+    roots: list[Path],
+    output_dir: Path | None,
+    memory: dict[str, _RestartMemory],
+    now: float,
+) -> None:
+    """Restarts each dead thread the backoff allows (one supervisor wake).
+
+    Split from the loop so the tests can drive a wake with a synthetic clock
+    instead of paying the interval.
+
+    Args:
+        state (AppState): The app state (worker, watch thread, shutdown flag).
+        roots (list[Path]): The allowlisted folders the watcher watches.
+        output_dir (Path | None): Where the watcher's encodes go, or None for
+            in place.
+        memory (dict[str, _RestartMemory]): Per-component bookkeeping
+            ("worker" and "watcher"), mutated in place.
+        now (float): time.monotonic() at the wake.
+    """
+    if state.app_shutdown.is_set():
+        return
+    for name in ("worker", "watcher"):
+        entry = memory[name]
+        thread = state.worker._thread if name == "worker" else state.watch_thread
+        if thread is not None and thread.is_alive():
+            entry.streak += 1
+            if entry.streak >= SUPERVISOR_BACKOFF_RESET_CHECKS:
+                entry.backoff = SUPERVISOR_INTERVAL_SECONDS
+            continue
+        if entry.last_restart is not None and now - entry.last_restart < entry.backoff:
+            continue
+        # shutdown can arm between the cycle's entry check and here: a fresh
+        # worker started after the operator asked to stop would run until
+        # stop()'s cancel ends it (issue #773 review, finding 6)
+        if state.app_shutdown.is_set():
+            return
+        if name == "worker":
+            state.worker.start()
+            log("Supervisor: restarted the dead job worker")
+        else:
+            start_watch(state, roots, output_dir)
+            if state.watch_thread is None or not state.watch_thread.is_alive():
+                log(
+                    "Supervisor: the watcher did not restart; the reason is in"
+                    " WATCHER_ERROR and the log line above"
+                )
+        entry.last_restart = now
+        entry.streak = 0
+        entry.backoff = min(entry.backoff * 2.0, SUPERVISOR_MAX_BACKOFF_SECONDS)
+
+
+def _supervise_threads(
+    state: "AppState",
+    roots: list[Path],
+    output_dir: Path | None,
+) -> None:
+    """Keeps the worker and watcher threads alive (issue #773).
+
+    The issue offered restart-with-backoff or exit-non-zero; restart was
+    chosen because it recovers the instance even when the container runs
+    without a restart policy, where an exiting process would stay dead
+    (docs/docker.md records the choice). A restart that does not survive
+    waits longer each time instead of becoming a hot restart loop.
+
+    Args:
+        state (AppState): The app state; the loop ends when its shutdown flag
+            is set.
+        roots (list[Path]): The allowlisted folders the watcher watches.
+        output_dir (Path | None): Where the watcher's encodes go, or None for
+            in place.
+    """
+    memory = {"worker": _RestartMemory(), "watcher": _RestartMemory()}
+    while not state.app_shutdown.wait(SUPERVISOR_INTERVAL_SECONDS):
+        try:
+            _supervise_cycle(state, roots, output_dir, memory, time.monotonic())
+        except Exception as e:
+            # a supervisor that dies leaves the instance in exactly #773's
+            # broken state, minus the recovery this thread adds: log it and
+            # keep the loop, the same shape the watch loop's wrapper uses
+            log_error(f"Supervisor cycle failed: {e}")
+
+
 def run_app(
     db_file: Path,
     host: str = "127.0.0.1",
@@ -2016,7 +2151,18 @@ def run_app(
             )
             sys.exit(1)
         log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
-    start_watch(state, list(_allowed_roots), Path(watch_output) if watch_output else None)
+    watch_output_path = Path(watch_output) if watch_output else None
+    start_watch(state, list(_allowed_roots), watch_output_path)
+    # a dead thread must not end the instance's work silently (issue #773):
+    # nothing else restarts the worker or the watcher once run_app has started
+    # them
+    if _allowed_roots:
+        threading.Thread(
+            target=_supervise_threads,
+            args=(state, list(_allowed_roots), watch_output_path),
+            name="supervisor",
+            daemon=True,
+        ).start()
     log(f"ShrinkRay app listening on http://{host}:{port}")
 
     def monitor_memory() -> None:

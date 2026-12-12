@@ -24,7 +24,11 @@ def _family(name: str, kind: str, help_text: str, samples: list[str]) -> list[st
     return [f"# HELP {name} {help_text}", f"# TYPE {name} {kind}", *samples]
 
 
-def render_metrics(connection: sqlite3.Connection, library_root: Path | None = None) -> str:
+def render_metrics(
+    connection: sqlite3.Connection,
+    library_root: Path | None = None,
+    liveness: dict[str, int] | None = None,
+) -> str:
     """Renders the exposition body for `/metrics`.
 
     A `gauge` is used for every count that can fall as well as rise - the job
@@ -36,6 +40,10 @@ def render_metrics(connection: sqlite3.Connection, library_root: Path | None = N
         connection (sqlite3.Connection): The app's database connection.
         library_root (Path | None): The filesystem the disk-free gauge reports
             on. None omits the gauge rather than reporting a misleading zero.
+        liveness (dict[str, int] | None): The worker's and the watcher's
+            liveness and the pause as 0/1 samples ("worker", "watcher",
+            "paused"; issue #773), from the app state. None omits the
+            families rather than reporting a misleading zero.
 
     Returns:
         str: The exposition text, newline-terminated.
@@ -76,6 +84,27 @@ def render_metrics(connection: sqlite3.Connection, library_root: Path | None = N
         "1 while a job is executing, 0 when the worker is idle.",
         [f"shrinkray_job_running {1 if by_state.get('running', 0) else 0}"],
     )
+
+    if liveness is not None:
+        out += _family(
+            "shrinkray_worker_up",
+            "gauge",
+            "1 while the job worker thread runs and has not given up (issue #773).",
+            [f"shrinkray_worker_up {liveness['worker']}"],
+        )
+        out += _family(
+            "shrinkray_watcher_up",
+            "gauge",
+            "1 while the watch loop's thread runs (issue #773).",
+            [f"shrinkray_watcher_up {liveness['watcher']}"],
+        )
+        out += _family(
+            "shrinkray_paused",
+            "gauge",
+            "1 while new jobs are held back - the operator's pause flag or a"
+            " running manual encode (issue #250).",
+            [f"shrinkray_paused {liveness['paused']}"],
+        )
 
     encodes = connection.execute(
         "SELECT COUNT(*) AS n FROM encodes WHERE outcome = 'applied'"

@@ -262,6 +262,68 @@ class TestHealthcheck(unittest.TestCase):
             cmdline = self._cmdline(tmp, "/app/.venv/bin/shrinkray", "plan", "/media/app")
             self.assertFalse(healthcheck.runs_server(cmdline))
 
+    def _status(self, status: int, payload: dict) -> mock.MagicMock:
+        """Returns a urlopen stand-in answering one JSON status payload."""
+        response = mock.MagicMock()
+        response.status = status
+        response.read.return_value = json.dumps(payload).encode("utf-8")
+        response.__enter__.return_value = response
+        return response
+
+    def test_a_stopped_worker_is_unhealthy_even_when_the_route_answers(self) -> None:
+        """Issue #773: the check reads the payload, not just the 200 - a
+        worker that gave up keeps /api/status answering."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = self._cmdline(tmp, "serve")
+            payload = {"worker": "stopped", "worker_error": "gave up", "watcher": "running"}
+            with mock.patch.object(
+                healthcheck.urllib.request,
+                "urlopen",
+                return_value=self._status(200, payload),
+            ):
+                self.assertEqual(healthcheck.main(cmdline), 1)
+
+    def test_a_stopped_watcher_is_unhealthy_even_when_the_route_answers(self) -> None:
+        """Issue #773: a crashed watch loop keeps /api/status answering."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = self._cmdline(tmp, "serve")
+            payload = {"worker": "running", "watcher": "stopped"}
+            with mock.patch.object(
+                healthcheck.urllib.request,
+                "urlopen",
+                return_value=self._status(200, payload),
+            ):
+                self.assertEqual(healthcheck.main(cmdline), 1)
+
+    def test_a_deliberate_pause_is_not_a_failure(self) -> None:
+        """Issue #773: the pause flag holds new jobs back while both threads
+        keep running - that is not an unhealthy instance."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = self._cmdline(tmp, "serve")
+            payload = {
+                "worker": "running",
+                "watcher": "running",
+                "paused": "paused by the operator",
+            }
+            with mock.patch.object(
+                healthcheck.urllib.request,
+                "urlopen",
+                return_value=self._status(200, payload),
+            ):
+                self.assertEqual(healthcheck.main(cmdline), 0)
+
+    def test_running_threads_are_healthy(self) -> None:
+        """Issue #773: the healthy payload passes unchanged."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = self._cmdline(tmp, "serve")
+            payload = {"worker": "running", "watcher": "running"}
+            with mock.patch.object(
+                healthcheck.urllib.request,
+                "urlopen",
+                return_value=self._status(200, payload),
+            ):
+                self.assertEqual(healthcheck.main(cmdline), 0)
+
 
 class TestInstallPs1(unittest.TestCase):
     """install.ps1's final quick-start names only commands the CLI has

@@ -2,16 +2,18 @@
 
 The image runs either mode: with no arguments it starts the resident server,
 with arguments it runs one CLI command and exits. Health only means something
-for the server - "/api/status answers" - so a one-shot container (no server,
-usually no token) reports healthy instead of turning `unhealthy` for the hours
-an encode takes. PID 1's argv tells the two apart: the server is the `serve`
-command (or its hidden `app` alias).
+for the server - "/api/status answers 200 and says the job worker and the
+watcher are both running" (issue #773; a deliberate pause is not a failure) -
+so a one-shot container (no server, usually no token) reports healthy instead
+of turning `unhealthy` for the hours an encode takes. PID 1's argv tells the
+two apart: the server is the `serve` command (or its hidden `app` alias).
 
 `/api/status` requires the token whenever one is configured (issue #36),
 and the container binds 0.0.0.0, so the check sends it: $SHRINKRAY_TOKEN
 when set, else the token the server generated into $SHRINKRAY_TOKEN_FILE (#249).
 """
 
+import json
 import os
 import sys
 import urllib.request
@@ -47,7 +49,16 @@ def token() -> str:
 
 
 def main(cmdline: Path = PID1_CMDLINE) -> int:
-    """Returns the healthcheck's exit code: 0 healthy, non-zero unhealthy."""
+    """Returns the healthcheck's exit code: 0 healthy, non-zero unhealthy.
+
+    Since issue #773, "healthy" is more than the route answering: the payload
+    must say the worker and the watcher are running. A worker that gave up or
+    a watch loop that crashed keeps /api/status answering 200 with
+    "stopped" in its body, and an unattended instance that has stopped working
+    must turn unhealthy instead of showing green. A deliberate pause is not a
+    failure: the pause flag holds new jobs back while both threads keep
+    running.
+    """
     if not runs_server(cmdline):
         return 0
     request = urllib.request.Request(
@@ -55,7 +66,12 @@ def main(cmdline: Path = PID1_CMDLINE) -> int:
         headers={"Authorization": "Bearer " + token()},
     )
     with urllib.request.urlopen(request, timeout=3) as response:  # noqa: S310 - fixed http://127.0.0.1 URL
-        return 0 if response.status == 200 else 1
+        if response.status != 200:
+            return 1
+        payload = json.loads(response.read().decode("utf-8"))
+    if payload.get("worker") != "running" or payload.get("watcher") != "running":
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
