@@ -1953,6 +1953,26 @@ class TestJobs(unittest.TestCase):
         finally:
             worker.stop()
 
+    def test_a_giving_up_worker_retires_its_cancel_poller(self):
+        """Issue #773 review, finding 1: the give-up branch ends the loop but
+        not the cancel poller (its own loop reads _stop) - the poller must be
+        retired with the worker, or every later restart orphans one more
+        1-second poller thread."""
+        gate = threading.RLock()
+        queue = jobs.JobQueue(self.connection, connection_lock=gate)
+        worker = jobs.JobWorker(self.connection, queue, state_dir=Path(self.tmp.name))
+        with (
+            mock.patch.object(queue, "take_next", side_effect=RuntimeError("the db is gone")),
+            mock.patch.object(queue, "wait_for_work", side_effect=lambda timeout: False),
+        ):
+            worker.start()
+            worker._thread.join(timeout=10.0)
+            self.assertFalse(worker._thread.is_alive(), "the worker never gave up")
+            poller = worker._cancel_thread
+            assert poller is not None
+            poller.join(timeout=10.0)
+            self.assertFalse(poller.is_alive(), "the cancel poller outlived the give-up")
+
     def test_the_queue_takes_the_app_lock_around_its_connection_use(self):
         """Issue #660 round 1, finding 4: the root-cause fix - the queue's
         connection use must hold the SAME lock the routes hold (the app's

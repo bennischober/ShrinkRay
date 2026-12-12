@@ -441,3 +441,25 @@ class TestTheSupervisorRestartsDeadThreads(unittest.TestCase):
                 state, [Path(self.tmp.name)], None, memory, time.monotonic()
             )
         start_watch.assert_called_once_with(state, [Path(self.tmp.name)], None)
+
+    def test_a_failing_cycle_does_not_end_the_supervisor(self) -> None:
+        """Issue #773 review, finding 4: one unexpected exception inside a
+        cycle must not end the supervisor - a dead supervisor is exactly
+        #773's broken state, minus the recovery. The loop keeps going and
+        ends only on shutdown."""
+        state = app_module.state
+        calls: list[int] = []
+
+        def flaky_cycle(state, roots, output_dir, memory, now):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("thread start failed")
+            if len(calls) >= 3:
+                state.app_shutdown.set()
+
+        with (
+            mock.patch.object(app_module, "_supervise_cycle", side_effect=flaky_cycle),
+            mock.patch.object(app_module, "SUPERVISOR_INTERVAL_SECONDS", 0.01),
+        ):
+            app_module._supervise_threads(state, [], None)
+        self.assertGreaterEqual(len(calls), 3, "the supervisor stopped after the failure")

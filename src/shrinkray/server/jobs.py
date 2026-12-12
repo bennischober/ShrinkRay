@@ -2208,6 +2208,11 @@ class JobWorker:
                         f"failed iterations; the last: {e}"
                     )
                     log_error(f"Job worker: {self.fatal_error}")
+                    # the give-up ends the loop but not the cancel poller
+                    # (its own loop reads _stop): retire it with the worker,
+                    # or every later restart orphans one more 1-second
+                    # poller thread (issue #773 review, finding 1)
+                    self._stop.set()
                     return
                 log_error(f"Job worker iteration failed ({consecutive_failures} consecutive): {e}")
                 # a real back-off: a stale wake (an enqueue during the failed

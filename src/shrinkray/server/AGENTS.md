@@ -115,7 +115,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 ## CONVENTIONS
 
 - No route starts, cancels or reconfigures work. `start_watch` is called by `run_app`
-  on boot and by nothing else (`app.py`, issue #134); `auto_backlog` is a
+  on boot and by the thread supervisor's restart when the watch loop died (issue #773)
+  - both are the app itself, never a route (issue #134); `auto_backlog` is a
   scheduler gated on `app.auto_backlog`, and a restart's identical pending job
   (same kind and payload) is kept, not re-enqueued (issue #626). A new mutating
   route is a product decision, not an implementation detail.

@@ -101,7 +101,8 @@ def render_metrics(
         out += _family(
             "shrinkray_paused",
             "gauge",
-            "1 while the operator's pause flag holds new jobs back (issue #773).",
+            "1 while new jobs are held back - the operator's pause flag or a"
+            " running manual encode (issue #250).",
             [f"shrinkray_paused {liveness['paused']}"],
         )
 

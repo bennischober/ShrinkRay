@@ -106,7 +106,10 @@ the killed run's encode lock left to its heartbeat.
   resident instance that has stopped working turns `unhealthy` instead of showing
   green for weeks. A deliberate pause is not a failure - the pause flag holds new
   jobs back while both threads keep running. Docker still shows a *stopped* container
-  as `unhealthy`; that is Docker's bookkeeping, not a failed check.
+  as `unhealthy`; that is Docker's bookkeeping, not a failed check. A serve started
+  with no roots starts no watcher (and no supervisor), so the healthcheck reports
+  unhealthy for as long as the instance is up - an instance configured to do nothing
+  is not a working one (issue #773).
 - **A dead worker or watcher thread is restarted with backoff** (issue #773). The
   issue offered restart-with-backoff or exit-non-zero; restart was chosen because it
   recovers the instance even when the container runs with `--restart no`, where an

@@ -919,8 +919,9 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
     root = _allowed_roots[0] if _allowed_roots else None
     # the gauges answer the same three questions /api/status does (issue
     # #773): is the worker serving, is the watcher watching, is the pause on
+    alive, fatal = _worker_state(s)
     liveness = {
-        "worker": 1 if _worker_running(s) else 0,
+        "worker": 1 if alive and not fatal else 0,
         "watcher": 1 if _watcher_running(s) else 0,
         "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
     }
@@ -1003,14 +1004,24 @@ def _reveal_available() -> bool:
     return _shutil.which(opener) is not None
 
 
-def _worker_running(s: "AppState") -> bool:
-    """Tells whether the job worker is serving the queue.
+def _worker_state(s: "AppState") -> tuple[bool, str | None]:
+    """Reads the worker's liveness and give-up reason in one fixed order.
 
-    The give-up window is part of the answer (issue #660): a thread that has
-    recorded its fatal_error is on its way out and runs no further job.
+    The order is the #660 contract: alive first, then fatal_error - a thread
+    is only not-alive after fatal_error is set, so this pair always renders
+    consistently, and both routes and /metrics must read it through here
+    instead of restating the reads.
+
+    Args:
+        s (AppState): The app state.
+
+    Returns:
+        tuple[bool, str | None]: (thread alive, give-up reason or None).
     """
     worker = s.worker
-    return bool(worker and worker._thread and worker._thread.is_alive() and not worker.fatal_error)
+    alive = bool(worker and worker._thread and worker._thread.is_alive())
+    fatal = worker.fatal_error if worker else None
+    return alive, fatal
 
 
 def _watcher_running(s: "AppState") -> bool:
@@ -1050,7 +1061,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # round 13, finding 2 / round 14, finding 2): a give-up landing between
     # the reads would render either running-with-error or
     # stopped-without-reason - both fields come from the same pair
-    fatal = s.worker.fatal_error if s.worker else None
+    alive, fatal = _worker_state(s)
     return {
         "queue": [j.to_dict() for j in running],
         "watcher": "running" if _watcher_running(s) else "stopped",
@@ -1059,7 +1070,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "watcher_error": watch_mod.WATCHER_ERROR,
         # the worker's liveness and, when it gave up, why (issue #649): a
         # dead worker is never a silent one
-        "worker": "running" if _worker_running(s) else "stopped",
+        "worker": "running" if alive and not fatal else "stopped",
         "worker_error": fatal,
         "database": str(s.db_file),
         "rss_mib": round(rss, 1) if rss is not None else None,
@@ -1277,7 +1288,7 @@ def snapshot(
         )
     # the same fixed-order read pair as /api/status (issue #660 round 14,
     # finding 2)
-    fatal = s.worker.fatal_error if s.worker else None
+    alive, fatal = _worker_state(s)
     return {
         "status": {
             "queue": [j.to_dict() for j in data["running"]],
@@ -1287,7 +1298,7 @@ def snapshot(
             "watcher_error": watch_mod.WATCHER_ERROR,
             # the worker's liveness and, when it gave up, why (issue #649): a
             # dead worker is never a silent one
-            "worker": "running" if _worker_running(s) else "stopped",
+            "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
             "database": str(s.db_file),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
@@ -2012,6 +2023,11 @@ def _supervise_cycle(
             continue
         if entry.last_restart is not None and now - entry.last_restart < entry.backoff:
             continue
+        # shutdown can arm between the cycle's entry check and here: a fresh
+        # worker started after the operator asked to stop would run until
+        # stop()'s cancel ends it (issue #773 review, finding 6)
+        if state.app_shutdown.is_set():
+            return
         if name == "worker":
             state.worker.start()
             log("Supervisor: restarted the dead job worker")
@@ -2028,8 +2044,6 @@ def _supervise_threads(
     state: "AppState",
     roots: list[Path],
     output_dir: Path | None,
-    *,
-    interval: float = SUPERVISOR_INTERVAL_SECONDS,
 ) -> None:
     """Keeps the worker and watcher threads alive (issue #773).
 
@@ -2045,12 +2059,16 @@ def _supervise_threads(
         roots (list[Path]): The allowlisted folders the watcher watches.
         output_dir (Path | None): Where the watcher's encodes go, or None for
             in place.
-        interval (float): Seconds between checks (the tests drive a shorter
-            one).
     """
     memory = {"worker": _RestartMemory(), "watcher": _RestartMemory()}
-    while not state.app_shutdown.wait(interval):
-        _supervise_cycle(state, roots, output_dir, memory, time.monotonic())
+    while not state.app_shutdown.wait(SUPERVISOR_INTERVAL_SECONDS):
+        try:
+            _supervise_cycle(state, roots, output_dir, memory, time.monotonic())
+        except Exception as e:
+            # a supervisor that dies leaves the instance in exactly #773's
+            # broken state, minus the recovery this thread adds: log it and
+            # keep the loop, the same shape the watch loop's wrapper uses
+            log_error(f"Supervisor cycle failed: {e}")
 
 
 def run_app(
