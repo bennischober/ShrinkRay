@@ -343,7 +343,8 @@ uv run shrinkray serve --root /srv/media   # http://127.0.0.1:8420; re-encodes e
 
 Starts the resident application: a local server owning the job queue and the
 watch loop over the `--root` folders you name (required - it re-encodes eligible
-files under them in place), plus the **web dashboard** (open the printed URL).
+files under them in place, or into `$SHRINKRAY_WATCH_OUTPUT` when that is set, see
+[docs/docker.md](docs/docker.md)), plus the **web dashboard** (open the printed URL).
 Terminal and browser are just two consumers of the same engine and database:
 
 - the dashboard shows live job status (running/queued with progress and
@@ -358,7 +359,7 @@ Terminal and browser are just two consumers of the same engine and database:
   cancelled stays cancelled
 
 The server binds to localhost by default and requires at least one `--root`; it re-encodes
-eligible files under every named root in place. **Authentication is opt-in**, and binding to a
+eligible files under every named root as described above. **Authentication is opt-in**, and binding to a
 non-loopback address without it is refused at startup: an open dashboard on a LAN is
 reachable by every device on that LAN, including guests' phones and any compromised
 IoT device. To expose it deliberately, set a token:

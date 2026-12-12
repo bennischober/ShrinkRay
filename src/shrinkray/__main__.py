@@ -107,9 +107,9 @@ def app_command(
     root: list[Path] = typer.Option(
         [],
         "--root",
-        help="Folder(s) the API may operate on; eligible files under them "
-        "are re-encoded in place by the watcher (repeatable; required). "
-        "Example: --root /media",
+        help="Folder(s) the API may operate on; the watcher re-encodes eligible "
+        "files under them in place, or into $SHRINKRAY_WATCH_OUTPUT when that is "
+        "set (repeatable; required). Example: --root /media",
     ),
 ) -> None:
     """Runs the resident app: job queue, watch loop and the local HTTP API.

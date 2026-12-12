@@ -1956,10 +1956,11 @@ def run_app(
         ValueError: If the toolchain cannot measure VMAF or cannot encode AV1
             (issue #132). A resident process on such a host would accept jobs
             and fail them one by one; refusing at startup is the honest answer.
-        ValueError: If no allowed root is given (or one is empty,
-            whitespace-only or the working directory): the resident app
-            re-encodes eligible files in place, so it will not guess a default
-            (issue #771).
+        ValueError: If no allowed root is given, or one is empty,
+            whitespace-only or `.` (an unset shell variable): the resident app
+            re-encodes eligible files under its roots, so it will not guess a
+            default (issue #771). A named root is accepted even when it equals
+            the working directory.
     """
     global _file_token
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
@@ -1982,29 +1983,40 @@ def run_app(
             + "\nRun the doctor command to see this without starting the app."
         )
     global state
-    refused_root: Path | None = None
-    if allowed_roots:
-        for root in allowed_roots:
-            if not str(root).strip() or root.resolve() == Path.cwd().resolve():
-                refused_root = root
-                break
+    # only the unset-variable accident is refused: `--root "$MEDIA"` with MEDIA
+    # empty arrives as Path(".") (Path("") is Path(".")). A root the operator
+    # named, even one equal to the working directory, is their consent (the
+    # maintainer's decision on issue #771).
+    refused_root = next(
+        (root for root in allowed_roots or [] if str(root).strip() in {"", "."}), None
+    )
     if not allowed_roots or refused_root is not None:
         if not allowed_roots:
             reason = "no --root was given"
-        elif not str(refused_root).strip():
-            reason = f"--root '{refused_root}' is empty"
         else:
-            reason = f"--root '{refused_root}' resolves to the working directory"
+            reason = f"--root '{refused_root}' names no folder (an empty --root arrives as '.')"
         raise StartupRefusal(
             f"refusing to start without a root: {reason}. The resident app "
-            "re-encodes eligible files in place under every root it watches, "
-            "so it must not guess a default (every drive on Windows, the "
-            "working directory elsewhere). Pass --root once per folder; --root "
-            "is repeatable. Example: shrinkray serve --root /media"
+            "re-encodes eligible files under every root it watches, so it must "
+            "not guess a default (every drive on Windows, the working directory "
+            "elsewhere). Pass --root once per folder; --root is repeatable. "
+            "Example: shrinkray serve --root /media"
         )
     allow_roots(allowed_roots)
+    # the consent line: the operator reads where encodes go before anything runs.
+    # With $SHRINKRAY_WATCH_OUTPUT set the encodes go there instead of swapping
+    # the source (the job queue carries it since issue #775's fix), so "in
+    # place" would be false
+    watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     for root in allowed_roots:
-        log(f"Watching '{root.resolve()}': eligible files under it are re-encoded in place.")
+        if watch_output is None:
+            log(f"Watching '{root.resolve()}': eligible files under it are re-encoded in place.")
+        else:
+            log(
+                f"Watching '{root.resolve()}': eligible files under it are re-encoded "
+                f"into '{Path(watch_output).resolve()}' (from ${WATCH_OUTPUT_ENV}), "
+                "not in place."
+            )
     state = AppState(db_file)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side
@@ -2017,7 +2029,6 @@ def run_app(
     state.resume_interrupted_jobs()
     state.worker.start()
     auto_backlog(state, list(_allowed_roots), enabled=load_config().auto_backlog)
-    watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
         # fail loudly at boot, not on the first encode: a path the operator
         # typed wrong would otherwise surface as a crash INSIDE the watch

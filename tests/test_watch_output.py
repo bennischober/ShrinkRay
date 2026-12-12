@@ -144,13 +144,19 @@ class TestServeRequiresARoot(unittest.TestCase):
     Issue #771: the old default (every drive on Windows, the working directory
     elsewhere) turned the dashboard command into an unreviewed in-place encoder.
     No root means no boot; `--root ""` reaches `Path(".")` through typer and is
-    refused as the same hazard; and every watched root is logged before the
-    server starts, so the operator reads what will happen first.
+    refused as the same hazard, while a named root is the operator's consent even
+    when it equals the working directory (the maintainer's decision on the issue);
+    and every watched root is logged before the server starts, so the operator
+    reads what will happen first.
     """
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(WATCH_OUTPUT_ENV, None)
 
     def _run_refused(self, **kwargs):
         """Runs run_app with every boot seam mocked and asserts nothing booted."""
@@ -162,7 +168,9 @@ class TestServeRequiresARoot(unittest.TestCase):
             patch.object(app_module, "start_watch") as start_watch,
             patch.object(app_module, "_serve_forever") as serve,
             patch("shrinkray.service.all_problems", return_value=[]),
-            self.assertRaises(ValueError) as caught,
+            # the CLI renders exactly this class as one line (issue #771); a
+            # plain ValueError would reach the operator as a traceback
+            self.assertRaises(app_module.StartupRefusal) as caught,
         ):
             app_module.run_app(Path(self.tmp.name) / "test.db", **kwargs)
         for name, seam in (
@@ -191,6 +199,50 @@ class TestServeRequiresARoot(unittest.TestCase):
             with self.subTest(label=label):
                 error = self._run_refused(allowed_roots=[root])
                 self.assertIn("--root", str(error))
+
+    def _run_booted(self, roots):
+        """Runs run_app with every boot seam mocked; returns the logged lines."""
+        with (
+            patch.object(app_module, "allow_roots") as allow_roots,
+            patch.object(app_module, "AppState"),
+            patch.object(app_module, "auto_backlog"),
+            patch.object(app_module, "_recover_interrupted_swaps"),
+            patch.object(app_module, "start_watch"),
+            patch.object(app_module, "_serve_forever") as serve,
+            patch.object(app_module, "log") as log_mock,
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=roots)
+        allow_roots.assert_called_once_with(roots)
+        self.assertTrue(serve.called, "run_app must reach the ASGI server")
+        return [str(call.args[0]) for call in log_mock.call_args_list if call.args]
+
+    def test_a_named_root_equal_to_the_working_directory_starts(self) -> None:
+        # `cd /srv/media && shrinkray serve --root /srv/media` names its folder:
+        # only the literal empty/"." token is the unset-variable accident
+        root = Path(self.tmp.name).resolve()
+        previous = Path.cwd()
+        os.chdir(root)
+        self.addCleanup(os.chdir, previous)
+        lines = self._run_booted([root])
+        self.assertIn(f"Watching '{root}': eligible files under it are re-encoded in place.", lines)
+
+    def test_the_watched_root_line_names_the_watch_output_folder(self) -> None:
+        # with $SHRINKRAY_WATCH_OUTPUT set the jobs write there (issue #775), so
+        # the consent line must say so instead of claiming in-place re-encoding
+        root = Path(self.tmp.name) / "media"
+        root.mkdir()
+        out = Path(self.tmp.name) / "output"
+        os.environ[WATCH_OUTPUT_ENV] = str(out)
+        lines = self._run_booted([root])
+        watched = [line for line in lines if line.startswith("Watching ")]
+        self.assertEqual(
+            watched,
+            [
+                f"Watching '{root.resolve()}': eligible files under it are re-encoded "
+                f"into '{out.resolve()}' (from ${WATCH_OUTPUT_ENV}), not in place."
+            ],
+        )
 
     def test_each_watched_root_is_logged_before_the_server_runs(self) -> None:
         root_a = Path(self.tmp.name) / "root-a"
