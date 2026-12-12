@@ -154,7 +154,8 @@ the killed run's encode lock left to its heartbeat.
    encode, or whose source is gone, leaves it as a hidden `.shrinkray-partial-*` file
    that may be deleted by hand. A file
    matching that file's last recorded encode that the run does not accept as
-   finished (the output folder moved, or its duration does not verify) is kept,
+   finished (the output folder moved, its duration does not verify, or the source was
+   replaced since its encode) is kept,
    and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it
    was enqueued with: it fails once and stays failed (a failed job is never retried),
    and the file is covered only by a fresh job, such as the next boot's backlog or a

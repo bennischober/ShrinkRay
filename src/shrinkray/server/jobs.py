@@ -1637,6 +1637,30 @@ class _TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
 
 
+def _source_change(connection: sqlite3.Connection, movie: Path) -> str | None:
+    """How the source differs from the one its latest encode was made from.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+
+    Returns:
+        str | None: "<now> bytes now, <then> when encoded", or None when the
+            size is the encoded one or cannot be read.
+    """
+    from shrinkray import db
+
+    file_row = db.get_file_by_path(connection, movie)
+    latest = db.get_latest_encode(connection, int(file_row["id"])) if file_row else None
+    try:
+        now = movie.stat().st_size
+    except OSError:
+        return None
+    if latest is None or int(latest["input_size"]) == now:
+        return None
+    return f"{now} bytes now, {int(latest['input_size'])} when encoded"
+
+
 def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) -> str | None:
     """Why the job must not write `target`, or None (issue #775).
 
@@ -1665,6 +1689,16 @@ def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) 
         return None
     recorded = _recorded_output_path(connection, movie, target)
     if recorded is not None:
+        changed = _source_change(connection, movie)
+        if changed is not None:
+            # the source was replaced since its encode (#775 round 26): the
+            # earlier output is still never written over, and the skip says
+            # why the file is not re-decided
+            return (
+                f"the source changed since its encode ({changed}); its earlier output "
+                f"at '{target}' is kept, never overwritten - remove it to have the "
+                "file re-encoded"
+            )
         return (
             f"the output path '{target}' holds a file matching this file's "
             f"last recorded encode (recorded at '{recorded}') that this run "

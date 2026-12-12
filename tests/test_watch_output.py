@@ -1096,7 +1096,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("will be re-encoded", text)
         self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
-    def test_a_source_replaced_with_the_same_duration_is_re_decided(self) -> None:
+    def test_a_source_replaced_with_the_same_duration_is_not_finished(self) -> None:
         """Round 25: out of place the output's identity says nothing about the
         source; a source replaced at its path (other bytes, same running
         time) is not reported finished, and the warning says why."""
@@ -1137,6 +1137,40 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn("changed since its encode", warn.call_args_list[0][0][0])
         self.assertIn("it is kept", warn.call_args_list[0][0][0])
         self.assertIn("will be re-encoded", warn.call_args_list[1][0][0])
+
+    def test_a_replaced_sources_skip_says_the_source_changed(self) -> None:
+        """Round 26: with the mirrored layout the earlier output is never
+        written over, so the job skips the changed source; the skip names the
+        change and what the operator can do, instead of a generic reason."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        target = self.out / "A" / movie_a.name
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            movie_a.stat().st_size,
+            target.stat().st_size,
+            50.0,
+            output_file=str(target),
+        )
+        movie_a.write_bytes(b"y" * 40)  # another release, same running time
+        os.utime(movie_a, (0, 0))  # old enough for the witness (#586)
+        with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            result = self._run(job_a, encode=AssertionError("the earlier output is kept"))
+        outcome = result["outcomes"][0]
+        self.assertEqual(outcome["state"], "skipped")
+        self.assertIn(
+            "source changed since its encode (40 bytes now, 16 when encoded)", outcome["error"]
+        )
+        self.assertIn("remove it to have the file re-encoded", outcome["error"])
+        self.assertEqual(target.read_bytes(), b"AA")
 
     def test_a_turned_away_run_removes_nothing_outside_the_slot(self) -> None:
         """Rounds 18-19: the resident pipeline can turn the file away before
