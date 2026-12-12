@@ -410,8 +410,8 @@ class RecoveryReport:
             were left untouched, and that holder recovers them when it takes
             the slot next (`engine.lock.guard_encodes`).
         failed: source path => what stopped its recovery (a refused rename,
-            a staging copy that could not be removed, a folder whose slot
-            cannot be taken at all).
+            named as the step to do by hand; a staging copy that could not be
+            removed; a folder whose slot cannot be taken at all).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
     """
@@ -507,9 +507,13 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     folder, and discarding its staging copy or restoring its original
     mid-swap would destroy work or a file. A held folder is left alone and
     reported; its holder recovers it on taking the slot (`recover_folder`).
-    A folder whose slot cannot be taken at all (a read-only folder, a lock
-    that cannot be inspected) has no holder to wait for: its sources are
-    reported as failed.
+    A folder whose slot cannot be taken at all (a lock that cannot be
+    inspected, a stale one that cannot be taken) has no holder to wait for:
+    its sources are reported as failed. A folder whose lock file can be
+    neither created nor found (a full disk, a read-only folder) has no
+    encoder in it, so `engine.lock.try_encode_slot` lets its recovery run
+    without the slot (issue #774 round 24); in a read-only folder the rename
+    is then refused, and the failure names the rename to do by hand.
     One failure - an unreadable folder, a rename the filesystem refuses, a
     staging copy that cannot be removed - is reported with its path and the
     walk goes on, so one bad folder never strands the swaps after it.

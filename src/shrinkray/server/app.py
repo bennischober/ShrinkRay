@@ -1991,9 +1991,12 @@ def _recover_interrupted_swaps(
     stale window - that folder itself, under its slot, never the subtree
     below it (`_retry_held_folders`, round 12): the first walk already
     recovered or reported every subfolder, and the worker runs by the retry
-    and may hold one. A folder whose slot cannot be taken at all (a read-only
-    folder, an uninspectable lock) is not retried - nothing will release it
-    - and its sources are logged as errors at once. A folder held at the
+    and may hold one. A folder whose slot cannot be taken at all (an
+    uninspectable lock, a stale one that cannot be taken) is not retried -
+    nothing will release it - and its sources are logged as errors at once.
+    A read-only folder (no lock file can be created, none exists) is
+    recovered without the slot (round 24): its refused rename is an error at
+    once, with no retry, naming the rename to do by hand. A folder held at the
     retry has a live holder, which recovered it on taking the slot; it is
     still named, with the command, in case that holder is a build that
     predates the recovery on acquisition.

@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from shrinkray import db, replace
@@ -528,11 +529,12 @@ class TestRecovery(unittest.TestCase):
 
     def _lock_cannot_be_created(self) -> AbstractContextManager[object]:
         """The lock file's creation fails as on a full disk; every other
-        open goes through."""
+        open goes through. An existing lock file still answers EEXIST, as a
+        real `O_CREAT | O_EXCL` does before it needs any space (round 25)."""
         real_open = os.open
 
         def full_disk(path: str, flags: int, *args: int) -> int:
-            if str(path).endswith(".shrinkray_encode.lock"):
+            if str(path).endswith(".shrinkray_encode.lock") and not os.path.lexists(path):
                 raise OSError(28, "No space left on device")
             return real_open(path, flags, *args)
 
@@ -560,10 +562,10 @@ class TestRecovery(unittest.TestCase):
         self.assertIn("without the encode slot", warning)
         self.assertIn("No space left on device", warning)
 
-    def test_a_full_disk_beside_a_lock_file_still_refuses(self) -> None:
-        """Round 24: a lock file in the folder means an encoder may hold it
-        (mid-swap, even); a lock that cannot be created does not change
-        that, so the folder is refused as before and nothing is renamed."""
+    def test_a_live_holder_is_held_on_a_full_disk_too(self) -> None:
+        """Round 24/25: a live encoder's lock file answers EEXIST before the
+        full disk matters, so the claim takes the busy path: the folder is
+        held, as on a disk with space, and nothing is renamed."""
         source = _interrupt(self.root / "Title")
         held = lock_mod.acquire_encode_slot(source.parent, holder="rival-encode")
         self.addCleanup(lock_mod.release_encode_slot, held)
@@ -574,7 +576,48 @@ class TestRecovery(unittest.TestCase):
             )
         self.assertFalse(source.exists())
         self.assertEqual(report.resolved, {})
-        self.assertIn("could not create the encode lock", report.failed[str(source)])
+        self.assertIn("rival-encode", report.held[str(source.parent)])
+
+    def test_a_lock_left_behind_by_a_failed_stamp_still_refuses(self) -> None:
+        """Round 25: on a full disk the lock file may be created (an inode)
+        while its stamp cannot be written; `_claim` then removes it. When
+        that removal fails too, a lock file is in the folder and the claim
+        cannot tell it from a holder's: the folder is refused, never
+        recovered without the slot. This is one of the two cases the
+        lock-file check guards; the other, a claimant creating the lock
+        between the failed create and the check, is a race not reproduced."""
+        source = _interrupt(self.root / "Title")
+        real_open, real_fdopen, real_unlink = os.open, os.fdopen, Path.unlink
+        lock_fds: set[int] = set()
+
+        def track_the_lock(path: str, flags: int, *args: int) -> int:
+            fd = real_open(path, flags, *args)
+            if str(path).endswith(".shrinkray_encode.lock"):
+                lock_fds.add(fd)
+            return fd
+
+        def no_space_for_the_stamp(fd: int, *args: Any, **kwargs: Any) -> Any:
+            if fd in lock_fds:
+                raise OSError(28, "No space left on device")
+            return real_fdopen(fd, *args, **kwargs)
+
+        def the_lock_stays(path: Path, missing_ok: bool = False) -> None:
+            if path.name == ".shrinkray_encode.lock":
+                raise PermissionError("cannot remove it")
+            real_unlink(path, missing_ok=missing_ok)
+
+        with (
+            mock.patch.object(lock_mod.os, "open", side_effect=track_the_lock),
+            mock.patch.object(lock_mod.os, "fdopen", side_effect=no_space_for_the_stamp),
+            mock.patch.object(Path, "unlink", autospec=True, side_effect=the_lock_stays),
+        ):
+            report = replace.recover_directory(
+                self.root,
+                claim_folder=lambda folder: lock_mod.try_encode_slot(folder, "swap-recovery"),
+            )
+        self.assertFalse(source.exists())
+        self.assertEqual(report.resolved, {})
+        self.assertIn("could not write the encode lock", report.failed[str(source)])
 
     def test_a_named_source_is_restored_on_a_full_disk(self) -> None:
         """Round 24: the same through `restore_interrupted_source`, which a
