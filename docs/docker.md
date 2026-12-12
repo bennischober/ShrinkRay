@@ -148,9 +148,10 @@ the killed run's encode lock left to its heartbeat.
    output path that is not that file's recorded output is never overwritten; the
    file is skipped with the reason. While a file encodes, a `<name>.shrinkray-partial`
    marker sits beside its output: a failed encode removes its partial, and the retry
-   after a kill or power loss replaces the partial its marker identifies. The file's
-   own earlier output whose duration no longer verifies is kept, and the file is
-   skipped with that reason: remove the output to have it re-encoded. A job queued before the variable was set keeps the payload it
+   after a kill or power loss replaces the partial its marker identifies. A file
+   matching that file's last recorded encode that the run does not accept as
+   finished (the output folder moved, or its duration does not verify) is kept,
+   and the skip names the path the encode was recorded at. A job queued before the variable was set keeps the payload it
    was enqueued with: it fails once and stays failed (a failed job is never retried),
    and the file is covered only by a fresh job, such as the next boot's backlog or a
    later watcher submission.

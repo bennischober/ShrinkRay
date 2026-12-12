@@ -37,11 +37,13 @@ services:
       UMASK: ${UMASK:-022}
       # config.json lives beside the database, on the /data volume
       SHRINKRAY_CONFIG: /data/config.json
-      # the watcher's output directory (issue #193). Default: unset => the
-      # watcher encodes IN PLACE into the (writable) /media mount. For a
-      # read-only /media (test containers, special setups) set it to a
-      # writable volume - e.g. SHRINKRAY_WATCH_OUTPUT=/output with the
-      # /output mount below; the app validates writability at boot.
+      # where every resident encode writes (issues #193, #775): the boot
+      # backlog's and the watcher's jobs. Default: unset => encodes go IN
+      # PLACE into the (writable) /media mount. For a read-only /media set it
+      # to a writable volume - e.g. SHRINKRAY_WATCH_OUTPUT=/output with the
+      # /output mount below. Outputs mirror the library (/media/A/x.mkv ->
+      # /output/A/x.mkv); the app refuses to start when the folder is not
+      # writable or overlaps a watched folder (also as a second mount of it).
       SHRINKRAY_WATCH_OUTPUT: ${SHRINKRAY_WATCH_OUTPUT:-}
     volumes:
       # the library: writable (Mode B encodes in place; see the header)

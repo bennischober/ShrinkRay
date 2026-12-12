@@ -1585,8 +1585,12 @@ def execute_encode(
     return outcomes
 
 
-def _is_recorded_output(connection: sqlite3.Connection, movie: Path, target: Path) -> bool:
-    """Whether `target` is the movie's own latest recorded output (issue #775).
+def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: Path) -> Path | None:
+    """The movie's latest recorded output path when the file at `target` matches it.
+
+    Matching is `has_output_for_latest_encode`'s identity rule (the applied
+    row's size); the recorded path may differ from `target` (a moved or
+    remounted output folder), so the caller names it.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -1594,15 +1598,18 @@ def _is_recorded_output(connection: sqlite3.Connection, movie: Path, target: Pat
         target (Path): Its mirrored output path.
 
     Returns:
-        bool: True when the latest applied encode of `movie` wrote the file
-            now at `target` (the identity rule of `has_output_for_latest_encode`).
+        Path | None: The path the latest applied encode recorded (the target
+            itself for a row without one), or None when the file at `target`
+            is not that encode.
     """
     from shrinkray import db
 
     file_row = db.get_file_by_path(connection, movie)
-    return file_row is not None and db.has_output_for_latest_encode(
+    if file_row is None or not db.has_output_for_latest_encode(
         connection, int(file_row["id"]), target
-    )
+    ):
+        return None
+    return db.get_latest_encode_output(connection, int(file_row["id"])) or target
 
 
 def _drop_unused_marker(marker: Path | None, target: Path) -> None:
@@ -1751,6 +1758,20 @@ def _encode_measured(
                 # kill mid-encode leaves the partial and its marker) or one
                 # ShrinkRay never wrote - a user's copy, another source under
                 # a second mount - which the engine would write over
+                recorded = _recorded_output_path(connection, movie, target)
+                if recorded is not None:
+                    # this file's last recorded encode by its size, which
+                    # finished_movies did not accept (its recorded path
+                    # differs, or its duration did not verify): kept, even
+                    # with a stale marker beside it - deleting an output the
+                    # operator may keep is never implicit (invariant 3)
+                    reason = (
+                        f"the output path '{target}' holds a file matching this file's "
+                        f"last recorded encode (recorded at '{recorded}') that this run "
+                        "did not accept as finished; it is kept, never overwritten"
+                    )
+                    outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
+                    continue
                 if partial_marker.is_file() and not partial_marker.is_symlink():
                     try:
                         target.unlink()
@@ -1760,16 +1781,9 @@ def _encode_measured(
                         continue
                     log(f"Removed the interrupted partial output '{target}'")
                 else:
-                    # this file's own earlier output that finished_movies did
-                    # not accept (its duration no longer verifies) is kept:
-                    # deleting an output the operator may keep is never
-                    # implicit, and a re-encode may decline (invariant 3)
                     reason = (
-                        f"the output path '{target}' holds this file's earlier encode, "
-                        "whose duration no longer verifies; remove it to re-encode"
-                        if _is_recorded_output(connection, movie, target)
-                        else f"the output path '{target}' already holds a file that is "
-                        "not this file's recorded output; it is never overwritten"
+                        f"the output path '{target}' already holds a file that is not "
+                        "this file's recorded output; it is never overwritten"
                     )
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
                     continue
@@ -2080,7 +2094,12 @@ def _encode_measured(
                 # output path (only cancel, stall and not-smaller unlink it);
                 # a partial must never pass for a finished encode
                 target.unlink(missing_ok=True)
-            partial_marker.unlink(missing_ok=True)
+            try:
+                partial_marker.unlink(missing_ok=True)
+            except OSError as e:
+                # a recorded output is never mistaken for a partial (the
+                # record is checked first), so a leftover marker is harmless
+                log_error(f"Could not remove the partial marker '{partial_marker}': {e}")
         if queue is not None and encode_row is not None:
             queue.finish_stage(
                 encode_row,

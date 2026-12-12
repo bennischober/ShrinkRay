@@ -932,8 +932,67 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         with patch("shrinkray.engine.pipeline.durations_match", return_value=False):
             result = self._run(job_a)
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
-        self.assertIn("remove it to re-encode", result["outcomes"][0]["error"])
+        self.assertIn("did not accept as finished", result["outcomes"][0]["error"])
+        self.assertIn(str(target), result["outcomes"][0]["error"])
         self.assertEqual(target.read_bytes(), b"ZZ", "the earlier output is kept")
+
+    def test_a_stale_marker_never_costs_a_recorded_output(self) -> None:
+        """Round 15: a kill between the record and the marker's removal leaves
+        a recorded output with its marker; the record is checked first, so
+        the output is kept, never removed as a partial."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        target = self.out / "A" / movie_a.name
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            16,
+            target.stat().st_size,
+            50.0,
+            output_file=str(target),
+        )
+        (target.parent / (target.name + jobs_module.PARTIAL_OUTPUT_SUFFIX)).touch()
+        with patch("shrinkray.engine.pipeline.durations_match", return_value=False):
+            result = self._run(job_a, encode=AssertionError("a kept output must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertEqual(target.read_bytes(), b"AA", "the recorded output is kept")
+
+    def test_a_moved_output_folder_names_the_recorded_path(self) -> None:
+        """Round 15: a row recording an old output path and a same-size file
+        at the mirrored target: the skip names the recorded path instead of
+        claiming a duration check that never ran."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        (self.out / "A").mkdir()
+        target = self.out / "A" / movie_a.name
+        target.write_bytes(b"AA")
+        old = self.base / "old-mount" / "A" / movie_a.name
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            16,
+            2,
+            50.0,
+            output_file=str(old),
+        )
+        job_a = self._watcher_jobs()[0]
+        result = self._run(job_a, encode=AssertionError("a kept output must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn(str(old), result["outcomes"][0]["error"])
+        self.assertNotIn("duration", result["outcomes"][0]["error"])
+        self.assertEqual(target.read_bytes(), b"AA")
 
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
         """Round 14: an OSError removing a marked partial (here a directory
