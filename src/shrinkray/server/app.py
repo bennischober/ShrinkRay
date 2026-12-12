@@ -1876,7 +1876,7 @@ def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) ->
     return held
 
 
-def _recover_interrupted_swaps(stop: threading.Event) -> None:
+def _recover_interrupted_swaps(stop: threading.Event, after_walk: Callable[[], object]) -> None:
     """Resolves swaps interrupted by a crash under every allowlisted root.
 
     An unattended daemon will be killed mid-swap eventually, so the recovery
@@ -1898,11 +1898,13 @@ def _recover_interrupted_swaps(stop: threading.Event) -> None:
     counter. A job or `shrinkray encode` that NAMES that file restores it
     through the slot before its first read (`engine.lock.
     restore_interrupted_source`, issue #774 round 6), so a resumed job is not
-    used up on an empty path. What remains is a folder-payload encode job
-    whose scan reaches the folder before this walk does: the file is restored
-    but not encoded in this run, and the watcher does not re-submit it
-    (its path, mtime and size still match its row) - it waits for the next
-    backlog or a manual encode, with no file at risk.
+    used up on an empty path. A folder-payload job would not list a file the
+    walk has not restored yet, and the watcher never re-submits a restored
+    file (its path, mtime and size still match its row) - so `after_walk`,
+    the boot backlog, runs only once the walk has returned (issue #774
+    round 6 follow-up): its scan then sees every restored source, as the
+    synchronous walk let it before. It runs before the retry's wait, which
+    concerns only live-held folders that their holders recover anyway.
 
     A folder a live holder has at boot is retried once, after the lock's
     stale window: the run a crash interrupted mid-swap held that very
@@ -1915,11 +1917,24 @@ def _recover_interrupted_swaps(stop: threading.Event) -> None:
     recovery on acquisition.
 
     Args:
-        stop (threading.Event): Set on shutdown; ends the wait for the retry.
+        stop (threading.Event): Set on shutdown; skips the backlog when set
+            during the walk, and ends the wait for the retry.
+        after_walk (Callable[[], object]): The boot backlog, started once
+            the walk has returned.
     """
     from shrinkray.engine.lock import stale_window_seconds
 
-    held = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
+    held: list[Path] = []
+    try:
+        held = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
+    except Exception as e:
+        # a defect in the walk must not silently disable the boot backlog:
+        # the failure is logged and the backlog still starts (no retry - the
+        # held folders are unknown)
+        log_error(f"swap recovery crashed: {e}")
+    if stop.is_set():
+        return
+    after_walk()
     if not held:
         return
     log_warning(
@@ -2078,10 +2093,17 @@ def run_app(
     # effect
     apply_config(load_config(config_file=config_file))
     # off the boot path: the walk can take minutes on a large library, and it
-    # is safe beside the worker and the watcher (see the function)
+    # is safe beside the worker and the watcher (see the function). The boot
+    # backlog waits for it: its scan must see every source the walk restores
+    app_state = state  # bound now: the lambda runs later, in the thread
     threading.Thread(
         target=_recover_interrupted_swaps,
-        args=(state.app_shutdown,),
+        args=(
+            state.app_shutdown,
+            lambda: auto_backlog(
+                app_state, list(_allowed_roots), enabled=load_config().auto_backlog
+            ),
+        ),
         name="swap-recovery",
         daemon=True,
     ).start()
@@ -2090,7 +2112,6 @@ def run_app(
     # dependence on app.auto_backlog
     state.resume_interrupted_jobs()
     state.worker.start()
-    auto_backlog(state, list(_allowed_roots), enabled=load_config().auto_backlog)
     watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
         # fail loudly at boot, not on the first encode: a path the operator
