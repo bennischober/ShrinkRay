@@ -774,6 +774,19 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn("resolves outside", result["outcomes"][0]["error"])
         self.assertEqual(list(elsewhere.iterdir()), [])
 
+    def test_a_symlink_at_the_target_name_is_refused(self) -> None:
+        """Round 8: a link at the mirrored file name would send the encode's
+        write into whatever it points at - here another library source."""
+        other = self.movies[1]
+        before = other.read_bytes()
+        (self.out / "A").mkdir()
+        (self.out / "A" / self.movies[0].name).symlink_to(other)
+        job_a = self._watcher_jobs()[0]
+        result = self._run(job_a, encode=AssertionError("a refused target must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("symbolic link", result["outcomes"][0]["error"])
+        self.assertEqual(other.read_bytes(), before)
+
     def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
         """A file standing where the mirrored subfolder belongs: the file is
         skipped with the reason, and the next file still encodes."""

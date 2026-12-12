@@ -591,7 +591,8 @@ class MirroredLayout:
         Raises:
             ValueError: The movie's folder is not inside library_root, the
                 target folder resolves outside output_dir (a symlinked
-                subfolder would carry the write elsewhere), or the target
+                subfolder would carry the write elsewhere), the target itself
+                is a symbolic link (the same, one level lower), or the target
                 lies inside a scanned root (an output folder overlapping the
                 library).
         """
@@ -602,6 +603,11 @@ class MirroredLayout:
         target_folder = target.parent.resolve()
         if not target_folder.is_relative_to(self.output_dir.resolve()):
             raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
+        if target.is_symlink():
+            # the engine writes straight to its output path, so a link at the
+            # target name would carry the write to whatever it points at -
+            # possibly another source (invariants 1 and 3)
+            raise ValueError(f"the output path '{target}' is a symbolic link")
         for root in self.roots:
             # an output path inside a scanned root can be the source itself
             # or ANOTHER source, which the encode would overwrite and a
