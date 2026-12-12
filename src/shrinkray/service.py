@@ -872,9 +872,37 @@ def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -
     Returns:
         str: The full command line.
     """
-    text = str(folder)
-    quoted = "'" + text.replace("'", "''") + "'" if windows else shlex.quote(text)
-    return f"shrinkray retained recover --dir {quoted}"
+    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
+
+
+def encode_command(movie: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `encode` command for one file, quoted like
+    `retained_recover_command` (issue #774 round 13).
+
+    Args:
+        movie (Path): The file to encode.
+        windows (bool): Quote for PowerShell instead of a POSIX shell; the
+            host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray encode {_shell_quoted(movie, windows=windows)}"
+
+
+def _shell_quoted(path: Path, *, windows: bool) -> str:
+    """Quotes one path as a single literal shell argument.
+
+    Args:
+        path (Path): The path.
+        windows (bool): PowerShell single quotes (an embedded `'` doubled)
+            instead of `shlex.quote`.
+
+    Returns:
+        str: The quoted argument.
+    """
+    text = str(path)
+    return "'" + text.replace("'", "''") + "'" if windows else shlex.quote(text)
 
 
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:

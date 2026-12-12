@@ -2788,6 +2788,18 @@ class TestDb(unittest.TestCase):
             self.assertEqual(argv[:4], ["shrinkray", "retained", "recover", "--dir"])
             self.assertEqual(argv[4:], [str(folder)])
 
+    def test_the_encode_command_survives_shell_metacharacters(self):
+        """Issue #774 round 13: the boot log's "restored, not queued" line
+        names an encode command quoted the same way."""
+        import shlex
+
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s.mkv'
+            argv = shlex.split(service.encode_command(movie, windows=False))
+            self.assertEqual(argv, ["shrinkray", "encode", str(movie)])
+
     def test_the_recover_command_quotes_for_powershell_on_windows(self):
         """PowerShell expands `$` and backticks inside double quotes too; a
         single-quoted string is literal, with an embedded `'` doubled."""

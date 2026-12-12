@@ -336,17 +336,21 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             # recovery thread does, through after_walk, with the same arguments
             backlog.assert_not_called()
             after_walk()
+            # round 13: the requeue decides through _requeue_restored, with
+            # the targets of the encode jobs this start resumed
+            movie = self.root / "Title" / "movie.mkv"
+            with mock.patch.object(app_module, "_requeue_restored") as requeue_restored:
+                requeue(movie)
+            requeue_restored.assert_called_once_with(
+                app_state.return_value, movie, resumed_targets=[]
+            )
         backlog.assert_called_once()
         self.assertIs(backlog.call_args.args[0], app_state.return_value)
         self.assertIn("enabled", backlog.call_args.kwargs)
-        # round 7: the requeue queues the watcher's own single-file job
-        movie = self.root / "Title" / "movie.mkv"
-        requeue(movie)
-        queued = app_state.return_value.queue.enqueue.call_args.args[0]
-        self.assertEqual(queued.payload, app_module.watch_encode_job(movie).payload)
-        self.assertEqual(queued.kind, app_module.watch_encode_job(movie).kind)
 
-    def _boot_resuming_a_backlog_encode(self) -> tuple[int, list[Any]]:
+    def _boot_resuming_a_backlog_encode(
+        self, *, auto_backlog: bool = True, resumed_paths: list[Path] | None = None
+    ) -> tuple[int, list[Any]]:
         """Boots the real run_app over an interrupted folder-wide backlog
         ENCODE row and returns that row's id and the queued jobs after boot.
 
@@ -360,7 +364,8 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
         db_file = Path(self.tmp.name) / "boot.db"
         roots = [self.root]
-        payload = {"paths": [str(root) for root in roots], "quality": True}
+        targets = resumed_paths if resumed_paths is not None else roots
+        payload = {"paths": [str(target) for target in targets], "quality": True}
         seeded = AppState(db_file)
         interrupted = seeded.queue.enqueue(
             jobs_mod.Job(kind=jobs_mod.JobKind.ENCODE, payload=payload)
@@ -383,7 +388,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
                     self.target(*self.args, **(self.kwargs or {}))
 
         conf = Conf()
-        conf.auto_backlog = True
+        conf.auto_backlog = auto_backlog
         with (
             mock.patch.object(app_module, "load_config", return_value=conf),
             mock.patch.object(app_module, "apply_config"),
@@ -431,6 +436,40 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             job.payload for job in queued if job.payload.get("paths") != [str(self.root)]
         ]
         self.assertEqual(single_file, [app_module.watch_encode_job(source).payload])
+
+    def test_with_the_backlog_off_a_resumed_jobs_source_is_still_requeued(self) -> None:
+        """Round 13, finding 2: the requeue follows the app's own work. An
+        encode job resumed at this start names the folder the source is in,
+        so the restored source is queued even with app.auto_backlog off."""
+        source = self._interrupt(self.root / "Title")
+        _, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[source.parent]
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertIn(app_module.watch_encode_job(source).payload, [job.payload for job in queued])
+
+    def test_with_the_backlog_off_a_source_nobody_queued_is_logged_not_queued(self) -> None:
+        """A source a crashed one-shot encode left (no resumed job names it)
+        is restored but not queued with app.auto_backlog off - a started app
+        must not begin encoding a library nobody handed it - and the log
+        says so, with the command that encodes it."""
+        from shrinkray.service import encode_command
+
+        source = self._interrupt(self.root / "Title")
+        other = self.root / "Elsewhere"
+        other.mkdir()
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            _, queued = self._boot_resuming_a_backlog_encode(
+                auto_backlog=False, resumed_paths=[other]
+            )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertNotIn(
+            app_module.watch_encode_job(source).payload, [job.payload for job in queued]
+        )
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn(f"'{source}' restored, not queued for encode", warnings)
+        self.assertIn(encode_command(source), warnings)
+        self.assertIn("app.auto_backlog", warnings)
 
     def test_the_backlog_starts_only_after_the_walk_has_restored(self) -> None:
         """Round 6 follow-up: a folder-wide backlog job would not list a file
