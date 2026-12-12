@@ -2,7 +2,7 @@
 
 ## Status
 
-**Status: spike complete.** This file records what was measured, with every number traceable to a run. It lands no production code: the output is the data plus a proposed follow-up issue. Issue #821 asked for the measurement; the encoder, preset, tune, target VMAF and every configuration default are unchanged.
+**Status: spike complete.** This file records what was measured, with every number traceable to a run. It lands no production code: the output is the data plus a follow-up issue, filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832). Issue #821 asked for the measurement; the encoder, preset, tune, target VMAF and every configuration default are unchanged.
 
 ## Why
 
@@ -93,20 +93,38 @@ timeout 21600 docker run --rm --entrypoint /app/.venv/bin/python \
   --label "<role label>" ; echo EXIT:$?
 ```
 
-At most two containers ran at once; each 4K film was paired with a 1080p film. The five per-film results files were merged into the canonical `test_media/scratch/av1_rate_quality.md`:
+At most two containers ran at once; each 4K film was paired with a 1080p film. Each per-film run writes its own `av1_rate_quality.md`; merge the five under one header (the header names the five files) into the canonical `test_media/scratch/av1_rate_quality.md`, then check it before reading the curves:
 
 ```sh
-bash .omo/evidence/fix-771-821/task-6/merge-results.sh
-python3 .omo/evidence/fix-771-821/task-6/monotonicity_check.py \
-  test_media/scratch/av1_rate_quality.md \
-  --expect-crfs 8 --expect-configs 3 --expect-sources 5
+{
+  printf '# AV1 rate-quality sweep — five real films\n\n'
+  for f in test_media/scratch/*/av1_rate_quality.md; do cat "$f"; done
+} > test_media/scratch/av1_rate_quality.md
+
+python3 - test_media/scratch/av1_rate_quality.md <<'PY'
+import re, sys
+from collections import defaultdict
+rows = defaultdict(dict)
+for line in open(sys.argv[1]):
+    m = re.match(r"^\|\s*([^|]+?)\s*\|\s*(hb-vq|hb-psnr|ffmpeg)\s*\|\s*(\d+)\s*\|\s*([0-9.]+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|", line)
+    if m:
+        rows[(m[1].strip(), m[2])][int(m[3])] = (float(m[4]), int(m[5]), int(m[6]))
+assert len(rows) == 15, rows.keys()
+for (source, config), points in rows.items():
+    crfs = sorted(points)
+    assert crfs == [10, 14, 18, 22, 26, 30, 34, 40], (source, config, crfs)
+    assert all(points[b][1] < points[a][1] for a, b in zip(crfs, crfs[1:])), (source, config)
+    assert all(points[b][0] <= points[a][0] + 0.3 for a, b in zip(crfs, crfs[1:])), (source, config)
+    assert len({points[c][2] for c in crfs}) == 1, (source, config)
+print("PASS: 5 sources x 3 configs x 8 CRFs")
+PY
 ```
 
 The script appends every row as it is measured, so a long run keeps what finished and an interruption loses nothing already measured. The results file is gitignored; the per-film raw files are preserved under `.omo/evidence/fix-771-821/task-6/scratch/`.
 
 ## Results
 
-The tables below are the **8-window sweep means**, not the product's decision numbers. The canonical results file records four decimal places; a parenthesised two-decimal value is that number rounded, and every other number is the canonical value. The file has 120 rows (5 films x 3 configurations x 8 CRFs), 15 banner rows and 15 BD-rate rows. The `Sampled source video bytes` line under each film is the sum of the eight source windows' video packet bytes - the saving column's denominator - not the whole film's size.
+The tables below are the **8-window sweep means**, not the product's decision numbers. The canonical results file records four decimal places; a parenthesised two-decimal value is that number rounded, and every other number is the canonical value. The file has 120 rows (5 films x 3 configurations x 8 CRFs), 15 banner rows and 15 BD-rate rows. The `Sampled source video bytes` line under each film is the sum of the eight source windows' video packet bytes - the saving column's denominator - not the whole film's size. The `Encoded video bytes` table under each film is the numerator the BD-rate and saving values are computed from.
 
 ### the grainy 2015 WEBDL 1080p film
 
@@ -125,6 +143,19 @@ The tables below are the **8-window sweep means**, not the product's decision nu
 
 Sampled source video bytes (the saving column's denominator): 120,044,364.
 
+Encoded video bytes (the BD-rate and saving column's numerator):
+
+| CRF | hb-vq | hb-psnr | ffmpeg |
+|---:|---:|---:|---:|
+| 10 | 77747583 | 64415514 | 67600974 |
+| 14 | 43481429 | 33367401 | 34830842 |
+| 18 | 21639420 | 16341056 | 16706066 |
+| 22 | 12774433 | 10113475 | 10309806 |
+| 26 | 7709873 | 6516724 | 6608050 |
+| 30 | 5335854 | 4702239 | 4764998 |
+| 34 | 3914880 | 3541985 | 3581300 |
+| 40 | 2633026 | 2434200 | 2459330 |
+
 ### the 4K 10-bit epic film
 
 `crop 260,264,0,0; model vmaf_4k_v0.6.1.json`
@@ -141,6 +172,19 @@ Sampled source video bytes (the saving column's denominator): 120,044,364.
 | 40 | 93.1233 | 92.9425 | 92.9444 |
 
 Sampled source video bytes (the saving column's denominator): 111,362,316.
+
+Encoded video bytes (the BD-rate and saving column's numerator):
+
+| CRF | hb-vq | hb-psnr | ffmpeg |
+|---:|---:|---:|---:|
+| 10 | 62143642 | 57978499 | 59814037 |
+| 14 | 34744483 | 33043092 | 33614248 |
+| 18 | 22650785 | 21760028 | 22054217 |
+| 22 | 17314994 | 16728429 | 16932888 |
+| 26 | 12995730 | 12583304 | 12732014 |
+| 30 | 10049193 | 9730102 | 9829690 |
+| 34 | 7544577 | 7305956 | 7353982 |
+| 40 | 5151990 | 4988511 | 5004987 |
 
 ### the grainy 2011 WEBDL 1080p film
 
@@ -159,6 +203,19 @@ Sampled source video bytes (the saving column's denominator): 111,362,316.
 
 Sampled source video bytes (the saving column's denominator): 132,043,758.
 
+Encoded video bytes (the BD-rate and saving column's numerator):
+
+| CRF | hb-vq | hb-psnr | ffmpeg |
+|---:|---:|---:|---:|
+| 10 | 48573054 | 36607501 | 37347207 |
+| 14 | 23645729 | 17052033 | 17263627 |
+| 18 | 12213565 | 9515032 | 9519300 |
+| 22 | 8166361 | 6715702 | 6755278 |
+| 26 | 5627562 | 4898109 | 4969483 |
+| 30 | 4215131 | 3810678 | 3858574 |
+| 34 | 3202246 | 2960938 | 2996600 |
+| 40 | 2231893 | 2103950 | 2125804 |
+
 ### the clean-digital 1080p film (the replacement)
 
 `crop none; model vmaf_v0.6.1.json`
@@ -176,6 +233,19 @@ Sampled source video bytes (the saving column's denominator): 132,043,758.
 
 Sampled source video bytes (the saving column's denominator): 86,866,303.
 
+Encoded video bytes (the BD-rate and saving column's numerator):
+
+| CRF | hb-vq | hb-psnr | ffmpeg |
+|---:|---:|---:|---:|
+| 10 | 82788855 | 65988459 | 68623849 |
+| 14 | 41105324 | 29084258 | 29429122 |
+| 18 | 18296415 | 12443104 | 12314977 |
+| 22 | 10783063 | 7694965 | 7715052 |
+| 26 | 6838318 | 5305378 | 5327651 |
+| 30 | 4891509 | 3988609 | 4006864 |
+| 34 | 3551760 | 3015159 | 3020645 |
+| 40 | 2411425 | 2119962 | 2121693 |
+
 ### the low-bitrate 1080p 10-bit HEVC film
 
 `crop 140,140,0,0; model vmaf_v0.6.1.json`
@@ -192,6 +262,19 @@ Sampled source video bytes (the saving column's denominator): 86,866,303.
 | 40 | 92.0424 | 92.1693 | 93.4249 |
 
 Sampled source video bytes (the saving column's denominator): 26,699,191.
+
+Encoded video bytes (the BD-rate and saving column's numerator):
+
+| CRF | hb-vq | hb-psnr | ffmpeg |
+|---:|---:|---:|---:|
+| 10 | 52008388 | 49767139 | 50027968 |
+| 14 | 33578345 | 31859300 | 31941791 |
+| 18 | 23551463 | 22488002 | 22464268 |
+| 22 | 18286446 | 17506006 | 17440002 |
+| 26 | 14153605 | 13548334 | 13505997 |
+| 30 | 11267937 | 10786001 | 10755516 |
+| 34 | 8759635 | 8377473 | 8362242 |
+| 40 | 6216013 | 5927398 | 5925699 |
 
 ### BD-rate, all 15 pairs
 
@@ -262,7 +345,7 @@ The numbers reproduce #820's recorded curve exactly (same image and toolchain: v
 
 **Not established:**
 
-- **The version/settings split.** The three configurations bound the confound but do not resolve it. `hb-vq` against `hb-psnr` is the tune effect at one version (4.1.0); ffmpeg against `hb-vq` moves both the SVT-AV1 version (4.2.0 against 4.1.0) and the pipeline/settings (ffmpeg's own defaults). No same-version cross-build was run, so the 2011 film's -62.32 % gap cannot be attributed to the version, to HandBrake's settings, or to their combination.
+- **The version/settings split.** The three configurations bound the confound but do not resolve it (tracked in [#832](https://github.com/bennischober/ShrinkRay/issues/832)). `hb-vq` against `hb-psnr` is the tune effect at one version (4.1.0); ffmpeg against `hb-vq` moves both the SVT-AV1 version (4.2.0 against 4.1.0) and the pipeline/settings (ffmpeg's own defaults). No same-version cross-build was run, so the 2011 film's -62.32 % gap cannot be attributed to the version, to HandBrake's settings, or to their combination.
 - **Whether a configuration change would flip a product skip.** The 2011 ffmpeg arm crosses 96 at CRF 14 in the 8-window sweep, but the product's own 33-window path reads 95.82 at CRF 14 and still skips; the 4K epic and clean-digital films favor HandBrake, and the low-bitrate film favors ffmpeg. No single configuration wins on all five, so a blanket change is not supported. A per-film choice would be a new product rule and needs its own decision against invariant 6; no configuration change is proposed here.
 - **The low-bitrate film's product-path verdict at 96.** Only its 8-window sweep was measured; it was not re-run on the product's own path.
 - **The 4K 8-bit / 60 fps leg.** The eligible 4K 8-bit 60 fps film failed the frame-count alignment gate (reference 252 vs encoded 251) and was replaced by the clean-digital 1080p film; the five-film corpus has no 4K 8-bit or 60 fps film.
@@ -270,11 +353,11 @@ The numbers reproduce #820's recorded curve exactly (same image and toolchain: v
 - **The product's 33-window decision on the other three films.** Their sweep curves are candidates; only the two #820 films were re-checked on the product's own path.
 - **Other tunes or HandBrake-specific settings.** The sweep covers HandBrake's default tune (VQ), HandBrake's `tune=1` (PSNR), and ffmpeg's default PSNR; other tunes and other HandBrake `--encopts` are not measured.
 
-## Proposed follow-up issue (draft only; not filed)
+## Proposed follow-up issue (filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832))
 
 This spike proposes **no** encoder, preset, tune, target-VMAF or configuration change. The data do not support a blanket one: the 4K epic and the clean-digital film favor HandBrake, the low-bitrate film favors ffmpeg, and the 2011 film's ffmpeg advantage in the 8-window sweep does not survive the product's 33-window path at CRF 14 (95.82, skip). A configuration change would need its own decision against invariant 6.
 
-The measurement gap that remains is the version/settings split and the product-path verdicts the #820 re-check did not cover. Draft issue:
+The measurement gap that remains is the version/settings split and the product-path verdicts the #820 re-check did not cover. Filed issue:
 
 **Title:** Separate SVT-AV1 4.2 from HandBrake's pipeline on the same film, then re-check the remaining three films on the product's path
 

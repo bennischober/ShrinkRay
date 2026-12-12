@@ -64,7 +64,8 @@ dependencies (verified 2026-12-11: ``uv run scripts/vmaf_parity.py --help`` died
 with ``ModuleNotFoundError: No module named 'loguru'``). The verified command is
 ``uv run python scripts/av1_rate_quality.py ...``, which uses the project's
 environment; in the runtime container it is
-``/app/.venv/bin/python /app/scripts/av1_rate_quality.py ...``.
+``/app/.venv/bin/python /app/scripts/av1_rate_quality.py ...``. The
+convention gap this deviates from is tracked in #833.
 """
 
 # /// script
@@ -221,8 +222,6 @@ def parse_crf_ladder(value: str) -> tuple[int, ...]:
         ladder = tuple(int(part) for part in value.split(","))
     except ValueError:
         raise argparse.ArgumentTypeError("--crf takes comma-separated integers") from None
-    if not ladder:
-        raise argparse.ArgumentTypeError("--crf takes at least one CRF")
     for crf in ladder:
         if not 0 <= crf <= 70:
             raise argparse.ArgumentTypeError("--crf values must be in SVT-AV1's 0-70 range")
@@ -510,7 +509,7 @@ def build_hb_encode_command(
         return command
     if "--encopts" in command:
         index = command.index("--encopts")
-        merged = f"{command[index + 1]},tune={tune}"
+        merged = f"{command[index + 1]}:tune={tune}"
         return [*command[: index + 1], merged, *command[index + 2 :]]
     quality = command.index("--quality")
     return [*command[: quality + 2], "--encopts", f"tune={tune}", *command[quality + 2 :]]
@@ -569,9 +568,10 @@ def build_ffmpeg_encode_command(
 def run_encode(command: list[str], output: Path, cancel: threading.Event) -> str:
     """Runs one encode, verifies the artifact and returns its stderr.
 
-    The encode is silent between SVT-AV1's startup banner and its completion, so
-    the stall watchdog is off; a bounded wall-clock timeout still ends a stuck
-    encoder, and the cancel event remains the kill path.
+    One uniform wall-clock bound applies to all three arms: an encode that
+    exceeds ``ENCODE_TIMEOUT_SECONDS`` is killed and the source skipped. The
+    stall watchdog is off for this bounded run; the cancel event remains the
+    kill path.
 
     Args:
         command (list[str]): The encode command.

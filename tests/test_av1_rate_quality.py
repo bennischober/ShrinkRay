@@ -221,7 +221,7 @@ class TestCommandBuilders(unittest.TestCase):
         )
         expected = list(base)
         index = expected.index("--encopts")
-        expected[index + 1] = "pin=4,tune=1"
+        expected[index + 1] = "pin=4:tune=1"
         command = self.sweep.build_hb_encode_command(
             "HandBrakeCLI",
             self.window,
