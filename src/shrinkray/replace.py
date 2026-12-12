@@ -17,18 +17,22 @@ The swap is deliberately small and serial:
    staged file into the source's path.
 
 Both renames are same-directory `os.replace`/`os.rename` calls, so each one is
-atomic on any POSIX or Windows filesystem: after a crash at any instant the
-source path holds either the original or the new file, never neither.
+atomic on any POSIX or Windows filesystem. Between the two renames the source
+path holds neither file - that window is what `recover` resolves: a crash
+there leaves the original retained beside the empty source path, and recovery
+renames it back.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from shrinkray.logger import log, log_error
+from shrinkray.logger import log_error
 
 # the suffix of a retained original. Fixed, not configurable: it works on any
 # mount, needs no configuration and is impossible to get wrong. The leading dot
@@ -182,8 +186,8 @@ def swap(source: Path, staged: Path) -> Path:
 
     A crash between them leaves the original under its retained name and the
     new file staged; `recover` resolves that state. A crash before the first
-    rename leaves the source untouched. There is no instant at which the source
-    path is missing.
+    rename leaves the source untouched. Between the two renames the source
+    path holds neither file - that window is what `recover` exists to close.
 
     Args:
         source (Path): The library file to replace.
@@ -226,18 +230,83 @@ def swap(source: Path, staged: Path) -> Path:
     return retained
 
 
-def _discard(path: Path) -> None:
+def _discard(path: Path) -> bool:
     """Removes a partial staging file this module created.
 
     Never a source: only ever called with a `staging_path_for` result.
 
     Args:
         path (Path): The staging file to remove.
+
+    Returns:
+        bool: True when the file is gone; False when it could not be removed
+        (the error is logged). `stage` raises its own error either way;
+        `recover` must not report a discard that did not happen.
     """
     try:
         path.unlink(missing_ok=True)
     except OSError as error:
         log_error(f"could not remove the staging file '{path}': {error}")
+        return False
+    return True
+
+
+class StagingOnly(RuntimeError):
+    """The source path is empty and only its staging copy remains.
+
+    Recovery never decides this state: the staging copy may be the file's only
+    content. The message is `staging_only_reason`'s, telling the operator what
+    to inspect and rename by hand.
+    """
+
+
+def swap_interrupted(source: Path) -> bool:
+    """Tells whether a source is in the between-the-renames state.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when its path is empty while its retained original and
+        its staging copy are both beside it - the state `recover` restores.
+    """
+    return (
+        not source.exists()
+        and retained_path_for(source).exists()
+        and staging_path_for(source).exists()
+    )
+
+
+def staging_only(source: Path) -> bool:
+    """Tells whether a source's path is empty with only its staging copy left.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True for the state recovery never decides (`StagingOnly`).
+    """
+    return (
+        not source.exists()
+        and staging_path_for(source).exists()
+        and not retained_path_for(source).exists()
+    )
+
+
+def staging_only_reason(source: Path) -> str:
+    """Words the staging-only state for the operator (one wording everywhere).
+
+    Args:
+        source (Path): The library file whose path is empty.
+
+    Returns:
+        str: What remains, why it is left alone, and the manual step.
+    """
+    return (
+        "the source path is empty and only a staging copy remains; it may be the "
+        f"file's only content - inspect '{staging_path_for(source)}' and rename it to "
+        f"'{source}' by hand if complete"
+    )
 
 
 def recover(source: Path) -> str:
@@ -255,8 +324,13 @@ def recover(source: Path) -> str:
     - source absent, retained present, no staging: the second rename
       succeeded but the ledger row is missing. Report it so the caller can
       record it; the library is consistent either way.
-    - staging present, no source, no retained: the staging copy is orphaned
-      debris from a failed copy. Discard it.
+    - staging present, no source, no retained: never left by ShrinkRay's
+      own swap (`stage` runs only while the source exists, and `swap`'s
+      first rename creates the retained original), so something outside
+      removed a file - most likely the retained original, deleted after a
+      crash between the renames. The staging copy is then the complete,
+      size-verified encode and possibly the only bytes left for that path:
+      it is never discarded (`StagingOnly`, issue #774 round 7).
 
     Args:
         source (Path): The library file.
@@ -264,6 +338,13 @@ def recover(source: Path) -> str:
     Returns:
         str: A short description of the state found ("clean" when the
         directory holds no interrupted swap).
+
+    Raises:
+        OSError: A rename failed (the message names the rename to do by
+            hand), or the staging copy could not be removed (the message says
+            whether the original was restored first).
+        StagingOnly: The source path is empty and only a staging copy
+            remains; nothing was touched.
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
@@ -273,36 +354,246 @@ def recover(source: Path) -> str:
     if source_exists and not staged_exists:
         return "clean"
     if source_exists and staged_exists:
-        _discard(staged)
+        if not _discard(staged):
+            raise OSError(f"the staging copy '{staged}' could not be removed (logged above)")
         return "discarded an orphaned staging copy"
     if retained_exists and staged_exists:
-        os.rename(retained, source)
-        _discard(staged)
-        log(f"recovered an interrupted swap of '{source.name}': original restored")
+        try:
+            os.rename(retained, source)
+        except OSError as error:
+            # the one step that puts the file back: name it, so the operator
+            # can do it by hand when it is refused (issue #774 round 24)
+            raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
+        if not _discard(staged):
+            raise OSError(
+                f"original restored, but the staging copy '{staged}' could not be "
+                "removed (logged above)"
+            )
         return "restored the original"
     if staged_exists:
-        _discard(staged)
-        return "discarded an orphaned staging copy"
+        raise StagingOnly(staging_only_reason(source))
     if retained_exists:
         return "source missing with its original retained"
     return "clean"
 
 
-def recover_directory(directory: Path) -> dict[str, str]:
-    """Resolves every interrupted swap in one directory.
+@dataclass(frozen=True)
+class ClaimRefused:
+    """Why a folder's encode slot could not be held for its recovery.
+
+    Attributes:
+        reason: The lock module's message (names a live holder when there
+            is one).
+        live_holder: True when a running encoder holds the slot and will
+            release it; False when the slot cannot be taken here at all (the
+            lock cannot be created or inspected), so waiting cannot help.
+    """
+
+    reason: str
+    live_holder: bool
+
+
+# holds one folder's encode slot around the recovery of its swaps, yielding
+# None when held or why it could not be (`engine.lock.try_encode_slot`;
+# passed in because this module sits below the engine and may not import it)
+FolderClaim = Callable[[Path], AbstractContextManager[ClaimRefused | None]]
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """What one recovery pass did, and what it left alone and why.
+
+    Attributes:
+        resolved: source path => what recovery did for it ("restored the
+            original", "discarded an orphaned staging copy").
+        held: folder path => the live encoder holding its slot; its swaps
+            were left untouched, and that holder recovers them when it takes
+            the slot next (`engine.lock.guard_encodes`).
+        failed: source path => what stopped its recovery (a refused rename,
+            named as the step to do by hand; a staging copy that could not be
+            removed; a folder whose slot cannot be taken at all).
+        unreadable: folder path => why it could not be listed; the walk went
+            on past it, and a swap inside it was not seen.
+    """
+
+    resolved: dict[str, str] = field(default_factory=dict)
+    held: dict[str, str] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+    unreadable: dict[str, str] = field(default_factory=dict)
+
+
+def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryReport) -> None:
+    """Recovers the swaps of one folder whose slot the caller holds.
 
     Args:
-        directory (Path): The directory to inspect (non-recursive).
+        folder (Path): The folder.
+        staged_names (list[str]): The staging files' names directly in it.
+        report (RecoveryReport): Where each outcome is recorded.
+    """
+    for name in staged_names:
+        source = folder / name[: -len(STAGING_SUFFIX)]
+        try:
+            outcome = recover(source)
+        except StagingOnly as refusal:
+            report.failed[str(source)] = f"left alone: {refusal}"
+            continue
+        except OSError as error:
+            report.failed[str(source)] = f"recovery stopped: {error}"
+            continue
+        if outcome != "clean":
+            report.resolved[str(source)] = outcome
+
+
+def _staged_names_in(folder: Path) -> list[str]:
+    """Lists the staging files directly in one folder, sorted.
+
+    Args:
+        folder (Path): The folder (not walked below).
 
     Returns:
-        dict[str, str]: source name => what recovery did for it.
+        list[str]: The staging file names.
+
+    Raises:
+        OSError: The folder cannot be listed.
     """
-    outcomes: dict[str, str] = {}
+    return sorted(
+        entry.name
+        for entry in os.scandir(folder)
+        if entry.name.endswith(STAGING_SUFFIX) and not entry.is_dir()
+    )
+
+
+def recover_folder(folder: Path) -> RecoveryReport:
+    """Resolves the interrupted swaps directly in one folder (not below it).
+
+    The caller must hold the folder's encode slot: `engine.lock.guard_encodes`
+    calls this on taking it, so whichever run takes a folder next - the
+    watcher reclaiming a crashed run's stale lock for another file there, a
+    job, a CLI encode - first puts back what the crash left (issue #774
+    round 4, finding 1), before it stages anything of its own.
+
+    Args:
+        folder (Path): The folder whose slot the caller holds.
+
+    Returns:
+        RecoveryReport: What was resolved and failed, by full path; a folder
+        that cannot be listed is in `unreadable`.
+    """
+    report = RecoveryReport()
+    try:
+        names = _staged_names_in(folder)
+    except OSError as error:
+        report.unreadable[str(folder)] = f"could not be read: {error}"
+        return report
+    _recover_staged(folder, names, report)
+    return report
+
+
+def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
+    """Resolves every interrupted swap under one directory.
+
+    Walks the tree recursively (issue #774): a library is one folder per
+    title, so a walk of the root's own files alone would leave every
+    interrupted swap below it unresolved - exactly the state boot recovery
+    exists to repair. The walk applies the scan's dot-directory rule (issue
+    #439, `engine.scan.find_movies`), scoped to the walk root: a dot-directory
+    below the root (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
+    working directory) is never entered, because no discovery-driven swap
+    happens inside one. A swap there (an explicitly named one-shot file) is
+    recovered by naming that folder itself as the directory.
+
+    Each folder is recovered under its encode slot (`claim_folder`): the
+    swap's siblings belong to a running stage or swap while one holds the
+    folder, and discarding its staging copy or restoring its original
+    mid-swap would destroy work or a file. A held folder is left alone and
+    reported; its holder recovers it on taking the slot (`recover_folder`).
+    A folder whose slot cannot be taken at all (a lock that cannot be
+    inspected, a stale one that cannot be taken) has no holder to wait for:
+    its sources are reported as failed. A folder whose lock file can be
+    neither created nor found (a full disk, a read-only folder) has no
+    encoder in it, so `engine.lock.try_encode_slot` lets its recovery run
+    without the slot (issue #774 round 24); in a read-only folder the rename
+    is then refused, and the failure names the rename to do by hand.
+    One failure - an unreadable folder, a rename the filesystem refuses, a
+    staging copy that cannot be removed - is reported with its path and the
+    walk goes on, so one bad folder never strands the swaps after it.
+
+    Args:
+        directory (Path): The directory to inspect.
+        claim_folder (FolderClaim): Holds a folder's encode slot for the
+            recovery of its swaps (`engine.lock.try_encode_slot`).
+
+    Returns:
+        RecoveryReport: What was resolved, held, failed and unreadable, by
+        full path.
+    """
+    report = RecoveryReport()
     if not directory.is_dir():
-        return outcomes
-    for staged in directory.glob(f"*{STAGING_SUFFIX}"):
-        source = staged.with_name(staged.name[: -len(STAGING_SUFFIX)])
-        outcome = recover(source)
-        if outcome != "clean":
-            outcomes[source.name] = outcome
-    return outcomes
+        return report
+
+    def unreadable(error: OSError) -> None:
+        report.unreadable[str(error.filename or directory)] = f"could not be read: {error}"
+
+    for folder, subfolders, files in os.walk(directory, onerror=unreadable):
+        subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
+        staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
+        if staged_names:
+            _recover_under_claim(Path(folder), staged_names, claim_folder, report)
+    return report
+
+
+def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
+    """Resolves the interrupted swaps directly in one folder, under its slot.
+
+    The per-folder step of `recover_directory`, for a folder named on its
+    own: the boot recovery's retry of a folder a live lock held at the
+    walk (issue #774 round 12). Its subfolders are not entered - the walk
+    already covered them, and a running encode may hold them by now.
+
+    Args:
+        folder (Path): The folder (not walked below).
+        claim_folder (FolderClaim): Holds the folder's encode slot for the
+            recovery (`engine.lock.try_encode_slot`).
+
+    Returns:
+        RecoveryReport: What was resolved, held, failed and unreadable, by
+        full path.
+    """
+    report = RecoveryReport()
+    try:
+        staged_names = _staged_names_in(folder)
+    except OSError as error:
+        report.unreadable[str(folder)] = f"could not be read: {error}"
+        return report
+    if staged_names:
+        _recover_under_claim(folder, staged_names, claim_folder, report)
+    return report
+
+
+def _recover_under_claim(
+    folder: Path, staged_names: list[str], claim_folder: FolderClaim, report: RecoveryReport
+) -> None:
+    """Recovers one folder's staged sources while holding its slot.
+
+    Args:
+        folder (Path): The folder.
+        staged_names (list[str]): Its staging file names.
+        claim_folder (FolderClaim): Holds the folder's encode slot.
+        report (RecoveryReport): Collects the outcomes.
+    """
+    with claim_folder(folder) as refused:
+        if refused is None:
+            _recover_staged(folder, staged_names, report)
+        elif refused.live_holder:
+            report.held[str(folder)] = refused.reason
+        else:
+            # nobody holds the slot and nobody can: every source here is
+            # named as a failure now, never left to a retry that cannot
+            # succeed (issue #774 round 5, finding 1)
+            for name in staged_names:
+                source = folder / name[: -len(STAGING_SUFFIX)]
+                empty = "" if source.exists() else "the source path is empty; "
+                report.failed[str(source)] = (
+                    f"not recovered: {empty}the folder's encode slot cannot be "
+                    f"taken ({refused.reason})"
+                )

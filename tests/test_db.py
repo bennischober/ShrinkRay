@@ -2743,6 +2743,170 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].issue, "dead path")
             self.assertIn("missing_scans=3", findings[0].detail or "")
 
+    def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
+        """Issue #774: a source missing between the swap's two renames has
+        its original retained beside it and the staging copy on disk -
+        doctor names the exact command that restores it instead of a generic
+        dead path, with the path quoted (folders hold spaces and parens)."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertEqual(findings[0].issue, "source missing, original retained")
+            self.assertIn(
+                service.retained_recover_command(movie.parent),
+                findings[0].detail or "",
+            )
+            self.assertEqual(findings[0].command, service.retained_recover_command(movie.parent))
+
+    def test_the_printed_recover_command_survives_shell_metacharacters(self):
+        """Issue #774 round 10, finding 2: a folder name may hold `$`, a
+        backtick, `"`, a backslash, a space and `'`; inside plain double quotes a POSIX
+        shell expands the first two. The printed command's argument, split as
+        a shell would, is the exact folder."""
+        import shlex
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s back\\slash'
+            folder.mkdir()
+            movie = folder / "gone.mkv"  # never created
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            detail = service.doctor(self.connection)[0].detail or ""
+            command = detail.split("restore it with: ", 1)[1]
+            argv = shlex.split(command)
+            self.assertEqual(argv[:4], ["shrinkray", "retained", "recover", "--dir"])
+            self.assertEqual(argv[4:], [str(folder)])
+
+    def test_the_recover_command_quotes_for_powershell_on_windows(self):
+        """PowerShell expands `$` and backticks inside double quotes too; a
+        single-quoted string is literal, with an embedded `'` doubled."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "a $HOME `id` it's"
+            self.assertEqual(
+                service.retained_recover_command(folder, windows=True),
+                "shrinkray retained recover --dir '" + str(folder).replace("'", "''") + "'",
+            )
+            self.assertIn("it''s'", service.retained_recover_command(folder, windows=True))
+
+    def test_the_powershell_command_doubles_every_single_quote_character(self):
+        """Issue #774 round 17: PowerShell's single-quoted string also ends at
+        the typographic quotes U+2018, U+2019, U+201A and U+201B (its
+        tokenizer's single-quote set), so each one is doubled like `'`. One
+        left alone made the command fail to parse; two named another folder.
+        This checks the text against that documented set; PowerShell itself
+        is not run here."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Name\u2019s \u2018a\u2019 \u201ab\u201b it's"
+            doubled = "Name\u2019\u2019s \u2018\u2018a\u2019\u2019 \u201a\u201ab\u201b\u201b it''s"
+            self.assertEqual(
+                service.retained_recover_command(folder, windows=True),
+                f"shrinkray retained recover --dir '{tmp}{os.sep}{doubled}'",
+            )
+
+    def test_doctor_tells_the_truth_about_a_retained_original_without_staging(self):
+        """Issue #774 review, finding 2: a retained original with NO staging
+        copy is a completed swap whose new file is gone - the recover command
+        would discover nothing, so the finding says what is on disk instead
+        of promising a restore."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            retained = replace.retained_path_for(movie)
+            retained.write_bytes(b"ORIGINAL")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].issue, "source missing, original retained")
+            self.assertIn(str(retained), findings[0].detail or "")
+            self.assertNotIn("retained recover", findings[0].detail or "")
+            self.assertIsNone(findings[0].command)
+
+    def test_doctor_never_offers_to_clean_up_a_staging_only_source(self):
+        """Issue #774 round 7, finding 2: a missing source with ONLY its
+        staging copy left is never produced by ShrinkRay's own swap - the
+        retained original was removed from outside, and the staging copy may
+        be the file's only content. Doctor names the manual step, with no
+        command and no "orphaned" wording."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            movie = root / "gone.mkv"  # never created
+            staged = replace.staging_path_for(movie)
+            staged.write_bytes(b"NEW")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertEqual(findings[0].issue, "source missing, only a staging copy remains")
+            detail = findings[0].detail or ""
+            self.assertIn("may be the file's only content", detail)
+            self.assertIn(str(staged), detail)
+            self.assertIn(f"rename it to '{movie}'", detail)
+            self.assertNotIn("retained recover", detail)
+            self.assertIsNone(findings[0].command)
+            self.assertNotIn("orphaned", findings[0].issue + detail)
+            self.assertTrue(staged.exists())
+
+    def test_doctor_reports_a_dead_staging_copy_beside_a_present_source(self):
+        """Issue #774 round 3, finding 3: a crash during the stage's long
+        copy leaves a partial staging file beside an untouched source - the
+        most common orphan. Past the scratch floor (one hour of silence; a
+        live copy writes continuously) doctor names it and the command."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "present.mkv"
+            movie.write_bytes(b"ORIGINAL")
+            staged = replace.staging_path_for(movie)
+            staged.write_bytes(b"PARTIAL")
+            long_ago = time.time() - service.SCRATCH_STALE_SECONDS - 60
+            os.utime(staged, (long_ago, long_ago))
+            db.upsert_file(self.connection, self._record(str(movie)))
+            findings = service.doctor(self.connection)
+            self.assertEqual([f.issue for f in findings], ["orphaned staging copy"])
+            self.assertEqual(findings[0].movie, str(movie))
+            self.assertIn(str(staged), findings[0].detail or "")
+            self.assertIn(
+                service.retained_recover_command(movie.parent),
+                findings[0].detail or "",
+            )
+            self.assertEqual(findings[0].command, service.retained_recover_command(movie.parent))
+
+    def test_doctor_stays_silent_on_a_fresh_staging_copy(self):
+        """A staging copy younger than the floor may be a running encode's
+        stage: reporting it would exit doctor 1 on a healthy host."""
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "present.mkv"
+            movie.write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"COPYING")
+            db.upsert_file(self.connection, self._record(str(movie)))
+            self.assertEqual(service.doctor(self.connection), [])
+
     def test_doctor_reports_stale_scratch_workdirs(self):
         """Issue #440: crash debris in the configured scratch (stale probe
         workdirs) is a finding with its byte weight and age - and NOTHING
