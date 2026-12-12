@@ -787,6 +787,19 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn("symbolic link", result["outcomes"][0]["error"])
         self.assertEqual(other.read_bytes(), before)
 
+    def test_a_hard_link_at_the_target_name_is_refused(self) -> None:
+        """Round 9: a hard link at the mirrored file name shares the inode of
+        another library source, so the encode's write would overwrite it."""
+        other = self.movies[1]
+        before = other.read_bytes()
+        (self.out / "A").mkdir()
+        os.link(other, self.out / "A" / self.movies[0].name)
+        job_a = self._watcher_jobs()[0]
+        result = self._run(job_a, encode=AssertionError("a refused target must not encode"))
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("hard link", result["outcomes"][0]["error"])
+        self.assertEqual(other.read_bytes(), before)
+
     def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
         """A file standing where the mirrored subfolder belongs: the file is
         skipped with the reason, and the next file still encodes."""
