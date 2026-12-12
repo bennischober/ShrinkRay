@@ -2768,7 +2768,7 @@ class TestDb(unittest.TestCase):
 
     def test_the_printed_recover_command_survives_shell_metacharacters(self):
         """Issue #774 round 10, finding 2: a folder name may hold `$`, a
-        backtick, `"`, a space and `'`; inside plain double quotes a POSIX
+        backtick, `"`, a backslash, a space and `'`; inside plain double quotes a POSIX
         shell expands the first two. The printed command's argument, split as
         a shell would, is the exact folder."""
         import shlex
@@ -2776,7 +2776,7 @@ class TestDb(unittest.TestCase):
         from shrinkray import replace, service
 
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s'
+            folder = Path(tmp).resolve() / 'a $HOME `id` "x" it\'s back\\slash'
             folder.mkdir()
             movie = folder / "gone.mkv"  # never created
             replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
