@@ -78,7 +78,7 @@ Then the behaviour: a file whose encode would not be smaller is not replaced; th
 
 ## 9. Two modes, one engine
 
-- The one-shot CLI on a machine with no resident process, no data folder and no database (`instance.sh run` without `--data`): the line `run` prints afterwards names what landed in `/data`; anything beyond the seeded `config.json` breaks the invariant.
+- The one-shot CLI on a machine with no resident process, no data folder and no database (`instance.sh run` without `--data`): the line `run` prints afterwards names what landed in `/data`, read as `surfaces.md` B says (`config.json` and an empty `manual-encodes/` are by design; a `metadata.db` breaks the invariant).
 - The one-shot CLI while the resident instance runs on the same folder: the lock, and what each side tells its operator.
 - The watcher re-decides a changed file from a fresh scan: replace a planned file with different content under the same name and check the old plan is not applied to it.
 

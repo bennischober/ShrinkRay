@@ -74,8 +74,18 @@ def inventory_rows(path: Path) -> list[tuple[str, str]]:
         elif line.startswith("- [ ] "):
             rows.append((section, line[6:].replace("|", "/")))
         elif "INVENTORY ERROR" in line:
-            sys.exit(
-                f"ledger.py: inventory.md reports an error in section '{section}' - fix inventory.sh first"
+            # the sweep edits no tracked file (SKILL.md ground rules): the gap
+            # becomes a row to fill by hand, never a ledger that is not written
+            print(
+                f"ledger.py: inventory section '{section}' did not complete - its row says what to do",
+                file=sys.stderr,
+            )
+            rows.append(
+                (
+                    section,
+                    "INVENTORY ERROR: this section's reader failed - list its items here by hand "
+                    "from the code, and name the script's gap in the report's follow-up work",
+                )
             )
     return rows
 
@@ -95,9 +105,14 @@ def probe_rows() -> list[tuple[str, str]]:
 def state_rows() -> list[str]:
     """Resident mode's lifecycle steps (section C) and the dashboard's states (section D)."""
     text = (SKILL / "references" / "surfaces.md").read_text(encoding="utf-8")
-    lifecycle = text.split("Lifecycle, each step", 1)[1].split("\n\n", 2)[1]
-    # the states themselves, not the recipes for reaching them that follow
-    states = text.split("**States.**", 1)[1].split("**Truth.**", 1)[0].split("How to reach", 1)[0]
+    try:
+        lifecycle = text.split("Lifecycle, each step", 1)[1].split("\n\n", 2)[1]
+        # the states themselves, not the recipes for reaching them that follow
+        states = (
+            text.split("**States.**", 1)[1].split("**Truth.**", 1)[0].split("How to reach", 1)[0]
+        )
+    except IndexError:  # a heading moved: handled as "no rows" below
+        lifecycle = states = ""
     rows = [
         "C. " + re.sub(r"^\d+\.\s*", "", line).strip()
         for line in lifecycle.splitlines()
@@ -105,7 +120,11 @@ def state_rows() -> list[str]:
     ]
     rows += ["D. " + line[2:].strip() for line in states.splitlines() if line.startswith("- ")]
     if not rows:
-        sys.exit("ledger.py: no states found in surfaces.md - its headings moved; fix state_rows()")
+        print("ledger.py: no states found in surfaces.md - its headings moved", file=sys.stderr)
+        rows = [
+            "C/D. STATES NOT READ: surfaces.md's headings moved - enter the states of its "
+            "sections C and D here by hand, and name the gap in the report's follow-up work"
+        ]
     return [row.replace("|", "/")[:200] for row in rows]
 
 

@@ -5,8 +5,10 @@
 # here, so a surface added since the last sweep cannot be skipped unnoticed.
 #
 # Every section is a best-effort read of where things live today. A section
-# that prints nothing means the code moved: find its new home, fix this script
-# and say so in the report - an empty section is never "nothing to test".
+# that prints nothing means the code moved: find its new home, add its rows to
+# the ledger by hand, and name this script's gap in the report's follow-up
+# work (a sweep edits no tracked file) - an empty section is never "nothing to
+# test".
 #
 # Usage: inventory.sh            (prints markdown checklist rows)
 set -uo pipefail
@@ -24,7 +26,7 @@ py_rows() {
         printf '%s\n' "$out" | rows
     else
         printf '%s\n' "$out" | sed 's/^/    /'
-        echo "**INVENTORY ERROR: the section above did not complete - fix scripts/inventory.sh before trusting this list**"
+        echo "**INVENTORY ERROR: the section above did not complete - add its rows to the ledger by hand and name the gap in the report**"
     fi
 }
 

@@ -20,9 +20,13 @@
 #                                             command runs in an empty working
 #                                             directory, instances/NAME/cwd, so
 #                                             whatever it writes there stays
-#                                             visible. /data is mounted only with
-#                                             --data. Runs may share a NAME (same
-#                                             library and image); up never reuses one.
+#                                             visible. /data is the instance's
+#                                             data folder with --data, otherwise
+#                                             a new empty folder per run
+#                                             (instances/NAME/data-unasked.*),
+#                                             listed afterwards. Runs may share a
+#                                             NAME (same library and image); up
+#                                             never reuses one.
 #   instance.sh ls                            the sweep's containers
 #   instance.sh url|token|dir NAME            base URL, dashboard token, instance folder
 #   instance.sh logs NAME [docker-logs args]
@@ -355,13 +359,18 @@ case "$subcommand" in
         # instance's data folder is mounted only on request: the one-shot CLI
         # must work without a database (hard invariant 9). The image gives
         # every command a writable /data, which --rm would throw away unseen,
-        # so without --data a freshly emptied folder of the sweep's own takes
+        # so without --data a new empty folder of the sweep's own takes
         # its place and what the command left there is printed afterwards.
+        for arg in "${docker_args[@]}"; do
+            case "$arg" in *:/data | *:/data:*) die "run mounts /data itself: use --data for the instance's data folder" ;; esac
+        done
         if [ "$with_data" = 1 ]; then
             docker_args+=(--volume "$dir/data:/data")
         else
-            unasked="$dir/data-unasked"
-            rm -rf "$unasked" && mkdir -p "$unasked"
+            # a new folder per run, never an emptied one: emptying can fail on
+            # files the container's user wrote, and two runs under one NAME
+            # would empty each other's /data
+            unasked="$(mktemp -d "$dir/data-unasked.XXXXXX")" || die "cannot create a /data folder in $dir"
             docker_args+=(--volume "$unasked:/data")
         fi
         rc=0
@@ -369,7 +378,7 @@ case "$subcommand" in
             --volume "$media_spec" "${scratch_mount[@]}" --volume "$dir/output:/output" \
             --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}" || rc=$?
         if [ "$with_data" != 1 ]; then
-            echo "run: left in /data without --data (only a seeded config.json is expected): $(ls -A "$unasked" | tr '\n' ' ')" >&2
+            echo "run: left in /data without --data ($unasked; config.json and an empty manual-encodes/ are by design, a metadata.db is not): $(ls -A "$unasked" | tr '\n' ' ')" >&2
         fi
         exit "$rc"
         ;;
