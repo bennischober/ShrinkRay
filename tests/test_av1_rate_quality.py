@@ -149,6 +149,14 @@ class TestBdRateMath(unittest.TestCase):
         self.assertAlmostEqual(result.value, -50.0, places=6)
         self.assertEqual(result.render(), "-50.00%")
 
+    def test_the_overlap_is_the_common_quality_range(self) -> None:
+        result = self.sweep.bd_rate(self._curve(1.0), self._curve(2.0))
+        self.assertEqual(result.overlap, (80.0, 86.0))
+        not_computable = self.sweep.bd_rate(
+            self._curve(1.0), [(quality + 20.0, rate) for quality, rate in self._curve(1.0)]
+        )
+        self.assertIsNone(not_computable.overlap)
+
     def test_tied_points_are_not_computable(self) -> None:
         tied = [(80.0, 1000), (80.0, 2000), (84.0, 4000), (86.0, 8000)]
         result = self.sweep.bd_rate(tied, self._curve(1.0))

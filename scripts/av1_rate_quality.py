@@ -197,6 +197,7 @@ class BdRate:
 
     value: float | None
     note: str
+    overlap: tuple[float, float] | None = None
 
     def render(self) -> str:
         """Formats the value for the results table."""
@@ -759,7 +760,7 @@ def bd_rate(reference: list[tuple[float, float]], test: list[tuple[float, float]
         for start, end in itertools.pairwise(ordered_knots)
     )
     average = difference / (high - low)
-    return BdRate((10.0**average - 1.0) * 100.0, "")
+    return BdRate((10.0**average - 1.0) * 100.0, "", (low, high))
 
 
 def _format_crop(crop: tuple[int, int, int, int] | None) -> str:
@@ -817,15 +818,22 @@ def _write_bd_rates(label: str, rows: list[ResultRow], configs: tuple[str, ...])
     """Appends the BD-rate of each configuration pair to the results file."""
     with RESULT_FILE.open("a", encoding="utf-8") as handle:
         handle.write(f"\n### BD-rate: {label}\n\n")
-        handle.write("| pair | BD-rate | note |\n")
-        handle.write("|---|---|---|\n")
+        handle.write("| pair | BD-rate | overlap | note |\n")
+        handle.write("|---|---|---|---|\n")
         for index, reference in enumerate(configs):
             for test in configs[index + 1 :]:
                 result = bd_rate(
                     [(row.vmaf, row.encoded_bytes) for row in rows if row.config == reference],
                     [(row.vmaf, row.encoded_bytes) for row in rows if row.config == test],
                 )
-                handle.write(f"| {test} vs {reference} | {result.render()} | {result.note} |\n")
+                overlap = (
+                    "none"
+                    if result.overlap is None
+                    else f"{result.overlap[0]:.4f}-{result.overlap[1]:.4f}"
+                )
+                handle.write(
+                    f"| {test} vs {reference} | {result.render()} | {overlap} | {result.note} |\n"
+                )
 
 
 def sweep_source(
