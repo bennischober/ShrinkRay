@@ -149,6 +149,27 @@ class TestBdRateMath(unittest.TestCase):
         self.assertAlmostEqual(result.value, -50.0, places=6)
         self.assertEqual(result.render(), "-50.00%")
 
+    def test_a_curved_rate_curve_uses_the_natural_spline(self) -> None:
+        # Hand-computed natural cubic spline through log10(bytes) = 2, 2.1,
+        # 2.4, 3.0 at VMAF 80..83 (unit spacing). The moment equations
+        # 4*M1 + M2 = 6*0.2 and M1 + 4*M2 = 6*0.3 give M1 = 0.2, M2 = 0.4,
+        # and the integral over a piece is h*(y_i + y_i+1)/2 -
+        # h**3*(M_i + M_i+1)/24: 7.0 - 1.2/24 = 6.95 over [80, 83]. The test
+        # curve is the straight line from 2 to 3 (integral 7.5), so the BD-rate
+        # is 10 ** ((7.5 - 6.95) / 3) - 1. Linear interpolation of the
+        # reference would give 7.0 and a different value, so this pins the
+        # curvature term the straight-line curves above never reach.
+        logs = [2.0, 2.1, 2.4, 3.0]
+        reference = [(80.0 + index, 10**value) for index, value in enumerate(logs)]
+        test = [(80.0 + index, 10 ** (2.0 + index / 3.0)) for index in range(4)]
+        _, _, second = self.sweep._natural_cubic_spline(reference)
+        for got, expected in zip(second, (0.0, 0.2, 0.4, 0.0), strict=True):
+            self.assertAlmostEqual(got, expected, places=9)
+        result = self.sweep.bd_rate(reference, test)
+        self.assertEqual(result.note, "")
+        self.assertIsNotNone(result.value)
+        self.assertAlmostEqual(result.value, (10 ** ((7.5 - 6.95) / 3.0) - 1.0) * 100.0, places=6)
+
     def test_the_overlap_is_the_common_quality_range(self) -> None:
         result = self.sweep.bd_rate(self._curve(1.0), self._curve(2.0))
         self.assertEqual(result.overlap, (80.0, 86.0))
