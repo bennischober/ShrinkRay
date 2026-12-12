@@ -388,8 +388,9 @@ database (the resident app's, or a run with `--db`); a stateless one-shot run re
 nothing, so its originals are found by that suffix on disk. `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
 swap a crash interrupted; a folder another encoder is working in is left alone and named,
-and the command then exits 1. The resident app runs the same walk over its folders at
-every start. Deleting an original is your own action, once you are satisfied with the
+and the command then exits 1 (as it does when a folder could not be read or a file could
+not be moved). The resident app runs the same walk over its folders in the background at
+every start, and every encode first resolves an interrupted swap in the folder it works in. Deleting an original is your own action, once you are satisfied with the
 result.
 
 ### `doctor` — check the toolchain and the library

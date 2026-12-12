@@ -39,7 +39,7 @@ from shrinkray.engine.scan import (
     scan_movies,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
-from shrinkray.logger import file_scope, log, log_error
+from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -1132,8 +1132,11 @@ def retained(
             log_error(f"left '{folder}' alone: {reason}")
         for path, reason in report.failed.items():
             log_error(f"'{path}' {reason}")
-        if report.held or report.failed:
-            # a folder left unrecovered is not success, whatever was resolved
+        for path, reason in report.unreadable.items():
+            log_warning(f"skipped '{path}': {reason}")
+        if report.held or report.failed or report.unreadable:
+            # a folder left unrecovered, or not even inspected, is not success
+            # for a command asked to inspect exactly this tree
             raise typer.Exit(1)
         if not report.resolved:
             console.print(f"[green]No interrupted swap in '{directory}'.[/green]")

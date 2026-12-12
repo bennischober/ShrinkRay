@@ -10,6 +10,7 @@ module pins the routes and the wiring so no field can silently disappear.
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -265,11 +266,33 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
     def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
         source = self._interrupt(self.root / "Movies" / "Title (2020)")
-        with mock.patch.object(app_module.threading, "Timer") as timer:
-            app_module._recover_interrupted_swaps()
+        stop = mock.Mock(spec=threading.Event)
+        app_module._recover_interrupted_swaps(stop)
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         self.assertFalse(replace.staging_path_for(source).exists())
-        timer.assert_not_called()
+        stop.wait.assert_not_called()  # nothing held: no retry is armed
+
+    def test_boot_runs_the_recovery_off_the_boot_path(self) -> None:
+        """Round 4, finding 2: the walk can take minutes on a large library,
+        so run_app hands it to a thread and goes on to bind the server."""
+        with (
+            mock.patch.object(app_module, "allow_roots"),
+            mock.patch.object(app_module, "AppState") as app_state,
+            mock.patch.object(app_module, "auto_backlog"),
+            mock.patch.object(app_module, "start_watch"),
+            mock.patch.object(app_module, "_serve_forever"),
+            mock.patch.object(app_module.threading, "Thread") as thread,
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(Path(self.tmp.name) / "test.db")
+        recovery = [
+            call
+            for call in thread.call_args_list
+            if call.kwargs.get("target") is app_module._recover_interrupted_swaps
+        ]
+        self.assertEqual(len(recovery), 1)
+        self.assertEqual(recovery[0].kwargs["args"], (app_state.return_value.app_shutdown,))
+        self.assertTrue(recovery[0].kwargs["daemon"])
 
     def test_every_outcome_is_logged_by_its_full_path(self) -> None:
         """Round 3, finding 1: restores AND discards are logged with the
@@ -280,10 +303,37 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         kept.write_bytes(b"ORIGINAL")
         replace.staging_path_for(kept).write_bytes(b"PARTIAL")
         with mock.patch.object(app_module, "log") as log:
-            app_module._recover_interrupted_swaps()
+            app_module._recover_interrupted_swaps(threading.Event())
         lines = [call.args[0] for call in log.call_args_list]
         self.assertIn(f"swap recovery: '{restored}' restored the original", lines)
         self.assertIn(f"swap recovery: '{kept}' discarded an orphaned staging copy", lines)
+
+    def test_an_unreadable_folder_is_one_warning_never_an_error(self) -> None:
+        """Round 4, finding 2: a folder the walk cannot list (a system
+        folder on a drive root) is a warning once per boot - not an error,
+        and not again at the retry."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        blocked = self.root / "System Folder"
+        blocked.mkdir()
+        held_source = self._interrupt(self.root / "Title")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")  # live: forces a retry
+        stop = mock.Mock(spec=threading.Event)
+        stop.wait.return_value = False
+        blocked.chmod(0o000)
+        try:
+            with (
+                mock.patch.object(app_module, "log_warning") as log_warning,
+                mock.patch.object(app_module, "log_error") as log_error,
+            ):
+                app_module._recover_interrupted_swaps(stop)
+        finally:
+            blocked.chmod(0o755)
+        stop.wait.assert_called_once()
+        mentions = [c.args[0] for c in log_warning.call_args_list if str(blocked) in c.args[0]]
+        self.assertEqual(len(mentions), 1, mentions)
+        log_error.assert_not_called()
 
     def test_a_held_folder_is_left_alone_and_retried_after_the_stale_window(self) -> None:
         """Round 3, finding 2: a folder whose encode slot is held is not
@@ -293,31 +343,41 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         source = self._interrupt(self.root / "Title")
         dead = source.parent / ".shrinkray_encode.lock"
         dead.write_text("1 watch deadbeef0000", encoding="ascii")  # fresh mtime
-        with (
-            mock.patch.object(app_module.threading, "Timer") as timer,
-            mock.patch.object(app_module, "log_warning") as log_warning,
-        ):
-            app_module._recover_interrupted_swaps()
-        self.assertFalse(source.exists())
-        self.assertTrue(replace.staging_path_for(source).exists())
+
+        def window_passes(seconds: float) -> bool:
+            # the boot left the folder alone; now the window passes and the
+            # dead run's lock is stale by the lock module's own rule
+            self.assertEqual(seconds, lock_mod.stale_window_seconds())
+            self.assertFalse(source.exists())
+            self.assertTrue(replace.staging_path_for(source).exists())
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = mock.Mock(spec=threading.Event)
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            app_module._recover_interrupted_swaps(stop)
         warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
         self.assertIn(f"left '{source.parent}' alone", warnings)
-        delay, retry = timer.call_args.args[0], timer.call_args.args[1]
-        self.assertEqual(delay, lock_mod.stale_window_seconds())
-        timer.return_value.start.assert_called_once()
-        # the window passes: the dead run's lock is now stale by the lock
-        # module's own rule, and the retry takes the slot
-        long_ago = time.time() - lock_mod.stale_window_seconds() - 60
-        os.utime(dead, (long_ago, long_ago))
-        retry(*timer.call_args.kwargs["args"])
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
 
-    def test_a_folder_still_held_at_the_retry_is_reported_with_the_command(self) -> None:
+    def test_a_shutdown_during_the_wait_skips_the_retry(self) -> None:
+        source = self._interrupt(self.root / "Title")
+        (source.parent / ".shrinkray_encode.lock").write_text("1 watch x", encoding="ascii")
+        stop = mock.Mock(spec=threading.Event)
+        stop.wait.return_value = True
+        app_module._recover_interrupted_swaps(stop)
+        self.assertFalse(source.exists())
+
+    def test_a_folder_still_held_at_the_retry_is_named_with_the_command(self) -> None:
         source = self._interrupt(self.root / "Title")
         held = lock_mod.acquire_encode_slot(source.parent, holder="rival-encode")
         self.addCleanup(lock_mod.release_encode_slot, held)
-        with mock.patch.object(app_module, "log_error") as log_error:
-            app_module._retry_held_swap_recovery([source.parent])
+        stop = mock.Mock(spec=threading.Event)
+        stop.wait.return_value = False
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            app_module._recover_interrupted_swaps(stop)
         self.assertTrue(replace.staging_path_for(source).exists())
-        errors = " ".join(call.args[0] for call in log_error.call_args_list)
-        self.assertIn(f'shrinkray retained recover --dir "{source.parent}"', errors)
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn(f'shrinkray retained recover --dir "{source.parent}"', warnings)

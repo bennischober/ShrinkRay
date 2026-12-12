@@ -1835,15 +1835,20 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
-def _recover_swaps_under(directories: list[Path]) -> list[Path]:
+def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) -> list[Path]:
     """Runs the swap recovery over each directory and logs every outcome.
 
     Every path recovery touched, and every path it could not, is logged with
-    its full path (issue #774's criterion): an operator reading the boot log
-    must be able to find each file without guessing its folder.
+    its full path (issue #774's criterion): an operator reading the log must
+    be able to find each file without guessing its folder. A folder the walk
+    cannot list (a system folder on a drive root, another user's trash) is a
+    warning, logged once per boot: the scan skips such folders silently, and
+    repeating them at the retry would bury the lines that matter.
 
     Args:
         directories (list[Path]): The trees to walk.
+        report_unreadable (bool): Whether to log the folders that could not
+            be listed.
 
     Returns:
         list[Path]: The folders left alone because their encode slot was held.
@@ -1858,56 +1863,58 @@ def _recover_swaps_under(directories: list[Path]) -> list[Path]:
         )
         for source, outcome in report.resolved.items():
             log(f"swap recovery: '{source}' {outcome}")
-        for path, reason in report.failed.items():
-            log_error(f"swap recovery: '{path}' {reason}")
+        for source, reason in report.failed.items():
+            log_error(f"swap recovery: '{source}' {reason}")
+        if report_unreadable:
+            for path, reason in report.unreadable.items():
+                log_warning(f"swap recovery skipped '{path}': {reason}")
         for folder, reason in report.held.items():
             log_warning(f"swap recovery left '{folder}' alone: {reason}")
             held.append(Path(folder))
     return held
 
 
-def _recover_interrupted_swaps() -> None:
-    """Resolves swaps interrupted by a crash, per allowlisted root.
+def _recover_interrupted_swaps(stop: threading.Event) -> None:
+    """Resolves swaps interrupted by a crash under every allowlisted root.
 
     An unattended daemon will be killed mid-swap eventually, so the recovery
-    path is part of the feature, not a follow-up. Each root's tree is walked
-    once at startup; `replace.recover_directory` restores an interrupted
-    original and discards only its own orphaned staging copies, never in a
-    folder whose encode slot is held.
+    path is part of the feature, not a follow-up. `run_app` runs this in a
+    background thread: a walk of a large library on a slow mount takes
+    minutes (issue #774 round 4, finding 2), and the dashboard must answer -
+    and the container's healthcheck pass - meanwhile. Running beside the
+    worker and the watcher is safe because neither side touches a folder
+    without its encode slot: the walk recovers each folder under
+    `try_encode_slot`, and every encode recovers its folder on taking the slot
+    (`engine.lock.guard_encodes`). A scan that reaches a file before the walk
+    does counts it missing once; the scan's grace (`db.MISSING_GRACE`) keeps
+    the row, and the next scan that sees the file resets the counter.
 
     A folder held at boot is retried once, after the lock's stale window: the
     run a crash interrupted mid-swap held that very folder's slot, and its
-    lock stays live for that window after the restart (a hard kill leaves the
-    lock to its heartbeat). Recovering through it at boot could equally hit a
-    live encoder in another process, so the retry waits for the lock module's
-    own death rule instead of guessing. A folder still held then belongs to a
-    running encoder and is reported with the command that redoes it.
+    lock stays live for that window after a quick restart. A folder held at
+    the retry has a live holder, which recovered it on taking the slot; it
+    is still named, with the command, in case that holder is a build that
+    predates the recovery on acquisition.
+
+    Args:
+        stop (threading.Event): Set on shutdown; ends the wait for the retry.
     """
     from shrinkray.engine.lock import stale_window_seconds
 
-    held = _recover_swaps_under(list(_allowed_roots))
+    held = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
     if not held:
         return
     log_warning(
         f"swap recovery retries {len(held)} held folder(s) in "
         f"{stale_window_seconds() / 60:.0f} min, once their encode locks can be judged"
     )
-    retry = threading.Timer(stale_window_seconds(), _retry_held_swap_recovery, args=(held,))
-    retry.name = "swap-recovery-retry"
-    retry.daemon = True
-    retry.start()
-
-
-def _retry_held_swap_recovery(folders: list[Path]) -> None:
-    """The one deferred retry of the folders the boot recovery left alone.
-
-    Args:
-        folders (list[Path]): The folders whose slot was held at boot.
-    """
-    for folder in _recover_swaps_under(folders):
-        log_error(
-            f"swap recovery gave up on '{folder}' after its retry (the reason is "
-            f'the line above); redo it once that is resolved: shrinkray retained recover --dir "{folder}"'
+    if stop.wait(stale_window_seconds()):
+        return
+    for folder in _recover_swaps_under(held, report_unreadable=False):
+        log_warning(
+            f"swap recovery: '{folder}' is still held after the retry; its holder "
+            "recovers it on taking the slot - if a source there is still missing, "
+            f'run: shrinkray retained recover --dir "{folder}"'
         )
 
 
@@ -2051,7 +2058,14 @@ def run_app(
     # phase 2): loading config.py no longer mutates process state as a side
     # effect
     apply_config(load_config(config_file=config_file))
-    _recover_interrupted_swaps()
+    # off the boot path: the walk can take minutes on a large library, and it
+    # is safe beside the worker and the watcher (see the function)
+    threading.Thread(
+        target=_recover_interrupted_swaps,
+        args=(state.app_shutdown,),
+        name="swap-recovery",
+        daemon=True,
+    ).start()
     # the resume runs before the worker and before the backlog (issue #622):
     # an interrupted row is re-queued as the first work of this start, with no
     # dependence on app.auto_backlog

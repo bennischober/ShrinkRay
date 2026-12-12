@@ -996,6 +996,24 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
+        """Round 4, finding 4: a discard that failed is not a success."""
+        from shrinkray import replace
+
+        self.source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(self.source).unlink()
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name.endswith(replace.STAGING_SUFFIX):
+                raise PermissionError(13, "in use", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

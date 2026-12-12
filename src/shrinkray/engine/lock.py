@@ -48,7 +48,8 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
-from shrinkray.logger import log_error, log_warning
+from shrinkray.logger import log, log_error, log_warning
+from shrinkray.replace import recover_folder
 
 # how often the holder proves it is still alive (a touch of the lock file)
 _HEARTBEAT_SECONDS = 60.0
@@ -472,6 +473,30 @@ def try_encode_slot(directory: Path, holder: str) -> Iterator[str | None]:
         release_encode_slot(lock, token)
 
 
+def _recover_held_folder(folder: Path) -> None:
+    """Puts back the interrupted swaps in a folder this run now holds.
+
+    A run killed mid-swap leaves its source path empty and its lock live for
+    the stale window. Whoever takes that folder's slot next - typically the
+    watcher, reclaiming the stale lock for another file in the same season
+    or film folder - owns the folder and is the one that can recover it
+    safely, before it stages anything of its own (issue #774 round 4,
+    finding 1). Failures are logged, not raised: they concern other files
+    than the one this run encodes, and the boot recovery and `shrinkray
+    retained recover` report the same state.
+
+    Args:
+        folder (Path): The folder whose slot was just taken.
+    """
+    report = recover_folder(folder)
+    for source, outcome in report.resolved.items():
+        log(f"swap recovery: '{source}' {outcome}")
+    for source, reason in report.failed.items():
+        log_error(f"swap recovery: '{source}' {reason}")
+    for path, reason in report.unreadable.items():
+        log_warning(f"swap recovery: '{path}' {reason}")
+
+
 @contextlib.contextmanager
 def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     """Context manager around a whole encode run (all entry points).
@@ -481,6 +506,10 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     A beat that finds the lock taken over, or that cannot write, is reported
     once and the run continues UNGUARDED: this context manager cannot stop an
     encode already in progress, so the operator has to act on that message.
+
+    On taking the slot it first resolves the interrupted swaps directly in
+    the directory (`replace.recover_folder`): the holder owns the folder, so
+    it is the one run that may put back what a crash left there (#774).
 
     Args:
         output_dir (Path): The directory the run writes into.
@@ -517,6 +546,7 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     refresher = threading.Thread(target=_refresh, name="encode-lock-refresh", daemon=True)
     refresher.start()
     try:
+        _recover_held_folder(lock.parent)
         yield lock
     finally:
         stop.set()

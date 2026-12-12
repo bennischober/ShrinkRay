@@ -726,11 +726,14 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     Composes existing primitives into one report (B6): dead paths,
     soft-missing counters, encode rows whose output vanished, sources that
     no longer probe cleanly, orphaned outputs (an encode row's output
-    file whose source row is gone), the interrupted-swap states with the
-    command that resolves them (a missing source's retained original or
-    staging copy, a dead staging copy beside a present source; issue #774),
-    and stale probe-scratch workdirs on the configured scratch root (crash
-    debris; ``stale_scratch_findings``).
+    file whose source row is gone), the interrupted-swap states (issue
+    #774) - a missing source with its retained original AND staging copy,
+    a missing source with only a staging copy, and a staging copy silent
+    past the scratch floor beside a present source each name the recover
+    command; a missing source whose retained original has NO staging copy
+    names the original's path and no command, because the recover command
+    would not find it - and stale probe-scratch workdirs on the configured
+    scratch root (crash debris; ``stale_scratch_findings``).
     Read-only: doctor never repairs, delete-flagging stays the scan's job
     (grace period semantics).
 

@@ -230,18 +230,25 @@ def swap(source: Path, staged: Path) -> Path:
     return retained
 
 
-def _discard(path: Path) -> None:
+def _discard(path: Path) -> bool:
     """Removes a partial staging file this module created.
 
     Never a source: only ever called with a `staging_path_for` result.
 
     Args:
         path (Path): The staging file to remove.
+
+    Returns:
+        bool: True when the file is gone; False when it could not be removed
+        (the error is logged). `stage` raises its own error either way;
+        `recover` must not report a discard that did not happen.
     """
     try:
         path.unlink(missing_ok=True)
     except OSError as error:
         log_error(f"could not remove the staging file '{path}': {error}")
+        return False
+    return True
 
 
 def recover(source: Path) -> str:
@@ -268,6 +275,10 @@ def recover(source: Path) -> str:
     Returns:
         str: A short description of the state found ("clean" when the
         directory holds no interrupted swap).
+
+    Raises:
+        OSError: A rename failed, or the staging copy could not be removed
+            (the message says whether the original was restored first).
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
@@ -277,14 +288,20 @@ def recover(source: Path) -> str:
     if source_exists and not staged_exists:
         return "clean"
     if source_exists and staged_exists:
-        _discard(staged)
+        if not _discard(staged):
+            raise OSError(f"the staging copy '{staged}' could not be removed (logged above)")
         return "discarded an orphaned staging copy"
     if retained_exists and staged_exists:
         os.rename(retained, source)
-        _discard(staged)
+        if not _discard(staged):
+            raise OSError(
+                f"original restored, but the staging copy '{staged}' could not be "
+                "removed (logged above)"
+            )
         return "restored the original"
     if staged_exists:
-        _discard(staged)
+        if not _discard(staged):
+            raise OSError(f"the staging copy '{staged}' could not be removed (logged above)")
         return "discarded an orphaned staging copy"
     if retained_exists:
         return "source missing with its original retained"
@@ -299,20 +316,72 @@ FolderClaim = Callable[[Path], AbstractContextManager[str | None]]
 
 @dataclass(frozen=True)
 class RecoveryReport:
-    """What one recovery walk did, and what it left alone and why.
+    """What one recovery pass did, and what it left alone and why.
 
     Attributes:
         resolved: source path => what recovery did for it ("restored the
             original", "discarded an orphaned staging copy").
         held: folder path => why its swaps were left untouched: another
             encoder holds the folder's slot, or the slot could not be taken.
-        failed: path => the error that stopped the recovery of that source,
-            or the read of that folder; the walk went on past it.
+        failed: source path => the error that stopped its recovery (a
+            refused rename, a staging copy that could not be removed).
+        unreadable: folder path => why it could not be listed; the walk went
+            on past it, and a swap inside it was not seen.
     """
 
     resolved: dict[str, str] = field(default_factory=dict)
     held: dict[str, str] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
+    unreadable: dict[str, str] = field(default_factory=dict)
+
+
+def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryReport) -> None:
+    """Recovers the swaps of one folder whose slot the caller holds.
+
+    Args:
+        folder (Path): The folder.
+        staged_names (list[str]): The staging files' names directly in it.
+        report (RecoveryReport): Where each outcome is recorded.
+    """
+    for name in staged_names:
+        source = folder / name[: -len(STAGING_SUFFIX)]
+        try:
+            outcome = recover(source)
+        except OSError as error:
+            report.failed[str(source)] = f"recovery stopped: {error}"
+            continue
+        if outcome != "clean":
+            report.resolved[str(source)] = outcome
+
+
+def recover_folder(folder: Path) -> RecoveryReport:
+    """Resolves the interrupted swaps directly in one folder (not below it).
+
+    The caller must hold the folder's encode slot: `engine.lock.guard_encodes`
+    calls this on taking it, so whichever run takes a folder next - the
+    watcher reclaiming a crashed run's stale lock for another file there, a
+    job, a CLI encode - first puts back what the crash left (issue #774
+    round 4, finding 1), before it stages anything of its own.
+
+    Args:
+        folder (Path): The folder whose slot the caller holds.
+
+    Returns:
+        RecoveryReport: What was resolved and failed, by full path; a folder
+        that cannot be listed is in `unreadable`.
+    """
+    report = RecoveryReport()
+    try:
+        names = sorted(
+            entry.name
+            for entry in os.scandir(folder)
+            if entry.name.endswith(STAGING_SUFFIX) and not entry.is_dir()
+        )
+    except OSError as error:
+        report.unreadable[str(folder)] = f"could not be read: {error}"
+        return report
+    _recover_staged(folder, names, report)
+    return report
 
 
 def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
@@ -332,9 +401,10 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     swap's siblings belong to a running stage or swap while one holds the
     folder, and discarding its staging copy or restoring its original
     mid-swap would destroy work or a file. A held folder is left alone and
-    reported. One failure - an unreadable folder, a rename the filesystem
-    refuses - is reported with its path and the walk goes on, so one bad
-    folder never strands the recoverable swaps after it.
+    reported; its holder recovers it on taking the slot (`recover_folder`).
+    One failure - an unreadable folder, a rename the filesystem refuses, a
+    staging copy that cannot be removed - is reported with its path and the
+    walk goes on, so one bad folder never strands the swaps after it.
 
     Args:
         directory (Path): The directory to inspect.
@@ -342,14 +412,15 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
             recovery of its swaps (`engine.lock.try_encode_slot`).
 
     Returns:
-        RecoveryReport: What was resolved, held and failed, by full path.
+        RecoveryReport: What was resolved, held, failed and unreadable, by
+        full path.
     """
     report = RecoveryReport()
     if not directory.is_dir():
         return report
 
     def unreadable(error: OSError) -> None:
-        report.failed[str(error.filename or directory)] = f"could not be read: {error}"
+        report.unreadable[str(error.filename or directory)] = f"could not be read: {error}"
 
     for folder, subfolders, files in os.walk(directory, onerror=unreadable):
         subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
@@ -360,13 +431,5 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
             if held_because is not None:
                 report.held[folder] = held_because
                 continue
-            for name in staged_names:
-                source = Path(folder) / name[: -len(STAGING_SUFFIX)]
-                try:
-                    outcome = recover(source)
-                except OSError as error:
-                    report.failed[str(source)] = f"could not be recovered: {error}"
-                    continue
-                if outcome != "clean":
-                    report.resolved[str(source)] = outcome
+            _recover_staged(Path(folder), staged_names, report)
     return report
