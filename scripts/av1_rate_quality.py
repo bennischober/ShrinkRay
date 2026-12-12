@@ -4,7 +4,8 @@ The measurement the #821 skip verdicts rest on. One 8-second window of one film
 measured HandBrake's SVT-AV1 (4.1.0, tune VQ) about 2 VMAF below ffmpeg's
 libsvtav1 (4.2.0-dev, tune PSNR) at a comparable size, with the SVT-AV1 version
 and HandBrake's own settings moving at once. This script measures rate-quality
-curves on real films, scored the way the product scores, for three configurations:
+curves on real films for three configurations, scored with the product's VMAF
+recipe over the sweep's own windows (not the product's per-film window count):
 
 - ``hb-vq``: ``build_encode_command`` exactly as the product's probe runs it
   (SVT-AV1 preset 5, HandBrake's default tune).
@@ -40,9 +41,11 @@ The method mirrors the product, not a second scoring path:
   tune are pinned from what actually ran, never from memory. When both HandBrake
   configurations report the same tune, the run stops: the tune comparison would
   say nothing.
-- BD-rate between each configuration pair is the standard Bjontegaard integral over
-  the overlapping VMAF range, with a natural cubic spline (piecewise cubic) of
-  log10(bytes) against VMAF. It prints "not computable" for tied points,
+- BD-rate between each configuration pair is a piecewise variant of the
+  Bjontegaard metric: a natural cubic spline of log10(video bytes) against VMAF
+  per configuration, the difference integrated over the overlapping VMAF range
+  (Bjontegaard's original fits one cubic polynomial per curve, so the two can
+  give different magnitudes). It prints "not computable" for tied points,
   non-monotone curves, fewer than four points, or non-overlapping quality ranges.
 
 Results append to ``test_media/scratch/av1_rate_quality.md``: a row per
@@ -732,9 +735,10 @@ def _spline_integral(
 def bd_rate(reference: list[tuple[float, float]], test: list[tuple[float, float]]) -> BdRate:
     """Computes the BD-rate of ``test`` against ``reference``.
 
-    The standard Bjontegaard integral: a piecewise cubic (natural cubic spline)
-    fit of log10(video bytes) against VMAF, integrated over the overlapping
-    quality range. A negative value means ``test`` needs fewer bytes at equal
+    A piecewise variant of the Bjontegaard metric: a natural cubic spline fit
+    of log10(video bytes) against VMAF per curve (not Bjontegaard's single
+    cubic polynomial), the difference integrated over the overlapping quality
+    range. A negative value means ``test`` needs fewer bytes at equal
     quality.
 
     Args:

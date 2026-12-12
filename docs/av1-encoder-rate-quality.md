@@ -6,11 +6,11 @@
 
 ## Why
 
-Issue #820's two grainy 1080p h264 films were skipped at the default required VMAF of 96. On the product's own CRF search, 33 four-second windows per film, the probes reached **95.87** and **95.82** at the CRF floor of 14 and the verdict was `target unreachable` (#820's measurement, re-checked below).
+Issue #820's two grainy 1080p h264 films were skipped at the default required VMAF of 96. On the product's own CRF search (one four-second window per 240 s of runtime: 33 windows for the 2015 film and 34 for the 2011 film, see Corpus), the probes reached **95.87** and **95.82** at the CRF floor of 14 and the verdict was `target unreachable` (#820's measurement, re-checked below).
 
 Issue #821's one-window observation was that HandBrake's SVT-AV1 (4.1.0, tune VQ) scored about 2 VMAF below ffmpeg's `libsvtav1` (4.2.0-dev, tune PSNR) at a comparable size on one 8-second window of one grainy film. Two things moved at once - the SVT-AV1 version and HandBrake's own encoder settings - and one window of one film is not a measurement. #443 had measured a much smaller gap between the same two encoders on a different film, so the effect could be content-dependent (grain).
 
-This sweep measures rate-quality curves on five real films, scored with the product's VMAF recipe and sample windows, for three configurations. It is a measurement, not a change: it cannot by itself say which encoder the product should use.
+This sweep measures rate-quality curves on five real films, for three configurations, scored with the product's VMAF recipe over eight windows the product's own extractor cuts - not the product's per-film window count (see "The sampling divergence"). It is a measurement, not a change: it cannot by itself say which encoder the product should use.
 
 ## Tolerance / acceptance
 
@@ -19,7 +19,7 @@ The product's decision is the measurement: a file is skipped when the CRF search
 - **A candidate for flipping a skip** is a configuration whose 8-window sweep reaches VMAF >= 96 at a CRF >= 14, the product's floor (`DEFAULT_CRF_RANGE = (14, 70)`, `engine/search.py:61`). The crossing CRF and its VMAF are read from the canonical results file.
 - **A crossing only at CRF 10** (below the floor) is not a candidate without a floor change. **No crossing at all** is not a candidate either: the arm's ceiling is below the target.
 - **The verdict itself comes only from the product's own `plan` at target 96.** A candidate flips a skip only if that plan picks a CRF >= 14 and the predicted saving clears the 15 % minimum. The #820 re-check below is that test for the two films.
-- **A different measurement is not a verdict.** The sweep's 8-window means and the product's 33-window means are different measurements; the sweep mean is never substituted for the product's decision number. The measured divergence is in "The sampling divergence".
+- **A different measurement is not a verdict.** The sweep's 8-window means and the product's per-film window means (one window per 240 s of runtime) are different measurements; the sweep mean is never substituted for the product's decision number. The measured divergence is in "The sampling divergence".
 - **Measurement sanity:** every film/configuration has all eight ladder points, video bytes strictly fall as CRF rises, and VMAF never rises by more than 0.3 between ladder steps. The monotonicity check printed `PASS: 5 sources x 3 configs x 8 CRFs; bytes strictly fall and VMAF never rises by > 0.3`.
 
 ## What you need
@@ -31,7 +31,7 @@ The product's decision is the measurement: a file is skipped when the CRF search
 | SVT-AV1 in HandBrake, `hb-vq` | `4.1.0`, tune VQ | the encoder and tune the product ships |
 | SVT-AV1 in HandBrake, `hb-psnr` | `4.1.0`, tune PSNR | the same version with HandBrake's `tune=1` |
 | SVT-AV1 in ffmpeg, `ffmpeg` | `4.2.0-151-g5ed9ffbcb`, tune PSNR | the newer encoder ffmpeg carries |
-| Runtime image | `ghcr.io/bennischober/shrinkray:latest`, digest `sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b` | the container the sweep ran in |
+| Runtime image | `ghcr.io/bennischober/shrinkray@sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b`, labelled `org.opencontainers.image.version=v0.6.1` | the container the sweep and the #820 re-check ran in; pulled as `:latest` before v0.7.0 moved that tag, so `:latest` no longer names it (see Procedure) |
 
 The versions are pinned from the encoder's own startup banner, captured per configuration on every film - the `SVT [version]` and `SVT [config]` lines, not `--version` alone. The banner check also confirms the two HandBrake arms really differ: `hb-vq` reports tune VQ and `hb-psnr` reports tune PSNR on all five films; the script stops the run when both report the same tune.
 
@@ -39,17 +39,19 @@ The versions are pinned from the encoder's own startup banner, captured per conf
 
 The local media pool was first filtered through the product's own eligibility gates - SDR transfer, at least the 1080p class, a whitelisted source codec, not AV1 - and then picked for character. Ten candidates were ffprobed; eight were eligible; two were excluded as HDR (`smpte2084`). The five below have complete 3-configuration x 8-CRF curves. No filename appears in this document (AGENTS.md); the films are named by role.
 
-| Role | Source | Crop (top,bottom,left,right) | Duration |
-|---|---|---|---|
-| the grainy 2015 WEBDL 1080p film | 1920x1080 h264 8-bit | `138,138,0,0` | 2 h 11 min |
-| the grainy 2011 WEBDL 1080p film | 1920x1080 h264 8-bit | `140,140,0,0` | 2 h 13 min |
-| the 4K 10-bit epic film | 3840x2160 HEVC Main 10 | `260,264,0,0` | 3 h 10 min |
-| the clean-digital 1080p film (the replacement) | 1920x1080 h264 8-bit | none | 2 h 02 min |
-| the low-bitrate 1080p 10-bit HEVC film | 1920x1080 HEVC Main 10 | `140,140,0,0` | 2 h 30 min |
+| Role | Source | Crop (top,bottom,left,right) | Duration | ffprobe duration (s) | Product windows (rule) |
+|---|---|---|---|---:|---:|
+| the grainy 2015 WEBDL 1080p film | 1920x1080 h264 8-bit | `138,138,0,0` | 2 h 11 min | 7893.792 | 33 |
+| the grainy 2011 WEBDL 1080p film | 1920x1080 h264 8-bit | `140,140,0,0` | 2 h 13 min | 7976.301 | 34 |
+| the 4K 10-bit epic film | 3840x2160 HEVC Main 10 | `260,264,0,0` | 3 h 10 min | 11373.376 | 48 |
+| the clean-digital 1080p film (the replacement) | 1920x1080 h264 8-bit | none | 2 h 02 min | 7291.968 | 31 |
+| the low-bitrate 1080p 10-bit HEVC film | 1920x1080 HEVC Main 10 | `140,140,0,0` | 2 h 30 min | 8973.012 | 38 |
 
-Durations are rounded to the nearest minute from the ffprobe runtimes.
+The ffprobe duration is the container (`format`) duration the product reads (`probe_duration_seconds`, `tools/ffprobe.py`), from the corpus ffprobe run; the Duration column rounds it to the nearest minute. The product-windows column is the count the product's `plan` derives from that duration when no `sample_count` is set: `max(1, ceil(duration / sample_every))` (`sample_count_for`, `engine/search.py`) with `DEFAULT_SAMPLE_EVERY = 240.0` (`config.py`), the same at the commits the #820 measurement and its re-check ran. The counts are derived, not observed: the `plan` logs do not print the window count. #820's body states 33 windows for both of its films; the rule gives 33 for the 2015 film (7893.792 / 240 = 32.9) and 34 for the 2011 film (7976.301 / 240 = 33.2). Only the two #820 films were run on the product's path; the other three counts say what that path would use.
 
 The clean-digital film is the replacement for a fourth pool candidate, the 4K 8-bit 60 fps comedy: it was eligible but failed the frame-count alignment gate on its first CRF-10 window (reference 252 frames vs encoded 251), the run reported the source skipped and exited 1, and the replacement was measured. The product's nearest-timestamp pairing would have scored that pair; the sweep's stricter alignment gate is what excluded it, not the product's measurement. The swap is recorded, not silently dropped; it leaves the five-film corpus with one 4K film (10-bit) and no 4K 8-bit or 60 fps film.
+
+The pool was picked for resolution, bit depth, frame rate and bitrate. Issue #821 asked for films of different character - grain, clean digital, animation, dark - and the corpus covers grain (the two #820 films) and clean digital, but has no animated film (the content #584's decision covers) and no film picked as dark content; the selection screened for neither. Both gaps are under Not established.
 
 ## Method
 
@@ -61,24 +63,26 @@ The clean-digital film is the replacement for a fourth pool candidate, the 4K 8-
 - **Crop:** the product's own detector, `crop_bars_or_fallback(detect_crop_summary_cached(movie, None, cancel, bit_depth=d), lambda: detect_crop_rect(movie, workdir, cancel=cancel, bit_depth=d))`; no second cropdetect implementation. The timeline pass and the sampled fallback both take the run's cancel event.
 - **VMAF:** each encoded window is measured against its reference window with `measure_vmaf(..., crop=crop, recipe=vmaf_recipe(...))`; the score is libvmaf's pooled mean, and a row is the mean of the eight window means (the product's mean-of-means statistic). The model follows the post-crop dimensions and the source depth: `vmaf_v0.6.1.json` for the 1080p films, `vmaf_4k_v0.6.1.json` for the 4K epic film.
 - **Bytes:** the sum of the video stream's packet sizes (`ffprobe -select_streams v:0 -show_entries packet=size`), for the encoded output and for the source windows; the source sum is the same quantity the gate's ratio is built from, measured over the sweep's own windows.
+- **BD-rate:** each configuration's eight ladder points are taken as log10(encoded video bytes) against VMAF (VMAF on the x-axis, so the result is a byte difference at equal quality) and fitted with a natural cubic spline through every point (second derivative zero at both ends; `_natural_cubic_spline` in the script). The difference of the two fitted curves is integrated over the overlap of the two VMAF ranges - from the higher of the two minima to the lower of the two maxima - exactly, by Simpson's rule between consecutive points of either curve (each such interval lies inside one cubic piece of both splines); the mean difference over the overlap's width is reported as (10^mean - 1) x 100 % (`bd_rate`). This is a piecewise variant of Bjontegaard's metric, not his original form: the original fits one cubic polynomial per curve, and a common piecewise variant uses a monotone (PCHIP) interpolant. Recomputed from this document's four-decimal tables (a check made for this document, not a script feature), PCHIP agrees with every BD-rate below within 0.11 points, and a single cubic polynomial agrees in sign on all 15 pairs but moves four of them by more than one point: the 2015 film's `hb-psnr vs hb-vq` -1.03 % -> -2.37 % and `ffmpeg vs hb-vq` -28.52 % -> -29.89 %, and the low-bitrate film's `hb-psnr vs hb-vq` -5.56 % -> -14.83 % and `ffmpeg vs hb-vq` -40.12 % -> -45.54 %. Where a reading below rests on one of those magnitudes, it says so.
 - **Alignment:** a frame-count mismatch between an encoded window and its reference refuses the score and skips the source. This is the one scoring divergence from the product: the product's libvmaf filter pairs frames by timestamp with `shortest=true:ts_sync_mode=nearest` (`src/shrinkray/tools/vmaf.py`), so it would score such a pair; the sweep's gate (the `scripts/vmaf_parity.py` gate) is stricter. No measured window in the five-film corpus hit it; the one candidate that did was replaced (see Corpus).
 - **Bounds:** each encode has a 1800 s timeout; a failed encode or measurement is reported, the source is skipped, and the run exits non-zero. The outer container run is bounded by `timeout 21600`.
 
 ## Procedure
 
-Run from the checkout root, in the runtime image, with the worktree's `src/` and `scripts/` mounted read-only and the media mounted read-only. The source path is written as `<film inside /media>` and the label as `<role label>` because no media filename may appear in docs (AGENTS.md); every mount and flag is the todo-6 command.
+Run from the checkout root, in the runtime image, with the checkout's `src/` and `scripts/` mounted read-only and the media mounted read-only. The source path is written as `<film inside /media>` and the label as `<role label>` because no media filename may appear in docs (AGENTS.md); every mount and flag is the one the sweep ran. The image is named by its digest: the sweep pulled it as `ghcr.io/bennischober/shrinkray:latest` while v0.6.1 was the latest release, and the release workflow moves `:latest` to every new release (v0.7.0 pins a different ffmpeg), so the tag no longer names the image that ran.
 
 ```sh
-SRC="<lane-B worktree>/src"
-SCRIPTS="<lane-B worktree>/scripts"
-MEDIA="<checkout>/test_media"
-EV="<checkout>/.omo/evidence/fix-771-821/task-6"
+SRC="<checkout>/src"
+SCRIPTS="<checkout>/scripts"
+MEDIA="<media folder>"
+EV="<scratch folder>"   # writable; one subdirectory per film
+IMAGE="ghcr.io/bennischober/shrinkray@sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b"
 
 # Pilot first: one film, 2 windows, 2 CRFs, all 3 configurations.
 timeout 21600 docker run --rm --entrypoint /app/.venv/bin/python \
   -v "$SRC:/app/src:ro" -v "$SCRIPTS:/app/scripts:ro" \
   -v "$MEDIA:/media:ro" -v "$EV/scratch-pilot:/app/test_media/scratch" \
-  ghcr.io/bennischober/shrinkray:latest /app/scripts/av1_rate_quality.py \
+  "$IMAGE" /app/scripts/av1_rate_quality.py \
   --source "<film inside /media>" --windows 2 \
   --crf 20,30 --config hb-vq,hb-psnr,ffmpeg \
   --label "pilot grainy 2015 WEBDL 1080p" ; echo EXIT:$?
@@ -87,18 +91,21 @@ timeout 21600 docker run --rm --entrypoint /app/.venv/bin/python \
 timeout 21600 docker run --rm --entrypoint /app/.venv/bin/python \
   -v "$SRC:/app/src:ro" -v "$SCRIPTS:/app/scripts:ro" \
   -v "$MEDIA:/media:ro" -v "$EV/scratch/<film>:/app/test_media/scratch" \
-  ghcr.io/bennischober/shrinkray:latest /app/scripts/av1_rate_quality.py \
+  "$IMAGE" /app/scripts/av1_rate_quality.py \
   --source "<film inside /media>" --windows 8 \
   --crf 10,14,18,22,26,30,34,40 --config hb-vq,hb-psnr,ffmpeg \
   --label "<role label>" ; echo EXIT:$?
 ```
 
-At most two containers ran at once; each 4K film was paired with a 1080p film. Each per-film run writes its own `av1_rate_quality.md`; merge the five under one header (the header names the five files) into the canonical `test_media/scratch/av1_rate_quality.md`, then check it before reading the curves:
+At most two containers ran at once; each 4K film was paired with a 1080p film. Each per-film run writes its own `av1_rate_quality.md` into its scratch subdirectory; merge the five measured films' files - named one by one, so a replaced candidate's file is never swept in - under one header that lists them, into the canonical `test_media/scratch/av1_rate_quality.md`, then check it before reading the curves:
 
 ```sh
+FILMS=("<film 1 dir>" "<film 2 dir>" "<film 3 dir>" "<film 4 dir>" "<film 5 dir>")
 {
-  printf '# AV1 rate-quality sweep — five real films\n\n'
-  for f in "$EV"/scratch/*/av1_rate_quality.md; do cat "$f"; done
+  printf '# AV1 rate-quality sweep — five real films\n\nPer-film results files:\n'
+  for film in "${FILMS[@]}"; do printf -- '- `%s`\n' "$EV/scratch/$film/av1_rate_quality.md"; done
+  printf '\n'
+  for film in "${FILMS[@]}"; do cat "$EV/scratch/$film/av1_rate_quality.md"; done
 } > test_media/scratch/av1_rate_quality.md
 
 python3 - test_media/scratch/av1_rate_quality.md <<'PY'
@@ -120,7 +127,7 @@ print("PASS: 5 sources x 3 configs x 8 CRFs; bytes strictly fall and VMAF never 
 PY
 ```
 
-The script appends every row as it is measured, so a long run keeps what finished and an interruption loses nothing already measured. The results file is gitignored; the per-film raw files are preserved under `.omo/evidence/fix-771-821/task-6/scratch/`.
+The script appends every row as it is measured, so a long run keeps what finished and an interruption loses nothing already measured. The results file and the per-film files live under ignored or local folders and are not tracked; this document's tables are the repository's record of them.
 
 ## Results
 
@@ -303,9 +310,9 @@ Negative means the first-named configuration needs fewer bytes at equal quality.
 - On the grainy 2011 film only ffmpeg's SVT-AV1 4.2 reaches VMAF 96 in the sweep: **96.6883 (96.69) at CRF 14**, with a **-62.32%** BD-rate against `hb-vq` over VMAF 90.7538-95.2684 (entirely below the target 96). Both HandBrake arms ceiling below 96: **95.2684** (`hb-vq`) and **94.8983** (`hb-psnr`), both at CRF 10. The version/pipeline gap dominates there.
 - On the grainy 2015 film all three arms cross 96 at CRF 14 in the sweep: `hb-vq` **96.6621**, `hb-psnr` **96.1341**, ffmpeg **96.9403**. The product's own 33-window path reads **95.87** for `hb-vq` at CRF 14 and still skips; see "The sampling divergence".
 - On the 4K 10-bit epic film all three cross 96 at CRF 26-30; HandBrake is slightly ahead (ffmpeg vs `hb-vq` **+2.03%** BD-rate).
-- On the clean-digital 1080p film all three cross 96 at CRF 14; the tune effect is largest there (`hb-psnr` vs `hb-vq` **-10.93%**, ffmpeg vs `hb-vq` **+10.57%**).
-- On the low-bitrate 1080p 10-bit HEVC film all three cross 96 at CRF 22-30; ffmpeg is ahead (ffmpeg vs `hb-vq` **-40.12%**).
-- The tune effect is small on both grainy films (`hb-psnr` vs `hb-vq` **-1.03%** and **-1.87%**) but content-dependent (**-10.93%** on the clean-digital film, **+0.83%** on the 4K epic film, **-5.56%** on the low-bitrate film).
+- On the clean-digital 1080p film all three cross 96 at CRF 14; the tune effect is largest there under the spline (`hb-psnr` vs `hb-vq` **-10.93%**, ffmpeg vs `hb-vq` **+10.57%**) - a single cubic polynomial would rank the low-bitrate film's tune effect larger (see Method).
+- On the low-bitrate 1080p 10-bit HEVC film all three cross 96 at CRF 22-30; ffmpeg is ahead (ffmpeg vs `hb-vq` **-40.12%**; -45.54 % with a single cubic polynomial, the same direction - see Method).
+- The tune effect is small on both grainy films (`hb-psnr` vs `hb-vq` **-1.03%** and **-1.87%**) but content-dependent (**-10.93%** on the clean-digital film, **+0.83%** on the 4K epic film, **-5.56%** on the low-bitrate film). The small grainy-film magnitudes and the low-bitrate one depend on the interpolation: a single cubic polynomial gives -2.37 % and -2.52 % on the grainy films and -14.83 % on the low-bitrate film (see Method); the sign of every tune effect is the same under all three interpolations.
 
 ### The CRF crossing and the product's floor
 
@@ -319,28 +326,28 @@ The product's search bottom is CRF 14 (`DEFAULT_CRF_RANGE = (14, 70)`, `engine/s
 | the clean-digital 1080p film (the replacement) | CRF 14 (96.8844) | CRF 14 (96.5351) | CRF 14 (96.0432) | no arm needs CRF < 14 |
 | the low-bitrate 1080p 10-bit HEVC film | CRF 22 (96.0861) | CRF 22 (96.1038) | CRF 30 (96.1475) | no arm needs CRF < 14 |
 
-No film has a configuration whose only 96 crossing is below the floor in the 8-window sweep: every crossing is at CRF 14 or above, or absent. So the floor is not what blocks a 96 crossing in the sweep. The two #820 skips are not a floor effect: the product's 33-window path reads **95.87** and **95.82** at CRF 14 and stops. The 2011 HandBrake arms never reach 96 even at CRF 10 in the sweep; whether a lower floor would make the product's path reach 96 is not measured (the product never probes below CRF 14) and is under Not established. The 2011 HandBrake (`hb-vq`) arm reads **94.5616** over the 8-window sweep and **95.82** over the product's 33-window path - a sampling difference, not a floor or encoder-ceiling effect. The ffmpeg arm crosses 96 at CRF 14 in the sweep only; it has never been run on the product's path (the product encodes with HandBrake), so it has no product-path verdict. On the 2015 film, #820's own window reaches 96.06 only at CRF 6, at 36.0 MB against that window's 26.3 MB of source video: the crossing exists below the floor but lands above the source size, so the 15 % minimum saving, not the floor, kills it.
+No film has a configuration whose only 96 crossing is below the floor in the 8-window sweep: every crossing is at CRF 14 or above, or absent. So the floor is not what blocks a 96 crossing in the sweep. That is a statement about the sweep only. The product's path reads **95.87** (2015 film) and **95.82** (2011 film) at CRF 14, stops there and was never probed below it; whether a lower floor would let either #820 film reach 96 on that path and still clear the 15 % minimum is under Not established. The 2011 HandBrake (`hb-vq`) arm reads **94.5616** at CRF 14 over the 8-window sweep and **95.82** over the product's 34-window path: a sampling difference (see "The sampling divergence"). Both 2011 HandBrake arms stay below 96 even at CRF 10 in the sweep. The ffmpeg arm crosses 96 at CRF 14 in the sweep only; it has never been run on the product's path (the product encodes with HandBrake), so it has no product-path verdict. For the 2015 film, #820 adds a one-window observation from a third measurement (one 8 s window, lossless reference, plain libvmaf - neither the sweep's windows nor the product's): that window reached 96.06 only at CRF 6, at 36.0 MB against its 26.3 MB of source video, so on that one window the crossing lands above the source size. One window is not a verdict, and the sweep reads differently: over its eight windows `hb-vq` reaches 96.6621 at CRF 14 with 43,481,429 of 120,044,364 sampled source bytes, a 63.8 % saving.
 
 ## The sampling divergence
 
-The sweep's 8-window means and the product's 33-window decision path are **different measurements**, and this document never substitutes one for the other.
+The sweep's 8-window means and the product's decision path (33 windows for the 2015 film, 34 for the 2011 film) are **different measurements**, and this document never substitutes one for the other.
 
-- The sweep extracts 8 four-second windows spread 10-90 % of the runtime. The product's `plan` extracts one four-second window every 240 s (`quality.sample_every`, #651); #820 records **33 windows** for these two films. Different windows, different count, different mean.
+- The sweep extracts 8 four-second windows spread 10-90 % of the runtime. The product's `plan` extracts one four-second window every 240 s (`quality.sample_every`, #651): by the rule in Corpus, **33 windows** for the 2015 film and **34** for the 2011 film (#820's body states 33 for both; the 2011 film's 7976.301 s runtime gives 34). Different windows, different count, different mean.
 - The difference is not a constant offset and changes sign:
   - the grainy 2015 film, `hb-vq` at CRF 14: **96.6621 (96.66)** over the 8-window sweep, **95.87** over the product's 33-window path;
-  - the grainy 2011 film, `hb-vq` at CRF 14: **94.5616 (94.56)** over the 8-window sweep, **95.82** over the product's 33-window path.
-- Therefore the sweep mean is **never** the product's decision number. The product's decision at 96 is the 33-window plan; the sweep only names a candidate configuration. "The #820 re-check" below reports the product's own numbers.
+  - the grainy 2011 film, `hb-vq` at CRF 14: **94.5616 (94.56)** over the 8-window sweep, **95.82** over the product's 34-window path.
+- Therefore the sweep mean is **never** the product's decision number. The product's decision at 96 is its own plan over its per-film windows; the sweep only names a candidate configuration. "The #820 re-check" below reports the product's own numbers.
 
 ## The #820 re-check
 
-Both #820 films were re-run on the product's own decision path at the default target 96, with no database: `shrinkray plan <film> --target-vmaf 96` in the runtime image, the branch's `src/` mounted read-only and each film mounted read-only. The product's path uses **33 four-second windows** (#820's measurement), not the sweep's eight windows.
+Both #820 films were re-run on the product's own decision path at the default target 96, with no database: `shrinkray plan <film> --target-vmaf 96` in the runtime image, the branch's `src/` mounted read-only and each film mounted read-only. The product's path uses one four-second window per 240 s of runtime - **33** for the 2015 film and **34** for the 2011 film by the rule in Corpus - not the sweep's eight windows.
 
 | Film | Probe (CRF -> VMAF) | Verdict at 96 | Predicted saving |
 |---|---|---|---|
 | the grainy 2015 WEBDL 1080p film | 42 -> 87.85; 25 -> 93.30; 14 -> 95.87 | skip (`target unreachable`) | none (the search ends before the size verdict) |
 | the grainy 2011 WEBDL 1080p film | 42 -> 88.92; 25 -> 93.75; 14 -> 95.82 | skip (`target unreachable`) | none (the search ends before the size verdict) |
 
-The numbers reproduce #820's recorded curve exactly (same image and toolchain: v0.6.1, HandBrake 1.11.2, ffmpeg N-127957 with libvmaf). The run logs show `(target VMAF 96.0)`, three probe lines per film, the exact `Plan for '<film>': skip (target unreachable)` line and a `skip` table row at CRF 14 with VMAF 95.87 / 95.82; `EXIT:0`. They contain no `--db`, no `metadata.db` and no `probe cache hit`, so the verdict is a fresh measurement. Both films still skip at the default target after the sweep.
+The numbers reproduce #820's recorded curve exactly (the re-check ran in the image named by digest in "What you need"; #820 records the same toolchain: the v0.6.1 image's HandBrake 1.11.2 and ffmpeg N-127957 with libvmaf). The run logs show `(target VMAF 96.0)`, three probe lines per film, the exact `Plan for '<film>': skip (target unreachable)` line and a `skip` table row at CRF 14 with VMAF 95.87 / 95.82; `EXIT:0`. They contain no `--db`, no `metadata.db` and no `probe cache hit`, so the verdict is a fresh measurement. Both films still skip at the default target after the sweep.
 
 ## What this establishes, and what it does not
 
@@ -349,26 +356,27 @@ The numbers reproduce #820's recorded curve exactly (same image and toolchain: v
 1. Complete 8-window curves on five real films (120 points), monotonic and within the 0.3 VMAF sanity bound; versions and tunes pinned from each run's SVT banner, and the two HandBrake arms verified to differ in tune.
 2. On the grainy 2011 film, only ffmpeg's SVT-AV1 4.2 reaches 96 in the sweep (96.6883 at CRF 14), while both HandBrake arms ceiling below it (95.2684 / 94.8983 at CRF 10); the version/pipeline gap dominates there (-62.32 % BD-rate against `hb-vq`, integrated over VMAF 90.7538-95.2684).
 3. On the grainy 2015 film all three arms cross 96 at CRF 14 in the sweep (`hb-vq` 96.6621, `hb-psnr` 96.1341, ffmpeg 96.9403), but the product's own 33-window path reads 95.87 for `hb-vq` at CRF 14 and skips.
-4. On the 4K 10-bit epic film HandBrake is slightly ahead (ffmpeg vs `hb-vq` +2.03 % BD-rate); on the low-bitrate 10-bit HEVC film ffmpeg is ahead (ffmpeg vs `hb-vq` -40.12 %); on the clean-digital film HandBrake is ahead (ffmpeg vs `hb-vq` +10.57 %).
-5. The tune effect is small on both grainy films (-1.03 % and -1.87 % BD-rate for `hb-psnr` vs `hb-vq`) but content-dependent (-10.93 % on the clean-digital film, +0.83 % on the 4K epic film, -5.56 % on the low-bitrate film).
+4. On the 4K 10-bit epic film HandBrake is slightly ahead (ffmpeg vs `hb-vq` +2.03 % BD-rate); on the low-bitrate 10-bit HEVC film ffmpeg is ahead (ffmpeg vs `hb-vq` -40.12 %, -45.54 % with a single cubic polynomial); on the clean-digital film HandBrake is ahead (ffmpeg vs `hb-vq` +10.57 %).
+5. The tune effect is small on both grainy films (-1.03 % and -1.87 % BD-rate for `hb-psnr` vs `hb-vq`) but content-dependent (-10.93 % on the clean-digital film, +0.83 % on the 4K epic film, -5.56 % on the low-bitrate film). The magnitudes are the spline's: a single cubic polynomial gives -2.37 %, -2.52 % and -14.83 % for the two grainy films and the low-bitrate film, which would make the low-bitrate film's tune effect the largest; the signs do not change (see Method).
 6. Both #820 films still skip at target 96 on the product's own path: 95.87 / 95.82 at CRF 14, with no predicted saving.
 
 **Not established:**
 
 - **The version/settings split.** The three configurations bound the confound but do not resolve it (tracked in [#832](https://github.com/bennischober/ShrinkRay/issues/832)). `hb-vq` against `hb-psnr` is the tune effect at one version (4.1.0); ffmpeg against `hb-vq` moves both the SVT-AV1 version (4.2.0 against 4.1.0) and the pipeline/settings (ffmpeg's own defaults). No same-version cross-build was run, so the 2011 film's -62.32 % gap (over VMAF 90.7538-95.2684) cannot be attributed to the version, to HandBrake's settings, or to their combination.
-- **The product-path floor question on the 2011 film.** The sweep's 8-window means never reach 96 at CRF 10, but the product's 33-window path was not probed below CRF 14, so whether a lower floor would reach 96 there is unmeasured. The 2015 film's own window measurement is the size argument above.
-- **Whether a configuration change would flip a product skip.** The 2011 ffmpeg arm crosses 96 at CRF 14 in the 8-window sweep, but that is a sweep measurement only: the product's own 33-window path reads 95.82 for the HandBrake (`hb-vq`) arm and still skips, and the ffmpeg arm has never been run on the product's path (the product encodes with HandBrake); the 4K epic and clean-digital films favor HandBrake, and the low-bitrate film favors ffmpeg. No single configuration wins on all five, so a blanket change is not supported. A per-film choice would be a new product rule and needs its own decision against invariant 6; no configuration change is proposed here.
+- **The product-path floor question on both #820 films.** The product's path was not probed below CRF 14 on either film (95.87 and 95.82 there), so whether a lower floor would reach 96 on that path, and whether the result would still clear the 15 % minimum, is unmeasured. The other measurements do not settle it: on the 2011 film the HandBrake arms' 8-window means stay below 96 even at CRF 10; on the 2015 film #820's one-window observation (96.06 only at CRF 6, above that window's source bytes) and the 8-window sweep (`hb-vq` 96.6621 at CRF 14, a 63.8 % saving over the sampled windows) point in different directions, and neither is the product's measurement.
+- **Whether a configuration change would flip a product skip.** The 2011 ffmpeg arm crosses 96 at CRF 14 in the 8-window sweep, but that is a sweep measurement only: the product's own 34-window path reads 95.82 for the HandBrake (`hb-vq`) arm and still skips, and the ffmpeg arm has never been run on the product's path (the product encodes with HandBrake); the 4K epic and clean-digital films favor HandBrake, and the low-bitrate film favors ffmpeg. No single configuration wins on all five, so a blanket change is not supported. A per-film choice would be a new product rule and needs its own decision against invariant 6; no configuration change is proposed here.
 - **The low-bitrate film's product-path verdict at 96.** Only its 8-window sweep was measured; it was not re-run on the product's own path.
 - **The 4K 8-bit / 60 fps leg.** The eligible 4K 8-bit 60 fps film failed the frame-count alignment gate (reference 252 vs encoded 251) and was replaced by the clean-digital 1080p film; the product's nearest-timestamp pairing would have scored that pair, so the sweep's stricter gate is what excluded it, not the product's measurement; the five-film corpus has no 4K 8-bit or 60 fps film.
 - **Whole-film savings.** The sweep's saving column is against the eight sampled windows' video bytes, not the whole film; the product's #820 re-check has no predicted size because the search ends at `target unreachable` before the size verdict.
-- **The product's 33-window decision on the other three films.** Their sweep curves are candidates; only the two #820 films were re-checked on the product's own path.
+- **The product's decision on the other three films.** Their sweep curves are candidates; only the two #820 films were re-checked on the product's own path (which would use 48, 31 and 38 windows on the 4K epic, clean-digital and low-bitrate films).
+- **Animation and dark content.** #821 names both; the corpus has neither (see Corpus), so these curves say nothing about how the three configurations compare on animated or predominantly dark films. #832 carries them as part of its re-run.
 - **Other tunes or HandBrake-specific settings.** The sweep covers HandBrake's default tune (VQ), HandBrake's `tune=1` (PSNR), and ffmpeg's default PSNR; other tunes and other HandBrake `--encopts` are not measured.
 
 ## Proposed follow-up issue (filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832))
 
-This spike proposes **no** encoder, preset, tune, target-VMAF or configuration change. The data do not support a blanket one: the 4K epic and the clean-digital film favor HandBrake, the low-bitrate film favors ffmpeg, and the 2011 film's ffmpeg advantage is an 8-window sweep measurement with no product-path verdict (the product encodes with HandBrake, whose 33-window path reads 95.82 and skips). A configuration change would need its own decision against invariant 6.
+This spike proposes **no** encoder, preset, tune, target-VMAF or configuration change. The data do not support a blanket one: the 4K epic and the clean-digital film favor HandBrake, the low-bitrate film favors ffmpeg, and the 2011 film's ffmpeg advantage is an 8-window sweep measurement with no product-path verdict (the product encodes with HandBrake, whose 34-window path reads 95.82 and skips). A configuration change would need its own decision against invariant 6.
 
-The measurement gap that remains is the version/settings split and the product-path verdicts the #820 re-check did not cover. Filed issue:
+The measurement gaps that remain are the version/settings split, the product-path verdicts the #820 re-check did not cover, and the two content kinds the corpus lacks. Filed issue:
 
 **Title:** Separate SVT-AV1 4.2 from HandBrake's pipeline on the same film, then re-check the remaining three films on the product's path
 
@@ -376,10 +384,10 @@ The measurement gap that remains is the version/settings split and the product-p
 
 **Why it matters.** If the gap is the version, a newer HandBrake would gain savings on grainy films; if it is HandBrake's settings, a setting change could gain them; if neither, the target is the honest ceiling. The product's encoder choice is a `needs-human-review` area.
 
-**Proposal (a measurement, not a change).** Build or obtain a HandBrake with SVT-AV1 4.2 (or an ffmpeg with 4.1) and run the same 8-window CRF 10-40 ladder on the two grainy films; then run `shrinkray plan <film> --target-vmaf 96` on the low-bitrate, the 4K epic and the clean-digital films on the product's own 33-window path. Record the rows and BD-rate pairs in `docs/av1-encoder-rate-quality.md`.
+**Proposal (a measurement, not a change).** Build or obtain a HandBrake with SVT-AV1 4.2 (or an ffmpeg with 4.1) and run the same 8-window CRF 10-40 ladder on the two grainy films; then run `shrinkray plan <film> --target-vmaf 96` on the low-bitrate, the 4K epic and the clean-digital films on the product's own path (by the rule in Corpus, 38, 48 and 31 windows); and run the 8-window ladder on at least one animated and one predominantly dark film, the two characters #821 named that the corpus lacks. Record the rows and BD-rate pairs in `docs/av1-encoder-rate-quality.md`.
 
-**Acceptance criteria.** The same-version cross-build separates the version effect from HandBrake's settings on the two grainy films; the product-path runs record the three remaining verdicts at target 96; no configuration change is made by the issue itself.
+**Acceptance criteria.** The same-version cross-build separates the version effect from HandBrake's settings on the two grainy films; the product-path runs record the three remaining verdicts at target 96; the animated and dark films have complete curves and BD-rate pairs; no configuration change is made by the issue itself.
 
 **Hypothesis (unverified).** HandBrake's `tune VQ` trades VMAF for subjective sharpness on grain, and SVT-AV1 4.2 improved grain handling over 4.1; the version or the pipeline may explain the 2011 gap.
 
-**Environment.** Runtime image `ghcr.io/bennischober/shrinkray:latest` (HandBrake 1.11.2, ffmpeg N-127957), media read-only, scratch writable; target VMAF 96, minimum saving 15 %, encoder preset 5.
+**Environment.** Runtime image `ghcr.io/bennischober/shrinkray@sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b` (labelled v0.6.1; HandBrake 1.11.2, ffmpeg N-127957 - not `:latest`, which now names a later release with another ffmpeg), media read-only, scratch writable; target VMAF 96, minimum saving 15 %, encoder preset 5.
