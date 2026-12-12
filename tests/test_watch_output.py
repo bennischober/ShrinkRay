@@ -859,17 +859,83 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(self._run(job_b)["outcomes"][0]["state"], "encoded")
 
     def test_a_killed_runs_partial_is_replaced_by_the_retry(self) -> None:
-        """Rounds 12 and 20: a kill mid-encode leaves the partial under
-        ShrinkRay's own partial name; the retry removes it under the slot and
-        encodes, and the output name only ever holds a recorded encode."""
+        """Rounds 12, 20 and 21: a kill mid-encode leaves the partial under
+        ShrinkRay's own partial name; the retry removes it under the slot
+        before the engine writes (so a link planted there is never written
+        through), and the output name only ever holds a recorded encode."""
         target = self.out / "A" / self.movies[0].name
         target.parent.mkdir()
         partial = jobs_module.partial_output_path(target)
         partial.write_bytes(b"trunc")
+
+        def engine_writing_a_fresh_name(movie, output, *args, **kwargs):
+            self.assertFalse(os.path.lexists(output), "the stale partial is removed first")
+            return _encoded(movie, output, *args, **kwargs)
+
         job_a = self._watcher_jobs()[0]
-        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        result = self._run(job_a, encode=engine_writing_a_fresh_name)
+        self.assertEqual(result["outcomes"][0]["state"], "encoded")
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertFalse(partial.exists(), "the encode moved onto the output name")
+
+    def test_a_link_at_the_partial_name_is_never_written_through(self) -> None:
+        """Round 21: a symbolic link left at the partial name is removed, not
+        followed, so the encode never writes into the file it points at."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        elsewhere = self.base / "elsewhere.mkv"
+        elsewhere.write_bytes(b"KEEP")
+        _symlink_or_skip(self, elsewhere, jobs_module.partial_output_path(target))
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        self.assertEqual(elsewhere.read_bytes(), b"KEEP")
+        self.assertEqual(target.read_bytes(), b"AA")
+
+    def test_a_partial_name_that_cannot_be_dropped_keeps_the_published_output(self) -> None:
+        """Round 21: once linked, the output stands; an error removing the
+        partial name is logged, never reported as a discarded encode."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        partial = jobs_module.partial_output_path(target)
+        partial.write_bytes(b"AA")
+        real_unlink = Path.unlink
+
+        def failing_unlink(path, *args, **kwargs):
+            if path == partial:
+                raise PermissionError("held by a scanner")
+            return real_unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "unlink", failing_unlink),
+            patch("shrinkray.server.jobs.log_error") as logged,
+        ):
+            reason = jobs_module._publish_output(partial, target, overwrite=False)
+        self.assertIsNone(reason)
+        self.assertEqual(target.read_bytes(), b"AA")
+        self.assertIn("remove it by hand", logged.call_args[0][0])
+
+    def test_without_hard_links_the_publish_still_never_replaces_a_file(self) -> None:
+        """Round 21: where the filesystem has no hard links, the checked
+        rename publishes onto a free name and refuses an occupied one."""
+        folder = self.out / "A"
+        folder.mkdir()
+        free, taken = folder / "free.mkv", folder / "taken.mkv"
+        taken.write_bytes(b"THEIRS")
+        for target in (free, taken):
+            jobs_module.partial_output_path(target).write_bytes(b"OURS")
+        with patch("shrinkray.server.jobs.os.link", side_effect=PermissionError("no links")):
+            self.assertIsNone(
+                jobs_module._publish_output(
+                    jobs_module.partial_output_path(free), free, overwrite=False
+                )
+            )
+            reason = jobs_module._publish_output(
+                jobs_module.partial_output_path(taken), taken, overwrite=False
+            )
+        self.assertEqual(free.read_bytes(), b"OURS")
+        self.assertIn("appeared", reason or "")
+        self.assertEqual(taken.read_bytes(), b"THEIRS")
+        self.assertFalse(jobs_module.partial_output_path(taken).exists())
 
     def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
         """Round 12: a failed or truncated encode writes a partial the engine

@@ -1742,8 +1742,6 @@ def _publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | No
                 raise FileExistsError(target) from None
             os.rename(partial, target)
             return None
-        partial.unlink()
-        return None
     except FileExistsError:
         reason = (
             f"a file appeared at the output path '{target}' during the encode; "
@@ -1751,6 +1749,17 @@ def _publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | No
         )
     except OSError as e:
         reason = f"the output could not be moved to '{target}': {e}"
+    else:
+        # the link IS the publish: the output stands at its name, so a
+        # failure to drop the partial name never discards the encode
+        try:
+            partial.unlink()
+        except OSError as e:
+            log_error(
+                f"The output '{target}' is in place, but its partial name "
+                f"'{partial}' could not be removed ({e}); remove it by hand"
+            )
+        return None
     try:
         partial.unlink(missing_ok=True)
     except OSError as e:
