@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -1631,6 +1632,33 @@ class _TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
 
 
+def _name_too_long(path: Path) -> bool:
+    """True when `path`'s last component exceeds its filesystem's name limit.
+
+    The partial name is 18 characters longer than the output name, so a
+    source name close to the limit has a writable output but no writable
+    partial (issue #775). The limit is read from the nearest existing folder
+    (the mirrored subfolder may not exist yet); 255 where it cannot be read.
+
+    Args:
+        path (Path): The path whose name is checked.
+
+    Returns:
+        bool: Whether the name is too long to create.
+    """
+    if sys.platform == "win32":
+        # NTFS and the Windows APIs: 255 UTF-16 units per name
+        return len(path.name) > 255
+    folder = path.parent
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    try:
+        limit = int(os.pathconf(folder, "PC_NAME_MAX"))
+    except (OSError, ValueError):
+        limit = 255
+    return len(os.fsencode(path.name)) > limit
+
+
 def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) -> str | None:
     """Why the job must not write `target`, or None (issue #775).
 
@@ -1654,6 +1682,12 @@ def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) 
         return (
             f"the output name '{target.name}' is in ShrinkRay's own "
             f"'{PARTIAL_OUTPUT_INFIX}' namespace; rename the source to encode it"
+        )
+    partial = partial_output_path(target)
+    if _name_too_long(partial):
+        return (
+            f"the partial name '{partial.name}' the encode writes first exceeds the "
+            "output filesystem's name limit; shorten the source's name to encode it"
         )
     if not os.path.lexists(target):
         return None
@@ -2160,8 +2194,14 @@ def _encode_measured(
                             declined_error = f"{reason} (the encode is discarded)"
                     else:
                         # a failed or truncated encode can leave its partial
-                        # (only cancel, stall and not-smaller unlink it)
-                        partial_output.unlink(missing_ok=True)
+                        # (only cancel, stall and not-smaller unlink it); an
+                        # error here costs this file's cleanup, never the job
+                        try:
+                            partial_output.unlink(missing_ok=True)
+                        except OSError as e:
+                            log_error(
+                                f"Could not remove the partial output '{partial_output}': {e}"
+                            )
                 if in_place and outcome.encoded:
                     report_stage_progress(
                         progress_event(

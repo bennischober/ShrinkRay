@@ -885,7 +885,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         target.parent.mkdir()
         elsewhere = self.base / "elsewhere.mkv"
         elsewhere.write_bytes(b"KEEP")
-        _symlink_or_skip(self, elsewhere, jobs_module.partial_output_path(target))
+        _symlink_or_skip(self, jobs_module.partial_output_path(target), elsewhere)
         job_a = self._watcher_jobs()[0]
         self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
         self.assertEqual(elsewhere.read_bytes(), b"KEEP")
@@ -1221,6 +1221,56 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"APPEARED")
         self.assertFalse(jobs_module.partial_output_path(target).exists(), "the encode is removed")
         self.assertIsNone(db.get_latest_encode_output(self.state.connection, file_id))
+
+    def test_a_partial_name_over_the_name_limit_is_refused_before_the_search(self) -> None:
+        """Round 22: the partial name is 18 bytes longer than the output name;
+        a source name near the limit is a per-file skip before any search,
+        never a job failing on an unwritable name."""
+        target = self.out / "A" / ("x" * 240 + ".mkv")
+        reason = jobs_module._occupied_reason(self.state.connection, self.movies[0], target)
+        self.assertIn("name limit", reason or "")
+        fits = self.out / "A" / ("x" * 200 + ".mkv")
+        self.assertIsNone(jobs_module._occupied_reason(self.state.connection, self.movies[0], fits))
+
+    def test_a_partial_that_cannot_be_removed_after_a_failure_skips_only_that_file(self) -> None:
+        """Round 22: an OSError removing a failed encode's partial is logged;
+        the job goes on to the next file instead of failing."""
+
+        def failed(movie, output, *args, **kwargs):
+            output.write_bytes(b"trunc")
+            return SimpleNamespace(
+                input_size=16,
+                output_size=5,
+                chosen_crf=21,
+                achieved_vmaf=95.4,
+                error="output is truncated",
+                input_mtime=None,
+            )
+
+        real_unlink = Path.unlink
+
+        def failing_unlink(path, *args, **kwargs):
+            if jobs_module.PARTIAL_OUTPUT_INFIX in path.name:
+                raise PermissionError("held by a scanner")
+            return real_unlink(path, *args, **kwargs)
+
+        job = self._watcher_jobs()[0]
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(failed):
+                stack.enter_context(seam)
+            stack.enter_context(
+                patch(
+                    "shrinkray.service.record_quality_results",
+                    lambda *a, **k: SimpleNamespace(
+                        encoded=False, skipped=False, error="output is truncated", encode_id=None
+                    ),
+                )
+            )
+            stack.enter_context(patch.object(Path, "unlink", failing_unlink))
+            logged = stack.enter_context(patch("shrinkray.server.jobs.log_error"))
+            result = jobs_module.execute_encode(job, self.state.connection, threading.Event())
+        self.assertEqual(result["outcomes"][0]["state"], "failed")
+        self.assertIn("Could not remove the partial output", logged.call_args[0][0])
 
     def test_a_source_in_the_partial_namespace_is_refused(self) -> None:
         """Round 20: a source whose output name lies in ShrinkRay's partial
