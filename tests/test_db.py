@@ -2765,6 +2765,7 @@ class TestDb(unittest.TestCase):
                 service.retained_recover_command(movie.parent),
                 findings[0].detail or "",
             )
+            self.assertEqual(findings[0].command, service.retained_recover_command(movie.parent))
 
     def test_the_printed_recover_command_survives_shell_metacharacters(self):
         """Issue #774 round 10, finding 2: a folder name may hold `$`, a
@@ -2832,6 +2833,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].issue, "source missing, original retained")
             self.assertIn(str(retained), findings[0].detail or "")
             self.assertNotIn("retained recover", findings[0].detail or "")
+            self.assertIsNone(findings[0].command)
 
     def test_doctor_never_offers_to_clean_up_a_staging_only_source(self):
         """Issue #774 round 7, finding 2: a missing source with ONLY its
@@ -2857,6 +2859,7 @@ class TestDb(unittest.TestCase):
             self.assertIn(str(staged), detail)
             self.assertIn(f"rename it to '{movie}'", detail)
             self.assertNotIn("retained recover", detail)
+            self.assertIsNone(findings[0].command)
             self.assertNotIn("orphaned", findings[0].issue + detail)
             self.assertTrue(staged.exists())
 
@@ -2884,6 +2887,7 @@ class TestDb(unittest.TestCase):
                 service.retained_recover_command(movie.parent),
                 findings[0].detail or "",
             )
+            self.assertEqual(findings[0].command, service.retained_recover_command(movie.parent))
 
     def test_doctor_stays_silent_on_a_fresh_staging_copy(self):
         """A staging copy younger than the floor may be a running encode's

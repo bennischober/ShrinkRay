@@ -673,11 +673,16 @@ class DoctorFinding:
         issue (str): What is wrong (short, human-readable).
         detail (str | None): Extra context (e.g. the expected vs actual
             state, or the error ffprobe produced).
+        command (str | None): The command that resolves it, when there is
+            one, quoted for the host's shell; the CLI prints it after the
+            table on its own unwrapped line, so it can be pasted (issue #774
+            round 15).
     """
 
     movie: str
     issue: str
     detail: str | None = None
+    command: str | None = None
 
 
 # scratch workdir name grammars doctor recognizes: the current one (with the
@@ -767,15 +772,17 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
             recover_command = retained_recover_command(path.parent)
             retained = retained_path_for(path)
             if retained.exists():
+                restorable = staging_path_for(path).exists()
                 findings.append(
                     DoctorFinding(
                         movie=row["path"],
                         issue="source missing, original retained",
                         detail=(
                             f"restore it with: {recover_command}"
-                            if staging_path_for(path).exists()
+                            if restorable
                             else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
                         ),
+                        command=recover_command if restorable else None,
                     )
                 )
                 continue
@@ -932,13 +939,15 @@ def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     silence = time.time() - staged_stat.st_mtime
     if silence < SCRATCH_STALE_SECONDS:
         return None
+    command = retained_recover_command(path.parent)
     return DoctorFinding(
         movie=movie,
         issue="orphaned staging copy",
         detail=(
             f"'{staged}', {staged_stat.st_size} bytes, mtime {silence / 3600.0:.1f} h ago; "
-            f"clean it up with: {retained_recover_command(path.parent)}"
+            f"clean it up with: {command}"
         ),
+        command=command,
     )
 
 

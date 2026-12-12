@@ -1160,7 +1160,9 @@ def retained(
         for source, outcome in report.resolved.items():
             # a library path is data, not markup: "[imdbid-tt0000001]" in a
             # folder name would otherwise be eaten as a style tag (#774 round 14)
-            console.print(f"{source}: {outcome}", markup=False)
+            # soft_wrap: a long path is never broken by an inserted newline
+            # (piped output wraps at 80 columns), the terminal wraps it visually
+            console.print(f"{source}: {outcome}", markup=False, soft_wrap=True)
         for folder, reason in report.held.items():
             log_error(f"left '{folder}' alone: {reason}")
         for path, reason in report.failed.items():
@@ -1311,6 +1313,14 @@ def doctor(
         # bracketed folder name is not parsed as markup (issue #774 round 14)
         table.add_row(Text(finding.movie), Text(finding.issue), Text(finding.detail or "—"))
     console.print(table)
+    # the table folds a long cell across bordered lines, so each command is
+    # repeated below on a line of its own - unwrapped, unparsed - to paste
+    # (issue #774 round 15); one line per distinct command
+    commands = list(dict.fromkeys(f.command for f in findings if f.command))
+    if commands:
+        console.print("Commands that resolve the findings above, one per line:")
+        for command in commands:
+            console.print(command, markup=False, soft_wrap=True, highlight=False)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
 

@@ -193,7 +193,8 @@ class TestDoctorCli(unittest.TestCase):
         """Issue #774 round 14: doctor's cells are plain text. A lowercase
         bracket segment in a folder name ("[imdbid-tt0000001]") was parsed as
         a Rich style tag and dropped, so the printed recover command named
-        another folder."""
+        another folder. Round 15: the table folds a long command across
+        lines, so the command is also printed after the table, unbroken."""
         import io
 
         from rich.console import Console
@@ -203,7 +204,7 @@ class TestDoctorCli(unittest.TestCase):
         from shrinkray.__main__ import app
 
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp).resolve() / "Some Film [imdbid-tt0000001]"
+            folder = Path(tmp).resolve() / ("A Rather Long Folder Name " * 3 + "[imdbid-tt0000001]")
             folder.mkdir()
             movie = folder / "film.mkv"  # never created: the swap stopped
             replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
@@ -215,13 +216,16 @@ class TestDoctorCli(unittest.TestCase):
             out = io.StringIO()
             with (
                 patch("shrinkray.service.all_problems", return_value=[]),
-                patch("shrinkray.__main__.console", Console(file=out, width=2000)),
+                # 80 columns (round 15): the table folds its cells, so the
+                # command must also stand unbroken on a line of its own
+                patch("shrinkray.__main__.console", Console(file=out, width=80)),
             ):
                 result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
             self.assertEqual(result.exit_code, 1, result.output)
-            printed = out.getvalue()
-            self.assertIn(str(movie), printed)
-            self.assertIn(service.retained_recover_command(folder), printed)
+            lines = out.getvalue().splitlines()
+            self.assertIn(service.retained_recover_command(folder), lines)
+            # the folded table cell still carries the bracket segment
+            self.assertIn("[imdbid-tt0000001", "".join(lines))
 
     def test_doctor_without_a_database_checks_the_toolchain_only(self):
         """Issue #241: a fresh install has no database, and 'run doctor' is
@@ -1067,22 +1071,25 @@ class TestRetainedRecover(unittest.TestCase):
 
     def test_a_bracketed_folder_is_printed_verbatim(self) -> None:
         """Round 14: the full path is data, not Rich markup; a lowercase
-        bracket segment in a folder name used to vanish from the line."""
+        bracket segment in a folder name used to vanish from the line. Round
+        15: and a path longer than the console is one unbroken line."""
         import io
 
         from rich.console import Console
 
         from shrinkray import replace
 
-        source = self.root / "Some Film [imdbid-tt0000001]" / "film.mkv"
+        source = self.root / ("A Rather Long Folder Name " * 3 + "[imdbid-tt0000001]") / "film.mkv"
         source.parent.mkdir()
         replace.retained_path_for(source).write_bytes(b"ORIGINAL")
         replace.staging_path_for(source).write_bytes(b"NEW")
         out = io.StringIO()
-        with patch("shrinkray.__main__.console", Console(file=out, width=2000)):
+        # 80 columns, as when piped (round 15): the line is longer than that
+        # and must still be one line, never broken by an inserted newline
+        with patch("shrinkray.__main__.console", Console(file=out, width=80)):
             result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn(f"{source}: restored the original", out.getvalue())
+        self.assertIn(f"{source}: restored the original", out.getvalue().splitlines())
 
     def test_a_path_that_is_not_a_folder_exits_1(self) -> None:
         """Round 10: a mistyped --dir walks nothing and must not read as a
