@@ -335,10 +335,13 @@ class TestRecovery(unittest.TestCase):
             self.assertEqual(report.resolved[str(source)], "restored the original")
         self.assertFalse(sources[7].exists())
         self.assertTrue(replace.retained_path_for(sources[7]).exists())
-        # the slot cannot be created in a read-only folder: it is left alone,
-        # named, never half-recovered
-        self.assertIn(str(stuck), report.held)
+        # the slot cannot be created in a read-only folder: nobody holds it
+        # and nobody can, so its source is a failure naming the empty path,
+        # never a "held" folder waiting for a holder (round 5, finding 1)
+        self.assertNotIn(str(stuck), report.held)
         self.assertNotIn(str(sources[7]), report.resolved)
+        self.assertIn("the source path is empty", report.failed[str(sources[7])])
+        self.assertIn("could not create the encode lock", report.failed[str(sources[7])])
 
     def test_an_unreadable_folder_is_reported_and_the_walk_goes_on(self) -> None:
         """A folder the walk cannot list is named in the report; the
@@ -391,6 +394,19 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(staged.read_bytes(), b"IN FLIGHT")
         self.assertEqual(report.resolved, {})
         self.assertIn("rival-encode", report.held[str(folder)])
+
+    def test_an_uninspectable_lock_is_a_failure_not_a_holder(self) -> None:
+        """Round 5, finding 1: a lock that exists but cannot be inspected
+        names no live holder - waiting for one cannot help, so the source
+        is reported as failed, untouched."""
+        source = _interrupt(self.root / "Title")
+        (source.parent / ".shrinkray_encode.lock").write_text("1 x y", encoding="ascii")
+        unreadable = lock_mod.LockUnreadableError("could not inspect it: EIO")
+        with mock.patch.object(lock_mod, "_silence_seconds", side_effect=unreadable):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertFalse(source.exists())
+        self.assertEqual(report.held, {})
+        self.assertIn("could not inspect the encode lock", report.failed[str(source)])
 
     def test_a_stale_lock_does_not_hold_the_folder(self) -> None:
         """A lock silent past the stale window is a dead run's (the lock

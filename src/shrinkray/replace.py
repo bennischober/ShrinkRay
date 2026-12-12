@@ -308,10 +308,26 @@ def recover(source: Path) -> str:
     return "clean"
 
 
+@dataclass(frozen=True)
+class ClaimRefused:
+    """Why a folder's encode slot could not be held for its recovery.
+
+    Attributes:
+        reason: The lock module's message (names a live holder when there
+            is one).
+        live_holder: True when a running encoder holds the slot and will
+            release it; False when the slot cannot be taken here at all (the
+            lock cannot be created or inspected), so waiting cannot help.
+    """
+
+    reason: str
+    live_holder: bool
+
+
 # holds one folder's encode slot around the recovery of its swaps, yielding
-# None when held or the reason it could not be (`engine.lock.try_encode_slot`;
+# None when held or why it could not be (`engine.lock.try_encode_slot`;
 # passed in because this module sits below the engine and may not import it)
-FolderClaim = Callable[[Path], AbstractContextManager[str | None]]
+FolderClaim = Callable[[Path], AbstractContextManager[ClaimRefused | None]]
 
 
 @dataclass(frozen=True)
@@ -321,10 +337,12 @@ class RecoveryReport:
     Attributes:
         resolved: source path => what recovery did for it ("restored the
             original", "discarded an orphaned staging copy").
-        held: folder path => why its swaps were left untouched: another
-            encoder holds the folder's slot, or the slot could not be taken.
-        failed: source path => the error that stopped its recovery (a
-            refused rename, a staging copy that could not be removed).
+        held: folder path => the live encoder holding its slot; its swaps
+            were left untouched, and that holder recovers them when it takes
+            the slot next (`engine.lock.guard_encodes`).
+        failed: source path => what stopped its recovery (a refused rename,
+            a staging copy that could not be removed, a folder whose slot
+            cannot be taken at all).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
     """
@@ -402,6 +420,9 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     folder, and discarding its staging copy or restoring its original
     mid-swap would destroy work or a file. A held folder is left alone and
     reported; its holder recovers it on taking the slot (`recover_folder`).
+    A folder whose slot cannot be taken at all (a read-only folder, a lock
+    that cannot be inspected) has no holder to wait for: its sources are
+    reported as failed.
     One failure - an unreadable folder, a rename the filesystem refuses, a
     staging copy that cannot be removed - is reported with its path and the
     walk goes on, so one bad folder never strands the swaps after it.
@@ -427,9 +448,20 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
         staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
         if not staged_names:
             continue
-        with claim_folder(Path(folder)) as held_because:
-            if held_because is not None:
-                report.held[folder] = held_because
-                continue
-            _recover_staged(Path(folder), staged_names, report)
+        with claim_folder(Path(folder)) as refused:
+            if refused is None:
+                _recover_staged(Path(folder), staged_names, report)
+            elif refused.live_holder:
+                report.held[folder] = refused.reason
+            else:
+                # nobody holds the slot and nobody can: every source here is
+                # named as a failure now, never left to a retry that cannot
+                # succeed (issue #774 round 5, finding 1)
+                for name in staged_names:
+                    source = Path(folder) / name[: -len(STAGING_SUFFIX)]
+                    empty = "" if source.exists() else "the source path is empty; "
+                    report.failed[str(source)] = (
+                        f"not recovered: {empty}the folder's encode slot cannot be "
+                        f"taken ({refused.reason})"
+                    )
     return report

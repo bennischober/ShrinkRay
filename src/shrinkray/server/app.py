@@ -1851,7 +1851,9 @@ def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) ->
             be listed.
 
     Returns:
-        list[Path]: The folders left alone because their encode slot was held.
+        list[Path]: The folders left alone because a live encoder held their
+        slot (a folder whose slot cannot be taken at all is a failure, logged
+        here, and not returned).
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_directory
@@ -1889,12 +1891,15 @@ def _recover_interrupted_swaps(stop: threading.Event) -> None:
     does counts it missing once; the scan's grace (`db.MISSING_GRACE`) keeps
     the row, and the next scan that sees the file resets the counter.
 
-    A folder held at boot is retried once, after the lock's stale window: the
-    run a crash interrupted mid-swap held that very folder's slot, and its
-    lock stays live for that window after a quick restart. A folder held at
-    the retry has a live holder, which recovered it on taking the slot; it
-    is still named, with the command, in case that holder is a build that
-    predates the recovery on acquisition.
+    A folder a live holder has at boot is retried once, after the lock's
+    stale window: the run a crash interrupted mid-swap held that very
+    folder's slot, and its lock stays live for that window after a quick
+    restart. A folder whose slot cannot be taken at all (a read-only folder,
+    an uninspectable lock) is not retried - nothing will release it - and
+    its sources are logged as errors at once. A folder held at the retry has
+    a live holder, which recovered it on taking the slot; it is still named,
+    with the command, in case that holder is a build that predates the
+    recovery on acquisition.
 
     Args:
         stop (threading.Event): Set on shutdown; ends the wait for the retry.
@@ -1912,8 +1917,9 @@ def _recover_interrupted_swaps(stop: threading.Event) -> None:
         return
     for folder in _recover_swaps_under(held, report_unreadable=False):
         log_warning(
-            f"swap recovery: '{folder}' is still held after the retry; its holder "
-            "recovers it on taking the slot - if a source there is still missing, "
+            f"swap recovery: '{folder}' is still held by a live encoder after the "
+            "retry; that holder recovers it on taking the slot - if a source there "
+            "is still missing, "
             f'run: shrinkray retained recover --dir "{folder}"'
         )
 

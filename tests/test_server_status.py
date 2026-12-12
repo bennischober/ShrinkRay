@@ -335,6 +335,33 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(len(mentions), 1, mentions)
         log_error.assert_not_called()
 
+    def test_a_folder_whose_slot_cannot_be_taken_is_an_error_without_a_retry(self) -> None:
+        """Round 5, finding 1: a read-only folder (an errors=remount-ro
+        remount) has no holder to wait for. Boot names the empty source path
+        and the reason as an error and arms no retry."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        source = self._interrupt(self.root / "Title")
+        stop = mock.Mock(spec=threading.Event)
+        source.parent.chmod(0o555)
+        try:
+            with (
+                mock.patch.object(app_module, "log_error") as log_error,
+                mock.patch.object(app_module, "log_warning") as log_warning,
+            ):
+                app_module._recover_interrupted_swaps(stop)
+        finally:
+            source.parent.chmod(0o755)
+        self.assertFalse(source.exists())
+        stop.wait.assert_not_called()
+        errors = [call.args[0] for call in log_error.call_args_list]
+        self.assertTrue(
+            any(f"'{source}'" in line and "source path is empty" in line for line in errors),
+            errors,
+        )
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertNotIn("holder", warnings)
+
     def test_a_held_folder_is_left_alone_and_retried_after_the_stale_window(self) -> None:
         """Round 3, finding 2: a folder whose encode slot is held is not
         touched at boot. The run a crash killed mid-swap held that very

@@ -996,6 +996,17 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_a_folder_whose_slot_cannot_be_taken_exits_1(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        self.source.parent.chmod(0o555)
+        try:
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        finally:
+            self.source.parent.chmod(0o755)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
     def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
         """Round 4, finding 4: a discard that failed is not a success."""
         from shrinkray import replace
