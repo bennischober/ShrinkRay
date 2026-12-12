@@ -147,7 +147,7 @@ the killed run's encode lock left to its heartbeat.
    drives), so the failure is loud, never a silent dead watcher. A file already at an
    output path that is not that file's recorded output is never overwritten; the
    file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
-   `<stem>.shrinkray-partial<ext>` beside its output, and is moved onto the output name
+   `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
    only once recorded, never over a file that appeared there meanwhile: a failed
    encode removes its partial, and the next run of a file whose encode was killed
    (a crash or power loss) removes the partial it left. A file

@@ -12,11 +12,11 @@ and the worker talk to it through JobQueue's methods only.
 """
 
 import contextlib
+import hashlib
 import json
 import os
 import queue
 import sqlite3
-import sys
 import tempfile
 import threading
 import time
@@ -40,24 +40,29 @@ from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_conf
 if TYPE_CHECKING:
     from shrinkray.service import MirroredLayout
 
-# a mirrored encode writes '<stem>.shrinkray-partial<suffix>' beside its output
+# a mirrored encode writes '.shrinkray-partial-<hash><suffix>' beside its output
 # and moves it onto the output name only once recorded (issue #775): a name in
 # ShrinkRay's own namespace, so an interrupted partial is never confused with
 # a file at the output name, which is never removed
-PARTIAL_OUTPUT_INFIX = ".shrinkray-partial"
+PARTIAL_OUTPUT_PREFIX = ".shrinkray-partial-"
 
 
 def partial_output_path(target: Path) -> Path:
     """The name a mirrored encode writes before its output is recorded.
 
+    A fixed-length name derived from the output name: unique per output in
+    its folder, and never longer than any filesystem's name limit, however
+    long the output name is (a name built on the output's own stem was 18
+    characters longer and could exceed the limit the output fits).
+
     Args:
         target (Path): The mirrored output path.
 
     Returns:
-        Path: `<stem>.shrinkray-partial<suffix>` beside `target`; the suffix
-            stays last so the encoder still picks the container from it.
+        Path: `.shrinkray-partial-<16 hex digits><suffix>` beside `target`.
     """
-    return target.with_name(f"{target.stem}{PARTIAL_OUTPUT_INFIX}{target.suffix}")
+    digest = hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
+    return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{digest}{target.suffix}")
 
 
 # how many terminated (done/failed/cancelled) job rows the history keeps.
@@ -1632,33 +1637,6 @@ class _TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
 
 
-def _name_too_long(path: Path) -> bool:
-    """True when `path`'s last component exceeds its filesystem's name limit.
-
-    The partial name is 18 characters longer than the output name, so a
-    source name close to the limit has a writable output but no writable
-    partial (issue #775). The limit is read from the nearest existing folder
-    (the mirrored subfolder may not exist yet); 255 where it cannot be read.
-
-    Args:
-        path (Path): The path whose name is checked.
-
-    Returns:
-        bool: Whether the name is too long to create.
-    """
-    if sys.platform == "win32":
-        # NTFS and the Windows APIs: 255 UTF-16 units per name
-        return len(path.name) > 255
-    folder = path.parent
-    while not folder.exists() and folder != folder.parent:
-        folder = folder.parent
-    try:
-        limit = int(os.pathconf(folder, "PC_NAME_MAX"))
-    except (OSError, ValueError):
-        limit = 255
-    return len(os.fsencode(path.name)) > limit
-
-
 def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) -> str | None:
     """Why the job must not write `target`, or None (issue #775).
 
@@ -1678,16 +1656,10 @@ def _occupied_reason(connection: sqlite3.Connection, movie: Path, target: Path) 
     Returns:
         str | None: The skip reason, or None when `target` is free.
     """
-    if PARTIAL_OUTPUT_INFIX in target.name:
+    if target.name.startswith(PARTIAL_OUTPUT_PREFIX):
         return (
             f"the output name '{target.name}' is in ShrinkRay's own "
-            f"'{PARTIAL_OUTPUT_INFIX}' namespace; rename the source to encode it"
-        )
-    partial = partial_output_path(target)
-    if _name_too_long(partial):
-        return (
-            f"the partial name '{partial.name}' the encode writes first exceeds the "
-            "output filesystem's name limit; shorten the source's name to encode it"
+            f"'{PARTIAL_OUTPUT_PREFIX}' namespace; rename the source to encode it"
         )
     if not os.path.lexists(target):
         return None

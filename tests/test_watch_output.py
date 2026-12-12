@@ -1222,15 +1222,23 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertFalse(jobs_module.partial_output_path(target).exists(), "the encode is removed")
         self.assertIsNone(db.get_latest_encode_output(self.state.connection, file_id))
 
-    def test_a_partial_name_over_the_name_limit_is_refused_before_the_search(self) -> None:
-        """Round 22: the partial name is 18 bytes longer than the output name;
-        a source name near the limit is a per-file skip before any search,
-        never a job failing on an unwritable name."""
-        target = self.out / "A" / ("x" * 240 + ".mkv")
-        reason = jobs_module._occupied_reason(self.state.connection, self.movies[0], target)
-        self.assertIn("name limit", reason or "")
-        fits = self.out / "A" / ("x" * 200 + ".mkv")
-        self.assertIsNone(jobs_module._occupied_reason(self.state.connection, self.movies[0], fits))
+    def test_the_partial_name_fits_wherever_the_output_name_fits(self) -> None:
+        """Rounds 22-23: the partial name has a fixed length, so an output
+        name at the filesystem's limit (in bytes or in UTF-16 units) never
+        yields an unwritable partial; distinct outputs get distinct names."""
+        folder = self.out / "A"
+        folder.mkdir()
+        for name in (
+            "x" * 251 + ".mkv",
+            "\U0001f3ac" * 10 + "x" * 220 + ".mkv",
+            "é" * 120 + ".mkv",
+        ):
+            partial = jobs_module.partial_output_path(folder / name)
+            self.assertLessEqual(len(partial.name), 40)
+            self.assertTrue(partial.name.startswith(jobs_module.PARTIAL_OUTPUT_PREFIX))
+            self.assertEqual(partial.suffix, ".mkv")
+            partial.write_bytes(b"ok")
+        self.assertEqual(len(list(folder.iterdir())), 3)
 
     def test_a_partial_that_cannot_be_removed_after_a_failure_skips_only_that_file(self) -> None:
         """Round 22: an OSError removing a failed encode's partial is logged;
@@ -1250,7 +1258,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         real_unlink = Path.unlink
 
         def failing_unlink(path, *args, **kwargs):
-            if jobs_module.PARTIAL_OUTPUT_INFIX in path.name:
+            if path.name.startswith(jobs_module.PARTIAL_OUTPUT_PREFIX):
                 raise PermissionError("held by a scanner")
             return real_unlink(path, *args, **kwargs)
 
@@ -1275,7 +1283,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
     def test_a_source_in_the_partial_namespace_is_refused(self) -> None:
         """Round 20: a source whose output name lies in ShrinkRay's partial
         namespace could collide with another file's partial; it is refused."""
-        target = self.out / "A" / ("x" + jobs_module.PARTIAL_OUTPUT_INFIX + ".mkv")
+        target = self.out / "A" / (jobs_module.PARTIAL_OUTPUT_PREFIX + "0123456789abcdef.mkv")
         reason = jobs_module._occupied_reason(self.state.connection, self.movies[0], target)
         self.assertIn("namespace", reason or "")
 
