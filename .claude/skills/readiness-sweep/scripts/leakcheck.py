@@ -215,14 +215,11 @@ def main() -> int:
         )
     phrases = media_phrases(args.media)
     secrets = []
+    # like --media: a mistyped path would check for nothing and still say "clean"
+    missing_secrets = [str(path) for path in args.secret_file if not path.is_file()]
+    if missing_secrets:
+        sys.exit(f"leakcheck.py: --secret-file not found: {', '.join(missing_secrets)}")
     for path in args.secret_file:
-        if not path.is_file():
-            # a check that silently checks less is the failure this script exists to prevent
-            print(
-                f"warning: secret file {path} does not exist - nothing checked for it",
-                file=sys.stderr,
-            )
-            continue
         text = path.read_text().strip()
         if len(text) >= 8:
             secrets.append(text)

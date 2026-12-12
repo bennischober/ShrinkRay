@@ -296,9 +296,12 @@ subcommand="${1:-}"
 # to CURRENT - perhaps the other sweep - and both derive the same instance
 # names. So while another workspace has running instances, nothing here acts
 # without an explicit SWEEP.
-if [ -z "${SWEEP:-}" ] && [ -n "$subcommand" ] && [ "$subcommand" != ls ]; then
+case "$subcommand" in "" | ls | -h | --help) guard=0 ;; *) guard=1 ;; esac
+if [ -z "${SWEEP:-}" ] && [ "$guard" = 1 ]; then
+    # grep finds nothing in the normal case - no other sweep running - and
+    # exits 1; under pipefail that must not end the script (|| true)
     others="$(docker ps --filter "label=$LABEL" --format '{{.Label "shrinkray.sweep.workspace"}}' |
-        grep -vxF "$(workspace_name)" | sort -u | tr '\n' ' ')"
+        { grep -vxF "$(workspace_name)" || true; } | sort -u | tr '\n' ' ')"
     [ -z "$others" ] || die "another sweep's instances are running ($others): call with SWEEP='<your workspace>' so this cannot act on theirs"
 fi
 
@@ -454,6 +457,9 @@ case "$subcommand" in
             docker rm "$id" >/dev/null
         done
         echo "removed: ${ids:-nothing to remove}"
+        ;;
+    -h | --help)
+        awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
         ;;
     *)
         awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
