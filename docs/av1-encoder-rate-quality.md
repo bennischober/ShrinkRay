@@ -98,7 +98,7 @@ At most two containers ran at once; each 4K film was paired with a 1080p film. E
 ```sh
 {
   printf '# AV1 rate-quality sweep — five real films\n\n'
-  for f in test_media/scratch/*/av1_rate_quality.md; do cat "$f"; done
+  for f in "$EV"/scratch/*/av1_rate_quality.md; do cat "$f"; done
 } > test_media/scratch/av1_rate_quality.md
 
 python3 - test_media/scratch/av1_rate_quality.md <<'PY'
