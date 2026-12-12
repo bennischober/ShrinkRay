@@ -964,6 +964,92 @@ class TestCancelOnTerminalClose(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
 
 
+class TestRetainedRecover(unittest.TestCase):
+    """`shrinkray retained recover --dir` (issue #774): full paths, and a
+    folder left unrecovered is a failure exit, never a quiet success."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "Title" / "movie.mkv"
+        self.source.parent.mkdir()
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(self.source).write_bytes(b"NEW")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a_restored_source_is_printed_by_its_full_path(self) -> None:
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertIn(str(self.source), result.output.replace("\n", ""))
+
+    def test_a_folder_another_encoder_holds_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_a_folder_whose_slot_cannot_be_taken_exits_1(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        self.source.parent.chmod(0o555)
+        try:
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        finally:
+            self.source.parent.chmod(0o755)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_encode_naming_the_file_restores_it_before_resolving(self) -> None:
+        """Round 6: `shrinkray encode <file>` on a file whose swap a crash
+        interrupted puts it back through the folder's slot instead of
+        refusing it as missing."""
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", side_effect=RuntimeError("resolved")),
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        # it got past the resolution (which raises "does not exist" on a
+        # missing file) to the scan, stubbed here
+        self.assertIsInstance(result.exception, RuntimeError, result.output)
+
+    def test_encode_naming_a_held_file_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with patch("shrinkray.service.all_problems", return_value=[]):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
+        """Round 4, finding 4: a discard that failed is not a success."""
+        from shrinkray import replace
+
+        self.source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(self.source).unlink()
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name.endswith(replace.STAGING_SUFFIX):
+                raise PermissionError(13, "in use", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 

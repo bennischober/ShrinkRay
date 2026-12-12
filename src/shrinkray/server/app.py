@@ -1835,24 +1835,121 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
-def _recover_interrupted_swaps() -> None:
-    """Resolves swaps interrupted by a crash, per allowlisted root.
+def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) -> list[Path]:
+    """Runs the swap recovery over each directory and logs every outcome.
 
-    An unattended daemon will be killed mid-swap eventually, so the recovery
-    path is part of the feature, not a follow-up. Each root is inspected once
-    at startup; `replace.recover_directory` restores an interrupted original
-    and discards only its own orphaned staging copies.
+    Every path recovery touched, and every path it could not, is logged with
+    its full path (issue #774's criterion): an operator reading the log must
+    be able to find each file without guessing its folder. A folder the walk
+    cannot list (a system folder on a drive root, another user's trash) is a
+    warning, logged once per boot: the scan skips such folders silently, and
+    repeating them at the retry would bury the lines that matter.
+
+    Args:
+        directories (list[Path]): The trees to walk.
+        report_unreadable (bool): Whether to log the folders that could not
+            be listed.
+
+    Returns:
+        list[Path]: The folders left alone because a live encoder held their
+        slot (a folder whose slot cannot be taken at all is a failure, logged
+        here, and not returned).
     """
+    from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_directory
 
-    for root in _allowed_roots:
-        try:
-            outcomes = recover_directory(root)
-        except OSError as error:
-            log_error(f"swap recovery could not inspect '{root}': {error}")
-            continue
-        for name, outcome in outcomes.items():
-            log(f"swap recovery: '{name}' {outcome}")
+    held: list[Path] = []
+    for directory in directories:
+        report = recover_directory(
+            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        for source, outcome in report.resolved.items():
+            log(f"swap recovery: '{source}' {outcome}")
+        for source, reason in report.failed.items():
+            log_error(f"swap recovery: '{source}' {reason}")
+        if report_unreadable:
+            for path, reason in report.unreadable.items():
+                log_warning(f"swap recovery skipped '{path}': {reason}")
+        for folder, reason in report.held.items():
+            log_warning(f"swap recovery left '{folder}' alone: {reason}")
+            held.append(Path(folder))
+    return held
+
+
+def _recover_interrupted_swaps(stop: threading.Event, after_walk: Callable[[], object]) -> None:
+    """Resolves swaps interrupted by a crash under every allowlisted root.
+
+    An unattended daemon will be killed mid-swap eventually, so the recovery
+    path is part of the feature, not a follow-up. `run_app` runs this in a
+    background thread: a walk of a large library on a slow mount takes
+    minutes (issue #774 round 4, finding 2), and the dashboard must answer -
+    and the container's healthcheck pass - meanwhile.
+
+    Running beside the worker and the watcher is safe because every WRITE to
+    a swap's siblings happens under the folder's encode slot: the walk takes
+    it per folder (`try_encode_slot`), and every encode takes it before it
+    stages or swaps and first recovers the folder (`guard_encodes`). What
+    touches files before any slot is read-only: the scan's stat and probe,
+    the watcher's discovery, an encode job's stability check and decision
+    probe - and those only see a source that exists. A source that is
+    missing because its swap was interrupted is not seen by a folder scan
+    (the siblings are excluded) and so counts missing once; the scan's grace
+    (`db.MISSING_GRACE`) keeps the row and the next sighting resets the
+    counter. A job or `shrinkray encode` that NAMES that file restores it
+    through the slot before its first read (`engine.lock.
+    restore_interrupted_source`, issue #774 round 6), so a resumed job is not
+    used up on an empty path. A folder-payload job would not list a file the
+    walk has not restored yet, and the watcher never re-submits a restored
+    file (its path, mtime and size still match its row) - so `after_walk`,
+    the boot backlog, runs only once the walk has returned (issue #774
+    round 6 follow-up): its scan then sees every restored source, as the
+    synchronous walk let it before. It runs before the retry's wait, which
+    concerns only live-held folders that their holders recover anyway.
+
+    A folder a live holder has at boot is retried once, after the lock's
+    stale window: the run a crash interrupted mid-swap held that very
+    folder's slot, and its lock stays live for that window after a quick
+    restart. A folder whose slot cannot be taken at all (a read-only folder,
+    an uninspectable lock) is not retried - nothing will release it - and
+    its sources are logged as errors at once. A folder held at the retry has
+    a live holder, which recovered it on taking the slot; it is still named,
+    with the command, in case that holder is a build that predates the
+    recovery on acquisition.
+
+    Args:
+        stop (threading.Event): Set on shutdown; skips the backlog when set
+            during the walk, and ends the wait for the retry.
+        after_walk (Callable[[], object]): The boot backlog, started once
+            the walk has returned.
+    """
+    from shrinkray.engine.lock import stale_window_seconds
+
+    held: list[Path] = []
+    try:
+        held = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
+    except Exception as e:
+        # a defect in the walk must not silently disable the boot backlog:
+        # the failure is logged and the backlog still starts (no retry - the
+        # held folders are unknown)
+        log_error(f"swap recovery crashed: {e}")
+    if stop.is_set():
+        return
+    after_walk()
+    if not held:
+        return
+    log_warning(
+        f"swap recovery retries {len(held)} held folder(s) in "
+        f"{stale_window_seconds() / 60:.0f} min, once their encode locks can be judged"
+    )
+    if stop.wait(stale_window_seconds()):
+        return
+    for folder in _recover_swaps_under(held, report_unreadable=False):
+        log_warning(
+            f"swap recovery: '{folder}' is still held by a live encoder after the "
+            "retry; that holder recovers it on taking the slot - if a source there "
+            "is still missing, "
+            f'run: shrinkray retained recover --dir "{folder}"'
+        )
 
 
 def _serve_forever(host: str, port: int) -> None:
@@ -1995,13 +2092,26 @@ def run_app(
     # phase 2): loading config.py no longer mutates process state as a side
     # effect
     apply_config(load_config(config_file=config_file))
-    _recover_interrupted_swaps()
+    # off the boot path: the walk can take minutes on a large library, and it
+    # is safe beside the worker and the watcher (see the function). The boot
+    # backlog waits for it: its scan must see every source the walk restores
+    app_state = state  # bound now: the lambda runs later, in the thread
+    threading.Thread(
+        target=_recover_interrupted_swaps,
+        args=(
+            state.app_shutdown,
+            lambda: auto_backlog(
+                app_state, list(_allowed_roots), enabled=load_config().auto_backlog
+            ),
+        ),
+        name="swap-recovery",
+        daemon=True,
+    ).start()
     # the resume runs before the worker and before the backlog (issue #622):
     # an interrupted row is re-queued as the first work of this start, with no
     # dependence on app.auto_backlog
     state.resume_interrupted_jobs()
     state.worker.start()
-    auto_backlog(state, list(_allowed_roots), enabled=load_config().auto_backlog)
     watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
         # fail loudly at boot, not on the first encode: a path the operator

@@ -48,7 +48,13 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
-from shrinkray.logger import log_error, log_warning
+from shrinkray.logger import log, log_error, log_warning
+from shrinkray.replace import (
+    ClaimRefused,
+    recover_folder,
+    retained_path_for,
+    staging_path_for,
+)
 
 # how often the holder proves it is still alive (a touch of the lock file)
 _HEARTBEAT_SECONDS = 60.0
@@ -74,6 +80,18 @@ class EncodeBusyError(RuntimeError):
 
     The message names the holder so the user (or the job outcome) can say
     who is encoding and since when.
+    """
+
+
+class EncodeSlotUnavailableError(EncodeBusyError):
+    """Raised when the slot cannot be taken here at all, with no live holder.
+
+    The lock could not be created or written (a read-only or permission-denied
+    folder), could not be inspected, or a stale one could not be taken. A
+    subclass, so every encode path still answers "cannot encode here"; a
+    caller that would otherwise wait for a holder to finish (the swap
+    recovery's retry, issue #774) can tell that nobody is coming and report
+    the folder instead.
     """
 
 
@@ -190,7 +208,7 @@ def _claim(lock: Path, holder: str) -> str | None:
     except OSError as e:
         # a read-only or unmounted library: the same "cannot encode here" answer as
         # the directory checks, never a raw OSError (the watcher does not catch one)
-        raise EncodeBusyError(f"could not create the encode lock '{lock}' ({e})") from e
+        raise EncodeSlotUnavailableError(f"could not create the encode lock '{lock}' ({e})") from e
     token = uuid.uuid4().hex[:12]
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
@@ -201,7 +219,7 @@ def _claim(lock: Path, holder: str) -> str | None:
             os.close(fd)
         with contextlib.suppress(OSError):
             lock.unlink()
-        raise EncodeBusyError(f"could not write the encode lock '{lock}' ({e})") from e
+        raise EncodeSlotUnavailableError(f"could not write the encode lock '{lock}' ({e})") from e
     _OWNED.setdefault(lock, []).append(token)
     return token
 
@@ -233,7 +251,7 @@ def acquire_encode_slot(output_dir: Path, holder: str = "encode") -> Path:
     except OSError as e:
         # a read-only or unmounted library must not kill the watcher loop or
         # surface as a CLI traceback: it is the same "cannot encode here" answer
-        raise EncodeBusyError(f"could not use '{output_dir}' ({e})") from e
+        raise EncodeSlotUnavailableError(f"could not use '{output_dir}' ({e})") from e
     lock = _lock_path(output_dir)
     for _ in range(_CLAIM_ATTEMPTS):
         token = _claim(lock, holder)
@@ -245,7 +263,7 @@ def acquire_encode_slot(output_dir: Path, holder: str = "encode") -> Path:
             # "cannot tell" is neither "free" nor "busy": say which, and do not
             # touch the file (PR #409's review finding 2)
             log_error(f"Could not claim the encode slot in '{output_dir}': {e}")
-            raise EncodeBusyError(
+            raise EncodeSlotUnavailableError(
                 f"could not inspect the encode lock in '{output_dir}' ({e})"
             ) from None
         if silence is None:
@@ -265,7 +283,7 @@ def acquire_encode_slot(output_dir: Path, holder: str = "encode") -> Path:
                 again = None
             raise EncodeBusyError(_busy_message(output_dir, lock, again or 0.0)) from None
         if outcome == "error":
-            raise EncodeBusyError(
+            raise EncodeSlotUnavailableError(
                 f"could not take the stale encode lock in '{output_dir}' (see the log)"
             ) from None
         # "won" or "gone": the path is free, claim it again
@@ -425,6 +443,81 @@ def release_encode_slot(lock: Path, token: str | None = None) -> None:
         log_error(f"Could not release the encode lock '{lock}' ({e}).")
 
 
+def stale_window_seconds() -> float:
+    """Returns how long a lock must be silent before it is reclaimed.
+
+    A caller that has to wait out a crashed holder's lock (the boot swap
+    recovery, issue #774) waits this long; after it, a lock that is still live
+    belongs to a running encoder, never to the dead one.
+
+    Returns:
+        float: The silence window in seconds.
+    """
+    return _LOCK_STALE_SECONDS
+
+
+@contextlib.contextmanager
+def try_encode_slot(directory: Path, holder: str) -> Iterator[ClaimRefused | None]:
+    """Holds a directory's encode slot for a short operation, or says why not.
+
+    For maintenance that must never run beside a live encoder in the same folder
+    but must not fail when one is there: the swap recovery (issue #774) renames
+    and unlinks the swap's siblings, which a running stage or swap owns. Taking
+    the slot, rather than peeking at the lock, makes the exclusion atomic - an
+    encoder that starts meanwhile gets "busy" instead of losing its staging
+    copy. A refusal is an answer, not an exception: it is yielded and the
+    caller leaves the folder alone. No heartbeat: the body is a few renames
+    and unlinks, far inside the stale window.
+
+    Args:
+        directory (Path): The directory to hold.
+        holder (str): A short label naming the operation (shown to a rival).
+
+    Yields:
+        ClaimRefused | None: None while the slot is held for the body;
+            otherwise the reason, and whether a live encoder holds the slot
+            (it will release it) or it cannot be taken here at all
+            (`EncodeSlotUnavailableError`: nobody is coming).
+    """
+    try:
+        lock = acquire_encode_slot(directory, holder)
+    except EncodeSlotUnavailableError as e:
+        yield ClaimRefused(reason=str(e), live_holder=False)
+        return
+    except EncodeBusyError as e:
+        yield ClaimRefused(reason=str(e), live_holder=True)
+        return
+    token = _OWNED[lock][-1]
+    try:
+        yield None
+    finally:
+        release_encode_slot(lock, token)
+
+
+def _recover_held_folder(folder: Path) -> None:
+    """Puts back the interrupted swaps in a folder this run now holds.
+
+    A run killed mid-swap leaves its source path empty and its lock live for
+    the stale window. Whoever takes that folder's slot next - typically the
+    watcher, reclaiming the stale lock for another file in the same season
+    or film folder - owns the folder and is the one that can recover it
+    safely, before it stages anything of its own (issue #774 round 4,
+    finding 1). Failures are logged, not raised: they concern other files
+    than the one this run encodes, and the boot recovery and `shrinkray
+    retained recover` report the same state.
+
+    Args:
+        folder (Path): The folder whose slot was just taken.
+    """
+    report = recover_folder(folder)
+    for source, outcome in report.resolved.items():
+        log(f"swap recovery: '{source}' {outcome}")
+    for source, reason in report.failed.items():
+        log_error(f"swap recovery: '{source}' {reason}")
+    for path, reason in report.unreadable.items():
+        log_warning(f"swap recovery: '{path}' {reason}")
+
+
 @contextlib.contextmanager
 def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     """Context manager around a whole encode run (all entry points).
@@ -434,6 +527,10 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     A beat that finds the lock taken over, or that cannot write, is reported
     once and the run continues UNGUARDED: this context manager cannot stop an
     encode already in progress, so the operator has to act on that message.
+
+    On taking the slot it first resolves the interrupted swaps directly in
+    the directory (`replace.recover_folder`): the holder owns the folder, so
+    it is the one run that may put back what a crash left there (#774).
 
     Args:
         output_dir (Path): The directory the run writes into.
@@ -470,6 +567,7 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
     refresher = threading.Thread(target=_refresh, name="encode-lock-refresh", daemon=True)
     refresher.start()
     try:
+        _recover_held_folder(lock.parent)
         yield lock
     finally:
         stop.set()
@@ -477,3 +575,37 @@ def guard_encodes(output_dir: Path, holder: str = "encode") -> Iterator[Path]:
         if refresher.is_alive():
             log_warning(f"The encode-lock heartbeat for '{output_dir}' did not stop.")
         release_encode_slot(lock, token)
+
+
+def restore_interrupted_source(source: Path, holder: str) -> str | None:
+    """Puts back a named source whose swap a crash interrupted, before it is used.
+
+    An encode that is handed one file by path (a resumed or watcher-submitted
+    job, `shrinkray encode <file>`) reads it before it takes the folder's slot:
+    the file's existence, its stability, its probe. When the source path is
+    empty because a crash hit between the swap's two renames, that first read
+    would drop or skip the file before `guard_encodes`' recovery on taking
+    the slot could run (issue #774 round 6). This takes the slot through
+    `guard_encodes` - so the one recovery implementation runs - and releases
+    it; the caller then reads the restored file as usual.
+
+    Args:
+        source (Path): The named file; nothing happens when it exists or no
+            interrupted-swap sibling (staging copy or retained original) does.
+        holder (str): The label naming the caller in a rival's busy message.
+
+    Returns:
+        str | None: None when there was nothing to do or the slot was taken
+        (the recovery logged its outcome); otherwise why the slot could not
+        be taken, for the caller to report as a skip.
+    """
+    if source.exists():
+        return None
+    if not (staging_path_for(source).exists() or retained_path_for(source).exists()):
+        return None
+    try:
+        with guard_encodes(source.parent, holder):
+            pass
+    except EncodeBusyError as e:
+        return str(e)
+    return None

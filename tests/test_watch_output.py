@@ -310,6 +310,8 @@ class SlowShutdown:
         self.worker = mock.Mock()
         self.watch_thread = None
         self.watch_stop = mock.Mock()
+        # handed to the background swap recovery as its stop event (#774)
+        self.app_shutdown = mock.Mock()
 
     def resume_interrupted_jobs(self):
         # the boot resume step runs before the worker (issue #622)

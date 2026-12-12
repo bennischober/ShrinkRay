@@ -5,11 +5,42 @@ replaced original is renamed aside and recorded, and every crash state leaves
 the source path holding either the original or the new file, never neither.
 """
 
+import os
 import tempfile
+import time
 import unittest
+from contextlib import AbstractContextManager
 from pathlib import Path
+from unittest import mock
 
 from shrinkray import db, replace
+from shrinkray.engine import lock as lock_mod
+
+
+def _claim(folder: Path) -> AbstractContextManager[str | None]:
+    """The real slot claim the two production callers pass in."""
+    return lock_mod.try_encode_slot(folder, "test-recovery")
+
+
+_real_unlink = Path.unlink
+
+
+def _staging_in_use(path: Path, missing_ok: bool = False) -> None:
+    """Path.unlink that refuses staging files only (one held open on
+    Windows); the encode lock's own release still works."""
+    if path.name.endswith(replace.STAGING_SUFFIX):
+        raise PermissionError(13, "in use", str(path))
+    _real_unlink(path, missing_ok=missing_ok)
+
+
+def _interrupt(folder: Path) -> Path:
+    """Leaves the between-the-renames state in a folder: the original
+    retained, the staged copy present, the source path empty."""
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / "movie.mkv"
+    replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+    replace.staging_path_for(source).write_bytes(b"NEW")
+    return source
 
 
 class TestSwap(unittest.TestCase):
@@ -229,10 +260,223 @@ class TestRecovery(unittest.TestCase):
         replace.staging_path_for(second).write_bytes(b"NEW")
         second.unlink()
         self.staged.write_bytes(b"NEW")
-        outcomes = replace.recover_directory(self.root)
-        self.assertEqual(outcomes["movie.mkv"], "discarded an orphaned staging copy")
-        self.assertEqual(outcomes["other.mkv"], "restored the original")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(report.resolved[str(self.source)], "discarded an orphaned staging copy")
+        self.assertEqual(report.resolved[str(second)], "restored the original")
         self.assertEqual(second.read_bytes(), b"ORIGINAL")
+        self.assertEqual((report.held, report.failed), ({}, {}))
+
+    def test_recover_directory_walks_subfolders(self) -> None:
+        """Issue #774: a library is one folder per title, so an interrupted
+        swap two folders deep must be recovered when the boot pass inspects
+        the root - a non-recursive walk leaves the source path missing."""
+        deep = self.root / "Movies" / "Title (2020)"
+        deep.mkdir(parents=True)
+        source = deep / "movie.mkv"
+        source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        source.unlink()
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertEqual(report.resolved[str(source)], "restored the original")
+
+    def test_recover_directory_never_descends_into_a_working_directory(self) -> None:
+        """The scan never reads inside ShrinkRay's own working directories
+        (STAGING_DIR_PREFIX); the recovery walk applies the same exclusion."""
+        workdir = self.root / ".shrinkray-abc123"
+        workdir.mkdir()
+        debris = workdir / "movie.mkv.shrinkray-staging"
+        debris.write_bytes(b"NEW")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertTrue(debris.exists())
+        self.assertEqual(report, replace.RecoveryReport())
+
+    def test_recover_directory_skips_every_dot_directory_like_the_scan(self) -> None:
+        """Issue #774 round 3, finding 1: the criterion asks for the scan's
+        own exclusions, and the scan skips every dot-directory below its root
+        (issue #439) - a read-only snapshot tree inside the library must not
+        be walked or touched."""
+        snapshot = _interrupt(self.root / ".snapshots" / "Title")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertTrue(replace.staging_path_for(snapshot).exists())
+        self.assertTrue(replace.retained_path_for(snapshot).exists())
+        self.assertEqual(report, replace.RecoveryReport())
+
+    def test_a_dot_directory_named_as_the_root_is_still_recovered(self) -> None:
+        """The dot rule is scoped to the walk root, as the scan's is: naming
+        the folder itself is how an operator recovers a swap there."""
+        source = _interrupt(self.root / ".hidden")
+        report = replace.recover_directory(self.root / ".hidden", claim_folder=_claim)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+
+    def test_one_read_only_title_folder_does_not_strand_the_others(self) -> None:
+        """Issue #774 round 3, finding 1, the reviewer's case: twenty title
+        folders with an interrupted swap, one read-only. A failure there
+        aborted the whole walk and stranded the folders after it; now each
+        recoverable source is restored and the read-only one is reported by
+        its full path."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        sources = [_interrupt(self.root / f"Title {index:02d}") for index in range(20)]
+        stuck = sources[7].parent
+        stuck.chmod(0o555)
+        try:
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        finally:
+            # before tearDown: the temp tree cannot be removed read-only
+            stuck.chmod(0o755)
+        for index, source in enumerate(sources):
+            if index == 7:
+                continue
+            self.assertEqual(source.read_bytes(), b"ORIGINAL")
+            self.assertEqual(report.resolved[str(source)], "restored the original")
+        self.assertFalse(sources[7].exists())
+        self.assertTrue(replace.retained_path_for(sources[7]).exists())
+        # the slot cannot be created in a read-only folder: nobody holds it
+        # and nobody can, so its source is a failure naming the empty path,
+        # never a "held" folder waiting for a holder (round 5, finding 1)
+        self.assertNotIn(str(stuck), report.held)
+        self.assertNotIn(str(sources[7]), report.resolved)
+        self.assertIn("the source path is empty", report.failed[str(sources[7])])
+        self.assertIn("could not create the encode lock", report.failed[str(sources[7])])
+
+    def test_an_unreadable_folder_is_reported_and_the_walk_goes_on(self) -> None:
+        """A folder the walk cannot list is named in the report; the
+        folders beside it are still recovered."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        blocked = self.root / "Blocked"
+        blocked.mkdir()
+        source = _interrupt(self.root / "Title")
+        blocked.chmod(0o000)
+        try:
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        finally:
+            blocked.chmod(0o755)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertIn(str(blocked), report.unreadable)
+
+    def test_a_failed_rename_is_reported_and_the_walk_goes_on(self) -> None:
+        """A rename the filesystem refuses (a file held open on Windows)
+        stops that one source, by its full path, not the walk."""
+        refused = _interrupt(self.root / "A")
+        restored = _interrupt(self.root / "B")
+        real_rename = os.rename
+
+        def rename(src: Path, dst: Path) -> None:
+            if Path(dst) == refused:
+                raise PermissionError(13, "in use", str(src))
+            real_rename(src, dst)
+
+        with mock.patch.object(replace.os, "rename", side_effect=rename):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(restored.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(restored): "restored the original"})
+        self.assertIn("in use", report.failed[str(refused)])
+        self.assertTrue(replace.retained_path_for(refused).exists())
+
+    def test_a_folder_a_live_encoder_holds_is_left_alone(self) -> None:
+        """Issue #774 round 3, finding 2: a staging copy beside a present
+        source is a running stage's in-flight copy while an encoder holds the
+        folder - recovery must not discard it, and says why it stayed."""
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        source.write_bytes(b"ORIGINAL")
+        staged = replace.staging_path_for(source)
+        staged.write_bytes(b"IN FLIGHT")
+        held = lock_mod.acquire_encode_slot(folder, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(staged.read_bytes(), b"IN FLIGHT")
+        self.assertEqual(report.resolved, {})
+        self.assertIn("rival-encode", report.held[str(folder)])
+
+    def test_an_uninspectable_lock_is_a_failure_not_a_holder(self) -> None:
+        """Round 5, finding 1: a lock that exists but cannot be inspected
+        names no live holder - waiting for one cannot help, so the source
+        is reported as failed, untouched."""
+        source = _interrupt(self.root / "Title")
+        (source.parent / ".shrinkray_encode.lock").write_text("1 x y", encoding="ascii")
+        unreadable = lock_mod.LockUnreadableError("could not inspect it: EIO")
+        with mock.patch.object(lock_mod, "_silence_seconds", side_effect=unreadable):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertFalse(source.exists())
+        self.assertEqual(report.held, {})
+        self.assertIn("could not inspect the encode lock", report.failed[str(source)])
+
+    def test_a_stale_lock_does_not_hold_the_folder(self) -> None:
+        """A lock silent past the stale window is a dead run's (the lock
+        module's own rule): recovery takes the slot and resolves the swap."""
+        source = _interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")
+        long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+        os.utime(dead, (long_ago, long_ago))
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertFalse(dead.exists())
+
+    def test_whoever_takes_the_slot_recovers_the_folder_first(self) -> None:
+        """Issue #774 round 4, finding 1, the reviewer's race: a run killed
+        mid-swap leaves its lock live, so the boot walk leaves the folder
+        alone; before the one retry, the watcher reclaims the now-stale lock
+        for ANOTHER file in the same season folder and holds it for hours.
+        Taking the slot must first put the missing source back, before that
+        encode stages anything."""
+        season = self.root / "Show" / "Season 1"
+        source = _interrupt(season)
+        dead = season / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")
+        # boot: the dead run's lock is still live, so the walk leaves it
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertIn(str(season), report.held)
+        self.assertFalse(source.exists())
+        # the stale window passes; the watcher's pass for the next episode
+        long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+        os.utime(dead, (long_ago, long_ago))
+        with lock_mod.guard_encodes(season, holder="watch"):
+            self.assertEqual(source.read_bytes(), b"ORIGINAL")
+            self.assertFalse(replace.staging_path_for(source).exists())
+
+    def test_a_staging_copy_that_cannot_be_removed_is_a_failure(self) -> None:
+        """Round 4, finding 4: a discard that fails (a file held open on
+        Windows) must not be reported as discarded."""
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        source.write_bytes(b"ORIGINAL")
+        staged = replace.staging_path_for(source)
+        staged.write_bytes(b"PARTIAL")
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_staging_in_use):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertTrue(staged.exists())
+        self.assertEqual(report.resolved, {})
+        self.assertIn("could not be removed", report.failed[str(source)])
+
+    def test_a_restore_whose_staging_copy_stays_says_both(self) -> None:
+        """The original IS back even when its staging copy cannot be
+        removed: the failure says so instead of 'could not be recovered'."""
+        source = _interrupt(self.root / "Title")
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_staging_in_use):
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertIn("original restored", report.failed[str(source)])
+        self.assertEqual(report.resolved, {})
+
+    def test_recover_folder_does_not_descend(self) -> None:
+        """The slot holder's recovery covers its own folder only: a
+        subfolder has its own slot and its own holder."""
+        top = _interrupt(self.root / "Title")
+        below = _interrupt(self.root / "Title" / "Extras")
+        report = replace.recover_folder(self.root / "Title")
+        self.assertEqual(top.read_bytes(), b"ORIGINAL")
+        self.assertFalse(below.exists())
+        self.assertEqual(report.resolved, {str(top): "restored the original"})
 
 
 class TestLedger(unittest.TestCase):

@@ -482,5 +482,98 @@ def _fake_quality(movie_in, output_file, **kwargs):
     )
 
 
+class TestAResumedJobRestoresItsInterruptedSource(unittest.TestCase):
+    """Issue #774 round 6: the boot walk runs in the background, so a resumed
+    (or watcher-submitted) job naming a file whose swap a crash interrupted
+    can run before the walk reaches it. The job must put the source back
+    through the folder's slot and go on - not end with no outcome because
+    the path was empty."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve() / "library" / "Title"
+        self.root.mkdir(parents=True)
+        self.movie = self.root / "movie.mkv"
+        # between the swap's two renames: original retained, staging copy
+        # present, the source path empty, no live lock
+        retained = replace.retained_path_for(self.movie)
+        retained.write_bytes(b"x" * 16)
+        os.utime(retained, (0, 0))  # old enough for the witness (#586)
+        replace.staging_path_for(self.movie).write_bytes(b"y" * 8)
+        from shrinkray import db
+
+        self.connection = db.connect(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        self.connection.close()
+        self.tmp.cleanup()
+
+    def _job(self) -> "jobs.Job":
+        return jobs.Job(
+            kind=jobs.JobKind.ENCODE, payload={"paths": [str(self.movie)], "quality": True}
+        )
+
+    def test_the_source_is_restored_and_the_file_is_decided(self) -> None:
+        seen: list[bytes] = []
+
+        def encode(movie: Path, output: Path, **kwargs: object) -> SimpleNamespace:
+            seen.append(movie.read_bytes())
+            return SimpleNamespace(
+                input_size=16,
+                output_size=None,
+                chosen_crf=None,
+                achieved_vmaf=None,
+                error=None,
+                success=False,
+                skipped_reason="would not get smaller",
+                probes=[],
+                probe_seconds=1.0,
+                encode_seconds=0.0,
+                target_vmaf=96.0,
+                hdr=False,
+                encoder="svt_av1",
+                encoder_preset="3",
+                probe_encoder_preset="5",
+                input_width=None,
+                input_height=None,
+                input_codec=None,
+                input_bit_depth=None,
+                input_duration=None,
+                input_bitrate=None,
+                output_bitrate=None,
+                crf_source="probe",
+                plan_created_at=None,
+                output=None,
+            )
+
+        with (
+            patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=encode),
+            patch("shrinkray.service.record_quality_results") as fake_record,
+        ):
+            fake_record.return_value = SimpleNamespace(
+                encoded=False, skipped=True, error=None, encode_id=None
+            )
+            result = jobs.execute_encode(self._job(), self.connection, threading.Event())
+        self.assertEqual(self.movie.read_bytes(), b"x" * 16)
+        self.assertFalse(replace.staging_path_for(self.movie).exists())
+        # the encode ran on the restored original: the file was not used up
+        self.assertEqual(seen, [b"x" * 16])
+        self.assertEqual([o["movie"] for o in result["outcomes"]], ["movie.mkv"])
+        self.assertNotIn("No such file", str(result["outcomes"]))
+
+    def test_a_live_holder_is_a_visible_skip(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.root, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with patch("shrinkray.engine.pipeline.encode_with_quality") as fake_encode:
+            result = jobs.execute_encode(self._job(), self.connection, threading.Event())
+        fake_encode.assert_not_called()
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("interrupted swap not recovered", result["outcomes"][0]["error"])
+        self.assertIn("rival-encode", result["outcomes"][0]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

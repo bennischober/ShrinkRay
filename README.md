@@ -385,9 +385,14 @@ uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an int
 ShrinkRay never deletes a source: a replaced original is renamed to
 `<name>.shrinkray-original` next to the new file. `list` shows the swaps recorded in the
 database (the resident app's, or a run with `--db`); a stateless one-shot run records
-nothing, so its originals are found by that suffix on disk. `recover` inspects one
-folder (not recursively) and resolves a swap a crash interrupted. Deleting an original is
-your own action, once you are satisfied with the result.
+nothing, so its originals are found by that suffix on disk. `recover` walks the folder
+and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
+swap a crash interrupted; a folder another encoder is working in is left alone and named,
+and the command then exits 1 (as it does when a folder could not be read or locked, or a
+file could not be moved). The resident app runs the same walk over its folders in the
+background at every start, and every encode first resolves an interrupted swap in the
+folder it works in. Deleting an original is your own action, once you are satisfied with
+the result.
 
 ### `doctor` — check the toolchain and the library
 
@@ -526,7 +531,9 @@ Example [config.json](config.json):
 > **`app.auto_backlog` is off by default.** Set it to `true` (the container sets it) and a
 > started app enqueues the backlog for every allowlisted root with no client: a scan, then a
 > plan, then an encode of everything the plan marked worth encoding. The queue is FIFO and the
-> worker single-threaded, so the order holds by construction. A restart does not stack a second
+> worker single-threaded, so the order holds by construction. The backlog is enqueued once the
+> start's swap recovery has walked the roots (it runs in the background), so its scan sees every
+> source an interrupted swap had left missing. A restart does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.

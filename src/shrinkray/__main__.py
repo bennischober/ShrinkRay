@@ -29,7 +29,7 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes
+from shrinkray.engine.lock import guard_encodes, restore_interrupted_source, try_encode_slot
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
@@ -39,7 +39,7 @@ from shrinkray.engine.scan import (
     scan_movies,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
-from shrinkray.logger import file_scope, log, log_error
+from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -374,6 +374,14 @@ def encode(
     try:
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
+        # a named file whose swap a crash interrupted is put back first, through
+        # the folder's slot, or the resolution below reports it as missing
+        # (issue #774 round 6); a glob names no single file
+        if not any(char in path for char in "*?"):
+            refused = restore_interrupted_source(Path(path), "encode-cli")
+            if refused is not None:
+                log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                raise typer.Exit(1)
         try:
             root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
         except FileNotFoundError as e:
@@ -1105,7 +1113,9 @@ def retained(
     directory: Path = typer.Option(
         None,
         "--dir",
-        help="recover: the directory to inspect (default: the whole allowlist is not scanned; pass a folder).",
+        help="recover: the directory to inspect, recursively, skipping dot-folders "
+        "below it as the scan does (the boot recovery walks the whole tree; pass a "
+        "folder to redo it by hand).",
     ),
     db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
 ) -> None:
@@ -1121,12 +1131,23 @@ def retained(
             raise typer.Exit(1)
         from shrinkray.replace import recover_directory
 
-        outcomes = recover_directory(directory)
-        if not outcomes:
+        report = recover_directory(
+            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        for source, outcome in report.resolved.items():
+            console.print(f"{source}: {outcome}")
+        for folder, reason in report.held.items():
+            log_error(f"left '{folder}' alone: {reason}")
+        for path, reason in report.failed.items():
+            log_error(f"'{path}' {reason}")
+        for path, reason in report.unreadable.items():
+            log_warning(f"skipped '{path}': {reason}")
+        if report.held or report.failed or report.unreadable:
+            # a folder left unrecovered, or not even inspected, is not success
+            # for a command asked to inspect exactly this tree
+            raise typer.Exit(1)
+        if not report.resolved:
             console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
-            return
-        for name, outcome in outcomes.items():
-            console.print(f"{name}: {outcome}")
         return
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
