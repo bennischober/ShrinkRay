@@ -872,9 +872,9 @@ def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -
 
     Args:
         folder (Path): The folder to recover.
-        windows (bool): Quote for PowerShell (single quotes, an embedded `'`
-            doubled) instead of a POSIX shell (`shlex.quote`); the host's
-            shell by default.
+        windows (bool): Quote for PowerShell (single quotes, every embedded
+            single-quote character doubled) instead of a POSIX shell
+            (`shlex.quote`); the host's shell by default.
 
     Returns:
         str: The full command line.
@@ -897,19 +897,28 @@ def encode_command(movie: Path, *, windows: bool = os.name == "nt") -> str:
     return f"shrinkray encode {_shell_quoted(movie, windows=windows)}"
 
 
+_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def _shell_quoted(path: Path, *, windows: bool) -> str:
     """Quotes one path as a single literal shell argument.
 
     Args:
         path (Path): The path.
-        windows (bool): PowerShell single quotes (an embedded `'` doubled)
-            instead of `shlex.quote`.
+        windows (bool): PowerShell single quotes instead of `shlex.quote`.
 
     Returns:
         str: The quoted argument.
     """
     text = str(path)
-    return "'" + text.replace("'", "''") + "'" if windows else shlex.quote(text)
+    if not windows:
+        return shlex.quote(text)
+    # PowerShell ends a single-quoted string at any of these five quote
+    # characters, not only `'`, and reads each one doubled as itself; a name
+    # with a typographic apostrophe otherwise broke the command (#774 round 17)
+    for quote in _POWERSHELL_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return f"'{text}'"
 
 
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:

@@ -2814,6 +2814,27 @@ class TestDb(unittest.TestCase):
             )
             self.assertIn("it''s'", service.retained_recover_command(folder, windows=True))
 
+    def test_the_powershell_commands_double_every_single_quote_character(self):
+        """Issue #774 round 17: PowerShell's single-quoted string also ends at
+        the typographic quotes U+2018, U+2019, U+201A and U+201B (its
+        tokenizer's single-quote set), so each one is doubled like `'`. One
+        left alone made the command fail to parse; two named another folder.
+        This checks the text against that documented set; PowerShell itself
+        is not run here."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Name\u2019s \u2018a\u2019 \u201ab\u201b it's"
+            doubled = "Name\u2019\u2019s \u2018\u2018a\u2019\u2019 \u201a\u201ab\u201b\u201b it''s"
+            self.assertEqual(
+                service.retained_recover_command(folder, windows=True),
+                f"shrinkray retained recover --dir '{tmp}{os.sep}{doubled}'",
+            )
+            self.assertEqual(
+                service.encode_command(folder / "film.mkv", windows=True),
+                f"shrinkray encode '{tmp}{os.sep}{doubled}{os.sep}film.mkv'",
+            )
+
     def test_doctor_tells_the_truth_about_a_retained_original_without_staging(self):
         """Issue #774 review, finding 2: a retained original with NO staging
         copy is a completed swap whose new file is gone - the recover command

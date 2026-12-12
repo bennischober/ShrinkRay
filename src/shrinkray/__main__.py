@@ -1162,7 +1162,7 @@ def retained(
             # folder name would otherwise be eaten as a style tag (#774 round 14)
             # soft_wrap: a long path is never broken by an inserted newline
             # (piped output wraps at 80 columns), the terminal wraps it visually
-            console.print(f"{source}: {outcome}", markup=False, soft_wrap=True)
+            console.print(f"{source}: {outcome}", markup=False, emoji=False, soft_wrap=True)
         for folder, reason in report.held.items():
             log_error(f"left '{folder}' alone: {reason}")
         for path, reason in report.failed.items():
@@ -1320,7 +1320,7 @@ def doctor(
     if commands:
         console.print("Commands that resolve the findings above, one per line:")
         for command in commands:
-            console.print(command, markup=False, soft_wrap=True, highlight=False)
+            console.print(command, markup=False, emoji=False, soft_wrap=True, highlight=False)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
 

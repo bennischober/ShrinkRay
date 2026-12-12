@@ -227,6 +227,37 @@ class TestDoctorCli(unittest.TestCase):
             # the folded table cell still carries the bracket segment
             self.assertIn("[imdbid-tt0000001", "".join(lines))
 
+    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
+    def test_doctor_prints_an_emoji_code_in_a_command_verbatim(self):
+        """Issue #774 round 17: Rich replaced `:one:` and `:cd:` in the
+        repeated command with emoji, so the command named another folder."""
+        import io
+
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import replace, service
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "Disc:one:Extras :cd:"
+            folder.mkdir()
+            movie = folder / "film.mkv"  # never created: the swap stopped
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=100.0, size=1, name="film", category="C"),
+            )
+            out = io.StringIO()
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                patch("shrinkray.__main__.console", Console(file=out, width=80)),
+            ):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn(service.retained_recover_command(folder), out.getvalue().splitlines())
+
     def test_doctor_without_a_database_checks_the_toolchain_only(self):
         """Issue #241: a fresh install has no database, and 'run doctor' is
         the last install step - the toolchain check must run WITHOUT a
@@ -1086,6 +1117,26 @@ class TestRetainedRecover(unittest.TestCase):
         out = io.StringIO()
         # 80 columns, as when piped (round 15): the line is longer than that
         # and must still be one line, never broken by an inserted newline
+        with patch("shrinkray.__main__.console", Console(file=out, width=80)):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"{source}: restored the original", out.getvalue().splitlines())
+
+    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
+    def test_an_emoji_code_in_a_folder_is_printed_verbatim(self) -> None:
+        """Round 17: Rich replaced `:one:` and `:cd:` with emoji, so the
+        printed path named a folder that does not exist."""
+        import io
+
+        from rich.console import Console
+
+        from shrinkray import replace
+
+        source = self.root / "Disc:one:Extras :cd:" / "film.mkv"
+        source.parent.mkdir()
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        out = io.StringIO()
         with patch("shrinkray.__main__.console", Console(file=out, width=80)):
             result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
         self.assertEqual(result.exit_code, 0, result.output)
