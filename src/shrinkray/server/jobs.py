@@ -1585,6 +1585,44 @@ def execute_encode(
     return outcomes
 
 
+def _is_recorded_output(connection: sqlite3.Connection, movie: Path, target: Path) -> bool:
+    """Whether `target` is the movie's own latest recorded output (issue #775).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+
+    Returns:
+        bool: True when the latest applied encode of `movie` wrote the file
+            now at `target` (the identity rule of `has_output_for_latest_encode`).
+    """
+    from shrinkray import db
+
+    file_row = db.get_file_by_path(connection, movie)
+    return file_row is not None and db.has_output_for_latest_encode(
+        connection, int(file_row["id"]), target
+    )
+
+
+def _drop_unused_marker(marker: Path | None, target: Path) -> None:
+    """Removes a partial marker whose encode left no output (issue #775).
+
+    A busy slot or a stop before the encode wrote anything (the engine
+    unlinks its partial on a cancel) leaves nothing for a retry to clean, and
+    a stale marker would let a later job remove whatever then sits at the
+    target. With an output present the marker stays, so the retry replaces it.
+
+    Args:
+        marker (Path | None): The marker, or None in place.
+        target (Path): The output path it guards.
+    """
+    if marker is not None and not target.exists() and not target.is_symlink():
+        marker.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            target.parent.rmdir()  # only when empty: made for this encode alone
+
+
 def _encode_measured(
     job: Job,
     connection: sqlite3.Connection,
@@ -1718,6 +1756,12 @@ def _encode_measured(
                 if partial_marker.is_file() and not partial_marker.is_symlink():
                     target.unlink()
                     log(f"Removed the interrupted partial output '{target}'")
+                elif _is_recorded_output(connection, movie, target):
+                    # this file's own recorded output that finished_movies
+                    # did not accept (its duration no longer verifies, a
+                    # changed source): ShrinkRay's file, re-encoded
+                    target.unlink()
+                    log(f"Replacing the unverified earlier output '{target}'")
                 else:
                     reason = (
                         f"the output path '{target}' already holds a file that is not "
@@ -2006,6 +2050,7 @@ def _encode_measured(
                 else:
                     declined = False
         except EncodeBusyError as e:
+            _drop_unused_marker(partial_marker, target)
             # a busy slot is routine contention, not a failure (issue #602):
             # the row reads done with the skip, like the folder outcome
             if queue is not None and encode_row is not None:
@@ -2013,6 +2058,7 @@ def _encode_measured(
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         except Cancelled:
+            _drop_unused_marker(partial_marker, target)
             # a stop must not leave the stage row running (issue #602): the
             # worker marks the folder job cancelled, this row too
             if queue is not None and encode_row is not None:
