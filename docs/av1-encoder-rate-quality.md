@@ -2,7 +2,7 @@
 
 ## Status
 
-**Status: spike complete.** This file records what was measured, with every number traceable to a run. It lands no production code: the output is the data plus a follow-up issue, filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832). Issue #821 asked for the measurement; the encoder, preset, tune, target VMAF and every configuration default are unchanged.
+**Status: measurement recorded; #821 stays open.** This file records what was measured, with every number traceable to a run. It lands no production code. Issue #821 also requires separating the SVT-AV1 version from the rest of HandBrake's pipeline, and this sweep cannot do that. The maintainer keeps #821 open until that split, filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832), lands; the #820 re-check the maintainer deferred to after #821 waits for it too ([decision](https://github.com/bennischober/ShrinkRay/issues/821#issuecomment-7650740728)). In this PR the encoder, preset, tune, target VMAF and every configuration default are unchanged.
 
 ## Why
 
@@ -18,7 +18,7 @@ The product's decision is the measurement: a file is skipped when the CRF search
 
 - **A candidate for flipping a skip** is a configuration whose 8-window sweep reaches VMAF >= 96 at a CRF >= 14, the product's floor (`DEFAULT_CRF_RANGE = (14, 70)`, `engine/search.py:61`). The crossing CRF and its VMAF are read from the canonical results file.
 - **A crossing only at CRF 10** (below the floor) is not a candidate without a floor change. **No crossing at all** on the ladder (CRF >= 10) is not a candidate either; whether the arm would cross below CRF 10 is not measured.
-- **The verdict itself comes only from the product's own `plan` at target 96.** A candidate flips a skip only if that plan picks a CRF >= 14 and the predicted saving clears the 15 % minimum. The #820 re-check below is that test for the two films.
+- **The verdict itself comes only from the product's own `plan` at target 96.** A candidate flips a skip only if that plan picks a CRF >= 14 and the predicted saving clears the 15 % minimum. "The shipped configuration on #820's films" below runs that plan only for the shipped HandBrake configuration (`hb-vq`). It is therefore the candidate test only where `hb-vq` is the candidate, the 2015 film. The other crossings have no product plan: `hb-psnr` and `ffmpeg` on the 2015 film, and `ffmpeg` on the 2011 film, its only crossing arm. That is because the product encodes with HandBrake's shipped settings; they stay untested candidates (#832).
 - **A different measurement is not a verdict.** The sweep's 8-window means and the product's per-film window means (one window per 240 s of runtime) are different measurements; the sweep mean is never substituted for the product's decision number. The measured divergence is in "The sampling divergence".
 - **Measurement sanity:** every film/configuration has all eight ladder points, video bytes strictly fall as CRF rises, and VMAF never rises by more than 0.3 between ladder steps. The monotonicity check printed `PASS: 5 sources x 3 configs x 8 CRFs; bytes strictly fall and VMAF never rises by > 0.3`.
 
@@ -31,7 +31,7 @@ The product's decision is the measurement: a file is skipped when the CRF search
 | SVT-AV1 in HandBrake, `hb-vq` | `4.1.0`, tune VQ | the encoder and tune the product ships |
 | SVT-AV1 in HandBrake, `hb-psnr` | `4.1.0`, tune PSNR | the same version with HandBrake's `tune=1` |
 | SVT-AV1 in ffmpeg, `ffmpeg` | `4.2.0-151-g5ed9ffbcb`, tune PSNR | the newer encoder ffmpeg carries |
-| Runtime image | `ghcr.io/bennischober/shrinkray@sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b`, labelled `org.opencontainers.image.version=v0.6.1` | the container the sweep and the #820 re-check ran in; pulled as `:latest` before v0.7.0 moved that tag, so `:latest` no longer names it (see Procedure) |
+| Runtime image | `ghcr.io/bennischober/shrinkray@sha256:f4ec036996a96fe3384aa40f2c32a4b4eabc4229650234b7cc2f9a019b1f408b`, labelled `org.opencontainers.image.version=v0.6.1` | the container the sweep and "The shipped configuration on #820's films" ran in; pulled as `:latest` before v0.7.0 moved that tag, so `:latest` no longer names it (see Procedure) |
 
 The versions are pinned from the encoder's own startup banner, captured per configuration on every film - the `SVT [version]` and `SVT [config]` lines, not `--version` alone. The banner check also confirms the two HandBrake arms really differ: `hb-vq` reports tune VQ and `hb-psnr` reports tune PSNR on all five films; the script stops the run when both report the same tune.
 
@@ -336,9 +336,11 @@ The sweep's 8-window means and the product's decision path (33 windows for the 2
 - The difference is not a constant offset and changes sign:
   - the grainy 2015 film, `hb-vq` at CRF 14: **96.6621 (96.66)** over the 8-window sweep, **95.87** over the product's 33-window path;
   - the grainy 2011 film, `hb-vq` at CRF 14: **94.5616 (94.56)** over the 8-window sweep, **95.82** over the product's 34-window path.
-- Therefore the sweep mean is **never** the product's decision number. The product's decision at 96 is its own plan over its per-film windows; the sweep only names a candidate configuration. "The #820 re-check" below reports the product's own numbers.
+- Therefore the sweep mean is **never** the product's decision number. The product's decision at 96 is its own plan over its per-film windows; the sweep only names a candidate configuration. "The shipped configuration on #820's films" below reports the product's own numbers.
 
-## The #820 re-check
+## The shipped configuration on #820's films
+
+This is a re-run of the product's decision for the shipped configuration, recorded so the sweep has its product-path reference point. It is not the #820 re-check that the maintainer deferred to after #821 (see Status).
 
 Both #820 films were re-run on the product's own decision path at the default target 96, with no database: `shrinkray plan <film> --target-vmaf 96` in the runtime image, with `src/` at `4cc134d7` (`origin/main` at the time, as the re-run comment on #820 records) mounted read-only and each film mounted read-only. The product's path uses one four-second window per 240 s of runtime - **33** for the 2015 film and **34** for the 2011 film by the rule in Corpus - not the sweep's eight windows.
 
@@ -367,7 +369,7 @@ The numbers reproduce #820's recorded curve exactly (the re-check ran in the ima
 - **Whether a configuration change would flip a product skip.** The 2011 ffmpeg arm crosses 96 at CRF 14 in the 8-window sweep, but that is a sweep measurement only: the product's own 34-window path reads 95.82 for the HandBrake (`hb-vq`) arm and still skips, and the ffmpeg arm has never been run on the product's path (the product encodes with HandBrake); the 4K epic and clean-digital films favor HandBrake, and the low-bitrate film favors ffmpeg. No single configuration wins on all five, so a blanket change is not supported. A per-film choice would be a new product rule and needs its own decision against invariant 6; no configuration change is proposed here.
 - **The low-bitrate film's product-path verdict at 96.** Only its 8-window sweep was measured; it was not re-run on the product's own path.
 - **The 4K 8-bit / 60 fps leg.** The eligible 4K 8-bit 60 fps film failed the frame-count alignment gate (reference 252 vs encoded 251) and was replaced by the clean-digital 1080p film; the product's nearest-timestamp pairing would have scored that pair, so the sweep's stricter gate is what excluded it, not the product's measurement; the five-film corpus has no 4K 8-bit or 60 fps film.
-- **Whole-film savings.** The sweep's saving column is against the eight sampled windows' video bytes, not the whole film; the product's #820 re-check has no predicted size because the search ends at `target unreachable` before the size verdict.
+- **Whole-film savings.** The sweep's saving column is against the eight sampled windows' video bytes, not the whole film; the product-path re-run on #820's films has no predicted size because the search ends at `target unreachable` before the size verdict.
 - **The product's decision on the other three films.** Their sweep curves are candidates; only the two #820 films were re-checked on the product's own path (which would use 48, 31 and 38 windows on the 4K epic, clean-digital and low-bitrate films).
 - **Animation and dark content.** #821 names both; the corpus has neither (see Corpus), so these curves say nothing about how the three configurations compare on animated or predominantly dark films. #832 carries them as part of its re-run.
 - **Other tunes or HandBrake-specific settings.** The sweep covers HandBrake's default tune (VQ), HandBrake's `tune=1` (PSNR), and ffmpeg's default PSNR; other tunes and other HandBrake `--encopts` are not measured.
@@ -376,7 +378,7 @@ The numbers reproduce #820's recorded curve exactly (the re-check ran in the ima
 
 This spike proposes **no** encoder, preset, tune, target-VMAF or configuration change. The data do not support a blanket one: the 4K epic and the clean-digital film favor HandBrake, the low-bitrate film favors ffmpeg, and the 2011 film's ffmpeg advantage is an 8-window sweep measurement with no product-path verdict (the product encodes with HandBrake, whose 34-window path reads 95.82 and skips). A configuration change would need its own decision against invariant 6.
 
-The measurement gaps that remain are the version/settings split, the product-path verdicts the #820 re-check did not cover, and the two content kinds the corpus lacks. They are filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832), which is the authoritative text (this document does not copy it). In short, #832 asks for:
+The measurement gaps that remain are the version/settings split, the product-path verdicts that re-run did not cover (every candidate arm other than `hb-vq`), and the two content kinds the corpus lacks. They are filed as [#832](https://github.com/bennischober/ShrinkRay/issues/832), which is the authoritative text (this document does not copy it). In short, #832 asks for:
 
 - a same-version cross-build (a HandBrake with SVT-AV1 4.2, or an ffmpeg with 4.1) on the two grainy films, run through the same 8-window CRF 10-40 ladder, to separate the version effect from HandBrake's settings;
 - `shrinkray plan <film> --target-vmaf 96` on the product's own path for the other three films;
