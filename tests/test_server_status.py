@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -315,13 +316,14 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(queued.payload, app_module.watch_encode_job(movie).payload)
         self.assertEqual(queued.kind, app_module.watch_encode_job(movie).kind)
 
-    def test_the_boot_backlog_never_stacks_beside_an_interrupted_one(self) -> None:
-        """Round 8, finding 1: the backlog's dedupe (#626) sees only queued and
-        running rows, so it must run after the boot resume (#622) has
-        re-queued an interrupted backlog row - or the restart stacks a second
-        folder-wide encode. The recovery thread here runs its target the
-        moment it is started, which is the earliest the real thread could run:
-        the real AppState, queue, resume, walk and backlog decide the order."""
+    def _boot_resuming_a_backlog_encode(self) -> tuple[int, list[Any]]:
+        """Boots the real run_app over an interrupted folder-wide backlog
+        ENCODE row and returns that row's id and the queued jobs after boot.
+
+        The real AppState, queue, resume, walk and backlog decide the order;
+        the recovery thread runs its target the moment it is started, which is
+        the earliest the real thread could run. The worker, the watcher, the
+        server and the memory monitor are not started."""
         from shrinkray import db
         from shrinkray.config import Conf
         from shrinkray.server import jobs as jobs_mod
@@ -365,12 +367,40 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         # run_app shuts its state down when the server returns: read the rows
         reopened = db.connect(db_file)
         self.addCleanup(reopened.close)
+        return interrupted.id, jobs_mod.JobQueue(reopened).queued_jobs()
+
+    def test_the_boot_backlog_never_stacks_beside_an_interrupted_one(self) -> None:
+        """Round 8, finding 1: the backlog's dedupe (#626) sees only queued and
+        running rows, so it must run after the boot resume (#622) has
+        re-queued an interrupted backlog row - or the restart stacks a second
+        folder-wide encode."""
+        from shrinkray.server import jobs as jobs_mod
+
+        interrupted, queued = self._boot_resuming_a_backlog_encode()
+        folder_wide = {"paths": [str(self.root)], "quality": True}
         encodes = [
             job
-            for job in jobs_mod.JobQueue(reopened).queued_jobs()
-            if job.kind is jobs_mod.JobKind.ENCODE and job.payload == payload
+            for job in queued
+            if job.kind is jobs_mod.JobKind.ENCODE and job.payload == folder_wide
         ]
-        self.assertEqual([job.id for job in encodes], [interrupted.id])
+        self.assertEqual([job.id for job in encodes], [interrupted])
+
+    def test_a_source_the_first_walk_restores_is_queued_beside_a_resumed_backlog(
+        self,
+    ) -> None:
+        """Round 9, finding 1: the resumed folder-wide encode starts with the
+        worker while the walk runs, so its scan may list the folder before the
+        file is back, and the backlog's dedupe keeps that row. The source the
+        first walk restores is queued with the watcher's own single-file job -
+        exactly that source, once."""
+        source = self._interrupt(self.root / "Title")
+        (self.root / "Title" / "kept.mkv").write_bytes(b"PRESENT")
+        _, queued = self._boot_resuming_a_backlog_encode()
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        single_file = [
+            job.payload for job in queued if job.payload.get("paths") != [str(self.root)]
+        ]
+        self.assertEqual(single_file, [app_module.watch_encode_job(source).payload])
 
     def test_the_backlog_starts_only_after_the_walk_has_restored(self) -> None:
         """Round 6 follow-up: a folder-wide backlog job would not list a file
@@ -393,9 +423,11 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = threading.Event()
         backlog = mock.Mock()
 
-        def walk(directories: list[Path], *, report_unreadable: bool) -> list[Path]:
+        def walk(
+            directories: list[Path], *, report_unreadable: bool
+        ) -> tuple[list[Path], list[Path]]:
             stop.set()  # the shutdown arrives while the walk runs
-            return []
+            return [], []
 
         with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
             app_module._recover_interrupted_swaps(stop, backlog, mock.Mock())
@@ -536,12 +568,16 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         requeue.assert_called_once_with(source)
 
-    def test_a_source_the_first_walk_restores_is_not_requeued(self) -> None:
-        """The backlog that follows the first walk covers its restores."""
-        self._interrupt(self.root / "Title")
-        requeue = mock.Mock()
-        app_module._recover_interrupted_swaps(_running(), mock.Mock(), requeue)
-        requeue.assert_not_called()
+    def test_a_source_the_first_walk_restores_is_requeued_after_the_backlog(self) -> None:
+        """Round 9: a folder-wide job may have listed the folder before the
+        walk restored the file, so the first walk's restores are queued too -
+        once the backlog has been enqueued."""
+        source = self._interrupt(self.root / "Title")
+        order: list[str] = []
+        backlog = mock.Mock(side_effect=lambda: order.append("backlog"))
+        requeue = mock.Mock(side_effect=lambda movie: order.append(f"requeue {movie}"))
+        app_module._recover_interrupted_swaps(_running(), backlog, requeue)
+        self.assertEqual(order, ["backlog", f"requeue {source}"])
 
     def test_a_shutdown_during_the_wait_skips_the_retry(self) -> None:
         source = self._interrupt(self.root / "Title")

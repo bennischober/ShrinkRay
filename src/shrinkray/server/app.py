@@ -1835,7 +1835,9 @@ def _default_roots() -> list[Path]:
     return roots or [Path.cwd()]
 
 
-def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) -> list[Path]:
+def _recover_swaps_under(
+    directories: list[Path], *, report_unreadable: bool
+) -> tuple[list[Path], list[Path]]:
     """Runs the swap recovery over each directory and logs every outcome.
 
     Every path recovery touched, and every path it could not, is logged with
@@ -1851,20 +1853,24 @@ def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) ->
             be listed.
 
     Returns:
-        list[Path]: The folders left alone because a live encoder held their
-        slot (a folder whose slot cannot be taken at all is a failure, logged
-        here, and not returned).
+        tuple[list[Path], list[Path]]: The folders left alone because a live
+        encoder held their slot (a folder whose slot cannot be taken at all is
+        a failure, logged here, and not returned), and the sources whose
+        original was restored.
     """
     from shrinkray.engine.lock import try_encode_slot
-    from shrinkray.replace import recover_directory
+    from shrinkray.replace import RESTORED_THE_ORIGINAL, recover_directory
 
     held: list[Path] = []
+    restored: list[Path] = []
     for directory in directories:
         report = recover_directory(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         for source, outcome in report.resolved.items():
             log(f"swap recovery: '{source}' {outcome}")
+            if outcome == RESTORED_THE_ORIGINAL:
+                restored.append(Path(source))
         for source, reason in report.failed.items():
             log_error(f"swap recovery: '{source}' {reason}")
         if report_unreadable:
@@ -1873,7 +1879,7 @@ def _recover_swaps_under(directories: list[Path], *, report_unreadable: bool) ->
         for folder, reason in report.held.items():
             log_warning(f"swap recovery left '{folder}' alone: {reason}")
             held.append(Path(folder))
-    return held
+    return held, restored
 
 
 def _interrupted_sources(folder: Path) -> list[Path]:
@@ -1922,22 +1928,32 @@ def _recover_interrupted_swaps(
     (the siblings are excluded) and so counts missing once; the scan's grace
     (`db.MISSING_GRACE`) keeps the row and the next sighting resets the
     counter. The watcher never re-submits a restored file (its path, mtime
-    and size still match its row), so what encodes a restored file depends
-    on when it is restored:
+    and size still match its row), and a folder-wide job - the boot backlog,
+    or a resumed backlog encode whose scan runs beside this walk - may have
+    listed its folder before the file was back. So every source this
+    recovery restores is queued for encode with the watcher's own
+    single-file job (`requeue`; round 7 for the retry, round 9 for the first
+    walk):
 
-    - by this first walk: `after_walk`, the boot backlog, is enqueued only
-      once the walk has returned (issue #774 round 6 follow-up), so its scan
-      sees the restored source, as the synchronous walk let it before;
-    - by a job or `shrinkray encode` that names the file: it restores it
-      through the slot before its first read and goes on with it
-      (`engine.lock.restore_interrupted_source`, round 6) - when the slot can
-      be taken, which a dead run's lock prevents for the stale window;
+    - restored by the first walk: queued once the walk has returned, after
+      `after_walk`, the boot backlog (enqueued only then, issue #774 round 6
+      follow-up, so its scan sees the restored source too);
     - after a quick restart, the dead run's lock is still live: the walk
       leaves the folder, a resumed job naming the file records a skip, and
       the backlog's scan does not see the file. Each source that was missing
       in such a folder and is back after the one retry - restored by the
-      retry or by an encode that took the slot meanwhile - is queued for
-      encode with the watcher's own single-file job (`requeue`, round 7).
+      retry or by an encode that took the slot meanwhile - is queued then;
+    - a job or `shrinkray encode` that names the file restores it through
+      the slot before its first read and goes on with it
+      (`engine.lock.restore_interrupted_source`, round 6) - when the slot can
+      be taken, which a dead run's lock prevents for the stale window.
+
+    A second job reaching the same file is a skip, never a second encode:
+    after an encode the encode job's finished-file filter
+    (`service.finished_movies`) reports it as already encoded, and its output
+    is AV1, outside the source codecs; after a "not worth encoding" search
+    the stored plan carries the verdict and is reused without probing; a
+    gate skip is re-decided from one probe.
 
     A folder a live holder has at boot is retried once, after the lock's
     stale window. A folder whose slot cannot be taken at all (a read-only
@@ -1948,8 +1964,8 @@ def _recover_interrupted_swaps(
     predates the recovery on acquisition.
 
     Args:
-        stop (threading.Event): Set on shutdown; skips the backlog when set
-            during the walk, and ends the wait for the retry.
+        stop (threading.Event): Set on shutdown; skips the backlog and the
+            requeue when set during the walk, and ends the wait for the retry.
         after_walk (Callable[[], object]): The boot backlog, started once
             the walk has returned.
         requeue (Callable[[Path], object]): Queues one restored source for
@@ -1958,8 +1974,9 @@ def _recover_interrupted_swaps(
     from shrinkray.engine.lock import stale_window_seconds
 
     held: list[Path] = []
+    restored: list[Path] = []
     try:
-        held = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
+        held, restored = _recover_swaps_under(list(_allowed_roots), report_unreadable=True)
     except Exception as e:
         # a defect in the walk must not silently disable the boot backlog:
         # the failure is logged and the backlog still starts (no retry - the
@@ -1968,6 +1985,9 @@ def _recover_interrupted_swaps(
     if stop.is_set():
         return
     after_walk()
+    for source in restored:
+        requeue(source)
+        log(f"swap recovery: '{source}' queued for encode")
     if not held:
         return
     # the sources the backlog just missed: restored later, they need a job
@@ -1978,7 +1998,8 @@ def _recover_interrupted_swaps(
     )
     if stop.wait(stale_window_seconds()):
         return
-    for folder in _recover_swaps_under(held, report_unreadable=False):
+    still_held, _ = _recover_swaps_under(held, report_unreadable=False)
+    for folder in still_held:
         log_warning(
             f"swap recovery: '{folder}' is still held by a live encoder after the "
             "retry; that holder recovers it on taking the slot - if a source there "
@@ -1988,7 +2009,7 @@ def _recover_interrupted_swaps(
     for source in pending:
         if source.exists():
             requeue(source)
-            log(f"swap recovery: '{source}' queued for encode (restored after the boot backlog)")
+            log(f"swap recovery: '{source}' queued for encode")
 
 
 def _serve_forever(host: str, port: int) -> None:

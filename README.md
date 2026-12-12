@@ -538,7 +538,10 @@ Example [config.json](config.json):
 > plan, then an encode of everything the plan marked worth encoding. The queue is FIFO and the
 > worker single-threaded, so the order holds by construction. The backlog is enqueued once the
 > start's swap recovery has walked the roots (it runs in the background), so its scan sees every
-> source an interrupted swap had left missing. A restart does not stack a second
+> source an interrupted swap had left missing. Each source the recovery restores is also queued
+> for encode on its own, because an interrupted encode resumed at the same start may have listed
+> its folder before the file was back; a second job reaching the same file records a skip, never
+> a second encode. A restart does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.

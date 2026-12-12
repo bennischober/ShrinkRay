@@ -251,6 +251,11 @@ def _discard(path: Path) -> bool:
     return True
 
 
+# recover's outcome for a source it put back: the resident app queues each such
+# source for encode (issue #774 round 9), so the wording is matched, not copied
+RESTORED_THE_ORIGINAL = "restored the original"
+
+
 class StagingOnly(RuntimeError):
     """The source path is empty and only its staging copy remains.
 
@@ -363,7 +368,7 @@ def recover(source: Path) -> str:
                 f"original restored, but the staging copy '{staged}' could not be "
                 "removed (logged above)"
             )
-        return "restored the original"
+        return RESTORED_THE_ORIGINAL
     if staged_exists:
         raise StagingOnly(staging_only_reason(source))
     if retained_exists:
