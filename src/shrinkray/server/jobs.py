@@ -2083,6 +2083,7 @@ def _encode_measured(
                 queue.mark_cancelled(encode_row)
             raise
         except Exception as e:
+            _drop_unused_marker(partial_marker, target)
             # an unexpected failure must not leave the stage row RUNNING: the
             # folder job fails too, and the row carries the same reason
             if queue is not None and encode_row is not None:

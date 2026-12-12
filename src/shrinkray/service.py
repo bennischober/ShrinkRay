@@ -708,10 +708,14 @@ def finished_movies(
         else:
             from shrinkray.logger import log_warning
 
+            # the flat two-folder mode writes over it; the mirrored layout
+            # keeps a recorded output and the job skips it (issue #775)
+            consequence = (
+                "it will be re-encoded" if layout is None else "it is kept and the file is skipped"
+            )
             log_warning(
                 f"Output of '{movie.name}' exists at the recorded size but its "
-                "duration does not verify (a replaced or corrupt file?) => it "
-                "will be re-encoded."
+                f"duration does not verify (a replaced or corrupt file?) => {consequence}."
             )
     return finished
 

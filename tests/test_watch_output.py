@@ -994,6 +994,47 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("duration", result["outcomes"][0]["error"])
         self.assertEqual(target.read_bytes(), b"AA")
 
+    def test_a_raising_encode_leaves_no_marker_behind(self) -> None:
+        """Round 16: an engine that raises before writing anything (a missing
+        binary) leaves no marker, so a later file at the target is never
+        removed as this job's partial."""
+        job_a = self._watcher_jobs()[0]
+        with self.assertRaises(RuntimeError):
+            self._run(job_a, encode=RuntimeError("'HandBrakeCLI' not found!"))
+        marker = self.out / "A" / (self.movies[0].name + jobs_module.PARTIAL_OUTPUT_SUFFIX)
+        self.assertFalse(marker.exists())
+
+    def test_the_finished_check_warning_matches_the_mirrored_skip(self) -> None:
+        """Round 16: with the mirrored layout a recorded output whose duration
+        does not verify is kept, so the warning must not promise a re-encode."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        (self.out / "A").mkdir()
+        target = self.out / "A" / movie_a.name
+        target.write_bytes(b"AA")
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            16,
+            2,
+            50.0,
+            output_file=str(target),
+        )
+        layout = MirroredLayout.of(self.out, [self.library])
+        with (
+            patch("shrinkray.engine.pipeline.durations_match", return_value=False),
+            patch("shrinkray.logger.log_warning") as warn,
+        ):
+            service_module.finished_movies(self.state.connection, [movie_a], self.out, layout)
+        text = warn.call_args[0][0]
+        self.assertIn("it is kept", text)
+        self.assertNotIn("will be re-encoded", text)
+
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
         """Round 14: an OSError removing a marked partial (here a directory
         at the target name) is a per-file skip, never a failed job."""
