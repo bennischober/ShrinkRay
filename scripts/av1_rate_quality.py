@@ -1,6 +1,7 @@
 """AV1 encoder rate-quality sweep: HandBrake's SVT-AV1 against ffmpeg's (issue #821).
 
-The measurement the #821 skip verdicts rest on. One 8-second window of one film
+A development measurement, not a decision path: #820's skip verdicts come from
+the product's own ``plan``, never from this sweep. One 8-second window of one film
 measured HandBrake's SVT-AV1 (4.1.0, tune VQ) about 2 VMAF below ffmpeg's
 libsvtav1 (4.2.0-dev, tune PSNR) at a comparable size, with the SVT-AV1 version
 and HandBrake's own settings moving at once. This script measures rate-quality

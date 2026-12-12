@@ -347,7 +347,7 @@ Both #820 films were re-run on the product's own decision path at the default ta
 | the grainy 2015 WEBDL 1080p film | 42 -> 87.85; 25 -> 93.30; 14 -> 95.87 | skip (`target unreachable`) | none (the search ends before the size verdict) |
 | the grainy 2011 WEBDL 1080p film | 42 -> 88.92; 25 -> 93.75; 14 -> 95.82 | skip (`target unreachable`) | none (the search ends before the size verdict) |
 
-The numbers reproduce #820's recorded curve exactly (the re-check ran in the image named by digest in "What you need"; #820 records the same toolchain: the v0.6.1 image's HandBrake 1.11.2 and ffmpeg N-127957 with libvmaf). The run logs show `(target VMAF 96.0)`, three probe lines per film, the exact `Plan for '<film>': skip (target unreachable)` line and a `skip` table row at CRF 14 with VMAF 95.87 / 95.82; `EXIT:0`. They contain no `--db`, no `metadata.db` and no `probe cache hit`, so the verdict is a fresh measurement. Both films still skip at the default target after the sweep.
+The numbers reproduce #820's recorded curve exactly (the re-check ran in the image named by digest in "What you need"; #820 records the same toolchain: the v0.6.1 image's HandBrake 1.11.2 and ffmpeg N-127957 with libvmaf). The run logs show `(target VMAF 96.0)`, three probe lines per film, the exact `Plan for '<film>': skip (target unreachable)` line and a `skip` table row at CRF 14 with VMAF 95.87 / 95.82; `EXIT:0`. They contain no `--db`, no `metadata.db` and no `probe cache hit`, so the verdict is a fresh measurement. Both films still skip at the default target; this PR changes no product path, so the sweep does not alter that verdict.
 
 ## What this establishes, and what it does not
 
