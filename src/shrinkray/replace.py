@@ -297,10 +297,12 @@ def recover_directory(directory: Path) -> dict[str, str]:
     title, so a walk of the root's own files alone would leave every
     interrupted swap below it unresolved - exactly the state boot recovery
     exists to repair. Matches inside ShrinkRay's own working directories
-    (`.shrinkray-*`) are filtered out; no swap ever happens inside one
-    (the scan and the watch loop skip dot-directories), so the filter is
-    belt and braces, and a library's own dot-directories hold no swaps for
-    the same reason.
+    (`.shrinkray-*`) are filtered out; no discovery-driven swap ever happens
+    inside one (the scan and the watch loop skip dot-directories). An
+    explicitly named Mode A file inside such a directory is never
+    second-guessed by the scan and CAN swap there - such a swap is still
+    recovered, because the filter only drops matches whose ANCESTORS are
+    working directories, never the source's own location.
 
     Args:
         directory (Path): The directory to inspect.
