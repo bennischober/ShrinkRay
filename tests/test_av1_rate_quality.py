@@ -3,9 +3,9 @@
 The measurement itself runs in the runtime container (HandBrakeCLI, ffmpeg with
 libsvtav1 and libvmaf are not on the host). This module pins what can be wrong
 without them: the ladder parsing, the BD-rate math and its not-computable paths,
-the exact command builders (the product's HandBrake argv, the ONE merged
-``--encopts``, the ffmpeg crop flag), the frame-count alignment gate and the
-tune-banner stop.
+the exact command builders (the product's HandBrake argv, the ``hb-psnr``
+arm's ONE ``--encopts tune=1``, the ffmpeg crop flag), the frame-count
+alignment gate and the tune-banner stop.
 
 Pure tests never skip; no test here reads test_media/.
 """
