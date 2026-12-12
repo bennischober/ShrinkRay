@@ -32,7 +32,9 @@ The method mirrors the product, not a second scoring path:
   sweep's own windows.
 - A frame-count mismatch between an encoded window and its reference is refused
   before scoring (the ``scripts/vmaf_parity.py`` gate): a misaligned pair's score
-  is meaningless however closely the tools agree.
+  is meaningless however closely the tools agree. The two short ffprobe reads (a
+  window's frame count and its video bytes) carry no cancel event: each finishes
+  in one probe rather than a pass.
 - SVT-AV1's own startup banner (``SVT [version]`` / ``SVT [config]`` lines) is
   captured per configuration from the encoder's stderr, so the run's version and
   tune are pinned from what actually ran, never from memory. When both HandBrake
@@ -100,6 +102,7 @@ from shrinkray.engine.encoders import encoder_for
 from shrinkray.engine.samples import extract_samples
 from shrinkray.tools.ffprobe import (
     bit_depth,
+    get_video_stream,
     is_hdr,
     run_ffprobe,
     try_get_height,
@@ -333,10 +336,7 @@ def probe_video(path: Path) -> VideoInfo:
             measurement; issue #518).
     """
     probe = run_ffprobe(path)
-    video = next(
-        (stream for stream in probe.get("streams") or [] if stream.get("codec_type") == "video"),
-        None,
-    )
+    video = get_video_stream(probe.get("streams") or [])
     if video is None:
         raise SweepError("no video stream")
     width = try_get_width(video)
@@ -881,8 +881,8 @@ def sweep_source(
         if crop is None:
             print("detecting bars with the product's detector ...")
             crop = crop_bars_or_fallback(
-                detect_crop_summary_cached(movie, None, bit_depth=info.depth),
-                lambda: detect_crop_rect(movie, workdir, bit_depth=info.depth),
+                detect_crop_summary_cached(movie, None, cancel, bit_depth=info.depth),
+                lambda: detect_crop_rect(movie, workdir, cancel=cancel, bit_depth=info.depth),
             )
         recipe = vmaf_recipe(crop=crop, width=info.width, height=info.height, bit_depth=info.depth)
         print(f"crop {_format_crop(crop)}; model {recipe.model}; recipe {recipe.identifier()}")
