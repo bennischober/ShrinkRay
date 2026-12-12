@@ -24,8 +24,8 @@ The method mirrors the product, not a second scoring path:
   ``detect_crop_summary_cached`` (the timeline pass) with ``detect_crop_rect`` as
   the sampled fallback, at the source's bit depth. ``--crop`` overrides it.
 - Each encoded window is measured with ``measure_vmaf(..., vmaf_recipe(...))``: the
-  pooled mean, the model and analysis scale ``vmaf_recipe`` picks from the
-  post-crop size and the source's bit depth. A row's VMAF is the mean of the
+  pooled mean, with the model and analysis scale ``vmaf_recipe`` picks from the
+  post-crop size (the bit depth sets only the pixel format). A row's VMAF is the mean of the
   windows' pooled means (the product's mean-of-means statistic).
 - Video bytes are the sum of the video stream's packet sizes (ffprobe
   ``packet=size``) for the encoded output and for the source windows; the
