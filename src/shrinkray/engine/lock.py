@@ -51,7 +51,9 @@ from pathlib import Path
 from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import (
     ClaimRefused,
+    RecoveryReport,
     recover_folder,
+    retained_path_for,
     staging_only,
     staging_only_reason,
     swap_interrupted,
@@ -495,7 +497,7 @@ def try_encode_slot(directory: Path, holder: str) -> Iterator[ClaimRefused | Non
         release_encode_slot(lock, token)
 
 
-def _recover_held_folder(folder: Path) -> None:
+def _recover_held_folder(folder: Path) -> RecoveryReport:
     """Puts back the interrupted swaps in a folder this run now holds.
 
     A run killed mid-swap leaves its source path empty and its lock live for
@@ -509,6 +511,10 @@ def _recover_held_folder(folder: Path) -> None:
 
     Args:
         folder (Path): The folder whose slot was just taken.
+
+    Returns:
+        RecoveryReport: What the recovery did, for a caller that named one
+        of its files (`restore_interrupted_source`).
     """
     report = recover_folder(folder)
     for source, outcome in report.resolved.items():
@@ -517,6 +523,7 @@ def _recover_held_folder(folder: Path) -> None:
         log_error(f"swap recovery: '{source}' {reason}")
     for path, reason in report.unreadable.items():
         log_warning(f"swap recovery: '{path}' {reason}")
+    return report
 
 
 @contextlib.contextmanager
@@ -586,9 +593,13 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
     the file's existence, its stability, its probe. When the source path is
     empty because a crash hit between the swap's two renames, that first read
     would drop or skip the file before `guard_encodes`' recovery on taking
-    the slot could run (issue #774 round 6). This takes the slot through
-    `guard_encodes` - so the one recovery implementation runs - and releases
-    it; the caller then reads the restored file as usual.
+    the slot could run (issue #774 round 6). This takes the slot for the
+    recovery alone (`try_encode_slot`), runs the same recovery
+    `guard_encodes` runs (`_recover_held_folder`) and releases it; the
+    caller then reads the restored file as usual. A recovery that ran but
+    left the path empty - a refused rename, an original held open on Windows
+    - is a reason too, naming the error, never None (round 21): the caller
+    would otherwise go on with a missing file and record no outcome.
 
     Args:
         source (Path): The named file; the slot is taken only when its path
@@ -597,11 +608,11 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
         holder (str): The label naming the caller in a rival's busy message.
 
     Returns:
-        str | None: None when there was nothing to do or the slot was taken
-        (the recovery logged its outcome); otherwise why the file was not
-        restored - the slot could not be taken, or only a staging copy
-        remains (`replace.staging_only_reason`) - for the caller to report
-        as a skip.
+        str | None: None when there was nothing to do or the file is back at
+        its path; otherwise why it is not - the slot could not be taken, the
+        restore failed (the error, and where the original is kept), or only
+        a staging copy remains (`replace.staging_only_reason`) - for the
+        caller to report as a skip.
     """
     if staging_only(source):
         # recovery never decides this state (the staging copy may be the
@@ -609,9 +620,17 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
         return staging_only_reason(source)
     if not swap_interrupted(source):
         return None
-    try:
-        with guard_encodes(source.parent, holder):
-            pass
-    except EncodeBusyError as e:
-        return str(e)
-    return None
+    with try_encode_slot(source.parent, holder) as refused:
+        if refused is not None:
+            return refused.reason
+        report = _recover_held_folder(source.parent)
+    if source.exists():
+        return None
+    error = next(
+        (reason for path, reason in report.failed.items() if Path(path).name == source.name),
+        "its path is still empty after the swap recovery (see the log)",
+    )
+    retained = retained_path_for(source)
+    if retained.exists():
+        return f"the restore failed: {error}; the original is kept at '{retained}'"
+    return f"the restore failed: {error}"

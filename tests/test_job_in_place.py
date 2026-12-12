@@ -574,6 +574,31 @@ class TestAResumedJobRestoresItsInterruptedSource(unittest.TestCase):
         self.assertIn("interrupted swap not recovered", result["outcomes"][0]["error"])
         self.assertIn("rival-encode", result["outcomes"][0]["error"])
 
+    def test_a_restore_that_fails_is_a_visible_skip(self) -> None:
+        """Round 21: the slot was taken but the restore failed (the retained
+        original's rename refused - a file held open on Windows). The job
+        records a skip naming the failure, never no outcome at all."""
+        real_rename = os.rename
+
+        def refuse_the_original(src: object, dst: object) -> None:
+            if str(src).endswith(replace.RETAINED_SUFFIX):
+                raise PermissionError("the file is in use")
+            real_rename(src, dst)
+
+        with (
+            patch("shrinkray.replace.os.rename", side_effect=refuse_the_original),
+            patch("shrinkray.engine.pipeline.encode_with_quality") as fake_encode,
+        ):
+            result = jobs.execute_encode(self._job(), self.connection, threading.Event())
+        fake_encode.assert_not_called()
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(replace.retained_path_for(self.movie).read_bytes(), b"x" * 16)
+        self.assertEqual(len(result["outcomes"]), 1, result["outcomes"])
+        outcome = result["outcomes"][0]
+        self.assertEqual((outcome["movie"], outcome["state"]), ("movie.mkv", "skipped"))
+        self.assertIn("interrupted swap not recovered", outcome["error"])
+        self.assertIn("the file is in use", outcome["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

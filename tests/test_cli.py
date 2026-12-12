@@ -1100,6 +1100,34 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
 
+    def test_encode_naming_a_file_whose_restore_fails_exits_1_with_the_reason(self) -> None:
+        """Round 21: the slot was taken but the restore failed (the retained
+        original's rename refused - a file held open on Windows). The CLI
+        reports the failed restore and exits 1, instead of going on to
+        "does not exist"."""
+        from shrinkray import replace
+
+        real_rename = os.rename
+
+        def refuse_the_original(src: object, dst: object) -> None:
+            if str(src).endswith(replace.RETAINED_SUFFIX):
+                raise PermissionError("the file is in use")
+            real_rename(src, dst)
+
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.replace.os.rename", side_effect=refuse_the_original),
+            patch("shrinkray.__main__.log_error") as log_error,
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"ORIGINAL")
+        message = log_error.call_args.args[0]
+        self.assertIn(f"'{self.source}': interrupted swap not recovered", message)
+        self.assertIn("the file is in use", message)
+        self.assertNotIn("does not exist", message)
+
     def test_a_bracketed_folder_is_printed_verbatim(self) -> None:
         """Round 14: the full path is data, not Rich markup; a lowercase
         bracket segment in a folder name used to vanish from the line. Round
