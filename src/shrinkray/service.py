@@ -709,9 +709,13 @@ def finished_movies(
             from shrinkray.logger import log_warning
 
             # the flat two-folder mode writes over it; the mirrored layout
-            # keeps a recorded output and the job skips it (issue #775)
+            # never overwrites a file, so the job encodes only into a free
+            # mirrored path - which may differ from the recorded one (#775)
             consequence = (
-                "it will be re-encoded" if layout is None else "it is kept and the file is skipped"
+                "it will be re-encoded"
+                if layout is None
+                else "it is kept; the file is encoded again only if its mirrored "
+                "output path is free"
             )
             log_warning(
                 f"Output of '{movie.name}' exists at the recorded size but its "

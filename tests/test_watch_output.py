@@ -1034,6 +1034,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         text = warn.call_args[0][0]
         self.assertIn("it is kept", text)
         self.assertNotIn("will be re-encoded", text)
+        self.assertNotIn("skipped", text, "round 17: the job may still encode into a free path")
 
     def test_a_partial_that_cannot_be_removed_skips_only_that_file(self) -> None:
         """Round 14: an OSError removing a marked partial (here a directory
