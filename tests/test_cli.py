@@ -189,6 +189,40 @@ class TestDoctorCli(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn("healthy", result.output)
 
+    def test_doctor_prints_a_bracketed_folder_and_its_command_verbatim(self):
+        """Issue #774 round 14: doctor's cells are plain text. A lowercase
+        bracket segment in a folder name ("[imdbid-tt0000001]") was parsed as
+        a Rich style tag and dropped, so the printed recover command named
+        another folder."""
+        import io
+
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import replace, service
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "Some Film [imdbid-tt0000001]"
+            folder.mkdir()
+            movie = folder / "film.mkv"  # never created: the swap stopped
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=100.0, size=1, name="film", category="C"),
+            )
+            out = io.StringIO()
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                patch("shrinkray.__main__.console", Console(file=out, width=2000)),
+            ):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            printed = out.getvalue()
+            self.assertIn(str(movie), printed)
+            self.assertIn(service.retained_recover_command(folder), printed)
+
     def test_doctor_without_a_database_checks_the_toolchain_only(self):
         """Issue #241: a fresh install has no database, and 'run doctor' is
         the last install step - the toolchain check must run WITHOUT a
@@ -1030,6 +1064,25 @@ class TestRetainedRecover(unittest.TestCase):
             result = CliRunner().invoke(app, ["encode", str(self.source)])
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertFalse(self.source.exists())
+
+    def test_a_bracketed_folder_is_printed_verbatim(self) -> None:
+        """Round 14: the full path is data, not Rich markup; a lowercase
+        bracket segment in a folder name used to vanish from the line."""
+        import io
+
+        from rich.console import Console
+
+        from shrinkray import replace
+
+        source = self.root / "Some Film [imdbid-tt0000001]" / "film.mkv"
+        source.parent.mkdir()
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=2000)):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"{source}: restored the original", out.getvalue())
 
     def test_a_path_that_is_not_a_folder_exits_1(self) -> None:
         """Round 10: a mistyped --dir walks nothing and must not read as a

@@ -19,6 +19,7 @@ import typer
 from rich.console import Console
 from rich.progress import Progress
 from rich.table import Table
+from rich.text import Text
 
 from shrinkray import db
 from shrinkray.config import (
@@ -1157,7 +1158,9 @@ def retained(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         for source, outcome in report.resolved.items():
-            console.print(f"{source}: {outcome}")
+            # a library path is data, not markup: "[imdbid-tt0000001]" in a
+            # folder name would otherwise be eaten as a style tag (#774 round 14)
+            console.print(f"{source}: {outcome}", markup=False)
         for folder, reason in report.held.items():
             log_error(f"left '{folder}' alone: {reason}")
         for path, reason in report.failed.items():
@@ -1304,7 +1307,9 @@ def doctor(
     table.add_column("Issue", overflow="fold")
     table.add_column("Detail", overflow="fold")
     for finding in findings:
-        table.add_row(finding.movie, finding.issue, finding.detail or "—")
+        # the cells carry paths and a command to paste: plain Text, so a
+        # bracketed folder name is not parsed as markup (issue #774 round 14)
+        table.add_row(Text(finding.movie), Text(finding.issue), Text(finding.detail or "—"))
     console.print(table)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
