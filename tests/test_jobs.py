@@ -122,6 +122,14 @@ class TestJobs(unittest.TestCase):
         self.connection.close()
         self.tmp.cleanup()
 
+    def _output_folder(self) -> Path:
+        """An output folder OUTSIDE the movie's folder: a single-file payload
+        mirrors below the file's own folder, and an output folder inside it
+        is refused (issue #775 round 4: a target there could be a source)."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Path(folder.name)
+
     def test_cancel_terminates_running_subprocess(self):
         """The cancel event terminates an in-flight subprocess (regression:
         cancel was only checked between movies, so a long probe or encode
@@ -622,8 +630,7 @@ class TestJobs(unittest.TestCase):
         movie = _Path(self.tmp.name) / "Plan Write_t00.mkv"
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -688,8 +695,7 @@ class TestJobs(unittest.TestCase):
         movie = _Path(self.tmp.name) / "Broken Probe_t00.mkv"
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -829,8 +835,7 @@ class TestJobs(unittest.TestCase):
             ),
         )
         self.connection.commit()
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         bus = jobs.ProgressBus()
         queue = jobs.JobQueue(self.connection, bus)
         job = queue.enqueue(
@@ -1024,8 +1029,7 @@ class TestJobs(unittest.TestCase):
         movie = _Path(self.tmp.name) / "Reused Plan_t00.mkv"
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -1094,8 +1098,7 @@ class TestJobs(unittest.TestCase):
         movie = _Path(self.tmp.name) / "Cancelled Encode_t00.mkv"
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -1143,8 +1146,7 @@ class TestJobs(unittest.TestCase):
         movie = _Path(self.tmp.name) / "Three Stages_t00.mkv"
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
-        out_dir = _Path(self.tmp.name) / "out"
-        out_dir.mkdir()
+        out_dir = self._output_folder()
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -1300,7 +1302,7 @@ class TestJobs(unittest.TestCase):
                 kind=jobs.JobKind.ENCODE,
                 payload={
                     "paths": [str(movie)],
-                    "output_dir": str(_Path(self.tmp.name) / "out"),
+                    "output_dir": str(self._output_folder()),
                     "quality": True,
                 },
             )
@@ -1373,7 +1375,7 @@ class TestJobs(unittest.TestCase):
                     kind=jobs.JobKind.ENCODE,
                     payload={
                         "paths": [str(movie)],
-                        "output_dir": str(_Path(self.tmp.name) / "out"),
+                        "output_dir": str(self._output_folder()),
                         "quality": True,
                     },
                 )

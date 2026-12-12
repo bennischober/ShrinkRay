@@ -1991,6 +1991,9 @@ def run_app(
         )
     global state
     allow_roots(allowed_roots or _default_roots())
+    # every refusal of the output folder happens before the database opens,
+    # before swap recovery, the worker, the backlog and the watcher
+    watch_output_path = _watch_output_folder()
     state = AppState(db_file)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side
@@ -2002,33 +2005,6 @@ def run_app(
     # dependence on app.auto_backlog
     state.resume_interrupted_jobs()
     state.worker.start()
-    watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
-    if watch_output is not None:
-        # fail loudly at boot, not on the first encode: a path the operator
-        # typed wrong would otherwise surface as a crash INSIDE the watch
-        # thread hours later (issue #193's silent-loss failure mode)
-        resolved = Path(watch_output).resolve()
-        resolved.mkdir(parents=True, exist_ok=True)
-        if not os.access(resolved, os.W_OK):
-            log_error(
-                f"${WATCH_OUTPUT_ENV}='{watch_output}' is not writable by this "
-                "process; the watcher cannot stage encodes there."
-            )
-            sys.exit(1)
-        if _allowed_roots:
-            # the output folder mirrors the library below the roots' common
-            # folder (issue #775); roots on different Windows drives have none
-            try:
-                library_root_of(list(_allowed_roots))
-            except ValueError:
-                log_error(
-                    f"${WATCH_OUTPUT_ENV} mirrors the library under one folder, but the "
-                    f"allowed roots {[str(r) for r in _allowed_roots]} share no common "
-                    "folder (different drives); pass --root folders on one drive."
-                )
-                sys.exit(1)
-        log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
-    watch_output_path = Path(watch_output) if watch_output else None
     # the folder must reach the JOBS, not only the watcher (issue #775): the
     # backlog and the watcher enqueue encode jobs, and a job without the
     # folder stages inside the library - which a read-only mount refuses
@@ -2065,6 +2041,58 @@ def run_app(
         finally:
             state.shutdown()
             log("app stopped")
+
+
+def _watch_output_folder() -> Path | None:
+    """Validates `$SHRINKRAY_WATCH_OUTPUT` at boot and returns it.
+
+    Fail loudly at boot, not on the first encode: a path the operator typed
+    wrong would otherwise surface as a crash INSIDE the watch thread hours
+    later (issue #193's silent-loss failure mode). Runs after allow_roots.
+
+    Returns:
+        Path | None: The folder as configured, or None when the variable is
+            unset (the encodes go in place).
+
+    Raises:
+        SystemExit: The folder is not writable, overlaps an allowed root, or
+            the roots share no common folder for the layout to mirror.
+    """
+    watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
+    if watch_output is None:
+        return None
+    resolved = Path(watch_output).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    if not os.access(resolved, os.W_OK):
+        log_error(
+            f"${WATCH_OUTPUT_ENV}='{watch_output}' is not writable by this "
+            "process; the watcher cannot stage encodes there."
+        )
+        sys.exit(1)
+    for root in _allowed_roots:
+        # an output folder inside a watched folder, or above one, lets a
+        # mirrored output path be ANOTHER source file, which the encode would
+        # overwrite and a not-smaller result unlink (issue #775 review)
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            log_error(
+                f"${WATCH_OUTPUT_ENV}='{watch_output}' overlaps the watched folder "
+                f"'{root}'; the output folder must be outside every watched folder."
+            )
+            sys.exit(1)
+    if _allowed_roots:
+        # the output folder mirrors the library below the roots' common
+        # folder (issue #775); roots on different Windows drives have none
+        try:
+            library_root_of(list(_allowed_roots))
+        except ValueError:
+            log_error(
+                f"${WATCH_OUTPUT_ENV} mirrors the library under one folder, but the "
+                f"allowed roots {[str(r) for r in _allowed_roots]} share no common "
+                "folder (different drives); pass --root folders on one drive."
+            )
+            sys.exit(1)
+    log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
+    return Path(watch_output)
 
 
 def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -> None:

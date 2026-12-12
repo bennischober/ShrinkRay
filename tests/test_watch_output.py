@@ -57,18 +57,24 @@ class TestWatchOutputEnv(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def _boot(self, **kwargs):
+    def _boot(self, roots=None, **kwargs):
         """Boots run_app with everything except the knob mocked away.
 
         The toolchain preflight (issue #194) must see a complete toolchain:
         these tests exercise the OUTPUT KNOB, not the preflight (CI has no
-        ffprobe/HandBrake).
+        ffprobe/HandBrake). The allowed roots are pinned (default: a library
+        folder beside the output folders the tests use), never whatever an
+        earlier test left in the module global; `self.app_state` and
+        `self.recover` record whether the boot got past the refusals.
         """
+        if roots is None:
+            roots = [Path(self.tmp.name).resolve() / "library"]
         with (
             patch.object(app_module, "allow_roots"),
-            patch.object(app_module, "AppState"),
+            patch.object(app_module, "_allowed_roots", roots),
+            patch.object(app_module, "AppState") as self.app_state,
             patch.object(app_module, "auto_backlog"),
-            patch.object(app_module, "_recover_interrupted_swaps"),
+            patch.object(app_module, "_recover_interrupted_swaps") as self.recover,
             patch.object(app_module, "start_watch") as start_watch,
             # patch the seam run_app resolves, never a third-party attribute: uvicorn
             # re-exports Server from its __init__, so patch("uvicorn.Server") raises
@@ -123,12 +129,44 @@ class TestWatchOutputEnv(unittest.TestCase):
         out = Path(self.tmp.name) / "out"
         os.environ[WATCH_OUTPUT_ENV] = str(out)
         with (
-            patch.object(app_module, "_allowed_roots", [Path(self.tmp.name)]),
             patch.object(app_module, "library_root_of", side_effect=ValueError("drives")),
             self.assertRaises(SystemExit) as caught,
         ):
             self._boot()
         self.assertEqual(caught.exception.code, 1)
+
+    def _assert_overlap_refused(self, out: Path, root: Path) -> None:
+        """The boot refuses `out` against the allowed root `root` before the
+        database opens or any recovery, backlog or watcher starts."""
+        root.mkdir(parents=True, exist_ok=True)
+        os.environ[WATCH_OUTPUT_ENV] = str(out)
+        with self.assertRaises(SystemExit) as caught:
+            self._boot(roots=[root.resolve()])
+        self.assertEqual(caught.exception.code, 1)
+        self.app_state.assert_not_called()
+        self.recover.assert_not_called()
+
+    def test_an_output_inside_a_watched_folder_refuses_to_start(self) -> None:
+        """Issue #775 round 4: an output folder inside the library lets a
+        mirrored output path be another source file."""
+        library = Path(self.tmp.name) / "media"
+        self._assert_overlap_refused(library / "A", library)
+
+    def test_an_output_above_a_watched_folder_refuses_to_start(self) -> None:
+        base = Path(self.tmp.name) / "data"
+        self._assert_overlap_refused(base, base / "media")
+
+    def test_an_output_equal_to_a_watched_folder_refuses_to_start(self) -> None:
+        library = Path(self.tmp.name) / "media"
+        self._assert_overlap_refused(library, library)
+
+    def test_an_output_outside_every_watched_folder_starts(self) -> None:
+        library = Path(self.tmp.name) / "media"
+        library.mkdir()
+        out = Path(self.tmp.name) / "out"
+        os.environ[WATCH_OUTPUT_ENV] = str(out)
+        start_watch = self._boot(roots=[library.resolve()])
+        self.assertEqual(start_watch.call_args[0][2], out)
 
     def test_the_shutdown_runs_exactly_once(self) -> None:
         """Issue #386: a copy-paste had run_app's finally block shut the app
@@ -450,16 +488,17 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         self.state.shutdown()
         self.tmp.cleanup()
 
-    def _captured_submit(self, output_dir: Path):
+    def _captured_submit(self, output_dir: Path, roots=None):
         """Starts the watcher with watch() faked away and returns the submit
-        callback the watch loop would call for a discovered file."""
+        callback the watch loop would call for a discovered file (roots:
+        the tmp folder unless given)."""
         captured = {}
 
         def fake_watch(roots, output, **kwargs):
             captured["submit"] = kwargs["submit"]
 
         with patch.object(watch_mod, "watch", side_effect=fake_watch):
-            app_module.start_watch(self.state, [Path(self.tmp.name)], output_dir)
+            app_module.start_watch(self.state, roots or [Path(self.tmp.name)], output_dir)
         thread = self.state.watch_thread
         assert thread is not None
         thread.join(timeout=10.0)
@@ -490,6 +529,7 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         os.environ[WATCH_OUTPUT_ENV] = str(out)
         with (
             patch.object(app_module, "allow_roots"),
+            patch.object(app_module, "_allowed_roots", [Path(self.tmp.name).resolve() / "library"]),
             patch.object(app_module, "AppState"),
             patch.object(app_module, "auto_backlog") as auto_backlog,
             patch.object(app_module, "_recover_interrupted_swaps"),
@@ -531,7 +571,9 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         # tearDown's TemporaryDirectory cleanup removes the tree before this
         # runs, so the restore must tolerate a dir that is already gone
         self.addCleanup(lambda: library.exists() and library.chmod(0o755))
-        submit = self._captured_submit(out)
+        # the output folder lies outside the watched library, as the boot
+        # demands (issue #775 round 4)
+        submit = self._captured_submit(out, roots=[library])
         submit(movie)
         job = self.state.queue.queued_jobs()[0]
 
@@ -559,11 +601,7 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         ):
             result = jobs_module.execute_encode(job, self.state.connection, threading.Event())
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
-        # the watcher's root is the tmp folder, so the file's library-relative
-        # path is library/movie.mkv (issue #775)
-        self.assertTrue(
-            (out / "library" / "movie.mkv").exists(), "the encode landed in the output folder"
-        )
+        self.assertTrue((out / "movie.mkv").exists(), "the encode landed in the output folder")
         self.assertEqual(
             [p.name for p in library.iterdir()],
             ["movie.mkv"],
@@ -734,6 +772,31 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             mirrored_output(self.library, self.library, self.movies[0])
+
+    def test_an_output_folder_inside_the_library_never_targets_another_source(self) -> None:
+        """Round 4's case: root media/, output media/A/, source media/movie.mkv
+        maps onto media/A/movie.mkv - an existing OTHER source, which the
+        encode would overwrite and a not-smaller result unlink."""
+        from shrinkray.service import mirrored_output
+
+        top = self.library / "movie.mkv"
+        top.write_bytes(b"x" * 16)
+        with self.assertRaises(ValueError):
+            mirrored_output(self.library / "A", self.library, top)
+        self.assertEqual(self.movies[0].read_bytes(), b"x" * 16)
+
+    def test_an_output_folder_above_the_library_never_targets_a_source(self) -> None:
+        """The ancestor case: root base/media, output base/, so the source
+        base/media/media/movie.mkv maps onto base/media/movie.mkv - inside
+        the library, refused."""
+        from shrinkray.service import mirrored_output
+
+        nested = self.library / "media" / "movie.mkv"
+        nested.parent.mkdir()
+        nested.write_bytes(b"x" * 16)
+        (self.library / "movie.mkv").write_bytes(b"x" * 16)
+        with self.assertRaises(ValueError):
+            mirrored_output(self.base, self.library, nested)
 
     def test_a_file_outside_the_library_root_is_refused(self) -> None:
         from shrinkray.service import mirrored_output

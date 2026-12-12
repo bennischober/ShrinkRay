@@ -136,10 +136,12 @@ the killed run's encode lock left to its heartbeat.
    encode lands at the source's path below the library, inside that folder:
    `/media/A/x.mkv` encodes to `/output/A/x.mkv`, subfolders are created as needed, and
    two files with the same name in different folders never share an output. With
-   several `--root` folders the layout mirrors their common folder. The app validates
-   the path at boot and refuses to start when it is not writable, or when the roots
-   share no common folder (different Windows drives), so the failure is loud, never a
-   silent dead watcher. A job queued before the variable was set keeps the payload it
+   several `--root` folders the layout mirrors their common folder. The output folder
+   must lie outside every watched folder: one inside `/media`, equal to it or above it
+   could map an output onto another source file. The app validates the path at boot
+   and refuses to start when it is not writable, when it overlaps a watched folder, or
+   when the roots share no common folder (different Windows drives), so the failure is
+   loud, never a silent dead watcher. A job queued before the variable was set keeps the payload it
    was enqueued with: it fails once and stays failed (a failed job is never retried),
    and the file is covered only by a fresh job, such as the next boot's backlog or a
    later watcher submission.

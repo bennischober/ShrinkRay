@@ -534,7 +534,8 @@ def mirrored_output(output_dir: Path, library_root: Path, movie: Path) -> Path:
     Raises:
         ValueError: The movie's folder is not inside library_root, the
             target folder resolves outside output_dir (a symlinked subfolder
-            would carry the write elsewhere), or the target is the source.
+            would carry the write elsewhere), or the target lies inside the
+            library root (an output folder overlapping the library).
     """
     folder = movie.parent.resolve()
     root = library_root.resolve()
@@ -543,10 +544,11 @@ def mirrored_output(output_dir: Path, library_root: Path, movie: Path) -> Path:
     target = output_dir / folder.relative_to(root) / movie.name
     if not target.parent.resolve().is_relative_to(output_dir.resolve()):
         raise ValueError(f"the output path '{target}' resolves outside '{output_dir}'")
-    if target.parent.resolve() == folder:
-        # an output folder that IS the library root maps every file onto
-        # itself: the encode would write over its own source (invariant 1)
-        raise ValueError(f"the output path of '{movie}' is the source itself")
+    if target.parent.resolve().is_relative_to(root):
+        # an output folder that is, sits inside or contains the library root
+        # can map a file onto its own path or onto ANOTHER source, which the
+        # encode would overwrite and a not-smaller result unlink (invariant 1)
+        raise ValueError(f"the output path '{target}' lies inside the library '{library_root}'")
     return target
 
 
