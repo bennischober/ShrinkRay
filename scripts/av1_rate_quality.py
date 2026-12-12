@@ -28,7 +28,8 @@ The method mirrors the product, not a second scoring path:
   windows' pooled means (the product's mean-of-means statistic).
 - Video bytes are the sum of the video stream's packet sizes (ffprobe
   ``packet=size``) for the encoded output and for the source windows; the source
-  sum is the 15 % minimum-saving gate's input.
+  sum is the same quantity the gate's ratio is built from, measured over the
+  sweep's own windows.
 - A frame-count mismatch between an encoded window and its reference is refused
   before scoring (the ``scripts/vmaf_parity.py`` gate): a misaligned pair's score
   is meaningless however closely the tools agree.
@@ -97,7 +98,13 @@ from shrinkray.engine.crop import (
 )
 from shrinkray.engine.encoders import encoder_for
 from shrinkray.engine.samples import extract_samples
-from shrinkray.tools.ffprobe import bit_depth, run_ffprobe, try_get_height, try_get_width
+from shrinkray.tools.ffprobe import (
+    bit_depth,
+    is_hdr,
+    run_ffprobe,
+    try_get_height,
+    try_get_width,
+)
 from shrinkray.tools.handbrake import build_encode_command, find_handbrake
 from shrinkray.tools.process import Cancelled, _run
 from shrinkray.tools.vmaf import VmafRecipe, measure_vmaf, vmaf_recipe
@@ -321,7 +328,9 @@ def probe_video(path: Path) -> VideoInfo:
         VideoInfo: Its first video stream's width, height and bit depth.
 
     Raises:
-        SweepError: When the file has no readable video stream.
+        SweepError: When the file has no readable video stream, or its video
+            stream is HDR (the product skips HDR sources before any
+            measurement; issue #518).
     """
     probe = run_ffprobe(path)
     video = next(
@@ -334,6 +343,8 @@ def probe_video(path: Path) -> VideoInfo:
     height = try_get_height(video)
     if width is None or height is None:
         raise SweepError("video dimensions unreadable")
+    if is_hdr(video):
+        raise SweepError("hdr not supported")
     return VideoInfo(width=width, height=height, depth=bit_depth(video))
 
 

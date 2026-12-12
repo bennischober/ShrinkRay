@@ -190,6 +190,39 @@ class TestBdRateMath(unittest.TestCase):
         self.assertIn("fewer than 4 points", result.note)
 
 
+class TestProbeVideo(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sweep = load_sweep_module()
+
+    def _probe(self, transfer: str) -> dict:
+        return {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "pix_fmt": "yuv420p10le",
+                    "color_transfer": transfer,
+                }
+            ]
+        }
+
+    def test_an_hdr_source_is_refused_like_the_product(self) -> None:
+        for transfer in ("smpte2084", "arib-std-b67"):
+            with (
+                self.subTest(transfer=transfer),
+                mock.patch.object(self.sweep, "run_ffprobe", return_value=self._probe(transfer)),
+                self.assertRaises(self.sweep.SweepError) as caught,
+            ):
+                self.sweep.probe_video(Path("film.mkv"))
+            self.assertIn("hdr not supported", str(caught.exception))
+
+    def test_an_sdr_source_is_accepted(self) -> None:
+        with mock.patch.object(self.sweep, "run_ffprobe", return_value=self._probe("bt709")):
+            video = self.sweep.probe_video(Path("film.mkv"))
+        self.assertEqual((video.width, video.height, video.depth), (1920, 1080, 10))
+
+
 class TestCommandBuilders(unittest.TestCase):
     def setUp(self) -> None:
         self.sweep = load_sweep_module()

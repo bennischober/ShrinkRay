@@ -210,7 +210,7 @@ can be compared with one ab-av1 would produce for the same input. The parity tol
 version #306 pins; its recipe was read at `main` `ed5f5461f0aa`) — version behaviour is part of
 the claim, because `--verify` arrived in v0.11.7.
 
-`docs/av1-encoder-rate-quality.md` records the measured rate-quality curves of HandBrake's SVT-AV1 against ffmpeg's `libsvtav1` on five real films, scored the way the product scores (issue #821).
+`docs/av1-encoder-rate-quality.md` records the measured rate-quality curves of HandBrake's SVT-AV1 against ffmpeg's `libsvtav1` on five real films, scored over the sweep's own eight windows with a stricter frame-count gate - see that document for the two divergences (issue #821).
 
 **What matches ab-av1's method:**
 
