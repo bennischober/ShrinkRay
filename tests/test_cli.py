@@ -191,7 +191,7 @@ class TestDoctorCli(unittest.TestCase):
 
     def test_doctor_prints_a_bracketed_folder_and_its_command_verbatim(self):
         """Issue #774 round 14: doctor's cells are plain text. A lowercase
-        bracket segment in a folder name ("[imdbid-tt0000001]") was parsed as
+        bracket segment in a folder name ("[director cut]") was parsed as
         a Rich style tag and dropped, so the printed recover command named
         another folder. Round 15: the table folds a long command across
         lines, so the command is also printed after the table, unbroken."""
@@ -204,7 +204,7 @@ class TestDoctorCli(unittest.TestCase):
         from shrinkray.__main__ import app
 
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp).resolve() / ("A Rather Long Folder Name " * 3 + "[imdbid-tt0000001]")
+            folder = Path(tmp).resolve() / ("A Rather Long Folder Name " * 3 + "[director cut]")
             folder.mkdir()
             movie = folder / "film.mkv"  # never created: the swap stopped
             replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
@@ -225,7 +225,7 @@ class TestDoctorCli(unittest.TestCase):
             lines = out.getvalue().splitlines()
             self.assertIn(service.retained_recover_command(folder), lines)
             # the folded table cell still carries the bracket segment
-            self.assertIn("[imdbid-tt0000001", "".join(lines))
+            self.assertIn("[director cut", "".join(lines))
 
     @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
     def test_doctor_prints_an_emoji_code_in_a_command_verbatim(self):
@@ -1138,7 +1138,7 @@ class TestRetainedRecover(unittest.TestCase):
 
         from shrinkray import replace
 
-        source = self.root / ("A Rather Long Folder Name " * 3 + "[imdbid-tt0000001]") / "film.mkv"
+        source = self.root / ("A Rather Long Folder Name " * 3 + "[director cut]") / "film.mkv"
         source.parent.mkdir()
         replace.retained_path_for(source).write_bytes(b"ORIGINAL")
         replace.staging_path_for(source).write_bytes(b"NEW")

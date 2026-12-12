@@ -1158,7 +1158,7 @@ def retained(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         for source, outcome in report.resolved.items():
-            # a library path is data, not markup: "[imdbid-tt0000001]" in a
+            # a library path is data, not markup: "[director cut]" in a
             # folder name would otherwise be eaten as a style tag (#774 round 14)
             # soft_wrap: a long path is never broken by an inserted newline
             # (piped output wraps at 80 columns), the terminal wraps it visually
