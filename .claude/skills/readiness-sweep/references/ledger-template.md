@@ -22,7 +22,7 @@ The ledger is written while the sweep runs, one result at a time, and is what a 
 
 ## Inventory rows
 
-One per line of `inventory.md`, grouped as there. Add a row for anything found that the inventory missed, and fix the inventory script.
+One per line of `inventory.md`, grouped as there. Add a row for anything found that the inventory missed, and name the inventory script's gap in the report's follow-up work (a sweep edits no tracked file).
 
 | Surface | Item | How | Result | Evidence |
 |---|---|---|---|---|

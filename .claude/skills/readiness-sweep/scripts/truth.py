@@ -452,6 +452,12 @@ def diff(before: dict[str, Any], after: dict[str, Any], show_all: bool = False) 
     for label, snapshot in (("before", before), ("after", after)):
         for error in snapshot.get("errors", []):
             print(f"\n  unreadable in the {label} snapshot: {error}")
+        db_error = (snapshot.get("db") or {}).get("error")
+        if db_error:
+            # an unreadable database is what a kill mid-write can leave behind;
+            # an empty table comparison must never read as "no change"
+            alarms += 1
+            print(f"\n  DATABASE UNREADABLE in the {label} snapshot: {db_error}")
     return 1 if alarms else 0
 
 

@@ -24,7 +24,7 @@ A sweep is only worth running if its result can be trusted. An agent that reads 
 - **Large files live under `test_media/_sweep/` and nowhere else.** That folder is gitignored and on the repository's volume. Not the system temp directory, not the home directory, not Docker's own storage: on WSL the root filesystem reports free space the Windows drive behind it may not have (`preflight.sh` shows both). Building or pulling an image writes gigabytes into Docker's storage - do it only when `preflight.sh` shows room and the person running the sweep has agreed.
 - **Real media is read from where it is and never risked.** The sweep works on a copy inside its workspace (`scripts/stage_library.sh --real`). A hard link is not a safe substitute: a defect that writes into a source in place would reach the original through it, and finding such defects is what the sweep is for.
 - **Nothing private leaves the machine.** Issues and comments describe media by its properties ("a 29 GiB 1080p h264 film with letterbox bars"), never by title or file name; no token, user name or local path. Run `scripts/leakcheck.py` over every draft before posting.
-- **A sweep changes no tracked file.** It observes and files; fixes are separate work under AGENTS.md's process. The one exception is this skill's own scripts when the code has moved under them - then say so in the report.
+- **A sweep changes no tracked file, this skill's own scripts included.** It observes and files; fixes are separate work under AGENTS.md's process, where a review can see them. When the code has moved under one of these scripts, cover its rows by hand, and name the script and what moved in the report's follow-up work.
 - **The ledger is the sweep's memory.** A full sweep takes hours and outlives a context window. Write each result into `ledger.md` when you get it, with a pointer to its evidence file, so a resumed session continues instead of starting over or, worse, remembering results it never had. A resumed session takes its workspace from the ledger's first line, never from `CURRENT` alone: when another sweep runs beside this one, `CURRENT` is that sweep's.
 
 ## Arguments
@@ -55,7 +55,7 @@ Then run `scripts/preflight.sh --new`. It reports the build under test, the tool
 - **The media.** Synthetic always (`stage_library.sh`); real media when `test_media/` has some. Without real media the sweep cannot judge grain, real letterboxing, multi-track files or how long a film takes - say so.
 - **Whether issues are filed.**
 
-Ask the person only where no safe default exists (no usable image and no room to build one; an image build on a nearly full disk). Otherwise decide, write the decision down and go on.
+Ask the person before any image build or pull, even with room to spare (ground rules), and where no safe default exists. Everything else you decide, write the decision down and go on. Without agreement to build, the subject is the newest existing image, recorded with how far it is behind HEAD.
 
 ### 2. Build the ledger
 
@@ -68,7 +68,7 @@ scripts/ledger.py [--scope <scope>]
 
 `--since` is the date of the last finished sweep (preflight lists them), or of the last release when there is none. The tracking issues are the open issues with "tracking" in their title (`gh issue list --search "tracking in:title"`); when this skill was written they were #770 (product readiness) and #624 (dashboard). `ledger.py` writes `ledger.md` with one empty row per inventory line, dashboard state, probe and closed issue; read `references/probes.md` now, because its rows are in the ledger from the start. If a finished earlier sweep exists, read its *not covered* rows first: those are this sweep's priority.
 
-An inventory section that prints nothing, or an `INVENTORY ERROR` line, means the code moved, not that there is nothing to test. Find the new home, fix the script, note it.
+An inventory section that prints nothing, or an `INVENTORY ERROR` line, means the code moved, not that there is nothing to test. Find the new home and add its rows to the ledger by hand; the script's fix is follow-up work for the report (ground rules: a sweep edits no tracked file).
 
 ### 3. Baseline
 
@@ -80,19 +80,21 @@ Follow the README and `docs/docker.md` literally, as someone who has never seen 
 
 These containers are started by the docs' commands, not by `instance.sh`, so its guards do not cover them. Make exactly these substitutions, and name them in the report as the only ones:
 
-- **The library** is a copy in the workspace (`cp -a <workspace>/media <workspace>/media-install`), never `test_media` itself and never the staged library: the product encodes in place.
-- **The data, output and scratch folders** go under `<workspace>/instances/install/`, never into the checkout (compose's defaults `./data`, `./output` and `./scratch` are not gitignored).
-- **The container name** is `shrinkray-sweep-<workspace>-install` instead of the printed one, so it cannot collide with an operator's own container. For compose, run it from a copy of `docker-compose.yml` in `<workspace>/instances/install/` with `-p shrinkray-sweep-<workspace>`, so the operator's own compose project from this checkout is never recreated. In that copy, `build: context:` points at the checkout's absolute path (the copy's own folder has no Dockerfile) and `image:` becomes `shrinkray:sweep-<workspace>`, so the build never retags an image the sweep did not create (the printed `shrinkray:local` may be the operator's). Building is a ground-rule decision: without consent it is a *not covered* row, never a run on whatever `shrinkray:local` happens to exist.
+Each install path is its own first install: the `docker run` command uses `install-run` below, the compose file `install-compose`, each with its own library copy, folders, name and port, so the second never starts on the first one's token, config, database or already-encoded library.
+
+- **The library** is a copy in the workspace per path (`cp -a <workspace>/media <workspace>/media-install-run`, and `media-install-compose`), never `test_media` itself and never the staged library: the product encodes in place.
+- **The data, output and scratch folders** go under `<workspace>/instances/install-run/` and `<workspace>/instances/install-compose/`, never into the checkout (compose's defaults `./data`, `./output` and `./scratch` are not gitignored).
+- **The container name** is `shrinkray-sweep-<workspace>-install-run` instead of the printed one, so it cannot collide with an operator's own container. For compose, run it from a copy of `docker-compose.yml` in `<workspace>/instances/install-compose/` with `-p shrinkray-sweep-<workspace>`, so the operator's own compose project from this checkout is never recreated. In that copy, `build: context:` points at the checkout's absolute path (the copy's own folder has no Dockerfile) and `image:` becomes `shrinkray:sweep-<workspace>`, so the build never retags an image the sweep did not create (the printed `shrinkray:local` may be the operator's). Building is a ground-rule decision: without consent it is a *not covered* row, never a run on whatever `shrinkray:local` happens to exist.
 - **The port** is published as `127.0.0.1:<free port>:8420`: the sweep never exposes an instance to the network. That the printed command binds every interface is something to judge, not to copy.
 
-Step 10 removes these by that name and project (`docker rm -f shrinkray-sweep-<workspace>-install`, `docker compose -p shrinkray-sweep-<workspace> down`), because `instance.sh down --all` only knows its own.
+Step 10 removes these by that name and project (`docker rm -f shrinkray-sweep-<workspace>-install-run`, and `docker compose -p shrinkray-sweep-<workspace> down` from `install-compose`), because `instance.sh down --all` only knows its own.
 
 Where a printed step would pull or build an image, or install something on the machine itself (`install.ps1`), the ground rules come first. If the step cannot be run as printed, that install path is a *not covered* row. Running a different command in its place and calling the path tested is exactly the substitution this sweep exists to catch.
 
 Then use the scripts for everything after:
 
 - `scripts/stage_library.sh` builds the library: one small file per verdict the product can reach (it writes the expected verdicts to `media/EXPECTED.md`), awkward names, broken files, a slow-encoding fixture for mid-encode captures and interruption probes, and on request a large hard-linked shelf (`--many`), hostile names (`--hostile-names`) and copies of real films under neutral names (`--real`).
-- `scripts/instance.sh up <name> --image <image> --media <copy> ...` starts a resident instance; `instance.sh run <name> ... -- <command>` runs the one-shot CLI. Every instance works on its own copy of the staged library (`cp -a <workspace>/media <workspace>/media-<name>`): the staged library is the pristine reference every probe copies, and the resident mode encodes in place, so `instance.sh` refuses it unless `--ro-media`. Each instance keeps its data, scratch and output folders in the workspace and is published on loopback only. `instance.sh` with no arguments prints every subcommand.
+- `scripts/instance.sh up <name> --image <image> --media <copy> ...` starts a resident instance; `instance.sh run <name> ... -- <arguments>` runs the one-shot CLI: the image's entrypoint is `shrinkray`, so the arguments follow it directly (`-- plan /media`, not `-- shrinkray plan /media`; `exec` is the one that takes a whole command). Every instance works on its own copy of the staged library (`cp -a <workspace>/media <workspace>/media-<name>`): the staged library is the pristine reference every probe copies, and the resident mode encodes in place, so `instance.sh` refuses it unless `--ro-media`. Each instance keeps its data, scratch and output folders in the workspace and is published on loopback only. `instance.sh` with no arguments prints every subcommand.
 - `scripts/instance.sh truth <name> before --media <library>`, before `up`: the first scan starts within a second of the start, so a snapshot taken after `up` is already an "after".
 
 ### 5. Walk every surface

@@ -14,7 +14,7 @@
 #                    [-- COMMAND...]          resident instance, detached
 #   instance.sh run  NAME --image IMG --media DIR [--mount-src [--accept-drift]]
 #                    [--ro-media] [--data] [--env K=V]... [--volume SPEC]...
-#                    [--docker-arg ARG]... -- COMMAND...
+#                    [--docker-arg ARG]... -- SHRINKRAY_ARGS... (the entrypoint is shrinkray)
 #                                             one-shot CLI in the foreground;
 #                                             exits with the command's code. The
 #                                             command runs in an empty working
@@ -352,12 +352,26 @@ case "$subcommand" in
         # The working directory is a mounted empty folder, so that anything a
         # command writes "here" without being asked is visible afterwards. The
         # scratch mount keeps probe samples out of Docker's own storage. The
-        # data folder is mounted only on request: the one-shot CLI must work
-        # without a database (hard invariant 9), and the default proves it.
-        [ "$with_data" = 1 ] && docker_args+=(--volume "$dir/data:/data")
+        # instance's data folder is mounted only on request: the one-shot CLI
+        # must work without a database (hard invariant 9). The image gives
+        # every command a writable /data, which --rm would throw away unseen,
+        # so without --data a freshly emptied folder of the sweep's own takes
+        # its place and what the command left there is printed afterwards.
+        if [ "$with_data" = 1 ]; then
+            docker_args+=(--volume "$dir/data:/data")
+        else
+            unasked="$dir/data-unasked"
+            rm -rf "$unasked" && mkdir -p "$unasked"
+            docker_args+=(--volume "$unasked:/data")
+        fi
+        rc=0
         docker run --rm --name "$(container_name "$name-run-$$")" --label "$LABEL" --label "$(workspace_label)" \
             --volume "$media_spec" "${scratch_mount[@]}" --volume "$dir/output:/output" \
-            --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}"
+            --volume "$dir/cwd:/work" --workdir /work "${docker_args[@]}" "$image" "${command[@]}" || rc=$?
+        if [ "$with_data" != 1 ]; then
+            echo "run: left in /data without --data (only a seeded config.json is expected): $(ls -A "$unasked" | tr '\n' ' ')" >&2
+        fi
+        exit "$rc"
         ;;
     ls)
         # every sweep's containers, so that a second sweep on the machine is seen
