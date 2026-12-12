@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from shrinkray.config import Conf, encode_window_open, refresh_config
 from shrinkray.engine.pause import read_pending_cancel_requests, remove_cancel_request
@@ -33,6 +34,9 @@ from shrinkray.engine.progress import provenance as progress_provenance
 from shrinkray.logger import file_scope, log, log_error
 from shrinkray.replace import STAGING_DIR_PREFIX
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
+
+if TYPE_CHECKING:
+    from shrinkray.service import MirroredLayout
 
 # how many terminated (done/failed/cancelled) job rows the history keeps.
 # Terminated rows are the job trail (outcomes, errors, retry affordances);
@@ -1485,8 +1489,8 @@ def execute_encode(
     """Executes an encode job (the measured quality path - the only mode).
 
     Args:
-        job (Job): The job (payload: path, output_dir, quality, target_vmaf,
-            overwrite).
+        job (Job): The job (payload: path, output_dir, roots, quality,
+            target_vmaf, overwrite).
         connection (sqlite3.Connection): The database connection.
         cancel (threading.Event): Cooperative cancellation signal.
         progress (callable | None): Callback progress(dict) for live updates.
@@ -1500,6 +1504,7 @@ def execute_encode(
         ValueError: The payload does not ask for the measured quality path.
     """
     from shrinkray.config import load_config
+    from shrinkray.service import MirroredLayout
 
     payload = job.payload
     # One encode mode (invariant 6, issue #329): there is no unmeasured branch
@@ -1520,8 +1525,20 @@ def execute_encode(
     # source's own path, the original renamed aside and kept.
     raw_output_dir = payload.get("output_dir")
     output_dir = Path(raw_output_dir) if raw_output_dir else None
-    if output_dir is None:
-        first = payload_paths(payload)
+    first = payload_paths(payload)
+    layout: MirroredLayout | None = None
+    root: Path | None = None
+    if output_dir is not None:
+        # the output folder mirrors the library (issue #775): a payload naming
+        # one discovered file carries the scanned roots (the watcher's); a
+        # payload naming the roots themselves (the backlog's) is its own set.
+        # Built here, when the job runs, so the watcher's missing roots exist
+        # by then; roots with no common folder fail the job before any write.
+        raw_roots = payload.get("roots")
+        roots = [Path(raw) for raw in raw_roots] if raw_roots else first
+        if roots:
+            layout = MirroredLayout.of(output_dir, roots)
+    else:
         if not first:
             return {
                 "outcomes": [{"movie": "*", "state": "skipped", "error": "no paths in payload"}],
@@ -1536,8 +1553,6 @@ def execute_encode(
         # parent form, so its staging stays on the file's own filesystem.
         if first[0].is_dir():
             root = first[0]
-    else:
-        root = None
     staging: contextlib.AbstractContextManager[str] = (
         contextlib.nullcontext(str(output_dir))
         if output_dir is not None
@@ -1558,6 +1573,7 @@ def execute_encode(
             payload,
             output_dir=write_dir,
             in_place=output_dir is None,
+            layout=layout,
             queue=queue,
         )
     return outcomes
@@ -1572,6 +1588,7 @@ def _encode_measured(
     payload: dict,
     output_dir: Path,
     in_place: bool,
+    layout: "MirroredLayout | None" = None,
     queue: "JobQueue | None" = None,
 ) -> dict:
     """Runs one encode job's body (the measured quality path) against write_dir.
@@ -1590,6 +1607,10 @@ def _encode_measured(
             directory when the job encodes in place).
         in_place (bool): True when the payload named no output directory: a
             verified output is swapped into the source's path (issue #192).
+        layout (MirroredLayout | None): Where each file lands in the output
+            folder (issue #775); None in place, where the per-run staging
+            directory takes the bare name and the swap moves it into the
+            library.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -1627,7 +1648,9 @@ def _encode_measured(
     outcomes: list[dict] = []
     total = len(movies)
     encoded_paths: set[str] = (
-        set() if payload.get("overwrite") else finished_movies(connection, movies, output_dir)
+        set()
+        if payload.get("overwrite")
+        else finished_movies(connection, movies, output_dir, layout)
     )
     for index, movie in enumerate(movies):
         if cancel.is_set():
@@ -1667,6 +1690,17 @@ def _encode_measured(
                 {"movie": movie.name, "state": "skipped", "error": stability.not_settled_reason}
             )
             continue
+        target = output_dir / movie.name
+        if layout is not None:
+            # each file writes its OWN path below the output folder (issue
+            # #775): the engine overwrites that path and its not-smaller gate
+            # unlinks it, so a shared flat name cost another file its encode.
+            # Formed before the stages, so a refused path costs no CRF search.
+            try:
+                target = layout.target(movie)
+            except ValueError as e:
+                outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
         # Jobs page shows a decision row, a CRF-search row and an encode row per
         # file. A direct executor call (the one-shot CLI, tests) has no queue
@@ -1840,6 +1874,16 @@ def _encode_measured(
                     continue
             encode_row = queue.stage(JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"})
             active_row[0] = encode_row
+        if layout is not None:
+            # the mirrored subfolder is made only for a file that will encode,
+            # never for one the decision or the search turned away
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                if queue is not None and encode_row is not None:
+                    queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+                outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                continue
         try:
             # hold the encode slot on the MOVIE'S OWN DIRECTORY (in place): that
             # is where the staging copy and the swap's two renames happen, so it
@@ -1857,7 +1901,7 @@ def _encode_measured(
             ):
                 result = encode_with_quality(
                     movie,
-                    output_dir / movie.name,
+                    target,
                     target_vmaf=payload.get("target_vmaf", config.target_vmaf),
                     min_saving_percent=config.min_saving_percent,
                     encoder=config.handbrake_encoder,
@@ -1907,7 +1951,7 @@ def _encode_measured(
                     swap = swap_encode_into_place(
                         connection,
                         movie,
-                        output_dir / movie.name,
+                        target,
                         outcome.encode_id,
                         # a verification finding (issue #240: a lost track, an
                         # unverifiable probe) declines the swap
