@@ -485,6 +485,27 @@ class AppState:
         # (it must not join inside the handler), and run_app's finally runs
         # the real teardown afterwards (issue #431, review round 6)
         self.app_torn_down = threading.Event()
+        # the worker and the watcher start late, from the swap-recovery thread
+        # (issue #774 round 11): a start and the teardown must not interleave,
+        # or a worker started after shutdown() stopped nothing runs on a closed
+        # database. shutdown() passes through this lock after arming
+        self._start_lock = threading.Lock()
+
+    def start_unless_shutting_down(self, start: Callable[[], object]) -> bool:
+        """Runs one late start step (the worker, the watcher) unless the
+        shutdown has been armed.
+
+        Args:
+            start (Callable[[], object]): The start step.
+
+        Returns:
+            bool: Whether the step ran.
+        """
+        with self._start_lock:
+            if self.app_shutdown.is_set():
+                return False
+            start()
+            return True
 
     def with_lock(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """Runs fn(connection) under the database lock.
@@ -632,6 +653,10 @@ class AppState:
         if self.app_shutdown.is_set() and self.app_torn_down.is_set():
             return
         self.app_shutdown.set()
+        # a late start already past its shutdown check finishes before the
+        # stops below, so they see its thread; any later one sees the flag
+        with self._start_lock:
+            pass
         if self.app_torn_down.is_set():
             return
         self.app_torn_down.set()
@@ -1908,6 +1933,9 @@ def _recover_interrupted_swaps(
     stop: threading.Event,
     after_walk: Callable[[], object],
     requeue: Callable[[Path], object],
+    *,
+    start_worker: Callable[[], object],
+    start_watcher: Callable[[], object],
 ) -> None:
     """Resolves swaps interrupted by a crash under every allowlisted root.
 
@@ -1917,32 +1945,31 @@ def _recover_interrupted_swaps(
     minutes (issue #774 round 4, finding 2), and the dashboard must answer -
     and the container's healthcheck pass - meanwhile.
 
-    Running beside the worker and the watcher is safe because every WRITE to
-    a swap's siblings happens under the folder's encode slot: the walk takes
-    it per folder (`try_encode_slot`), and every encode takes it before it
-    stages or swaps and first recovers the folder (`guard_encodes`). What
-    touches files before any slot is read-only: the scan's stat and probe,
-    the watcher's discovery, an encode job's stability check and decision
-    probe - and those only see a source that exists. A source that is
-    missing because its swap was interrupted is not seen by a folder scan
-    (the siblings are excluded) and so counts missing once; the scan's grace
-    (`db.MISSING_GRACE`) keeps the row and the next sighting resets the
-    counter. The watcher never re-submits a restored file (its path, mtime
-    and size still match its row), and a folder-wide job - the boot backlog,
-    or a resumed backlog encode whose scan runs beside this walk - may have
-    listed its folder before the file was back. So every source this
-    recovery restores is queued for encode with the watcher's own
-    single-file job (`requeue`; round 7 for the retry, round 9 for the first
-    walk):
+    Encodes and the watcher wait for the first walk (issue #774 round 11).
+    The order is: the interrupted jobs are resumed on the main thread before
+    this thread starts (#622); then here the first walk, the boot backlog
+    (`after_walk`), a job for each source the walk restored (`requeue`), the
+    job worker (`start_worker`) and the watcher (`start_watcher`); the retry
+    of held folders comes later. So no encode can restore a file in the
+    middle of the walk unseen, and no watcher submission lands ahead of the
+    backlog. What runs beside the walk is read-only or the server's own:
+    the dashboard and the API. Every WRITE to a swap's siblings happens under
+    the folder's encode slot: the walk takes it per folder
+    (`try_encode_slot`), and every encode takes it before it stages or swaps
+    and first recovers the folder (`guard_encodes`).
 
-    - restored by the first walk: queued once the walk has returned, after
-      `after_walk`, the boot backlog (enqueued only then, issue #774 round 6
-      follow-up, so its scan sees the restored source too);
-    - after a quick restart, the dead run's lock is still live: the walk
-      leaves the folder, a resumed job naming the file records a skip, and
-      the backlog's scan does not see the file. Each source that was missing
-      in such a folder and is back after the one retry - restored by the
-      retry or by an encode that took the slot meanwhile - is queued then;
+    Every source this recovery restores is queued for encode with the
+    watcher's own single-file job (`requeue`), because a folder-wide job - a
+    resumed backlog encode, or a backlog whose dedupe kept that resumed row -
+    may not list it, and the watcher never re-submits a restored file (its
+    path, mtime and size still match its row):
+
+    - restored by the first walk: queued after the backlog, before the
+      worker starts (round 9);
+    - in a folder a live lock held at the first walk (a quick restart): each
+      source that was missing there before the wait and exists after the
+      retry is queued - whoever restored it, the retry or an encode whose
+      slot took the folder once its dead lock went stale (rounds 7 and 11);
     - a job or `shrinkray encode` that names the file restores it through
       the slot before its first read and goes on with it
       (`engine.lock.restore_interrupted_source`, round 6) - when the slot can
@@ -1964,19 +1991,22 @@ def _recover_interrupted_swaps(
     predates the recovery on acquisition.
 
     Each step after the walk is guarded on its own (issue #774 round 10): a
-    backlog that cannot be enqueued, a source that cannot be queued or a
-    retry that crashes is logged as an error naming what failed, and the
-    remaining steps still run - above all the retry, which restores the held
-    folders' sources. An exception escaping this daemon thread would reach
-    stderr only.
+    backlog that cannot be enqueued, a source that cannot be queued, a start
+    that fails or a retry that crashes is logged as an error naming what
+    failed, and the remaining steps still run - above all the retry, which
+    restores the held folders' sources. An exception escaping this daemon
+    thread would reach stderr only.
 
     Args:
-        stop (threading.Event): Set on shutdown; skips the backlog and the
-            requeue when set during the walk, and ends the wait for the retry.
+        stop (threading.Event): Set on shutdown; when set during the walk,
+            nothing after it runs (no backlog, no requeue, and the worker
+            and the watcher never start); ends the wait for the retry.
         after_walk (Callable[[], object]): The boot backlog, started once
             the walk has returned.
         requeue (Callable[[Path], object]): Queues one restored source for
             encode (the watcher's submission).
+        start_worker (Callable[[], object]): Starts the job worker.
+        start_watcher (Callable[[], object]): Starts the watcher.
     """
     from shrinkray.engine.lock import stale_window_seconds
     from shrinkray.service import retained_recover_command
@@ -2001,6 +2031,13 @@ def _recover_interrupted_swaps(
         log_error(f"swap recovery: the boot backlog could not be enqueued: {e}")
     for source in restored:
         _queue_restored(source, requeue)
+    for name, start in (("the job worker", start_worker), ("the watcher", start_watcher)):
+        try:
+            start()
+        except Exception as e:
+            # broad on purpose, as above: a failed start is an error the
+            # operator sees, and the other start and the retry still run
+            log_error(f"swap recovery: {name} could not be started: {e}")
     if not held:
         return
     # the sources the backlog just missed: restored later, they need a job
@@ -2195,23 +2232,6 @@ def run_app(
     # #626) sees only queued and running rows - an interrupted row not yet
     # resumed would be stacked a second time (issue #774 round 8)
     state.resume_interrupted_jobs()
-    # off the boot path: the walk can take minutes on a large library, and it
-    # is safe beside the worker and the watcher (see the function). The boot
-    # backlog waits for it: its scan must see every source the walk restores
-    app_state = state  # bound now: the lambda runs later, in the thread
-    threading.Thread(
-        target=_recover_interrupted_swaps,
-        args=(
-            state.app_shutdown,
-            lambda: auto_backlog(
-                app_state, list(_allowed_roots), enabled=load_config().auto_backlog
-            ),
-            lambda movie: app_state.queue.enqueue(watch_encode_job(movie)),
-        ),
-        name="swap-recovery",
-        daemon=True,
-    ).start()
-    state.worker.start()
     watch_output = os.environ.get(WATCH_OUTPUT_ENV, "") or None
     if watch_output is not None:
         # fail loudly at boot, not on the first encode: a path the operator
@@ -2226,7 +2246,31 @@ def run_app(
             )
             sys.exit(1)
         log(f"Watch output directory: {resolved} (from ${WATCH_OUTPUT_ENV})")
-    start_watch(state, list(_allowed_roots), Path(watch_output) if watch_output else None)
+    watch_dir = Path(watch_output) if watch_output else None
+    # off the boot path: the walk can take minutes on a large library, and the
+    # server must answer meanwhile. The backlog, the worker and the watcher
+    # start from the thread once the first walk is done (issue #774 round 11),
+    # so no encode or watcher submission runs beside it - each start through
+    # the shutdown barrier, so a start never follows the teardown
+    app_state = state  # bound now: the lambdas run later, in the thread
+    threading.Thread(
+        target=_recover_interrupted_swaps,
+        args=(
+            state.app_shutdown,
+            lambda: auto_backlog(
+                app_state, list(_allowed_roots), enabled=load_config().auto_backlog
+            ),
+            lambda movie: app_state.queue.enqueue(watch_encode_job(movie)),
+        ),
+        kwargs={
+            "start_worker": lambda: app_state.start_unless_shutting_down(app_state.worker.start),
+            "start_watcher": lambda: app_state.start_unless_shutting_down(
+                lambda: start_watch(app_state, list(_allowed_roots), watch_dir)
+            ),
+        },
+        name="swap-recovery",
+        daemon=True,
+    ).start()
     log(f"ShrinkRay app listening on http://{host}:{port}")
 
     def monitor_memory() -> None:
@@ -2415,9 +2459,9 @@ def auto_backlog(state: "AppState", roots: list[Path], *, enabled: bool) -> list
     ]
     # issue #626: a restart must not stack a second identical triple beside the
     # one the queue just restored from the database. The comparison reads the
-    # persisted queue (queued AND running rows - the worker starts before this
-    # runs, so the first restored job is usually already taken out of
-    # `_pending`) keyed on kind and payload (the payload is serialized for a
+    # persisted queue (queued AND running rows; the boot backlog runs before
+    # the worker starts, issue #774 round 11, so a restored job is still
+    # queued here) keyed on kind and payload (the payload is serialized for a
     # hashable key; sort_keys makes the comparison order-independent). A start
     # whose roots changed leaves the old queued triple in place: it covers the
     # roots it names.

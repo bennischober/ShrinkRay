@@ -244,6 +244,25 @@ class TestTheWatchLoopCrashIsRecorded(unittest.TestCase):
         self.assertIn("the inbox vanished", watch_mod.WATCHER_ERROR or "")
 
 
+def _recover(
+    stop: Any,
+    after_walk: Any,
+    requeue: Any,
+    *,
+    start_worker: Any = None,
+    start_watcher: Any = None,
+) -> None:
+    """Runs the boot recovery with the worker and watcher starts stubbed
+    unless a test passes its own (issue #774 round 11 added them)."""
+    app_module._recover_interrupted_swaps(
+        stop,
+        after_walk,
+        requeue,
+        start_worker=start_worker or mock.Mock(),
+        start_watcher=start_watcher or mock.Mock(),
+    )
+
+
 def _running() -> mock.Mock:
     """A stop event that is not set (no shutdown); its wait is scripted."""
     stop = mock.Mock(spec=threading.Event)
@@ -275,7 +294,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
     def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
         source = self._interrupt(self.root / "Movies" / "Title (2020)")
         stop = _running()
-        app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+        _recover(stop, mock.Mock(), mock.Mock())
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         self.assertFalse(replace.staging_path_for(source).exists())
         stop.wait.assert_not_called()  # nothing held: no retry is armed
@@ -287,7 +306,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             mock.patch.object(app_module, "allow_roots"),
             mock.patch.object(app_module, "AppState") as app_state,
             mock.patch.object(app_module, "auto_backlog") as backlog,
-            mock.patch.object(app_module, "start_watch"),
+            mock.patch.object(app_module, "start_watch") as start_watch,
             mock.patch.object(app_module, "_serve_forever"),
             mock.patch.object(app_module.threading, "Thread") as thread,
             mock.patch("shrinkray.service.all_problems", return_value=[]),
@@ -300,8 +319,19 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             ]
             self.assertEqual(len(recovery), 1)
             stop, after_walk, requeue = recovery[0].kwargs["args"]
+            starts = recovery[0].kwargs["kwargs"]
             self.assertIs(stop, app_state.return_value.app_shutdown)
             self.assertTrue(recovery[0].kwargs["daemon"])
+            # round 11: run_app starts neither the worker nor the watcher; the
+            # recovery thread does, after the walk, through the shutdown barrier
+            app_state.return_value.worker.start.assert_not_called()
+            start_watch.assert_not_called()
+            starts["start_worker"]()
+            barrier = app_state.return_value.start_unless_shutting_down
+            self.assertIs(barrier.call_args.args[0], app_state.return_value.worker.start)
+            starts["start_watcher"]()
+            barrier.call_args.args[0]()
+            start_watch.assert_called_once()
             # round 6 follow-up: run_app itself never starts the backlog; the
             # recovery thread does, through after_walk, with the same arguments
             backlog.assert_not_called()
@@ -345,12 +375,12 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             """The recovery thread runs on start(); any other is not started
             (the memory monitor loops forever)."""
 
-            def __init__(self, *, target, args=(), name=None, daemon=None) -> None:
-                self.target, self.args, self.name = target, args, name
+            def __init__(self, *, target, args=(), kwargs=None, name=None, daemon=None) -> None:
+                self.target, self.args, self.kwargs, self.name = target, args, kwargs, name
 
             def start(self) -> None:
                 if self.name == "swap-recovery":
-                    self.target(*self.args)
+                    self.target(*self.args, **(self.kwargs or {}))
 
         conf = Conf()
         conf.auto_backlog = True
@@ -416,7 +446,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
                 seen.append(source.exists())
                 self.assertEqual(walk.call_count, 1)  # the walk has returned
 
-            app_module._recover_interrupted_swaps(threading.Event(), backlog, mock.Mock())
+            _recover(threading.Event(), backlog, mock.Mock())
         self.assertEqual(seen, [True])
 
     def test_a_shutdown_during_the_walk_enqueues_no_backlog(self) -> None:
@@ -429,9 +459,20 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             stop.set()  # the shutdown arrives while the walk runs
             return [], []
 
+        start_worker, start_watcher = mock.Mock(), mock.Mock()
         with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
-            app_module._recover_interrupted_swaps(stop, backlog, mock.Mock())
+            _recover(
+                stop,
+                backlog,
+                mock.Mock(),
+                start_worker=start_worker,
+                start_watcher=start_watcher,
+            )
         backlog.assert_not_called()
+        # round 11: the worker and the watcher wait for the walk, so a
+        # shutdown during it means they never start
+        start_worker.assert_not_called()
+        start_watcher.assert_not_called()
 
     def test_a_walk_that_raises_still_enqueues_the_backlog(self) -> None:
         """A recovery defect must not silently disable the boot backlog: it
@@ -442,7 +483,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             mock.patch.object(app_module, "_recover_swaps_under", side_effect=ValueError("boom")),
             mock.patch.object(app_module, "log_error") as log_error,
         ):
-            app_module._recover_interrupted_swaps(stop, backlog, mock.Mock())
+            _recover(stop, backlog, mock.Mock())
         backlog.assert_called_once_with()
         self.assertIn("boom", log_error.call_args.args[0])
         stop.wait.assert_not_called()
@@ -456,7 +497,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         kept.write_bytes(b"ORIGINAL")
         replace.staging_path_for(kept).write_bytes(b"PARTIAL")
         with mock.patch.object(app_module, "log") as log:
-            app_module._recover_interrupted_swaps(threading.Event(), mock.Mock(), mock.Mock())
+            _recover(threading.Event(), mock.Mock(), mock.Mock())
         lines = [call.args[0] for call in log.call_args_list]
         self.assertIn(f"swap recovery: '{restored}' restored the original", lines)
         self.assertIn(f"swap recovery: '{kept}' discarded an orphaned staging copy", lines)
@@ -480,7 +521,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
                 mock.patch.object(app_module, "log_warning") as log_warning,
                 mock.patch.object(app_module, "log_error") as log_error,
             ):
-                app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+                _recover(stop, mock.Mock(), mock.Mock())
         finally:
             blocked.chmod(0o755)
         stop.wait.assert_called_once()
@@ -502,7 +543,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
                 mock.patch.object(app_module, "log_error") as log_error,
                 mock.patch.object(app_module, "log_warning") as log_warning,
             ):
-                app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+                _recover(stop, mock.Mock(), mock.Mock())
         finally:
             source.parent.chmod(0o755)
         self.assertFalse(source.exists())
@@ -537,7 +578,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = _running()
         stop.wait.side_effect = window_passes
         with mock.patch.object(app_module, "log_warning") as log_warning:
-            app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+            _recover(stop, mock.Mock(), mock.Mock())
         warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
         self.assertIn(f"left '{source.parent}' alone", warnings)
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
@@ -564,7 +605,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
         stop = _running()
         stop.wait.side_effect = window_passes
-        app_module._recover_interrupted_swaps(stop, backlog, requeue)
+        _recover(stop, backlog, requeue)
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         requeue.assert_called_once_with(source)
 
@@ -590,7 +631,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = _running()
         stop.wait.side_effect = window_passes
         with mock.patch.object(app_module, "log_error") as log_error:
-            app_module._recover_interrupted_swaps(stop, backlog, requeue)
+            _recover(stop, backlog, requeue)
         self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
         self.assertEqual(requeue.call_args_list, [mock.call(restored_now), mock.call(held_source)])
         errors = " ".join(call.args[0] for call in log_error.call_args_list)
@@ -607,11 +648,99 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             queued.append(movie)
 
         with mock.patch.object(app_module, "log_error") as log_error:
-            app_module._recover_interrupted_swaps(_running(), mock.Mock(), requeue)
+            _recover(_running(), mock.Mock(), requeue)
         self.assertEqual(queued, [second])
         log_error.assert_called_once()
         self.assertIn(f"could not queue '{first}'", log_error.call_args.args[0])
         self.assertIn("queue full", log_error.call_args.args[0])
+
+    def test_the_worker_and_the_watcher_start_only_after_the_walk(self) -> None:
+        """Round 11: encodes and the watcher run beside the walk no more. The
+        order is walk, backlog, the walk's restores queued, worker, watcher -
+        so no encode restores a file mid-walk unseen and no watcher
+        submission lands ahead of the backlog."""
+        source = self._interrupt(self.root / "Title")
+        order: list[str] = []
+
+        real_walk = app_module._recover_swaps_under
+
+        def walk(
+            directories: list[Path], *, report_unreadable: bool
+        ) -> tuple[list[Path], list[Path]]:
+            result = real_walk(directories, report_unreadable=report_unreadable)
+            order.append("walk")  # recorded once the walk has returned
+            return result
+
+        with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
+            _recover(
+                _running(),
+                lambda: order.append("backlog"),
+                lambda movie: order.append(f"requeue {movie}"),
+                start_worker=lambda: order.append("worker"),
+                start_watcher=lambda: order.append("watcher"),
+            )
+        self.assertEqual(order, ["walk", "backlog", f"requeue {source}", "worker", "watcher"])
+
+    def test_a_failing_worker_start_still_starts_the_watcher_and_the_retry(self) -> None:
+        held_source = self._interrupt(self.root / "Held")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        start_watcher = mock.Mock()
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_error") as log_error:
+            _recover(
+                stop,
+                mock.Mock(),
+                mock.Mock(),
+                start_worker=mock.Mock(side_effect=RuntimeError("no thread")),
+                start_watcher=start_watcher,
+            )
+        start_watcher.assert_called_once_with()
+        self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
+        self.assertIn("the job worker could not be started: no thread", log_error.call_args.args[0])
+
+    def test_a_pending_source_an_encode_restores_before_the_retry_is_queued(self) -> None:
+        """Round 11: with the worker started after the walk, the one way an
+        encode's slot restores a file is a held folder whose dead lock goes
+        stale before the retry. The source recorded as interrupted before the
+        wait is queued if it exists after the retry - whoever restored it."""
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        requeue = mock.Mock()
+
+        def an_encode_takes_the_folder_first(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            with lock_mod.guard_encodes(source.parent, holder="watch"):
+                self.assertEqual(source.read_bytes(), b"ORIGINAL")  # restored here
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = an_encode_takes_the_folder_first
+        _recover(stop, mock.Mock(), requeue)
+        requeue.assert_called_once_with(source)
+
+    def test_a_late_start_never_follows_the_shutdown(self) -> None:
+        """Round 11: the worker and the watcher start from the recovery
+        thread, after boot; once the shutdown is armed a late start does not
+        run, so nothing starts against a database the teardown closed."""
+        state = AppState(Path(self.tmp.name) / "late.db")
+        started = mock.Mock()
+        self.assertTrue(state.start_unless_shutting_down(started))
+        started.assert_called_once_with()
+        state.request_shutdown()
+        late = mock.Mock()
+        self.assertFalse(state.start_unless_shutting_down(late))
+        late.assert_not_called()
+        state.shutdown()
 
     def test_a_source_the_first_walk_restores_is_requeued_after_the_backlog(self) -> None:
         """Round 9: a folder-wide job may have listed the folder before the
@@ -621,7 +750,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         order: list[str] = []
         backlog = mock.Mock(side_effect=lambda: order.append("backlog"))
         requeue = mock.Mock(side_effect=lambda movie: order.append(f"requeue {movie}"))
-        app_module._recover_interrupted_swaps(_running(), backlog, requeue)
+        _recover(_running(), backlog, requeue)
         self.assertEqual(order, ["backlog", f"requeue {source}"])
 
     def test_a_shutdown_during_the_wait_skips_the_retry(self) -> None:
@@ -629,7 +758,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         (source.parent / ".shrinkray_encode.lock").write_text("1 watch x", encoding="ascii")
         stop = _running()
         stop.wait.return_value = True
-        app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+        _recover(stop, mock.Mock(), mock.Mock())
         self.assertFalse(source.exists())
 
     def test_a_folder_still_held_at_the_retry_is_named_with_the_command(self) -> None:
@@ -639,7 +768,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         stop = _running()
         stop.wait.return_value = False
         with mock.patch.object(app_module, "log_warning") as log_warning:
-            app_module._recover_interrupted_swaps(stop, mock.Mock(), mock.Mock())
+            _recover(stop, mock.Mock(), mock.Mock())
         self.assertTrue(replace.staging_path_for(source).exists())
         warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
         from shrinkray.service import retained_recover_command

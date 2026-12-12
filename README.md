@@ -536,12 +536,15 @@ Example [config.json](config.json):
 > **`app.auto_backlog` is off by default.** Set it to `true` (the container sets it) and a
 > started app enqueues the backlog for every allowlisted root with no client: a scan, then a
 > plan, then an encode of everything the plan marked worth encoding. The queue is FIFO and the
-> worker single-threaded, so the order holds by construction. The backlog is enqueued once the
-> start's swap recovery has walked the roots (it runs in the background), so its scan sees every
-> source an interrupted swap had left missing. Each source the recovery restores is also queued
-> for encode on its own, because an interrupted encode resumed at the same start may have listed
-> its folder before the file was back; a second job reaching the same file records a skip, never
-> a second encode. A restart does not stack a second
+> worker single-threaded, so the order holds by construction. At every start, encodes and the
+> watcher wait for the swap recovery's first walk over the roots, which runs in the background
+> while the dashboard already answers: once the walk is done, the backlog is enqueued, then a job
+> for each source the walk restored, and only then do the job worker and the watcher start. So
+> the backlog's scan sees every source an interrupted swap had left missing, no encode runs
+> beside the walk, and no watcher submission lands ahead of the backlog. A folder another
+> encoder's lock still held at the walk (a quick restart) is retried about five minutes later,
+> and each source back by then is queued for encode on its own; a second job reaching the same
+> file records a skip, never a second encode. A restart does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.

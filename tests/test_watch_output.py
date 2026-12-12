@@ -60,11 +60,30 @@ class TestWatchOutputEnv(unittest.TestCase):
         these tests exercise the OUTPUT KNOB, not the preflight (CI has no
         ffprobe/HandBrake).
         """
+
+        def recovery_starts_at_once(stop, after_walk, requeue, *, start_worker, start_watcher):
+            # the watcher starts from the recovery thread once its walk is
+            # done (issue #774 round 11); here that thread runs inline
+            start_watcher()
+
+        class RunsAtOnce:
+            """The recovery thread runs on start(); any other is not started."""
+
+            def __init__(self, *, target, args=(), kwargs=None, name=None, daemon=None):
+                self.target, self.args, self.kwargs, self.name = target, args, kwargs, name
+
+            def start(self) -> None:
+                if self.name == "swap-recovery":
+                    self.target(*self.args, **(self.kwargs or {}))
+
         with (
             patch.object(app_module, "allow_roots"),
-            patch.object(app_module, "AppState"),
+            patch.object(app_module, "AppState") as state_cls,
             patch.object(app_module, "auto_backlog"),
-            patch.object(app_module, "_recover_interrupted_swaps"),
+            patch.object(
+                app_module, "_recover_interrupted_swaps", side_effect=recovery_starts_at_once
+            ),
+            patch.object(app_module.threading, "Thread", RunsAtOnce),
             patch.object(app_module, "start_watch") as start_watch,
             # patch the seam run_app resolves, never a third-party attribute: uvicorn
             # re-exports Server from its __init__, so patch("uvicorn.Server") raises
@@ -73,6 +92,7 @@ class TestWatchOutputEnv(unittest.TestCase):
             patch.object(app_module, "_serve_forever") as serve,
             patch("shrinkray.service.all_problems", return_value=[]),
         ):
+            state_cls.return_value.start_unless_shutting_down.side_effect = lambda start: start()
             app_module.run_app(Path(self.tmp.name) / "test.db", **kwargs)
         # the seam must actually be reached: without this the tests stay green even
         # if run_app never calls the server (verified by deleting the call)
