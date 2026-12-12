@@ -106,10 +106,12 @@ the killed run's encode lock left to its heartbeat.
   resident instance that has stopped working turns `unhealthy` instead of showing
   green for weeks. A deliberate pause is not a failure - the pause flag holds new
   jobs back while both threads keep running. Docker still shows a *stopped* container
-  as `unhealthy`; that is Docker's bookkeeping, not a failed check. A serve started
-  with no roots starts no watcher (and no supervisor), so the healthcheck reports
-  unhealthy for as long as the instance is up - an instance configured to do nothing
-  is not a working one (issue #773).
+  as `unhealthy`; that is Docker's bookkeeping, not a failed check. Docker counts a
+  container `unhealthy` only after three failed checks in a row (the image checks
+  every 30 seconds), and the supervisor below restarts a dead thread at its next
+  check, so a single crash recovers without the status changing; a thread that keeps
+  dying turns the container `unhealthy` once its restart backoff outlasts three
+  checks.
 - **A dead worker or watcher thread is restarted with backoff** (issue #773). The
   issue offered restart-with-backoff or exit-non-zero; restart was chosen because it
   recovers the instance even when the container runs with `--restart no`, where an
@@ -419,8 +421,10 @@ scrape_configs:
 The route sits behind the same `SHRINKRAY_TOKEN` gate as the rest of the API, so a
 scrape without the bearer token gets a 401. It exposes job counts by state and
 kind, queue depth, whether a job is running, encodes and bytes reclaimed, the
-stall-watchdog count, retained-original totals, the catalog size and the free
-space on the library filesystem. Every value is a query over state that already
+stall-watchdog count, retained-original totals, the catalog size, the free
+space on the library filesystem, and whether the job worker and the watcher are
+running and whether new work is paused (`shrinkray_worker_up`,
+`shrinkray_watcher_up`, `shrinkray_paused`, issue #773). Every value is a query over state that already
 exists - the route measures nothing new.
 
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
