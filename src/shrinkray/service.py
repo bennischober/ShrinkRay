@@ -712,7 +712,9 @@ def finished_movies(
             if layout is None
             else "it is kept; the file is encoded again only if its mirrored output path is free"
         )
-        if layout is not None:
+        if layout is not None and os.path.normcase(
+            os.path.abspath(output_file)
+        ) != os.path.normcase(os.path.abspath(movie)):
             # with the mirrored layout the output's own identity says nothing
             # about the source: a source replaced at its path (another
             # release, same running time) must not stay finished (invariant
@@ -720,7 +722,9 @@ def finished_movies(
             # from (#775 rounds 25-27); the job then never writes over the
             # earlier output. The CLI's flat mode is left as it was: there
             # the finished set is the only guard before the engine writes
-            # over the output (issue #837)
+            # over the output (issue #837). An in-place row records the
+            # source's own path, where the swapped-in output is by design
+            # smaller than its input (round 28): it is not compared
             latest = db.get_latest_encode(connection, int(file_row["id"]))
             try:
                 current_size = movie.stat().st_size

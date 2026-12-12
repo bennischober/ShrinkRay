@@ -1134,6 +1134,36 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn("changed since its encode", warn.call_args[0][0])
         self.assertIn("it is kept", warn.call_args[0][0])
 
+    def test_a_file_swapped_in_place_stays_finished_under_the_layout(self) -> None:
+        """Round 28: an in-place encode records the source's own path, where
+        the swapped-in output is smaller than its input by design; switching
+        the container to an output folder must not call it changed."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a = self.movies[0]
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            movie_a.stat().st_size + 100,  # the source before the swap
+            movie_a.stat().st_size,
+            50.0,
+            output_file=str(movie_a),
+        )
+        layout = MirroredLayout.of(self.out, [self.library])
+        with (
+            patch("shrinkray.engine.pipeline.durations_match", return_value=True),
+            patch("shrinkray.logger.log_warning") as warn,
+        ):
+            finished = service_module.finished_movies(
+                self.state.connection, [movie_a], self.out, layout
+            )
+        self.assertEqual(finished, {str(movie_a)})
+        warn.assert_not_called()
+
     def test_a_replaced_sources_skip_says_the_source_changed(self) -> None:
         """Round 26: with the mirrored layout the earlier output is never
         written over, so the job skips the changed source; the skip names the
