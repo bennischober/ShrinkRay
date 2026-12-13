@@ -327,7 +327,11 @@ class TestServeRequiresARoot(unittest.TestCase):
     def _run_booted(self, roots):
         """Runs run_app with every boot seam mocked; returns the logged lines."""
         with (
-            patch.object(app_module, "allow_roots") as allow_roots,
+            # the real allow_roots, so _watch_output_folder checks THIS test's
+            # roots, never a global an earlier test left behind; the patched
+            # global is restored afterwards
+            patch.object(app_module, "_allowed_roots", []),
+            patch.object(app_module, "allow_roots", wraps=app_module.allow_roots) as allow_roots,
             patch.object(app_module, "AppState"),
             patch.object(app_module, "auto_backlog"),
             patch.object(app_module, "_recover_interrupted_swaps"),
@@ -375,7 +379,11 @@ class TestServeRequiresARoot(unittest.TestCase):
         root_b.mkdir()
         serve_log_offsets = []
         with (
-            patch.object(app_module, "allow_roots") as allow_roots,
+            # the real allow_roots, so _watch_output_folder checks THIS test's
+            # roots, never a global an earlier test left behind; the patched
+            # global is restored afterwards
+            patch.object(app_module, "_allowed_roots", []),
+            patch.object(app_module, "allow_roots", wraps=app_module.allow_roots) as allow_roots,
             patch.object(app_module, "AppState"),
             patch.object(app_module, "auto_backlog"),
             patch.object(app_module, "_recover_interrupted_swaps"),
