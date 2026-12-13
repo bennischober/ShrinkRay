@@ -57,7 +57,8 @@ def main(cmdline: Path = PID1_CMDLINE) -> int:
     "stopped" in its body, and an unattended instance that has stopped working
     must turn unhealthy instead of showing green. A deliberate pause is not a
     failure: the pause flag holds new jobs back while both threads keep
-    running.
+    running, and neither is the boot window ("starting": the recovery walk
+    runs before the two threads start).
     """
     if not runs_server(cmdline):
         return 0
@@ -69,6 +70,11 @@ def main(cmdline: Path = PID1_CMDLINE) -> int:
         if response.status != 200:
             return 1
         payload = json.loads(response.read().decode("utf-8"))
+    if payload.get("starting") is True:
+        # the boot's swap-recovery walk holds the worker and the watcher back
+        # (issue #774); a long walk on a large library must not turn the
+        # container unhealthy, nor get it killed by an auto-restarter mid-walk
+        return 0
     if payload.get("worker") != "running" or payload.get("watcher") != "running":
         return 1
     return 0

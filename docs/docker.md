@@ -105,7 +105,11 @@ the killed run's encode lock left to its heartbeat.
   status body that says the worker or the watcher is `stopped` fails the check, so a
   resident instance that has stopped working turns `unhealthy` instead of showing
   green for weeks. A deliberate pause is not a failure - the pause flag holds new
-  jobs back while both threads keep running. Docker still shows a *stopped* container
+  jobs back while both threads keep running. Nor is the boot window: at every start
+  the worker and the watcher wait for the interrupted-swap recovery walk (minutes on
+  a large library), and `/api/status` reports `starting: true` until both have
+  started, so the check passes and an auto-restarter does not kill the container
+  mid-walk. The supervisor below starts only after that window, too. Docker still shows a *stopped* container
   as `unhealthy`; that is Docker's bookkeeping, not a failed check. Docker counts a
   container `unhealthy` only after three failed checks in a row (the image checks
   every 30 seconds), and the supervisor below restarts a dead thread at its next

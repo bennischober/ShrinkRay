@@ -500,6 +500,12 @@ class AppState:
         # or a worker started after shutdown() stopped nothing runs on a closed
         # database. shutdown() passes through this lock after arming
         self._start_lock = threading.Lock()
+        # set by run_app while the boot's swap-recovery walk keeps the worker
+        # and the watcher from starting; cleared once both have had their
+        # first start. /api/status reports it as "starting", so the healthcheck
+        # and an operator can tell the wait from a dead thread (issue #773,
+        # the maintainer's decision for the boot window of #774)
+        self.starting = threading.Event()
 
     def start_unless_shutting_down(self, start: Callable[[], object]) -> bool:
         """Runs one late start step (the worker, the watcher) unless the
@@ -1104,9 +1110,13 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # the worker's liveness and, when it gave up, why (issue #649). Both
         # also read stopped with a null error before they start: at every
         # start they wait for the interrupted-swap recovery walk (issue #774),
-        # a window nothing tells apart yet (issue #840)
+        # the window "starting" names (issue #773; the dashboard shows it
+        # with issue #840)
         "worker": "running" if alive and not fatal else "stopped",
         "worker_error": fatal,
+        # true while the boot's recovery walk holds the worker and the
+        # watcher back; false once both have had their first start
+        "starting": s.starting.is_set(),
         "database": str(s.db_file),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
@@ -1333,10 +1343,11 @@ def snapshot(
             "watcher_error": watch_mod.WATCHER_ERROR,
             # the worker's liveness and, when it gave up, why (issue #649). Both
             # also read stopped with a null error before they start: at every
-            # start they wait for the interrupted-swap recovery walk (issue #774),
-            # a window nothing tells apart yet (issue #840)
+            # start they wait for the interrupted-swap recovery walk (issue
+            # #774), the window "starting" names (issue #773)
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
+            "starting": s.starting.is_set(),
             "database": str(s.db_file),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue
@@ -2306,7 +2317,8 @@ def _start_watcher_and_supervisor(
     one and start it beside the walk (issue #774 round 11's order; issue
     #773). It starts here, after the worker's step and the watcher's, even
     when the watcher's start raised - restarting it is the supervisor's job.
-    Both go through the shutdown barrier.
+    Both go through the shutdown barrier. It ends the boot window: the
+    state's `starting` flag is cleared here, whatever the starts did.
 
     Args:
         state (AppState): The app state.
@@ -2316,15 +2328,20 @@ def _start_watcher_and_supervisor(
     try:
         state.start_unless_shutting_down(lambda: start_watch(state, roots, output_dir))
     finally:
-        if roots:
-            state.start_unless_shutting_down(
-                lambda: threading.Thread(
-                    target=_supervise_threads,
-                    args=(state, roots, output_dir),
-                    name="supervisor",
-                    daemon=True,
-                ).start()
-            )
+        try:
+            if roots:
+                state.start_unless_shutting_down(
+                    lambda: threading.Thread(
+                        target=_supervise_threads,
+                        args=(state, roots, output_dir),
+                        name="supervisor",
+                        daemon=True,
+                    ).start()
+                )
+        finally:
+            # both first starts have run (or raised, which the recovery
+            # thread logs): from here "stopped" means stopped
+            state.starting.clear()
 
 
 def run_app(
@@ -2402,6 +2419,9 @@ def run_app(
     # backlog and the watcher enqueue encode jobs, and a job without the
     # folder stages inside the library - which a read-only mount refuses
     app_state = state  # bound now: the lambdas run later, in the thread
+    # until the watcher's step has run, the worker and the watcher are
+    # waiting for the walk, not dead (issue #773)
+    state.starting.set()
     threading.Thread(
         target=_recover_interrupted_swaps,
         args=(

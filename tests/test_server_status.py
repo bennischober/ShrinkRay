@@ -183,6 +183,25 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
             "the worker gave up after 5 consecutive failed iterations",
         )
 
+    def test_the_boot_window_is_reported_as_starting(self) -> None:
+        """Issue #773 after #774: while the boot's recovery walk holds the
+        worker and the watcher back, both read stopped with no reason - and
+        "starting" tells that wait from a dead thread, in /api/status and in
+        the snapshot; it reads false otherwise."""
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(_thread=None, fatal_error=None)
+        self.assertIs(client.get("/api/status").json()["starting"], False)
+        self.assertIs(client.get("/api/snapshot").json()["status"]["starting"], False)
+        app_module.state.starting.set()
+        try:
+            status = client.get("/api/status").json()
+            snapshot = client.get("/api/snapshot").json()["status"]
+        finally:
+            app_module.state.starting.clear()
+        for body in (status, snapshot):
+            self.assertEqual((body["worker"], body["watcher"]), ("stopped", "stopped"))
+            self.assertIs(body["starting"], True)
+
     def test_the_snapshots_giving_up_worker_is_stopped_with_the_reason(self) -> None:
         """The snapshot builder's running-with-error guard (issue #660 round
         14, finding 1): an alive thread with a non-null fatal_error must
@@ -342,11 +361,18 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             # recovery thread does, after the walk, through the shutdown barrier
             app_state.return_value.worker.start.assert_not_called()
             start_watch.assert_not_called()
+            # the boot window is open from before the thread starts until the
+            # watcher's step has run (issue #773)
+            starting = app_state.return_value.starting
+            starting.set.assert_called_once()
+            starting.clear.assert_not_called()
             starts["start_worker"]()
+            starting.clear.assert_not_called()
             barrier = app_state.return_value.start_unless_shutting_down
             self.assertIs(barrier.call_args.args[0], app_state.return_value.worker.start)
             before_watcher = len(barrier.call_args_list)
             starts["start_watcher"]()
+            starting.clear.assert_called_once()
             watcher_step, supervisor_step = (
                 call.args[0] for call in barrier.call_args_list[before_watcher:]
             )

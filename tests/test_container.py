@@ -312,6 +312,23 @@ class TestHealthcheck(unittest.TestCase):
             ):
                 self.assertEqual(healthcheck.main(cmdline), 0)
 
+    def test_the_boot_window_is_healthy(self) -> None:
+        """Issue #773 after #774: while the boot's recovery walk runs, the
+        worker and the watcher have not started yet and read stopped; the
+        status says "starting", and a long walk must not turn the container
+        unhealthy (an auto-restarter would kill it mid-walk)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = self._cmdline(tmp, "serve")
+            for starting, expected in ((True, 0), (False, 1)):
+                with self.subTest(starting=starting):
+                    payload = {"worker": "stopped", "watcher": "stopped", "starting": starting}
+                    with mock.patch.object(
+                        healthcheck.urllib.request,
+                        "urlopen",
+                        return_value=self._status(200, payload),
+                    ):
+                        self.assertEqual(healthcheck.main(cmdline), expected)
+
     def test_running_threads_are_healthy(self) -> None:
         """Issue #773: the healthy payload passes unchanged."""
         with tempfile.TemporaryDirectory() as tmp:
