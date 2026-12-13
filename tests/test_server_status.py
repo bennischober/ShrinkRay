@@ -334,7 +334,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             mock.patch.object(app_module.threading, "Thread") as thread,
             mock.patch("shrinkray.service.all_problems", return_value=[]),
         ):
-            app_module.run_app(Path(self.tmp.name) / "test.db")
+            app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=[Path(self.tmp.name)])
 
             def supervisors() -> list[Any]:
                 return [

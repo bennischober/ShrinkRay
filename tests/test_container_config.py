@@ -3,15 +3,22 @@
 `.mp4` library scan out of the box, not just `.mkv`. The config is a tracked
 file (container-config.json) COPYed into the image, and the Dockerfile must
 actually COPY it - a file that exists but never ships fails the test too.
+
+The repository's own config.json is the opposite case (issue #771): a native
+install run from the clone loads it, so it must carry the documented `.mkv`
+default, not the container's wider list.
 """
 
 import json
 import unittest
 from pathlib import Path
 
+from shrinkray.config import DEFAULT_EXTENSIONS
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = ROOT / "container-config.json"
 DOCKERFILE = ROOT / "Dockerfile"
+REPOSITORY_CONFIG_FILE = ROOT / "config.json"
 
 
 class TestContainerConfig(unittest.TestCase):
@@ -64,6 +71,16 @@ class TestContainerConfig(unittest.TestCase):
             # the bare run: no env, no db_dir -> ./config.json, and the
             # container's WORKDIR is /app (the baked file's home)
             self.assertEqual(resolve_config_path(config_file=None), Path("config.json"))
+
+
+class TestRepositoryConfig(unittest.TestCase):
+    def test_the_repository_config_keeps_the_documented_extensions(self) -> None:
+        """The tracked ./config.json lists exactly the code default, and that
+        default is the `.mkv` the README documents (issue #771: the clone's
+        16-entry list silently widened a native install's scan)."""
+        tracked = json.loads(REPOSITORY_CONFIG_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(tracked["file"]["extensions"], DEFAULT_EXTENSIONS)
+        self.assertEqual(DEFAULT_EXTENSIONS, [".mkv"])
 
 
 if __name__ == "__main__":

@@ -1896,26 +1896,6 @@ def _recent_encodes(
     ]
 
 
-def _default_roots() -> list[Path]:
-    """Computes the default allowed roots: all available drive roots.
-
-    A localhost-only single-user tool can safely operate on whole drives;
-    the strict default (database folder only) made every real library path
-    a 403. Explicit --allow roots still narrow this down.
-
-    Returns:
-        list[Path]: The drive roots that exist (e.g. C:/, D:/, G:/).
-    """
-    import string
-
-    roots = []
-    for letter in string.ascii_uppercase:
-        drive = Path(f"{letter}:/")
-        if drive.exists():
-            roots.append(drive)
-    return roots or [Path.cwd()]
-
-
 def _recover_swaps_under(directories: list[Path]) -> list[Path]:
     """Runs the first swap-recovery walk over each directory and logs it.
 
@@ -2344,6 +2324,15 @@ def _start_watcher_and_supervisor(
             state.starting.clear()
 
 
+class StartupRefusal(ValueError):
+    """A deliberate startup refusal, not a bug in the resident app.
+
+    The token, toolchain and root checks raise this so the CLI can render the
+    answer as one logged line; every other ``ValueError`` keeps its traceback
+    (hard invariant 5: a real failure must not read as a refusal).
+    """
+
+
 def run_app(
     db_file: Path,
     host: str = "127.0.0.1",
@@ -2358,7 +2347,7 @@ def run_app(
         host (str): The bind address (localhost by default).
         port (int): The bind port.
         allowed_roots (list[Path] | None): Folders the API may operate on.
-            Defaults to all available drive roots (localhost-only app).
+            Required; there is no default.
         config_file (Path | None): The config.json path (None = next to
             the db, or $SHRINKRAY_CONFIG; the dashboard and the engine
             must read the same file, issue #58).
@@ -2372,13 +2361,18 @@ def run_app(
         ValueError: If the toolchain cannot measure VMAF or cannot encode AV1
             (issue #132). A resident process on such a host would accept jobs
             and fail them one by one; refusing at startup is the honest answer.
+        ValueError: If no allowed root is given, or one is empty,
+            whitespace-only or `.` (an unset shell variable): the resident app
+            re-encodes eligible files under its roots, so it will not guess a
+            default (issue #771). A named root is accepted even when it equals
+            the working directory.
     """
     global _file_token
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
     if not os.environ.get(AUTH_TOKEN_ENV) and token_file:
         _file_token = ensure_token_file(Path(token_file))
     if not _is_loopback(host) and _configured_token() is None:
-        raise ValueError(
+        raise StartupRefusal(
             f"refusing to bind {host} without authentication: set "
             f"${AUTH_TOKEN_ENV} to a secret token, or bind 127.0.0.1. "
             "A published port with no auth is reachable by every device "
@@ -2388,16 +2382,46 @@ def run_app(
 
     problems = all_problems()
     if problems:
-        raise ValueError(
+        raise StartupRefusal(
             "refusing to start on an unusable toolchain:\n  "
             + "\n  ".join(problems)
             + "\nRun the doctor command to see this without starting the app."
         )
     global state
-    allow_roots(allowed_roots or _default_roots())
+    # only the unset-variable accident is refused: `--root "$MEDIA"` with MEDIA
+    # empty arrives as Path(".") (Path("") is Path(".")). A root the operator
+    # named, even one equal to the working directory, is their consent (the
+    # maintainer's decision on issue #771).
+    refused_root = next(
+        (root for root in allowed_roots or [] if str(root).strip() in {"", "."}), None
+    )
+    if not allowed_roots or refused_root is not None:
+        if not allowed_roots:
+            reason = "no --root was given"
+        else:
+            reason = f"--root '{refused_root}' names no folder (an empty --root arrives as '.')"
+        raise StartupRefusal(
+            f"refusing to start without a root: {reason}. The resident app "
+            "re-encodes eligible files under every root it watches, so it must "
+            "not guess a default (every drive on Windows, the working directory "
+            "elsewhere). Pass --root once per folder; --root is repeatable. "
+            "Example: shrinkray serve --root /media"
+        )
+    allow_roots(allowed_roots)
     # every refusal of the output folder happens before the database opens,
     # before swap recovery, the worker, the backlog and the watcher
     watch_output_path = _watch_output_folder()
+    # the consent line: the operator reads where encodes go before anything
+    # runs. With $SHRINKRAY_WATCH_OUTPUT set the encodes go there, mirrored,
+    # instead of swapping the source (issue #775), so "in place" would be false
+    for root in allowed_roots:
+        if watch_output_path is None:
+            log(f"Watching '{root.resolve()}': eligible files under it are re-encoded in place.")
+        else:
+            log(
+                f"Watching '{root.resolve()}': eligible files under it are re-encoded "
+                f"into '{watch_output_path}' (from ${WATCH_OUTPUT_ENV}), not in place."
+            )
     state = AppState(db_file, output_folder=watch_output_path)
     # the process policy is applied EXPLICITLY at the entry point (issue #97
     # phase 2): loading config.py no longer mutates process state as a side

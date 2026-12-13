@@ -6,7 +6,7 @@ import { fixtureMock } from './fixtureMock.js'
 export default defineConfig({
   plugins: [svelte(), fixtureMock()],
   server: {
-    // dev: proxy API calls to the resident app (uv run shrinkray app)
+    // dev: proxy API calls to the resident app (uv run shrinkray serve --root <media>)
     proxy: {
       '/api': 'http://127.0.0.1:8420',
       '/report': 'http://127.0.0.1:8420',
