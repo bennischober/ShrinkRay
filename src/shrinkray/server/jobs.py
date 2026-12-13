@@ -2443,10 +2443,13 @@ class JobWorker:
         # a restarted worker must not render running with a previous
         # give-up's error strip (issue #660 round 9, finding 3), and a
         # restart after a graceful stop() must actually run: _stop is the
-        # loop's exit flag, so it is cleared here too (issue #660 round 13,
-        # finding 1)
+        # loop's exit flag, so a restart gets a fresh one (issue #660 round
+        # 13, finding 1). Fresh, not cleared: a previous cancel poller still
+        # inside a slow poll when the give-up set the old flag would see a
+        # cleared flag and run on beside the new one (issue #773 round 5,
+        # finding 4) - it holds the old, set flag and exits instead
         self.fatal_error = None
-        self._stop.clear()
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="job-worker", daemon=True)
         self._thread.start()
         self._start_cancel_poller()
@@ -2507,22 +2510,27 @@ class JobWorker:
             return
         self._cancel_poll_done.clear()
         self._cancel_thread = threading.Thread(
-            target=self._cancel_poll_loop, name="cancel-poller", daemon=True
+            target=self._cancel_poll_loop, args=(self._stop,), name="cancel-poller", daemon=True
         )
         self._cancel_thread.start()
 
-    def _cancel_poll_loop(self) -> None:
+    def _cancel_poll_loop(self, stop: threading.Event) -> None:
         """Consumes the terminal UI's cancel requests until the worker stops.
 
         A dead poller silently ends the cancel surface, so an exception is
         logged and the loop continues: one unreadable request must not take the
         rest down with it.
+
+        Args:
+            stop (threading.Event): The stop flag of the start that launched
+                this poller; a later start replaces the worker's flag, so this
+                poller never outlives its own worker.
         """
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 self._poll_cancel_requests()
                 self._cancel_poll_done.set()
-                self._stop.wait(CANCEL_POLL_SECONDS)
+                stop.wait(CANCEL_POLL_SECONDS)
         finally:
             self._cancel_poll_done.set()
 

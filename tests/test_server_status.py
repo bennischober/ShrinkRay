@@ -202,6 +202,37 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
             self.assertEqual((body["worker"], body["watcher"]), ("stopped", "stopped"))
             self.assertIs(body["starting"], True)
 
+    def test_the_boot_window_is_read_before_the_threads(self) -> None:
+        """Round 5, finding 2: the window closes right after both first
+        starts. A request straddling that moment must not read the threads
+        before the starts and the window after the clear - a stopped pair with
+        starting false, which the healthcheck fails. Here the starts complete
+        (and the window closes) during the worker read; every surface still
+        reports the window it saw first."""
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(_thread=None, fatal_error=None)
+
+        def the_starts_land_now(s: Any) -> tuple[bool, None]:
+            s.starting.clear()
+            return False, None
+
+        for route in ("/api/status", "/api/snapshot", "/metrics"):
+            with self.subTest(route=route):
+                app_module.state.starting.set()
+                try:
+                    with mock.patch.object(
+                        app_module, "_worker_state", side_effect=the_starts_land_now
+                    ):
+                        response = client.get(route)
+                finally:
+                    app_module.state.starting.clear()
+                if route == "/metrics":
+                    self.assertIn("shrinkray_starting 1", response.text)
+                else:
+                    body = response.json()
+                    body = body["status"] if route == "/api/snapshot" else body
+                    self.assertIs(body["starting"], True)
+
     def test_the_snapshots_giving_up_worker_is_stopped_with_the_reason(self) -> None:
         """The snapshot builder's running-with-error guard (issue #660 round
         14, finding 1): an alive thread with a non-null fatal_error must

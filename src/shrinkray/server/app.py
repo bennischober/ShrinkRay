@@ -956,10 +956,15 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
     """
     s = get_state()
     root = _allowed_roots[0] if _allowed_roots else None
-    # the gauges answer the same three questions /api/status does (issue
-    # #773): is the worker serving, is the watcher watching, is the pause on
+    # the gauges answer the same questions /api/status does (issue #773): is
+    # the worker serving, is the watcher watching, is the pause on, is the
+    # boot window still open. The window is read FIRST: it closes only after
+    # both first starts, so a false read here guarantees the thread reads
+    # below see the started threads (round 5, finding 2)
+    starting = s.starting.is_set()
     alive, fatal = _worker_state(s)
     liveness = {
+        "starting": 1 if starting else 0,
         "worker": 1 if alive and not fatal else 0,
         "watcher": 1 if _watcher_running(s) else 0,
         "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
@@ -1100,6 +1105,11 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # round 13, finding 2 / round 14, finding 2): a give-up landing between
     # the reads would render either running-with-error or
     # stopped-without-reason - both fields come from the same pair
+    # the boot window is read before the thread reads: it closes only
+    # after both first starts, so starting=false read first means the
+    # reads below see the started threads, never a stopped pair with no
+    # window (issue #773 round 5, finding 2)
+    starting = s.starting.is_set()
     alive, fatal = _worker_state(s)
     return {
         "queue": [j.to_dict() for j in running],
@@ -1116,7 +1126,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "worker_error": fatal,
         # true while the boot's recovery walk holds the worker and the
         # watcher back; false once both have had their first start
-        "starting": s.starting.is_set(),
+        "starting": starting,
         "database": str(s.db_file),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
@@ -1333,6 +1343,11 @@ def snapshot(
         )
     # the same fixed-order read pair as /api/status (issue #660 round 14,
     # finding 2)
+    # the boot window is read before the thread reads: it closes only
+    # after both first starts, so starting=false read first means the
+    # reads below see the started threads, never a stopped pair with no
+    # window (issue #773 round 5, finding 2)
+    starting = s.starting.is_set()
     alive, fatal = _worker_state(s)
     return {
         "status": {
@@ -1347,7 +1362,7 @@ def snapshot(
             # #774), the window "starting" names (issue #773)
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
-            "starting": s.starting.is_set(),
+            "starting": starting,
             "database": str(s.db_file),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue

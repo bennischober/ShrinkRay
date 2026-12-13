@@ -41,8 +41,9 @@ def render_metrics(
         library_root (Path | None): The filesystem the disk-free gauge reports
             on. None omits the gauge rather than reporting a misleading zero.
         liveness (dict[str, int] | None): The worker's and the watcher's
-            liveness and the pause as 0/1 samples ("worker", "watcher",
-            "paused"; issue #773), from the app state. None omits the
+            liveness, the pause and the boot window as 0/1 samples
+            ("worker", "watcher", "paused", "starting"; issue #773), from the
+            app state. None omits the
             families rather than reporting a misleading zero.
 
     Returns:
@@ -86,6 +87,14 @@ def render_metrics(
     )
 
     if liveness is not None:
+        out += _family(
+            "shrinkray_starting",
+            "gauge",
+            "1 while the boot's interrupted-swap recovery walk holds the job worker"
+            " and the watcher back; worker_up and watcher_up read 0 then without a"
+            " failure (issue #773).",
+            [f"shrinkray_starting {liveness['starting']}"],
+        )
         out += _family(
             "shrinkray_worker_up",
             "gauge",

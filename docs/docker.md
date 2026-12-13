@@ -122,8 +122,10 @@ the killed run's encode lock left to its heartbeat.
   exiting process would stay dead. A supervisor thread checks both threads every 30
   seconds and restarts a dead one; a thread that dies again waits longer each time
   (doubling, capped at 10 minutes) and the backoff resets after five healthy checks.
-  `/metrics` exposes `shrinkray_worker_up`, `shrinkray_watcher_up` and
-  `shrinkray_paused` so the same state is visible to monitoring.
+  `/metrics` exposes `shrinkray_worker_up`, `shrinkray_watcher_up`,
+  `shrinkray_paused` and `shrinkray_starting` so the same state is visible to
+  monitoring: an alert on `shrinkray_worker_up == 0` should also require
+  `shrinkray_starting == 0`, or it fires for the whole boot walk.
 - **CPU quota is honoured.** `os.cpu_count()` reports the machine, not the
   container's share, so `resources.cpu_count()` prefers `os.process_cpu_count()`
   (3.13+) and falls back for 3.10-3.12. Without it a `--cpus=4` container would
@@ -467,8 +469,10 @@ scrape without the bearer token gets a 401. It exposes job counts by state and
 kind, queue depth, whether a job is running, encodes and bytes reclaimed, the
 stall-watchdog count, retained-original totals, the catalog size, the free
 space on the library filesystem, and whether the job worker and the watcher are
-running and whether new work is paused (`shrinkray_worker_up`,
-`shrinkray_watcher_up`, `shrinkray_paused`, issue #773). Every value is a query over state that already
+running, whether new work is paused and whether the boot's recovery walk still
+holds both back (`shrinkray_worker_up`, `shrinkray_watcher_up`, `shrinkray_paused`,
+`shrinkray_starting`, issue #773; the two `_up` gauges read 0 while
+`shrinkray_starting` is 1, without a failure). Every value is a query over state that already
 exists - the route measures nothing new.
 
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
