@@ -1301,9 +1301,8 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
 
     def test_a_mirrored_job_waits_for_an_in_place_run_in_the_source_folder(self) -> None:
         """Round 31: a manual in-place CLI run keys its slot on the movie's
-        folder; the mirrored job takes that slot too when the folder is
-        writable, so the two never run on one source at once. A read-only
-        library folder (no lock file can be written there) is not keyed."""
+        folder; the mirrored job takes that slot too, so the two never run on
+        one source at once."""
         from shrinkray.engine.lock import acquire_encode_slot, release_encode_slot
 
         job = self._watcher_jobs()[0]
@@ -1311,13 +1310,50 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         cli = acquire_encode_slot(movie_a.parent.resolve(), "encode-cli")
         try:
             busy = self._run(job, encode=AssertionError("no encode beside a live in-place run"))
-            with patch("shrinkray.server.jobs.os.access", return_value=False):
-                read_only = self._run(job)
         finally:
             release_encode_slot(cli)
         self.assertEqual(busy["outcomes"][0]["state"], "skipped")
         self.assertIn(str(movie_a.parent.resolve()), busy["outcomes"][0]["error"])
-        self.assertEqual(read_only["outcomes"][0]["state"], "encoded")
+
+    def test_a_library_folder_refusing_the_lock_file_still_encodes(self) -> None:
+        """Round 32: whether the library folder takes a lock file is decided
+        by trying, never by os.access (which says writable for a read-only
+        Windows folder or a share refusing the create). A folder whose lock
+        file can be neither created nor found holds no in-place run, so the
+        job encodes under the output folder's slot alone; a lock file that
+        exists there still refuses."""
+        import errno
+
+        from shrinkray.engine import lock as lock_module
+
+        job = self._watcher_jobs()[0]
+        movie_a = self.movies[0]
+        refused = movie_a.parent.resolve() / ".shrinkray_encode.lock"
+        real_open = os.open
+
+        def open_refusing_the_library_lock(path, flags, *args):
+            # as a share refusing the create: EACCES unless the file exists,
+            # where a real O_CREAT|O_EXCL answers EEXIST first
+            if Path(path) == refused and flags & os.O_CREAT and not os.path.lexists(path):
+                raise PermissionError(errno.EACCES, "refused by the share", str(path))
+            return real_open(path, flags, *args)
+
+        with (
+            patch.object(lock_module.os, "access", return_value=True),
+            patch.object(lock_module.os, "open", side_effect=open_refusing_the_library_lock),
+        ):
+            encoded = self._run(job)
+        self.assertEqual(encoded["outcomes"][0]["state"], "encoded")
+        self.assertFalse(os.path.lexists(refused))
+
+        # a lock file left in that folder (another run's) is never ignored
+        refused.write_text("1 encode-cli token", encoding="ascii")
+        try:
+            with patch.object(lock_module.os, "open", side_effect=open_refusing_the_library_lock):
+                held = self._run(job, encode=AssertionError("never beside a lock file"))
+        finally:
+            refused.unlink()
+        self.assertEqual(held["outcomes"][0]["state"], "skipped")
 
     def test_a_job_for_this_starts_output_folder_runs(self) -> None:
         """The check lets a job through when its folder is the one this start

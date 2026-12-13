@@ -1900,6 +1900,7 @@ def _encode_measured(
     from shrinkray.config import refresh_config
     from shrinkray.engine.lock import (
         EncodeBusyError,
+        LockNotWritableError,
         guard_encodes,
         restore_interrupted_source,
     )
@@ -2201,24 +2202,34 @@ def _encode_measured(
             # on /media/Movies take two different locks for one file (#379).
             # Two-directory mode keys on the output directory it writes into,
             # and the mirrored resident mode (issue #775 round 31) ALSO on the
-            # movie's folder when that folder is writable: a manual in-place
-            # CLI run of the same file keys there, and would otherwise swap
-            # the source under this read. A read-only library takes no slot
-            # there (its lock file cannot be written, and no in-place run can
-            # stage or swap in it). Sorted, as the CLI's --replace takes its
-            # two, so the two lock orders agree. Per movie, never nested.
+            # movie's folder: a manual in-place CLI run of the same file keys
+            # there, and would otherwise swap the source under this read.
+            # Sorted, as the CLI's --replace takes its two, so the two lock
+            # orders agree. Per movie, never nested.
+            source_folder = movie.parent.resolve() if layout is not None else None
             lock_targets = (
                 [movie.parent]
                 if in_place
-                else sorted({output_dir.resolve(), movie.parent.resolve()})
-                if layout is not None and os.access(movie.parent, os.W_OK)
+                else sorted({output_dir.resolve(), source_folder})
+                if source_folder is not None
                 else [output_dir]
             )
             # the [i/N] prefix covers the record and swap lines too (issue
             # #471 round 1, finding 4): they are per-file lines
             with file_scope(index + 1, total), contextlib.ExitStack() as slots:
                 for lock_target in lock_targets:
-                    slots.enter_context(guard_encodes(lock_target, holder="encode-job"))
+                    try:
+                        slots.enter_context(guard_encodes(lock_target, holder="encode-job"))
+                    except LockNotWritableError as e:
+                        # a library folder whose lock file can be neither
+                        # created nor found (read-only, a full disk, a share
+                        # refusing the create - round 32: os.access cannot
+                        # tell) holds no in-place run, which would need that
+                        # lock to stage or swap there: the output folder's
+                        # slot is enough. Read-only is the documented setup,
+                        # so this is not logged per file.
+                        if lock_target != source_folder or os.path.lexists(e.lock):
+                            raise
                 if partial_output is not None:
                     _claim_target(
                         connection, movie, target, overwrite=bool(payload.get("overwrite"))
