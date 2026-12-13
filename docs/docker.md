@@ -165,8 +165,10 @@ the killed run's encode lock left to its heartbeat.
    start never checked. Nothing lets an operator queue a job by hand, so such a file is
    encoded again only by the boot backlog (`app.auto_backlog`, which runs after the
    restored jobs) or by the watcher once the file changes.
-   With the variable set nothing is written under the library, not even an encode lock
-   file: the resident's encodes take the output folder's slot. A manual in-place
+   With the variable set the encodes write nothing under the library, not even an
+   encode lock file: they take the output folder's slot. The one exception is a swap
+   an earlier in-place run left interrupted: putting that source back still happens
+   in its own folder, under that folder's lock, whatever the variable says. A manual in-place
    `shrinkray encode` run on a writable library is therefore not coordinated with
    them - do not run both on one file (the in-place run would swap the source while
    the resident reads it; nothing is lost, the original is kept).

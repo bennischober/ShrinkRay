@@ -623,7 +623,15 @@ class MirroredLayout:
             # a hard link shares the inode, so the write would truncate the
             # linked file too
             raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
-        if entry is not None and os.path.samestat(entry, os.stat(movie)):
+        if entry is not None:
+            # a source that vanished or cannot be read since it was listed is
+            # a per-file refusal like the others, never an exception that
+            # fails the whole job (round 36)
+            try:
+                source = os.stat(movie)
+            except OSError as error:
+                raise ValueError(f"the source '{movie}' cannot be inspected: {error}") from error
+        if entry is not None and os.path.samestat(entry, source):
             # the output folder is the library under another mount (a bind
             # mount or a second share of one folder): the path differs, the
             # file is the source itself, which the encode would truncate and

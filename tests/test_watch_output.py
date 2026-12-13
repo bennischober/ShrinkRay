@@ -1542,6 +1542,17 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             layout.target(self.movies[0])
         self.assertIn("the source file itself", str(caught.exception))
 
+    def test_a_vanished_source_with_an_occupied_target_is_a_value_error(self) -> None:
+        """Round 36: a source deleted after it was listed, with a file already
+        at its mirrored path, is refused per file (ValueError, which both
+        callers catch), never a FileNotFoundError that fails the whole job."""
+        (self.out / "A").mkdir()
+        (self.out / "A" / self.movies[0].name).write_bytes(b"x" * 16)
+        self.movies[0].unlink()
+        with self.assertRaises(ValueError) as caught:
+            MirroredLayout.of(self.out, [self.library]).target(self.movies[0])
+        self.assertIn("cannot be inspected", str(caught.exception))
+
     def test_a_subfolder_that_cannot_be_made_skips_only_that_file(self) -> None:
         """A file standing where the mirrored subfolder belongs: the file is
         skipped with the reason, and the next file still encodes."""
