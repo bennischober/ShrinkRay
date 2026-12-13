@@ -145,8 +145,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `render_metrics` uses a gauge for anything that can fall (job counts, retained
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
   unreadable filesystem omits the disk gauge instead of reporting a misleading zero.
-- `$SHRINKRAY_WATCH_OUTPUT` is validated at boot and exits loudly when unwritable
-  (`app.py`) — never deferred to the first encode.
+- `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
+  exits loudly when unwritable, when it overlaps an allowed root (the output folder
+  must lie outside every watched folder) or when the roots share no common folder
+  (`app.py` `_watch_output_folder`) — never deferred to the first encode. The encode
+  jobs write each file at its path below that common folder and refuse a target
+  inside any scanned root (`service.MirroredLayout`, issue #775), never at a flat name.
 
 ## ANTI-PATTERNS
 
@@ -158,5 +162,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   different threadpool thread (`app.py`).
 - `JobRequest` (`app.py`) is dead: no route and no importer. Do not wire it up
   without a product decision; job creation today is the boot backlog
-  (`auto_backlog`) and the watcher's discovered-file enqueue
-  (`submit_watch_candidate`, `app.py`).
+  (`auto_backlog`, when `app.auto_backlog` is on) and the watcher's
+  discovered-file enqueue (`submit_watch_candidate`, `app.py`). The boot
+  swap recovery creates no job (issue #774 round 23): each requeue it tried
+  duplicated another job in some timing window; a file it restores is
+  logged by full path and left to whichever job lists it afterwards.

@@ -623,6 +623,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -689,6 +690,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -833,6 +835,7 @@ class TestJobs(unittest.TestCase):
         out_dir.mkdir()
         bus = jobs.ProgressBus()
         queue = jobs.JobQueue(self.connection, bus)
+        queue.output_folder = out_dir  # the folder this start validated
         job = queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,
@@ -1025,6 +1028,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1095,6 +1099,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1144,6 +1149,7 @@ class TestJobs(unittest.TestCase):
         movie.write_bytes(b"x" * 16)
         os.utime(movie, (0, 0))  # old enough for the witness (#586)
         out_dir = _Path(self.tmp.name) / "out"
+        self.queue.output_folder = out_dir  # the folder this start validated
         out_dir.mkdir()
         job = self.queue.enqueue(
             jobs.Job(
@@ -1309,6 +1315,7 @@ class TestJobs(unittest.TestCase):
 
         def fake_encode_with_quality(movie, *args, **kwargs):
             outcomes.append({"movie": movie.name, "state": "encoded"})
+            args[0].write_bytes(b"x")  # the engine writes the path it is handed
             from types import SimpleNamespace
 
             return SimpleNamespace(
@@ -1365,9 +1372,14 @@ class TestJobs(unittest.TestCase):
         def fake_encode(movie_in, output_file, **kwargs):
             captured["sample_every"] = kwargs.get("sample_every")
             captured["sample_count"] = kwargs.get("sample_count")
+            output_file.write_bytes(b"x")  # the engine writes the path it is handed
             return _NS(input_size=1, output_size=1, chosen_crf=20, achieved_vmaf=95.0, error=None)
 
         def run(config):
+            # each run encodes afresh: the previous run's output (the
+            # recording is faked, so it is no recorded output) is cleared
+            for previous in (_Path(self.tmp.name) / "out").rglob("*.mkv"):
+                previous.unlink()
             job = self.queue.enqueue(
                 jobs.Job(
                     kind=jobs.JobKind.ENCODE,
@@ -1898,6 +1910,7 @@ class TestJobs(unittest.TestCase):
         # never left RUNNING). On posix the missing-path case above completes
         # cleanly, so this is the only test of the crash path on every platform
         root = Path(self.tmp.name)
+        self.queue.output_folder = root / "out"  # the folder this start validated
         job = self.queue.enqueue(
             jobs.Job(
                 kind=jobs.JobKind.ENCODE,

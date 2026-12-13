@@ -385,9 +385,23 @@ uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an int
 ShrinkRay never deletes a source: a replaced original is renamed to
 `<name>.shrinkray-original` next to the new file. `list` shows the swaps recorded in the
 database (the resident app's, or a run with `--db`); a stateless one-shot run records
-nothing, so its originals are found by that suffix on disk. `recover` inspects one
-folder (not recursively) and resolves a swap a crash interrupted. Deleting an original is
-your own action, once you are satisfied with the result.
+nothing, so its originals are found by that suffix on disk. `recover` walks the folder
+and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
+swap a crash interrupted; a folder another encoder is working in is left alone and named,
+and the command then exits 1 (as it does when a folder could not be read or locked, or a
+file could not be moved). The resident app runs the same walk over its folders in the
+background at every start, and every encode first resolves an interrupted swap in the
+folder it works in. Resolving means: an original whose swap stopped between its two
+renames is renamed back, and the unfinished copy of an interrupted staging step beside a
+present file is removed. Each folder is resolved while holding its encode lock; on a full
+disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
+is working there) is still resolved - renaming needs no free space - and the log says so. A
+rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to
+`<name>`. A file whose path is empty with only its
+`<name>.shrinkray-staging` copy left (its original was deleted) is never touched: that
+copy may be the file's only content, so `recover` and `doctor` name it and leave the
+rename to you. Deleting an original is your own action, once you are satisfied with the
+result.
 
 ### `doctor` — check the toolchain and the library
 
@@ -402,6 +416,26 @@ install. With a database (`metadata.db`, or `--db`) it also reports files the da
 knows but the disk lost and encode rows whose output vanished; `--probe-all` ffprobes
 every file row in that database, so it needs one. It is read-only: it reports, it never
 repairs.
+
+For a catalogued file, `doctor` also reports what an interrupted swap left:
+
+- **source missing, original retained**, with the staging copy beside it: the swap
+  stopped between its two renames; the finding names the recover command
+  (`shrinkray retained recover --dir <folder>`) that restores the original.
+- **source missing, original retained**, without a staging copy: the swap completed and
+  the new file is gone since; the finding names where the original is, and restoring it
+  is your decision (no command).
+- **source missing, only a staging copy remains**: most likely the original was deleted
+  after the swap stopped; the staging copy may be the file's only content, so the finding names it
+  and the rename to do by hand once you have checked it (no command).
+- **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
+  for more than an hour (an interrupted staging step); the finding names the recover
+  command that removes it.
+
+Each command is repeated after the table on a line of its own, ready to paste. These
+findings cover the files the database knows: a crash during a stateless
+`shrinkray encode` without `--db` leaves no row, so `doctor` cannot see it -
+`shrinkray retained recover --dir` on the folder finds and resolves it.
 
 > [!NOTE]
 > VMAF scores are only comparable within the same libvmaf version: the same
@@ -526,13 +560,29 @@ Example [config.json](config.json):
 > **`app.auto_backlog` is off by default.** Set it to `true` (the container sets it) and a
 > started app enqueues the backlog for every allowlisted root with no client: a scan, then a
 > plan, then an encode of everything the plan marked worth encoding. The queue is FIFO and the
-> worker single-threaded, so the order holds by construction. A restart does not stack a second
+> worker single-threaded, so the order holds by construction. At every start, encodes and the
+> watcher wait for the swap recovery's first walk over the roots, which runs in the background
+> while the dashboard already answers: once the walk is done, the backlog is enqueued, and only
+> then do the job worker and the watcher start. So the backlog's scan, and an encode job resumed
+> at that start, see every source the walk restored; no encode of the app runs beside the walk,
+> and no watcher submission lands ahead of the backlog. A folder another encoder's lock still held
+> at the walk (a quick restart) is retried about five minutes later - that folder itself, not its
+> subfolders. The recovery never queues an encode job of its own: a file it restores - at the
+> walk, at the retry, or one an encode restored first on taking a folder - is logged by its full
+> path and encoded by whichever job lists it afterwards: a backlog (this start's, if its encode
+> lists the folder once the file is back, or a later start's when this switch is on), an encode
+> job resumed at that start, the watcher once the file changes - otherwise you do. A file restored
+> after those jobs have listed its folder (after a quick restart, typically) is not encoded in
+> that start; it is safe either way: restored, nothing deleted. A one-shot `shrinkray encode` or
+> `shrinkray retained recover` you run during the walk may restore a file first; that file is
+> safe and is listed by the same jobs. A restart
+> does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.
 >
 > A job a shutdown interrupted does not depend on this switch: every start re-queues the same
-> row before the worker starts, with or without `app.auto_backlog` (issue #622). The row keeps its
+> row before the worker starts and before the backlog is enqueued, with or without `app.auto_backlog` (issue #622). The row keeps its
 > id, so an interrupted scan -> plan -> encode chain runs in its original order, and the work
 > already recorded in the database is skipped. An operator cancel is never resumed, and a crash loop
 > stops after three resumes with the row left `interrupted`.
