@@ -807,8 +807,10 @@ WATCH_LOCK_FILE = Path(tempfile.gettempdir()) / "shrinkray_watch.lock"
 
 # why the last watch() did not run (issue #648): None while the watcher is
 # running; the lock refusal sets it here, and a watch-loop crash is recorded
-# by the server's run_watch wrapper - /api/status carries it so a stopped
-# watcher is never a silent one
+# by the server's run_watch wrapper - /api/status carries it so a watcher
+# that stopped says why. Before the resident app starts the watcher (it waits
+# for the boot's interrupted-swap recovery walk, issue #774) it is stopped
+# with None too, a window nothing tells apart yet (issue #840)
 WATCHER_ERROR: str | None = None
 
 # the descriptor the OS lock is held on (issue #648): the lock lives on the

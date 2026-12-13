@@ -900,11 +900,13 @@ class JobQueue:
     def queued_jobs(self) -> list[Job]:
         """Returns the pending backlog: every queued and running job, oldest first.
 
-        This is a database read, not the in-memory `_pending` snapshot: after a
-        restart the worker is started before the boot backlog runs, so the first
-        restored job is usually already taken (`take_next` removed it from
-        `_pending`) but still `running` in the database — a caller deciding
-        whether work is already pending must see it (issue #626).
+        This is a database read, not the in-memory `_pending` snapshot, so it
+        also returns a job the worker has already taken (`take_next` removed it
+        from `_pending`) while the database still says `running` (issue #626).
+        Its one caller, the boot backlog's dedupe, now reads the queue before
+        the worker starts (issue #774 round 11), so at boot no row is running
+        yet; the running rows still count, so a read made while the worker
+        runs cannot miss the job in progress.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
@@ -1896,7 +1898,11 @@ def _encode_measured(
         dict: The per-movie outcome summary.
     """
     from shrinkray.config import refresh_config
-    from shrinkray.engine.lock import EncodeBusyError, guard_encodes
+    from shrinkray.engine.lock import (
+        EncodeBusyError,
+        guard_encodes,
+        restore_interrupted_source,
+    )
     from shrinkray.engine.pipeline import encode_with_quality
     from shrinkray.engine.plan import (
         decide_quality,
@@ -1921,11 +1927,25 @@ def _encode_measured(
     # place. resolve_movies (not a bare scan_movies): a payload path may be
     # a single movie FILE (per-movie action from the UI) — scanning it as a
     # directory finds nothing and the job reported done with 0 outcomes
+    outcomes: list[dict] = []
+    # a named file whose swap a crash interrupted is put back first, through
+    # the folder's slot (issue #774 round 6): resolve_movies drops a path that
+    # does not exist, so a resumed or watcher-submitted job for that file would
+    # end with no outcome while the boot walk restores it moments later
+    for path in payload_paths(payload):
+        refused = restore_interrupted_source(path, "encode-job")
+        if refused is not None:
+            outcomes.append(
+                {
+                    "movie": path.name,
+                    "state": "skipped",
+                    "error": f"interrupted swap not recovered: {refused}",
+                }
+            )
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
     )
 
-    outcomes: list[dict] = []
     total = len(movies)
     encoded_paths: set[str] = (
         set()

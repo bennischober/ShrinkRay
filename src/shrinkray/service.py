@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -27,7 +28,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.logger import log_error
-from shrinkray.replace import SwapError
+from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
@@ -852,11 +853,16 @@ class DoctorFinding:
         issue (str): What is wrong (short, human-readable).
         detail (str | None): Extra context (e.g. the expected vs actual
             state, or the error ffprobe produced).
+        command (str | None): The command that resolves it, when there is
+            one, quoted for the host's shell; the CLI prints it after the
+            table on its own unwrapped line, so it can be pasted (issue #774
+            round 15).
     """
 
     movie: str
     issue: str
     detail: str | None = None
+    command: str | None = None
 
 
 # scratch workdir name grammars doctor recognizes: the current one (with the
@@ -906,8 +912,14 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     Composes existing primitives into one report (B6): dead paths,
     soft-missing counters, encode rows whose output vanished, sources that
     no longer probe cleanly, orphaned outputs (an encode row's output
-    file whose source row is gone), and stale probe-scratch workdirs on
-    the configured scratch root (crash debris; ``stale_scratch_findings``).
+    file whose source row is gone), the interrupted-swap states (issue
+    #774) - a missing source with its retained original AND staging copy,
+    and a staging copy silent past the scratch floor beside a present
+    source, name the recover command; a missing source whose retained
+    original has NO staging copy names the original's path, and a missing
+    source with ONLY a staging copy names the manual step (that copy may be
+    the file's only content), neither with a command - and stale probe-scratch workdirs on the configured
+    scratch root (crash debris; ``stale_scratch_findings``).
     Read-only: doctor never repairs, delete-flagging stays the scan's job
     (grace period semantics).
 
@@ -925,6 +937,46 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     for row in rows.values():
         path = Path(row["path"])
         if not path.exists():
+            # the interrupted-swap states the boot recovery exists for
+            # (issue #774): a source missing between the swap's two renames
+            # has its original retained beside it and its staging copy - that
+            # state is repaired by the recover command, which doctor names
+            # instead of reporting a generic dead path. A retained original
+            # WITHOUT a staging copy is a completed swap whose new file is
+            # gone: the recover command discovers swaps via staging files and
+            # would restore nothing there, so the finding says what is on disk
+            # and leaves the decision to the operator (issue #774 review,
+            # finding 2). A staging copy WITHOUT a retained original may be
+            # the file's only content (round 7, finding 2): no command, the
+            # manual step only
+            recover_command = retained_recover_command(path.parent)
+            retained = retained_path_for(path)
+            if retained.exists():
+                restorable = staging_path_for(path).exists()
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="source missing, original retained",
+                        detail=(
+                            f"the original is retained at '{retained}' (if the command "
+                            f"fails, rename it back to '{path}' by hand); restore it "
+                            f"with: {recover_command}"
+                            if restorable
+                            else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
+                        ),
+                        command=recover_command if restorable else None,
+                    )
+                )
+                continue
+            if staging_path_for(path).exists():
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="source missing, only a staging copy remains",
+                        detail=staging_only_reason(path),
+                    )
+                )
+                continue
             findings.append(
                 DoctorFinding(
                     movie=row["path"],
@@ -935,6 +987,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 )
             )
             continue
+        stale_staging = _stale_staging_finding(row["path"], path)
+        if stale_staging is not None:
+            findings.append(stale_staging)
         if not probe_all:
             continue
         duration = probe_duration(path)
@@ -987,6 +1042,89 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         # vanished output - silence-only per the maintainer's decision.
     findings.extend(stale_scratch_findings())
     return findings
+
+
+def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained recover` command for one folder, ready to paste.
+
+    A library path carries anything a file name may (`$`, a backtick, quotes,
+    spaces), and a command wrapped in plain double quotes expands `$` and
+    backticks in a POSIX shell and in PowerShell, so the operator would run
+    it against another folder (issue #774 round 10).
+
+    Args:
+        folder (Path): The folder to recover.
+        windows (bool): Quote for PowerShell (single quotes, every embedded
+            single-quote character doubled) instead of a POSIX shell
+            (`shlex.quote`); the host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
+
+
+_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _shell_quoted(path: Path, *, windows: bool) -> str:
+    """Quotes one path as a single literal shell argument.
+
+    Args:
+        path (Path): The path.
+        windows (bool): PowerShell single quotes instead of `shlex.quote`.
+
+    Returns:
+        str: The quoted argument.
+    """
+    text = str(path)
+    if not windows:
+        return shlex.quote(text)
+    # PowerShell ends a single-quoted string at any of these five quote
+    # characters, not only `'`, and reads each one doubled as itself; a name
+    # with a typographic apostrophe otherwise broke the command (#774 round 17)
+    for quote in _POWERSHELL_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return f"'{text}'"
+
+
+def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
+    """Reports a dead staging copy beside a present source (issue #774).
+
+    A crash during `replace.stage` - the long copy of the verified output
+    next to the source - leaves a partial `<name>.shrinkray-staging` beside an
+    untouched source. A live copy writes continuously and the swap follows
+    it at once, so its mtime is a heartbeat: past the probe scratch's floor
+    (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
+    younger it may be a running encode's, which must not exit doctor 1.
+
+    Args:
+        movie (str): The row's path, as the finding names it.
+        path (Path): The source, present on disk.
+
+    Returns:
+        DoctorFinding | None: The finding, or None when there is no staging
+        copy or it may still be live.
+    """
+    staged = staging_path_for(path)
+    try:
+        staged_stat = staged.stat()
+    except OSError:
+        # absent (the healthy case) or vanished mid-check: nothing to report
+        return None
+    silence = time.time() - staged_stat.st_mtime
+    if silence < SCRATCH_STALE_SECONDS:
+        return None
+    command = retained_recover_command(path.parent)
+    return DoctorFinding(
+        movie=movie,
+        issue="orphaned staging copy",
+        detail=(
+            f"'{staged}', {staged_stat.st_size} bytes, mtime {silence / 3600.0:.1f} h ago; "
+            f"clean it up with: {command}"
+        ),
+        command=command,
+    )
 
 
 def scratch_root() -> Path | None:
