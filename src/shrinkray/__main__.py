@@ -19,6 +19,7 @@ import typer
 from rich.console import Console
 from rich.progress import Progress
 from rich.table import Table
+from rich.text import Text
 
 from shrinkray import db
 from shrinkray.config import (
@@ -29,7 +30,7 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes
+from shrinkray.engine.lock import guard_encodes, restore_interrupted_source, try_encode_slot
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
@@ -39,8 +40,13 @@ from shrinkray.engine.scan import (
     scan_movies,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
-from shrinkray.logger import file_scope, log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX
+from shrinkray.logger import file_scope, log, log_error, log_warning
+from shrinkray.replace import (
+    STAGING_DIR_PREFIX,
+    staging_only,
+    staging_only_reason,
+    swap_interrupted,
+)
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
 )
@@ -381,6 +387,26 @@ def encode(
         raise typer.Exit(1)
     connection = db.connect(db_file) if db_file is not None else None
     try:
+        # a named file whose swap a crash interrupted is put back first, through
+        # the folder's slot, or the resolution below reports it as missing
+        # (issue #774 round 6); a glob names no single file. A dry run takes
+        # no slot and touches nothing: it says what a real run would do
+        if not any(char in path for char in "*?"):
+            named = Path(path)
+            if dry_run and swap_interrupted(named):
+                log_warning(
+                    f"'{path}' has an interrupted swap (its original is retained beside "
+                    "the empty path); a real run restores it first - this dry run "
+                    "leaves it untouched"
+                )
+                raise typer.Exit(0)
+            if dry_run and staging_only(named):
+                log_error(f"'{path}': {staging_only_reason(named)}")
+                raise typer.Exit(1)
+            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
+            if refused is not None:
+                log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                raise typer.Exit(1)
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
         try:
@@ -1114,7 +1140,9 @@ def retained(
     directory: Path = typer.Option(
         None,
         "--dir",
-        help="recover: the directory to inspect (default: the whole allowlist is not scanned; pass a folder).",
+        help="recover: the directory to inspect, recursively, skipping dot-folders "
+        "below it as the scan does (the boot recovery walks the whole tree; pass a "
+        "folder to redo it by hand).",
     ),
     db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
 ) -> None:
@@ -1128,14 +1156,34 @@ def retained(
         if directory is None:
             log_error("recover needs --dir: the folder to inspect.")
             raise typer.Exit(1)
+        if not directory.is_dir():
+            # a mistyped path walks nothing: "No interrupted swap" would read
+            # as a clean folder that was never looked at
+            log_error(f"'{directory}' is not a folder: nothing to recover.")
+            raise typer.Exit(1)
         from shrinkray.replace import recover_directory
 
-        outcomes = recover_directory(directory)
-        if not outcomes:
+        report = recover_directory(
+            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        for source, outcome in report.resolved.items():
+            # a library path is data, not markup: "[director cut]" in a
+            # folder name would otherwise be eaten as a style tag (#774 round 14)
+            # soft_wrap: a long path is never broken by an inserted newline
+            # (piped output wraps at 80 columns), the terminal wraps it visually
+            console.print(f"{source}: {outcome}", markup=False, emoji=False, soft_wrap=True)
+        for folder, reason in report.held.items():
+            log_error(f"left '{folder}' alone: {reason}")
+        for path, reason in report.failed.items():
+            log_error(f"'{path}' {reason}")
+        for path, reason in report.unreadable.items():
+            log_warning(f"skipped '{path}': {reason}")
+        if report.held or report.failed or report.unreadable:
+            # a folder left unrecovered, or not even inspected, is not success
+            # for a command asked to inspect exactly this tree
+            raise typer.Exit(1)
+        if not report.resolved:
             console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
-            return
-        for name, outcome in outcomes.items():
-            console.print(f"{name}: {outcome}")
         return
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
@@ -1270,8 +1318,18 @@ def doctor(
     table.add_column("Issue", overflow="fold")
     table.add_column("Detail", overflow="fold")
     for finding in findings:
-        table.add_row(finding.movie, finding.issue, finding.detail or "—")
+        # the cells carry paths and a command to paste: plain Text, so a
+        # bracketed folder name is not parsed as markup (issue #774 round 14)
+        table.add_row(Text(finding.movie), Text(finding.issue), Text(finding.detail or "—"))
     console.print(table)
+    # the table folds a long cell across bordered lines, so each command is
+    # repeated below on a line of its own - unwrapped, unparsed - to paste
+    # (issue #774 round 15); one line per distinct command
+    commands = list(dict.fromkeys(f.command for f in findings if f.command))
+    if commands:
+        console.print("Commands that resolve the findings above, one per line:")
+        for command in commands:
+            console.print(command, markup=False, emoji=False, soft_wrap=True, highlight=False)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
 

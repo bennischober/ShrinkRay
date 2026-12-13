@@ -189,6 +189,75 @@ class TestDoctorCli(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn("healthy", result.output)
 
+    def test_doctor_prints_a_bracketed_folder_and_its_command_verbatim(self):
+        """Issue #774 round 14: doctor's cells are plain text. A lowercase
+        bracket segment in a folder name ("[director cut]") was parsed as
+        a Rich style tag and dropped, so the printed recover command named
+        another folder. Round 15: the table folds a long command across
+        lines, so the command is also printed after the table, unbroken."""
+        import io
+
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import replace, service
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / ("A Rather Long Folder Name " * 3 + "[director cut]")
+            folder.mkdir()
+            movie = folder / "film.mkv"  # never created: the swap stopped
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=100.0, size=1, name="film", category="C"),
+            )
+            out = io.StringIO()
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                # 80 columns (round 15): the table folds its cells, so the
+                # command must also stand unbroken on a line of its own
+                patch("shrinkray.__main__.console", Console(file=out, width=80)),
+            ):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            lines = out.getvalue().splitlines()
+            self.assertIn(service.retained_recover_command(folder), lines)
+            # the folded table cell still carries the bracket segment
+            self.assertIn("[director cut", "".join(lines))
+
+    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
+    def test_doctor_prints_an_emoji_code_in_a_command_verbatim(self):
+        """Issue #774 round 17: Rich replaced `:one:` and `:cd:` in the
+        repeated command with emoji, so the command named another folder."""
+        import io
+
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import replace, service
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "Disc:one:Extras :cd:"
+            folder.mkdir()
+            movie = folder / "film.mkv"  # never created: the swap stopped
+            replace.retained_path_for(movie).write_bytes(b"ORIGINAL")
+            replace.staging_path_for(movie).write_bytes(b"NEW")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=100.0, size=1, name="film", category="C"),
+            )
+            out = io.StringIO()
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                patch("shrinkray.__main__.console", Console(file=out, width=80)),
+            ):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn(service.retained_recover_command(folder), out.getvalue().splitlines())
+
     def test_doctor_without_a_database_checks_the_toolchain_only(self):
         """Issue #241: a fresh install has no database, and 'run doctor' is
         the last install step - the toolchain check must run WITHOUT a
@@ -1030,6 +1099,206 @@ class TestCancelOnTerminalClose(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
 
 
+class TestRetainedRecover(unittest.TestCase):
+    """`shrinkray retained recover --dir` (issue #774): full paths, and a
+    folder left unrecovered is a failure exit, never a quiet success."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "Title" / "movie.mkv"
+        self.source.parent.mkdir()
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(self.source).write_bytes(b"NEW")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a_restored_source_is_printed_by_its_full_path(self) -> None:
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertIn(str(self.source), result.output.replace("\n", ""))
+
+    def test_a_folder_another_encoder_holds_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_a_folder_whose_slot_cannot_be_taken_exits_1(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        self.source.parent.chmod(0o555)
+        try:
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        finally:
+            self.source.parent.chmod(0o755)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_encode_naming_the_file_restores_it_before_resolving(self) -> None:
+        """Round 6: `shrinkray encode <file>` on a file whose swap a crash
+        interrupted puts it back through the folder's slot instead of
+        refusing it as missing."""
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", side_effect=RuntimeError("resolved")),
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        # it got past the resolution (which raises "does not exist" on a
+        # missing file) to the scan, stubbed here
+        self.assertIsInstance(result.exception, RuntimeError, result.output)
+
+    def test_encode_naming_a_held_file_exits_1_untouched(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        with patch("shrinkray.service.all_problems", return_value=[]):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+
+    def test_encode_naming_a_file_whose_restore_fails_exits_1_with_the_reason(self) -> None:
+        """Round 21: the slot was taken but the restore failed (the retained
+        original's rename refused - a file held open on Windows). The CLI
+        reports the failed restore and exits 1, instead of going on to
+        "does not exist"."""
+        from shrinkray import replace
+
+        real_rename = os.rename
+
+        def refuse_the_original(src: object, dst: object) -> None:
+            if str(src).endswith(replace.RETAINED_SUFFIX):
+                raise PermissionError("the file is in use")
+            real_rename(src, dst)
+
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.replace.os.rename", side_effect=refuse_the_original),
+            patch("shrinkray.__main__.log_error") as log_error,
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.source)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"ORIGINAL")
+        message = log_error.call_args.args[0]
+        self.assertIn(f"'{self.source}': interrupted swap not recovered", message)
+        self.assertIn("the file is in use", message)
+        self.assertNotIn("does not exist", message)
+
+    def test_a_bracketed_folder_is_printed_verbatim(self) -> None:
+        """Round 14: the full path is data, not Rich markup; a lowercase
+        bracket segment in a folder name used to vanish from the line. Round
+        15: and a path longer than the console is one unbroken line."""
+        import io
+
+        from rich.console import Console
+
+        from shrinkray import replace
+
+        source = self.root / ("A Rather Long Folder Name " * 3 + "[director cut]") / "film.mkv"
+        source.parent.mkdir()
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        out = io.StringIO()
+        # 80 columns, as when piped (round 15): the line is longer than that
+        # and must still be one line, never broken by an inserted newline
+        with patch("shrinkray.__main__.console", Console(file=out, width=80)):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"{source}: restored the original", out.getvalue().splitlines())
+
+    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
+    def test_an_emoji_code_in_a_folder_is_printed_verbatim(self) -> None:
+        """Round 17: Rich replaced `:one:` and `:cd:` with emoji, so the
+        printed path named a folder that does not exist."""
+        import io
+
+        from rich.console import Console
+
+        from shrinkray import replace
+
+        source = self.root / "Disc:one:Extras :cd:" / "film.mkv"
+        source.parent.mkdir()
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=80)):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"{source}: restored the original", out.getvalue().splitlines())
+
+    def test_a_path_that_is_not_a_folder_exits_1(self) -> None:
+        """Round 10: a mistyped --dir walks nothing and must not read as a
+        clean folder ("No interrupted swap", exit 0)."""
+        for path in (self.root / "missing", self.source.parent / "file.mkv"):
+            if path.name == "file.mkv":
+                path.write_bytes(b"x")
+            with patch("shrinkray.__main__.log_error") as log_error:
+                result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(path)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertNotIn("No interrupted swap", result.output)
+            self.assertIn("is not a folder", log_error.call_args.args[0])
+
+    def test_a_staging_only_source_exits_1_and_is_kept(self) -> None:
+        """Round 7, finding 2: `retained recover --dir` never discards the
+        staging copy of a source whose retained original is gone."""
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).unlink()
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
+
+    def test_a_dry_run_touches_nothing_and_takes_no_slot(self) -> None:
+        """Round 7, finding 3: `encode --dry-run` on a file whose swap was
+        interrupted reports what a real run would do and leaves the staging
+        copy, the retained original and the lock state exactly as they were."""
+        from shrinkray import replace
+
+        folder = self.source.parent
+        before = sorted((p.name, p.read_bytes()) for p in folder.iterdir())
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.restore_interrupted_source") as restore,
+            patch("shrinkray.engine.lock.acquire_encode_slot") as acquire,
+        ):
+            result = CliRunner().invoke(app, ["encode", "--dry-run", str(self.source)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        restore.assert_not_called()
+        acquire.assert_not_called()
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in folder.iterdir()), before)
+        self.assertFalse((folder / ".shrinkray_encode.lock").exists())
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
+    def test_a_staging_copy_that_cannot_be_removed_exits_1(self) -> None:
+        """Round 4, finding 4: a discard that failed is not a success."""
+        from shrinkray import replace
+
+        self.source.write_bytes(b"ORIGINAL")
+        replace.retained_path_for(self.source).unlink()
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name.endswith(replace.STAGING_SUFFIX):
+                raise PermissionError(13, "in use", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1566,14 +1835,14 @@ class TestStartupBacklog(unittest.TestCase):
     def test_a_running_backlog_counts_as_pending(self) -> None:
         """A RUNNING row is pending for the dedupe (issue #626).
 
-        A real running row can exist at backlog time: in run_app's boot
-        order the worker starts before auto_backlog, so the first restored
-        job is often already running when the dedupe reads the queue, and
-        queued_jobs() returns queued and running rows alike.
-        `_recover_stale_jobs` only marks the previous instance's leftover
-        running rows failed; it cannot prevent this one. The mocked
-        JobWorker keeps no real worker alive here, so the patched
-        queued_jobs() models that database read.
+        At boot no running row exists any more when the backlog reads the
+        queue: since issue #774 round 11 the worker starts after the backlog,
+        and `_recover_stale_jobs` turns the previous instance's running rows
+        into interrupted ones. The dedupe still counts a running row, because
+        queued_jobs() returns queued and running rows alike; this pins that
+        contract for a backlog read while the worker runs, which no caller
+        makes today. The mocked JobWorker keeps no real worker alive here, so
+        the patched queued_jobs() models that database read.
         """
         from shrinkray.server import app as app_module
         from shrinkray.server.jobs import Job, JobState

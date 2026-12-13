@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +28,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.logger import log_error
-from shrinkray.replace import SwapError
+from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
@@ -512,8 +514,149 @@ def save_skip(
     db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
 
 
+def library_root_of(roots: list[Path]) -> Path:
+    """Returns the folder an output folder mirrors for these scanned roots.
+
+    The deepest folder holding every root, so each library file keeps a
+    distinct relative path below it (issue #775): the one root in the
+    container, the common parent of several roots. A root is a folder by its
+    role, even one that does not exist yet (the watcher creates missing
+    roots after boot); only an existing FILE (a single-file job) stands for
+    its own folder.
+
+    Args:
+        roots (list[Path]): The allowed roots, or an encode payload's paths.
+
+    Returns:
+        Path: The resolved common folder.
+
+    Raises:
+        ValueError: No roots, or roots with no common folder (Windows drives).
+    """
+    folders = [str(root.parent.resolve() if root.is_file() else root.resolve()) for root in roots]
+    return Path(os.path.commonpath(folders))
+
+
+@dataclass(frozen=True)
+class MirroredLayout:
+    """Where the resident jobs write encodes in an output folder (issue #775).
+
+    The output folder mirrors the library (the maintainer's decision):
+    `/media/A/x.mkv` encodes to `/output/A/x.mkv`, so two library files with
+    the same name never share one output path - a shared path let the second
+    encode overwrite the first, and its not-smaller unlink delete it. The
+    layout is relative to the roots' common folder; what a target must never
+    touch is the scanned roots themselves, so `/mnt/user/out` beside the
+    roots `/mnt/user/movies` and `/mnt/user/tv` is a valid output folder.
+
+    Attributes:
+        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT).
+        library_root (Path): The resolved folder the layout is relative to.
+        roots (tuple[Path, ...]): The resolved scanned roots: folders, or
+            the file a single-file job names.
+    """
+
+    output_dir: Path
+    library_root: Path
+    roots: tuple[Path, ...]
+
+    @classmethod
+    def of(cls, output_dir: Path, roots: list[Path]) -> MirroredLayout:
+        """Builds the layout for an output folder and the scanned roots.
+
+        Args:
+            output_dir (Path): The output folder.
+            roots (list[Path]): The scanned roots (see library_root_of).
+
+        Returns:
+            MirroredLayout: The layout.
+
+        Raises:
+            ValueError: The roots share no common folder.
+        """
+        return cls(output_dir, library_root_of(roots), tuple(root.resolve() for root in roots))
+
+    def target(self, movie: Path) -> Path:
+        """Returns the output path of a movie.
+
+        The movie's FOLDER is resolved (the allowed roots are realpaths, so
+        a lexical comparison would refuse a library reached through a
+        symlink); its name is kept, so a symlinked file maps to its own
+        path, not its target's.
+
+        Args:
+            movie (Path): The source file.
+
+        Returns:
+            Path: `output_dir / <the movie's path below library_root>`.
+
+        Raises:
+            ValueError: The movie's folder is not inside library_root, the
+                target folder resolves outside output_dir (a symlinked
+                subfolder would carry the write elsewhere), the target itself
+                is a symbolic link or a hard-linked file (the same, one level
+                lower), or the target
+                lies inside a scanned root (an output folder overlapping the
+                library).
+        """
+        folder = movie.parent.resolve()
+        if not folder.is_relative_to(self.library_root):
+            raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
+        target = self.output_dir / folder.relative_to(self.library_root) / movie.name
+        target_folder = target.parent.resolve()
+        if not target_folder.is_relative_to(self.output_dir.resolve()):
+            raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
+        # the engine writes straight to its output path, so an existing link
+        # at the target name would carry the write to whatever it points at -
+        # possibly another source (invariants 1 and 3). os.lstat, not
+        # Path.is_symlink: before Python 3.14 pathlib raises PermissionError
+        # for an unsearchable folder, which must stay a per-file refusal
+        try:
+            entry = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            entry = None
+        except OSError as error:
+            raise ValueError(f"the output path '{target}' cannot be inspected: {error}") from error
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise ValueError(f"the output path '{target}' is a symbolic link")
+        if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+            # a hard link shares the inode, so the write would truncate the
+            # linked file too
+            raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
+        if entry is not None:
+            # a source that vanished or cannot be read since it was listed is
+            # a per-file refusal like the others, never an exception that
+            # fails the whole job (round 36)
+            try:
+                source = os.stat(movie)
+            except OSError as error:
+                raise ValueError(f"the source '{movie}' cannot be inspected: {error}") from error
+        if entry is not None and os.path.samestat(entry, source):
+            # the output folder is the library under another mount (a bind
+            # mount or a second share of one folder): the path differs, the
+            # file is the source itself, which the encode would truncate and
+            # a not-smaller result unlink
+            raise ValueError(f"the output path '{target}' is the source file itself")
+        for root in self.roots:
+            # an output path inside a scanned root can be the source itself
+            # or ANOTHER source, which the encode would overwrite and a
+            # not-smaller result unlink (invariant 1); a single-file root
+            # covers only that file
+            inside = (
+                target_folder / target.name == root
+                if root.is_file()
+                else (target_folder.is_relative_to(root))
+            )
+            if inside:
+                raise ValueError(f"the output path '{target}' lies inside the library '{root}'")
+        return target
+
+
 def finished_movies(
-    connection: sqlite3.Connection, movies: list[Path], output_dir: Path
+    connection: sqlite3.Connection,
+    movies: list[Path],
+    output_dir: Path,
+    layout: MirroredLayout | None = None,
 ) -> set[str]:
     """Determines which movies are already encoded (batch resume check).
 
@@ -535,6 +678,9 @@ def finished_movies(
         connection: The database connection.
         movies (list[Path]): The movie files of the run.
         output_dir (Path): The output directory of the run.
+        layout (MirroredLayout | None): Where the resident jobs write (issue
+            #775), or None for the flat `output_dir / name` the CLI's
+            two-folder mode still writes (issue #837).
 
     Returns:
         set[str]: The movie paths (as strings) that can be skipped.
@@ -552,19 +698,60 @@ def finished_movies(
         # the movie's path - not against a per-run staging directory, which
         # never matched anything and made every in-place batch re-encode.
         recorded = db.get_latest_encode_output(connection, int(file_row["id"]))
-        output_file = recorded if recorded is not None else output_dir / movie.name
+        if recorded is not None:
+            output_file = recorded
+        elif layout is None:
+            output_file = output_dir / movie.name
+        else:
+            # a row without a recorded path is looked for where THIS run
+            # writes (issue #775): the flat name may hold another file's encode
+            try:
+                output_file = layout.target(movie)
+            except ValueError:
+                continue  # outside the layout: the job skips it with the reason
         if not db.has_output_for_latest_encode(connection, int(file_row["id"]), output_file):
             continue
+        from shrinkray.logger import log_warning
+
+        # the flat two-folder mode writes over it; the mirrored layout
+        # never overwrites a file, so the job encodes only into a free
+        # mirrored path - which may differ from the recorded one (#775)
+        consequence = (
+            "it will be re-encoded"
+            if layout is None
+            else "it is kept; the file is encoded again only if its mirrored output path is free"
+        )
+        if layout is not None and os.path.normcase(
+            os.path.abspath(output_file)
+        ) != os.path.normcase(os.path.abspath(movie)):
+            # with the mirrored layout the output's own identity says nothing
+            # about the source: a source replaced at its path (another
+            # release, same running time) must not stay finished (invariant
+            # 9), so its size is compared with the one the encode was made
+            # from (#775 rounds 25-27); the job then never writes over the
+            # earlier output. The CLI's flat mode is left as it was: there
+            # the finished set is the only guard before the engine writes
+            # over the output (issue #837). An in-place row records the
+            # source's own path, where the swapped-in output is by design
+            # smaller than its input (round 28): it is not compared
+            latest = db.get_latest_encode(connection, int(file_row["id"]))
+            try:
+                current_size = movie.stat().st_size
+            except OSError:
+                continue
+            if latest is not None and int(latest["input_size"]) != current_size:
+                log_warning(
+                    f"'{movie.name}' changed since its encode ({current_size} bytes now, "
+                    f"{int(latest['input_size'])} when encoded) => {consequence}."
+                )
+                continue
         # the db says encoded and the file is non-empty: verify it is whole
         if durations_match(movie, output_file):
             finished.add(str(movie))
         else:
-            from shrinkray.logger import log_warning
-
             log_warning(
                 f"Output of '{movie.name}' exists at the recorded size but its "
-                "duration does not verify (a replaced or corrupt file?) => it "
-                "will be re-encoded."
+                f"duration does not verify (a replaced or corrupt file?) => {consequence}."
             )
     return finished
 
@@ -588,9 +775,11 @@ def record_quality_results(
             path, which a successful swap gives the encoded file. The row must
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
-            as vanished and broke the generation chain. None when the run
-            writes into a real output directory (the engine's output path IS
-            the artifact's location).
+            as vanished and broke the generation chain. The resident jobs'
+            mirrored output (issue #775) passes its output name too: the
+            engine writes a partial name that is moved there once recorded.
+            None when the engine's output path IS the artifact's location
+            (the CLI's two-folder mode).
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).
@@ -672,11 +861,16 @@ class DoctorFinding:
         issue (str): What is wrong (short, human-readable).
         detail (str | None): Extra context (e.g. the expected vs actual
             state, or the error ffprobe produced).
+        command (str | None): The command that resolves it, when there is
+            one, quoted for the host's shell; the CLI prints it after the
+            table on its own unwrapped line, so it can be pasted (issue #774
+            round 15).
     """
 
     movie: str
     issue: str
     detail: str | None = None
+    command: str | None = None
 
 
 # scratch workdir name grammars doctor recognizes: the current one (with the
@@ -726,8 +920,14 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     Composes existing primitives into one report (B6): dead paths,
     soft-missing counters, encode rows whose output vanished, sources that
     no longer probe cleanly, orphaned outputs (an encode row's output
-    file whose source row is gone), and stale probe-scratch workdirs on
-    the configured scratch root (crash debris; ``stale_scratch_findings``).
+    file whose source row is gone), the interrupted-swap states (issue
+    #774) - a missing source with its retained original AND staging copy,
+    and a staging copy silent past the scratch floor beside a present
+    source, name the recover command; a missing source whose retained
+    original has NO staging copy names the original's path, and a missing
+    source with ONLY a staging copy names the manual step (that copy may be
+    the file's only content), neither with a command - and stale probe-scratch workdirs on the configured
+    scratch root (crash debris; ``stale_scratch_findings``).
     Read-only: doctor never repairs, delete-flagging stays the scan's job
     (grace period semantics).
 
@@ -745,6 +945,46 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     for row in rows.values():
         path = Path(row["path"])
         if not path.exists():
+            # the interrupted-swap states the boot recovery exists for
+            # (issue #774): a source missing between the swap's two renames
+            # has its original retained beside it and its staging copy - that
+            # state is repaired by the recover command, which doctor names
+            # instead of reporting a generic dead path. A retained original
+            # WITHOUT a staging copy is a completed swap whose new file is
+            # gone: the recover command discovers swaps via staging files and
+            # would restore nothing there, so the finding says what is on disk
+            # and leaves the decision to the operator (issue #774 review,
+            # finding 2). A staging copy WITHOUT a retained original may be
+            # the file's only content (round 7, finding 2): no command, the
+            # manual step only
+            recover_command = retained_recover_command(path.parent)
+            retained = retained_path_for(path)
+            if retained.exists():
+                restorable = staging_path_for(path).exists()
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="source missing, original retained",
+                        detail=(
+                            f"the original is retained at '{retained}' (if the command "
+                            f"fails, rename it back to '{path}' by hand); restore it "
+                            f"with: {recover_command}"
+                            if restorable
+                            else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
+                        ),
+                        command=recover_command if restorable else None,
+                    )
+                )
+                continue
+            if staging_path_for(path).exists():
+                findings.append(
+                    DoctorFinding(
+                        movie=row["path"],
+                        issue="source missing, only a staging copy remains",
+                        detail=staging_only_reason(path),
+                    )
+                )
+                continue
             findings.append(
                 DoctorFinding(
                     movie=row["path"],
@@ -755,6 +995,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 )
             )
             continue
+        stale_staging = _stale_staging_finding(row["path"], path)
+        if stale_staging is not None:
+            findings.append(stale_staging)
         if not probe_all:
             continue
         duration = probe_duration(path)
@@ -807,6 +1050,89 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         # vanished output - silence-only per the maintainer's decision.
     findings.extend(stale_scratch_findings())
     return findings
+
+
+def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained recover` command for one folder, ready to paste.
+
+    A library path carries anything a file name may (`$`, a backtick, quotes,
+    spaces), and a command wrapped in plain double quotes expands `$` and
+    backticks in a POSIX shell and in PowerShell, so the operator would run
+    it against another folder (issue #774 round 10).
+
+    Args:
+        folder (Path): The folder to recover.
+        windows (bool): Quote for PowerShell (single quotes, every embedded
+            single-quote character doubled) instead of a POSIX shell
+            (`shlex.quote`); the host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
+
+
+_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _shell_quoted(path: Path, *, windows: bool) -> str:
+    """Quotes one path as a single literal shell argument.
+
+    Args:
+        path (Path): The path.
+        windows (bool): PowerShell single quotes instead of `shlex.quote`.
+
+    Returns:
+        str: The quoted argument.
+    """
+    text = str(path)
+    if not windows:
+        return shlex.quote(text)
+    # PowerShell ends a single-quoted string at any of these five quote
+    # characters, not only `'`, and reads each one doubled as itself; a name
+    # with a typographic apostrophe otherwise broke the command (#774 round 17)
+    for quote in _POWERSHELL_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return f"'{text}'"
+
+
+def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
+    """Reports a dead staging copy beside a present source (issue #774).
+
+    A crash during `replace.stage` - the long copy of the verified output
+    next to the source - leaves a partial `<name>.shrinkray-staging` beside an
+    untouched source. A live copy writes continuously and the swap follows
+    it at once, so its mtime is a heartbeat: past the probe scratch's floor
+    (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
+    younger it may be a running encode's, which must not exit doctor 1.
+
+    Args:
+        movie (str): The row's path, as the finding names it.
+        path (Path): The source, present on disk.
+
+    Returns:
+        DoctorFinding | None: The finding, or None when there is no staging
+        copy or it may still be live.
+    """
+    staged = staging_path_for(path)
+    try:
+        staged_stat = staged.stat()
+    except OSError:
+        # absent (the healthy case) or vanished mid-check: nothing to report
+        return None
+    silence = time.time() - staged_stat.st_mtime
+    if silence < SCRATCH_STALE_SECONDS:
+        return None
+    command = retained_recover_command(path.parent)
+    return DoctorFinding(
+        movie=movie,
+        issue="orphaned staging copy",
+        detail=(
+            f"'{staged}', {staged_stat.st_size} bytes, mtime {silence / 3600.0:.1f} h ago; "
+            f"clean it up with: {command}"
+        ),
+        command=command,
+    )
 
 
 def scratch_root() -> Path | None:

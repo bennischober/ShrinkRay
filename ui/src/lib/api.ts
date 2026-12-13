@@ -313,10 +313,15 @@ export interface Status {
   queue: Job[]
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null
-   * while it runs — a stopped watcher is never a silent one */
+   * while it runs. Stopped with null also means not started yet: at every
+   * start the watcher waits for the interrupted-swap recovery walk (issue
+   * #774), and nothing tells that window apart yet (issue #840) */
   watcher_error?: string | null
   /** the job worker's liveness (issue #649): "running" while the worker
-   * thread is alive, "stopped" once it gave up on repeated failures */
+   * thread is alive, "stopped" once it gave up on repeated failures - or,
+   * with a null worker_error, not started yet: at every start the worker
+   * waits for the interrupted-swap recovery walk (issue #774), and nothing
+   * tells that window apart yet (issue #840) */
   worker?: 'running' | 'stopped'
   /** why the job worker gave up (issue #649): the last fatal error, null
    * while it works — the dashboard's top-priority attention item */

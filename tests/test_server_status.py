@@ -8,14 +8,20 @@ job worker's analogue (alive; why it gave up). The dashboard reads the
 module pins the routes and the wiring so no field can silently disappear.
 """
 
+import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
+from shrinkray import replace
+from shrinkray.engine import lock as lock_mod
 from shrinkray.engine import watch as watch_mod
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
@@ -236,3 +242,591 @@ class TestTheWatchLoopCrashIsRecorded(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertIsNotNone(watch_mod.WATCHER_ERROR)
         self.assertIn("the inbox vanished", watch_mod.WATCHER_ERROR or "")
+
+
+def _recover(
+    stop: Any,
+    after_walk: Any,
+    *,
+    start_worker: Any = None,
+    start_watcher: Any = None,
+) -> None:
+    """Runs the boot recovery with the worker and watcher starts stubbed
+    unless a test passes its own (issue #774 round 11 added them)."""
+    app_module._recover_interrupted_swaps(
+        stop,
+        after_walk,
+        start_worker=start_worker or mock.Mock(),
+        start_watcher=start_watcher or mock.Mock(),
+    )
+
+
+def _running() -> mock.Mock:
+    """A stop event that is not set (no shutdown); its wait is scripted."""
+    stop = mock.Mock(spec=threading.Event)
+    stop.is_set.return_value = False
+    return stop
+
+
+class TestBootRecoveryWalksTheTree(unittest.TestCase):
+    """Issue #774's acceptance test: the boot pass recovers an interrupted
+    swap two folders deep, not only files directly in the root."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.previous_roots = app_module.allowed_roots()
+        app_module.allow_roots([self.root])
+
+    def tearDown(self) -> None:
+        app_module.allow_roots(self.previous_roots)
+        self.tmp.cleanup()
+
+    def _interrupt(self, folder: Path) -> Path:
+        folder.mkdir(parents=True)
+        source = folder / "movie.mkv"
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        return source
+
+    def test_an_interrupted_swap_two_folders_deep_is_restored(self) -> None:
+        source = self._interrupt(self.root / "Movies" / "Title (2020)")
+        stop = _running()
+        _recover(stop, mock.Mock())
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        stop.wait.assert_not_called()  # nothing held: no retry is armed
+
+    def test_boot_runs_the_recovery_off_the_boot_path(self) -> None:
+        """Round 4, finding 2: the walk can take minutes on a large library,
+        so run_app hands it to a thread and goes on to bind the server."""
+        with (
+            mock.patch.object(app_module, "allow_roots"),
+            mock.patch.object(app_module, "AppState") as app_state,
+            mock.patch.object(app_module, "auto_backlog") as backlog,
+            mock.patch.object(app_module, "start_watch") as start_watch,
+            mock.patch.object(app_module, "_serve_forever"),
+            mock.patch.object(app_module.threading, "Thread") as thread,
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=[Path(self.tmp.name)])
+            recovery = [
+                call
+                for call in thread.call_args_list
+                if call.kwargs.get("target") is app_module._recover_interrupted_swaps
+            ]
+            self.assertEqual(len(recovery), 1)
+            stop, after_walk = recovery[0].kwargs["args"]
+            starts = recovery[0].kwargs["kwargs"]
+            self.assertIs(stop, app_state.return_value.app_shutdown)
+            self.assertTrue(recovery[0].kwargs["daemon"])
+            # round 11: run_app starts neither the worker nor the watcher; the
+            # recovery thread does, after the walk, through the shutdown barrier
+            app_state.return_value.worker.start.assert_not_called()
+            start_watch.assert_not_called()
+            starts["start_worker"]()
+            barrier = app_state.return_value.start_unless_shutting_down
+            self.assertIs(barrier.call_args.args[0], app_state.return_value.worker.start)
+            starts["start_watcher"]()
+            barrier.call_args.args[0]()
+            start_watch.assert_called_once()
+            # round 6 follow-up: run_app itself never starts the backlog; the
+            # recovery thread does, through after_walk, with the same arguments
+            backlog.assert_not_called()
+            after_walk()
+        backlog.assert_called_once()
+        self.assertIs(backlog.call_args.args[0], app_state.return_value)
+        self.assertIn("enabled", backlog.call_args.kwargs)
+
+    def _boot_resuming_a_backlog_encode(
+        self,
+        *,
+        auto_backlog: bool = True,
+        resumed_paths: list[Path] | None = None,
+        retry_wait: Any = None,
+    ) -> tuple[int, list[Any]]:
+        """Boots the real run_app over an interrupted folder-wide backlog
+        ENCODE row and returns that row's id and the queued jobs after boot.
+
+        The real AppState, queue, resume, walk and backlog decide the order;
+        the recovery thread runs its target the moment it is started, which is
+        the earliest the real thread could run. The worker, the watcher, the
+        server and the memory monitor are not started. `retry_wait` stands in
+        for the wait before the held-folder retry (it gets the seconds and
+        returns whether the shutdown came)."""
+        from shrinkray import db
+        from shrinkray.config import Conf
+        from shrinkray.server import jobs as jobs_mod
+
+        db_file = Path(self.tmp.name) / "boot.db"
+        roots = [self.root]
+        targets = resumed_paths if resumed_paths is not None else roots
+        payload = {"paths": [str(target) for target in targets], "quality": True}
+        seeded = AppState(db_file)
+        interrupted = seeded.queue.enqueue(
+            jobs_mod.Job(kind=jobs_mod.JobKind.ENCODE, payload=payload)
+        )
+        seeded.connection.execute(
+            "UPDATE jobs SET state = 'interrupted' WHERE id = ?", (interrupted.id,)
+        )
+        seeded.connection.commit()
+        seeded.shutdown()
+
+        class StartedAtOnce:
+            """The recovery thread runs on start(); any other is not started
+            (the memory monitor loops forever)."""
+
+            def __init__(self, *, target, args=(), kwargs=None, name=None, daemon=None) -> None:
+                self.target, self.args, self.kwargs, self.name = target, args, kwargs, name
+
+            def start(self) -> None:
+                if self.name == "swap-recovery":
+                    stop, *rest = self.args
+                    if retry_wait is not None:
+                        stop = mock.Mock(wraps=stop)
+                        stop.wait.side_effect = retry_wait
+                    self.target(stop, *rest, **(self.kwargs or {}))
+
+        conf = Conf()
+        conf.auto_backlog = auto_backlog
+        with (
+            mock.patch.object(app_module, "load_config", return_value=conf),
+            mock.patch.object(app_module, "apply_config"),
+            mock.patch.object(app_module, "start_watch"),
+            mock.patch.object(app_module, "_serve_forever"),
+            mock.patch.object(app_module.JobWorker, "start"),
+            mock.patch.object(app_module.threading, "Thread", StartedAtOnce),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(db_file, allowed_roots=roots)
+        # run_app shuts its state down when the server returns: read the rows
+        reopened = db.connect(db_file)
+        self.addCleanup(reopened.close)
+        return interrupted.id, jobs_mod.JobQueue(reopened).queued_jobs()
+
+    def test_the_retry_adds_no_encode_job_of_its_own(self) -> None:
+        """Round 23: the boot recovery creates no encode job on any path. A
+        quick restart leaves a dead run's live lock on the folder; the retry
+        restores the file once the lock went stale. The resumed single-file
+        job and the backlog's folder-wide encode are the only encode rows -
+        a job of the recovery's own duplicated the backlog's whenever that
+        encode listed the folder after the retry."""
+        from shrinkray.server import jobs as jobs_mod
+
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+
+        def the_dead_lock_goes_stale(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            resumed_paths=[source], retry_wait=the_dead_lock_goes_stale
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")  # the retry restored it
+        encodes = [(job.id, job.payload) for job in queued if job.kind is jobs_mod.JobKind.ENCODE]
+        self.assertEqual(len(encodes), 2, encodes)
+        self.assertEqual(encodes[0], (interrupted, {"paths": [str(source)], "quality": True}))
+        self.assertEqual(encodes[1][1], {"paths": [str(self.root)], "quality": True})
+
+    def test_the_boot_backlog_never_stacks_beside_an_interrupted_one(self) -> None:
+        """Round 8, finding 1: the backlog's dedupe (#626) sees only queued and
+        running rows, so it must run after the boot resume (#622) has
+        re-queued an interrupted backlog row - or the restart stacks a second
+        folder-wide encode."""
+        from shrinkray.server import jobs as jobs_mod
+
+        interrupted, queued = self._boot_resuming_a_backlog_encode()
+        folder_wide = {"paths": [str(self.root)], "quality": True}
+        encodes = [
+            job
+            for job in queued
+            if job.kind is jobs_mod.JobKind.ENCODE and job.payload == folder_wide
+        ]
+        self.assertEqual([job.id for job in encodes], [interrupted])
+
+    def test_a_source_the_first_walk_restores_gets_no_second_job(self) -> None:
+        """Round 18: the worker starts only after the walk (round 11), so the
+        resumed folder-wide encode lists the folder with the file already
+        back. A single-file job beside it was a second job for the same
+        file - one that re-encoded it after the first was cancelled."""
+        from shrinkray.server import jobs as jobs_mod
+
+        source = self._interrupt(self.root / "Title")
+        (self.root / "Title" / "kept.mkv").write_bytes(b"PRESENT")
+        interrupted, queued = self._boot_resuming_a_backlog_encode()
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        encodes = [job.id for job in queued if job.kind is jobs_mod.JobKind.ENCODE]
+        self.assertEqual(encodes, [interrupted])
+
+    def test_with_the_backlog_off_a_resumed_job_naming_the_file_is_its_only_job(self) -> None:
+        """Round 18: an encode job resumed at this start names the file, and
+        it runs after the walk has put the file back - so it is the one job
+        for that file, never joined by a second."""
+        source = self._interrupt(self.root / "Title")
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[source]
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(
+            [(job.id, job.payload) for job in queued],
+            [(interrupted, {"paths": [str(source)], "quality": True})],
+        )
+
+    def test_with_the_backlog_off_a_resumed_job_naming_the_folder_is_its_only_job(self) -> None:
+        """Round 13, finding 2, and round 18: a resumed encode job naming the
+        source's folder lists it once the walk has restored it - no second
+        job is queued beside it."""
+        source = self._interrupt(self.root / "Title")
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[source.parent]
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(
+            [(job.id, job.payload) for job in queued],
+            [(interrupted, {"paths": [str(source.parent)], "quality": True})],
+        )
+
+    def test_with_the_backlog_off_a_source_nobody_named_gets_no_job(self) -> None:
+        """A source a crashed one-shot encode left (no resumed job names it)
+        is restored but not queued with app.auto_backlog off: a started app
+        must not begin encoding a library nobody handed it."""
+        source = self._interrupt(self.root / "Title")
+        other = self.root / "Elsewhere"
+        other.mkdir()
+        interrupted, queued = self._boot_resuming_a_backlog_encode(
+            auto_backlog=False, resumed_paths=[other]
+        )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual([job.id for job in queued], [interrupted])
+
+    def test_the_backlog_starts_only_after_the_walk_has_restored(self) -> None:
+        """Round 6 follow-up: a folder-wide backlog job would not list a file
+        the walk has not restored yet, and the watcher never re-submits it -
+        so the backlog is enqueued only once the walk has returned."""
+        source = self._interrupt(self.root / "Title")
+        seen: list[bool] = []
+        with mock.patch.object(
+            app_module, "_recover_swaps_under", wraps=app_module._recover_swaps_under
+        ) as walk:
+
+            def backlog() -> None:
+                seen.append(source.exists())
+                self.assertEqual(walk.call_count, 1)  # the walk has returned
+
+            _recover(threading.Event(), backlog)
+        self.assertEqual(seen, [True])
+
+    def test_a_shutdown_during_the_walk_enqueues_no_backlog(self) -> None:
+        stop = threading.Event()
+        backlog = mock.Mock()
+
+        def walk(directories: list[Path]) -> list[Path]:
+            stop.set()  # the shutdown arrives while the walk runs
+            return []
+
+        start_worker, start_watcher = mock.Mock(), mock.Mock()
+        with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
+            _recover(
+                stop,
+                backlog,
+                start_worker=start_worker,
+                start_watcher=start_watcher,
+            )
+        backlog.assert_not_called()
+        # round 11: the worker and the watcher wait for the walk, so a
+        # shutdown during it means they never start
+        start_worker.assert_not_called()
+        start_watcher.assert_not_called()
+
+    def test_a_walk_that_raises_still_enqueues_the_backlog(self) -> None:
+        """A recovery defect must not silently disable the boot backlog: it
+        is logged as an error and the backlog still starts."""
+        backlog = mock.Mock()
+        stop = _running()
+        with (
+            mock.patch.object(app_module, "_recover_swaps_under", side_effect=ValueError("boom")),
+            mock.patch.object(app_module, "log_error") as log_error,
+        ):
+            _recover(stop, backlog)
+        backlog.assert_called_once_with()
+        self.assertIn("boom", log_error.call_args.args[0])
+        stop.wait.assert_not_called()
+
+    def test_every_outcome_is_logged_by_its_full_path(self) -> None:
+        """Round 3, finding 1: restores AND discards are logged with the
+        full path - a name alone cannot be found in a library."""
+        restored = self._interrupt(self.root / "A" / "Title")
+        kept = self.root / "B" / "movie.mkv"
+        kept.parent.mkdir()
+        kept.write_bytes(b"ORIGINAL")
+        replace.staging_path_for(kept).write_bytes(b"PARTIAL")
+        with mock.patch.object(app_module, "log") as log:
+            _recover(threading.Event(), mock.Mock())
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertIn(f"swap recovery: '{restored}' restored the original", lines)
+        self.assertIn(f"swap recovery: '{kept}' discarded an orphaned staging copy", lines)
+
+    def test_an_unreadable_folder_is_one_warning_never_an_error(self) -> None:
+        """Round 4, finding 2: a folder the walk cannot list (a system
+        folder on a drive root) is a warning once per boot - not an error,
+        and not again at the retry."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        blocked = self.root / "System Folder"
+        blocked.mkdir()
+        held_source = self._interrupt(self.root / "Title")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")  # live: forces a retry
+        stop = _running()
+        stop.wait.return_value = False
+        blocked.chmod(0o000)
+        try:
+            with (
+                mock.patch.object(app_module, "log_warning") as log_warning,
+                mock.patch.object(app_module, "log_error") as log_error,
+            ):
+                _recover(stop, mock.Mock())
+        finally:
+            blocked.chmod(0o755)
+        stop.wait.assert_called_once()
+        mentions = [c.args[0] for c in log_warning.call_args_list if str(blocked) in c.args[0]]
+        self.assertEqual(len(mentions), 1, mentions)
+        log_error.assert_not_called()
+
+    def test_a_folder_whose_slot_cannot_be_taken_is_an_error_without_a_retry(self) -> None:
+        """Round 5, finding 1: a read-only folder (an errors=remount-ro
+        remount) has no holder to wait for. Boot names the empty source path
+        and the reason as an error and arms no retry."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        source = self._interrupt(self.root / "Title")
+        stop = _running()
+        source.parent.chmod(0o555)
+        try:
+            with (
+                mock.patch.object(app_module, "log_error") as log_error,
+                mock.patch.object(app_module, "log_warning") as log_warning,
+            ):
+                _recover(stop, mock.Mock())
+        finally:
+            source.parent.chmod(0o755)
+        self.assertFalse(source.exists())
+        stop.wait.assert_not_called()
+        errors = [call.args[0] for call in log_error.call_args_list]
+        # round 24: with no lock file there the restore is tried without the
+        # slot; the read-only folder refuses the rename, named as the step
+        # to do by hand
+        retained = replace.retained_path_for(source)
+        self.assertTrue(
+            any(
+                f"'{source}'" in line and f"rename '{retained}' back to '{source}' by hand" in line
+                for line in errors
+            ),
+            errors,
+        )
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertNotIn("holder", warnings)
+
+    def test_a_held_folder_is_left_alone_and_retried_after_the_stale_window(self) -> None:
+        """Round 3, finding 2: a folder whose encode slot is held is not
+        touched at boot. The run a crash killed mid-swap held that very
+        folder, so its lock looks live for the stale window after a quick
+        restart: one retry once the window has passed resolves it."""
+        source = self._interrupt(self.root / "Title")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("1 watch deadbeef0000", encoding="ascii")  # fresh mtime
+
+        def window_passes(seconds: float) -> bool:
+            # the boot left the folder alone; now the window passes and the
+            # dead run's lock is stale by the lock module's own rule
+            self.assertEqual(seconds, lock_mod.stale_window_seconds())
+            self.assertFalse(source.exists())
+            self.assertTrue(replace.staging_path_for(source).exists())
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            _recover(stop, mock.Mock())
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn(f"left '{source.parent}' alone", warnings)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+
+    def test_a_quick_restart_restores_the_source_and_logs_it_by_full_path(self) -> None:
+        """Round 7, finding 1, and round 23: after a quick restart the dead
+        run's lock is live, so the walk leaves the folder and the backlog's
+        scan does not see the file. The retry restores it and logs it by its
+        full path - and queues no job of its own: every requeue the recovery
+        tried duplicated another job in some timing window."""
+        source = self._interrupt(self.root / "Title")
+        other = self.root / "Title" / "kept.mkv"
+        other.write_bytes(b"PRESENT")
+        dead = source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        backlog = mock.Mock()
+
+        def window_passes(seconds: float) -> bool:
+            backlog.assert_called_once_with()  # the backlog ran before the wait
+            self.assertFalse(source.exists())
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log") as log:
+            _recover(stop, backlog)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertIn(f"swap recovery: '{source}' restored the original", lines)
+
+    def test_a_failing_backlog_still_lets_the_retry_run(self) -> None:
+        """Round 10, finding 1: the steps after the walk are guarded one by
+        one. A backlog that cannot be enqueued (a locked database) is an
+        error naming it, and the held folder is still retried and its source
+        restored."""
+        import sqlite3
+
+        restored_now = self._interrupt(self.root / "Free")
+        held_source = self._interrupt(self.root / "Held")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        backlog = mock.Mock(side_effect=sqlite3.OperationalError("database is locked"))
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_error") as log_error:
+            _recover(stop, backlog)
+        self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(restored_now.read_bytes(), b"ORIGINAL")
+        errors = " ".join(call.args[0] for call in log_error.call_args_list)
+        self.assertIn("boot backlog could not be enqueued: database is locked", errors)
+
+    def test_the_worker_and_the_watcher_start_only_after_the_walk(self) -> None:
+        """Round 11: encodes and the watcher run beside the walk no more. The
+        order is walk, backlog, worker, watcher - so no encode restores a
+        file mid-walk unseen and no watcher submission lands ahead of the
+        backlog."""
+        source = self._interrupt(self.root / "Title")
+        order: list[str] = []
+
+        real_walk = app_module._recover_swaps_under
+
+        def walk(directories: list[Path]) -> list[Path]:
+            result = real_walk(directories)
+            order.append("walk")  # recorded once the walk has returned
+            return result
+
+        with mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk):
+            _recover(
+                _running(),
+                lambda: order.append("backlog"),
+                start_worker=lambda: order.append("worker"),
+                start_watcher=lambda: order.append("watcher"),
+            )
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(order, ["walk", "backlog", "worker", "watcher"])
+
+    def test_a_failing_worker_start_still_starts_the_watcher_and_the_retry(self) -> None:
+        held_source = self._interrupt(self.root / "Held")
+        dead = held_source.parent / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        start_watcher = mock.Mock()
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log_error") as log_error:
+            _recover(
+                stop,
+                mock.Mock(),
+                start_worker=mock.Mock(side_effect=RuntimeError("no thread")),
+                start_watcher=start_watcher,
+            )
+        start_watcher.assert_called_once_with()
+        self.assertEqual(held_source.read_bytes(), b"ORIGINAL")
+        self.assertIn("the job worker could not be started: no thread", log_error.call_args.args[0])
+
+    def test_a_late_start_never_follows_the_shutdown(self) -> None:
+        """Round 11: the worker and the watcher start from the recovery
+        thread, after boot; once the shutdown is armed a late start does not
+        run, so nothing starts against a database the teardown closed."""
+        state = AppState(Path(self.tmp.name) / "late.db")
+        started = mock.Mock()
+        self.assertTrue(state.start_unless_shutting_down(started))
+        started.assert_called_once_with()
+        state.request_shutdown()
+        late = mock.Mock()
+        self.assertFalse(state.start_unless_shutting_down(late))
+        late.assert_not_called()
+        state.shutdown()
+
+    def test_the_retry_recovers_the_held_folder_itself_not_its_subtree(self) -> None:
+        """Round 12, finding 1: the retry of a held folder recovers that
+        folder only. Its subfolders were covered by the first walk, and the
+        worker runs by the retry and may hold one - so the retry neither
+        claims them nor logs their failures a second time."""
+        loose = self.root / "movie.mkv"
+        replace.retained_path_for(loose).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(loose).write_bytes(b"NEW")
+        dead = self.root / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")  # fresh
+        sub = self.root / "Sub"
+        sub.mkdir()
+        staged_only = sub / "other.mkv"
+        replace.staging_path_for(staged_only).write_bytes(b"NEW")
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with (
+            mock.patch.object(lock_mod, "try_encode_slot", wraps=lock_mod.try_encode_slot) as claim,
+            mock.patch.object(app_module, "log_error") as log_error,
+        ):
+            _recover(stop, mock.Mock())
+        self.assertEqual(loose.read_bytes(), b"ORIGINAL")
+        about_sub = [c for c in log_error.call_args_list if str(staged_only) in c.args[0]]
+        self.assertEqual(len(about_sub), 1, log_error.call_args_list)
+        self.assertEqual(replace.staging_path_for(staged_only).read_bytes(), b"NEW")
+        claimed = [c.args[0] for c in claim.call_args_list]
+        self.assertEqual(claimed.count(sub), 1, claimed)  # by the first walk only
+
+    def test_a_shutdown_during_the_wait_skips_the_retry(self) -> None:
+        source = self._interrupt(self.root / "Title")
+        (source.parent / ".shrinkray_encode.lock").write_text("1 watch x", encoding="ascii")
+        stop = _running()
+        stop.wait.return_value = True
+        _recover(stop, mock.Mock())
+        self.assertFalse(source.exists())
+
+    def test_a_folder_still_held_at_the_retry_is_named_with_the_command(self) -> None:
+        source = self._interrupt(self.root / "Title")
+        held = lock_mod.acquire_encode_slot(source.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        stop = _running()
+        stop.wait.return_value = False
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            _recover(stop, mock.Mock())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        from shrinkray.service import retained_recover_command
+
+        self.assertIn(retained_recover_command(source.parent), warnings)
