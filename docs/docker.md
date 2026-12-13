@@ -131,9 +131,47 @@ the killed run's encode lock left to its heartbeat.
    CLI flag and has nothing to do with the container; the compose file mounts `/media`
    writable (issue #198). For test containers and special setups that must keep
    `/media` read-only, `SHRINKRAY_WATCH_OUTPUT=/output` (issue #193, Zef-X's decision:
-   writable default, env var for the exceptions) points the watcher's encodes at a
-   writable volume instead - the app validates the path at boot and refuses to start
-   when it is not writable, so the failure is loud, never a silent dead watcher.
+   writable default, env var for the exceptions) points every encode job - the boot
+   backlog's and the watcher's alike (issue #775) - at a writable volume instead. Each
+   encode lands at the source's path below the library, inside that folder:
+   `/media/A/x.mkv` encodes to `/output/A/x.mkv`, subfolders are created as needed, and
+   two files with the same name in different folders never share an output. With
+   several `--root` folders the layout mirrors their common folder, and the output
+   folder may sit beside them (`/mnt/user/out` for `/mnt/user/movies` and
+   `/mnt/user/tv` writes `/mnt/user/out/movies/...` and `/mnt/user/out/tv/...`). The
+   output folder must lie outside every watched folder: one inside `/media`, equal to
+   it or above it could map an output onto another source file. The app validates the path at boot
+   and refuses to start when it is not writable, when it overlaps a watched folder (by
+   path, or as the same folder mounted twice, e.g. one host folder at both `/media`
+   and `/output`), or when the roots share no common folder (different Windows
+   drives), so the failure is loud, never a silent dead watcher. A file already at an
+   output path that is not that file's recorded output is never overwritten; the
+   file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
+   `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
+   only once recorded, never over a file that appeared there meanwhile: a failed
+   encode removes its partial. A killed encode's partial (a crash or power loss) is
+   removed when that file next reaches its encode; a file turned away before its
+   encode, or whose source is gone, leaves it as a hidden `.shrinkray-partial-*` file
+   that may be deleted by hand. A file
+   matching that file's last recorded encode that the run does not accept as
+   finished (the output folder moved, or its duration does not verify) is kept,
+   and the skip names the path the encode was recorded at; when the source was replaced
+   since its encode, the earlier output is kept too and the skip names the change and
+   the output path. A queued job keeps the setting
+   it was enqueued with, so a job restored after a restart that set, unset or changed the
+   variable - one queued in place while this start writes to an output folder, or one
+   naming an output folder this start does not use - skips each of its files with that
+   reason: nothing is swapped in the library and nothing is written into a folder this
+   start never checked. Nothing lets an operator queue a job by hand, so such a file is
+   encoded again only by the boot backlog (`app.auto_backlog`, which runs after the
+   restored jobs) or by the watcher once the file changes.
+   With the variable set the encodes write nothing under the library, not even an
+   encode lock file: they take the output folder's slot. The one exception is a swap
+   an earlier in-place run left interrupted: putting that source back still happens
+   in its own folder, under that folder's lock, whatever the variable says. A manual in-place
+   `shrinkray encode` run on a writable library is therefore not coordinated with
+   them - do not run both on one file (the in-place run would swap the source while
+   the resident reads it; nothing is lost, the original is kept).
 
 ## The ask
 

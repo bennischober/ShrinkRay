@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -513,8 +514,149 @@ def save_skip(
     db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
 
 
+def library_root_of(roots: list[Path]) -> Path:
+    """Returns the folder an output folder mirrors for these scanned roots.
+
+    The deepest folder holding every root, so each library file keeps a
+    distinct relative path below it (issue #775): the one root in the
+    container, the common parent of several roots. A root is a folder by its
+    role, even one that does not exist yet (the watcher creates missing
+    roots after boot); only an existing FILE (a single-file job) stands for
+    its own folder.
+
+    Args:
+        roots (list[Path]): The allowed roots, or an encode payload's paths.
+
+    Returns:
+        Path: The resolved common folder.
+
+    Raises:
+        ValueError: No roots, or roots with no common folder (Windows drives).
+    """
+    folders = [str(root.parent.resolve() if root.is_file() else root.resolve()) for root in roots]
+    return Path(os.path.commonpath(folders))
+
+
+@dataclass(frozen=True)
+class MirroredLayout:
+    """Where the resident jobs write encodes in an output folder (issue #775).
+
+    The output folder mirrors the library (the maintainer's decision):
+    `/media/A/x.mkv` encodes to `/output/A/x.mkv`, so two library files with
+    the same name never share one output path - a shared path let the second
+    encode overwrite the first, and its not-smaller unlink delete it. The
+    layout is relative to the roots' common folder; what a target must never
+    touch is the scanned roots themselves, so `/mnt/user/out` beside the
+    roots `/mnt/user/movies` and `/mnt/user/tv` is a valid output folder.
+
+    Attributes:
+        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT).
+        library_root (Path): The resolved folder the layout is relative to.
+        roots (tuple[Path, ...]): The resolved scanned roots: folders, or
+            the file a single-file job names.
+    """
+
+    output_dir: Path
+    library_root: Path
+    roots: tuple[Path, ...]
+
+    @classmethod
+    def of(cls, output_dir: Path, roots: list[Path]) -> MirroredLayout:
+        """Builds the layout for an output folder and the scanned roots.
+
+        Args:
+            output_dir (Path): The output folder.
+            roots (list[Path]): The scanned roots (see library_root_of).
+
+        Returns:
+            MirroredLayout: The layout.
+
+        Raises:
+            ValueError: The roots share no common folder.
+        """
+        return cls(output_dir, library_root_of(roots), tuple(root.resolve() for root in roots))
+
+    def target(self, movie: Path) -> Path:
+        """Returns the output path of a movie.
+
+        The movie's FOLDER is resolved (the allowed roots are realpaths, so
+        a lexical comparison would refuse a library reached through a
+        symlink); its name is kept, so a symlinked file maps to its own
+        path, not its target's.
+
+        Args:
+            movie (Path): The source file.
+
+        Returns:
+            Path: `output_dir / <the movie's path below library_root>`.
+
+        Raises:
+            ValueError: The movie's folder is not inside library_root, the
+                target folder resolves outside output_dir (a symlinked
+                subfolder would carry the write elsewhere), the target itself
+                is a symbolic link or a hard-linked file (the same, one level
+                lower), or the target
+                lies inside a scanned root (an output folder overlapping the
+                library).
+        """
+        folder = movie.parent.resolve()
+        if not folder.is_relative_to(self.library_root):
+            raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
+        target = self.output_dir / folder.relative_to(self.library_root) / movie.name
+        target_folder = target.parent.resolve()
+        if not target_folder.is_relative_to(self.output_dir.resolve()):
+            raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
+        # the engine writes straight to its output path, so an existing link
+        # at the target name would carry the write to whatever it points at -
+        # possibly another source (invariants 1 and 3). os.lstat, not
+        # Path.is_symlink: before Python 3.14 pathlib raises PermissionError
+        # for an unsearchable folder, which must stay a per-file refusal
+        try:
+            entry = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            entry = None
+        except OSError as error:
+            raise ValueError(f"the output path '{target}' cannot be inspected: {error}") from error
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise ValueError(f"the output path '{target}' is a symbolic link")
+        if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+            # a hard link shares the inode, so the write would truncate the
+            # linked file too
+            raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
+        if entry is not None:
+            # a source that vanished or cannot be read since it was listed is
+            # a per-file refusal like the others, never an exception that
+            # fails the whole job (round 36)
+            try:
+                source = os.stat(movie)
+            except OSError as error:
+                raise ValueError(f"the source '{movie}' cannot be inspected: {error}") from error
+        if entry is not None and os.path.samestat(entry, source):
+            # the output folder is the library under another mount (a bind
+            # mount or a second share of one folder): the path differs, the
+            # file is the source itself, which the encode would truncate and
+            # a not-smaller result unlink
+            raise ValueError(f"the output path '{target}' is the source file itself")
+        for root in self.roots:
+            # an output path inside a scanned root can be the source itself
+            # or ANOTHER source, which the encode would overwrite and a
+            # not-smaller result unlink (invariant 1); a single-file root
+            # covers only that file
+            inside = (
+                target_folder / target.name == root
+                if root.is_file()
+                else (target_folder.is_relative_to(root))
+            )
+            if inside:
+                raise ValueError(f"the output path '{target}' lies inside the library '{root}'")
+        return target
+
+
 def finished_movies(
-    connection: sqlite3.Connection, movies: list[Path], output_dir: Path
+    connection: sqlite3.Connection,
+    movies: list[Path],
+    output_dir: Path,
+    layout: MirroredLayout | None = None,
 ) -> set[str]:
     """Determines which movies are already encoded (batch resume check).
 
@@ -536,6 +678,9 @@ def finished_movies(
         connection: The database connection.
         movies (list[Path]): The movie files of the run.
         output_dir (Path): The output directory of the run.
+        layout (MirroredLayout | None): Where the resident jobs write (issue
+            #775), or None for the flat `output_dir / name` the CLI's
+            two-folder mode still writes (issue #837).
 
     Returns:
         set[str]: The movie paths (as strings) that can be skipped.
@@ -553,19 +698,60 @@ def finished_movies(
         # the movie's path - not against a per-run staging directory, which
         # never matched anything and made every in-place batch re-encode.
         recorded = db.get_latest_encode_output(connection, int(file_row["id"]))
-        output_file = recorded if recorded is not None else output_dir / movie.name
+        if recorded is not None:
+            output_file = recorded
+        elif layout is None:
+            output_file = output_dir / movie.name
+        else:
+            # a row without a recorded path is looked for where THIS run
+            # writes (issue #775): the flat name may hold another file's encode
+            try:
+                output_file = layout.target(movie)
+            except ValueError:
+                continue  # outside the layout: the job skips it with the reason
         if not db.has_output_for_latest_encode(connection, int(file_row["id"]), output_file):
             continue
+        from shrinkray.logger import log_warning
+
+        # the flat two-folder mode writes over it; the mirrored layout
+        # never overwrites a file, so the job encodes only into a free
+        # mirrored path - which may differ from the recorded one (#775)
+        consequence = (
+            "it will be re-encoded"
+            if layout is None
+            else "it is kept; the file is encoded again only if its mirrored output path is free"
+        )
+        if layout is not None and os.path.normcase(
+            os.path.abspath(output_file)
+        ) != os.path.normcase(os.path.abspath(movie)):
+            # with the mirrored layout the output's own identity says nothing
+            # about the source: a source replaced at its path (another
+            # release, same running time) must not stay finished (invariant
+            # 9), so its size is compared with the one the encode was made
+            # from (#775 rounds 25-27); the job then never writes over the
+            # earlier output. The CLI's flat mode is left as it was: there
+            # the finished set is the only guard before the engine writes
+            # over the output (issue #837). An in-place row records the
+            # source's own path, where the swapped-in output is by design
+            # smaller than its input (round 28): it is not compared
+            latest = db.get_latest_encode(connection, int(file_row["id"]))
+            try:
+                current_size = movie.stat().st_size
+            except OSError:
+                continue
+            if latest is not None and int(latest["input_size"]) != current_size:
+                log_warning(
+                    f"'{movie.name}' changed since its encode ({current_size} bytes now, "
+                    f"{int(latest['input_size'])} when encoded) => {consequence}."
+                )
+                continue
         # the db says encoded and the file is non-empty: verify it is whole
         if durations_match(movie, output_file):
             finished.add(str(movie))
         else:
-            from shrinkray.logger import log_warning
-
             log_warning(
                 f"Output of '{movie.name}' exists at the recorded size but its "
-                "duration does not verify (a replaced or corrupt file?) => it "
-                "will be re-encoded."
+                f"duration does not verify (a replaced or corrupt file?) => {consequence}."
             )
     return finished
 
@@ -589,9 +775,11 @@ def record_quality_results(
             path, which a successful swap gives the encoded file. The row must
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
-            as vanished and broke the generation chain. None when the run
-            writes into a real output directory (the engine's output path IS
-            the artifact's location).
+            as vanished and broke the generation chain. The resident jobs'
+            mirrored output (issue #775) passes its output name too: the
+            engine writes a partial name that is moved there once recorded.
+            None when the engine's output path IS the artifact's location
+            (the CLI's two-folder mode).
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).
