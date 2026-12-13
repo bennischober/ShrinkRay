@@ -11,8 +11,10 @@ Usage:
     python tools/release_notes.py <version> [--changelog CHANGELOG.md]
 
 Prints the section body to stdout; exits 0 with a generic fallback body when
-the section is missing (a mis-tagged release must still publish, with a note
-pointing at the changelog), exits 1 on a missing changelog file.
+the section is missing (a release whose changelog section is missing must still
+publish, with a note pointing at the changelog; a tag that names another
+version than pyproject.toml is refused earlier, by tools/release_tag.py),
+exits 1 on a missing changelog file.
 """
 
 from __future__ import annotations
