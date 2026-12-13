@@ -2007,8 +2007,12 @@ class TestJobs(unittest.TestCase):
 
         def take_next() -> None:
             # the first worker gives up; the restarted one idles, so nothing
-            # but the restart itself could stop the old poller
+            # but the restart itself could stop the old poller. It fails only
+            # once the poller is inside its first poll: otherwise the five
+            # failures can land before the poller thread is scheduled, and it
+            # sees the stop flag and never polls (issue #846)
             if failing[0]:
+                inside.wait(10.0)
                 raise RuntimeError("the db is gone")
 
         with (
