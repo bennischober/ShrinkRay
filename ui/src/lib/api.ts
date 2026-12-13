@@ -315,17 +315,21 @@ export interface Status {
   /** why the watcher did not start (issue #648): the refusal reason, null
    * while it runs. Stopped with null also means not started yet: at every
    * start the watcher waits for the interrupted-swap recovery walk (issue
-   * #774), and nothing tells that window apart yet (issue #840) */
+   * #774); `starting` tells that window apart */
   watcher_error?: string | null
   /** the job worker's liveness (issue #649): "running" while the worker
    * thread is alive, "stopped" once it gave up on repeated failures - or,
    * with a null worker_error, not started yet: at every start the worker
-   * waits for the interrupted-swap recovery walk (issue #774), and nothing
-   * tells that window apart yet (issue #840) */
+   * waits for the interrupted-swap recovery walk (issue #774); `starting`
+   * tells that window apart */
   worker?: 'running' | 'stopped'
   /** why the job worker gave up (issue #649): the last fatal error, null
    * while it works — the dashboard's top-priority attention item */
   worker_error?: string | null
+  /** true while the boot's interrupted-swap recovery walk holds the worker
+   * and the watcher back; false once both have had their first start (issue
+   * #773). The dashboard does not show it yet (issue #840) */
+  starting?: boolean
   database: string
   /** the resident app's own memory (MiB), self-measured every 5 min —
    * staying lean is a measured fact (4534e07); null when unmeasurable */

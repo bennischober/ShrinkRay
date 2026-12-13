@@ -8,7 +8,9 @@ job worker's analogue (alive; why it gave up). The dashboard reads the
 module pins the routes and the wiring so no field can silently disappear.
 """
 
+import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -25,6 +27,9 @@ from shrinkray.engine import lock as lock_mod
 from shrinkray.engine import watch as watch_mod
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import healthcheck
 
 
 class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
@@ -178,6 +183,56 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
             "the worker gave up after 5 consecutive failed iterations",
         )
 
+    def test_the_boot_window_is_reported_as_starting(self) -> None:
+        """Issue #773 after #774: while the boot's recovery walk holds the
+        worker and the watcher back, both read stopped with no reason - and
+        "starting" tells that wait from a dead thread, in /api/status and in
+        the snapshot; it reads false otherwise."""
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(_thread=None, fatal_error=None)
+        self.assertIs(client.get("/api/status").json()["starting"], False)
+        self.assertIs(client.get("/api/snapshot").json()["status"]["starting"], False)
+        app_module.state.starting.set()
+        try:
+            status = client.get("/api/status").json()
+            snapshot = client.get("/api/snapshot").json()["status"]
+        finally:
+            app_module.state.starting.clear()
+        for body in (status, snapshot):
+            self.assertEqual((body["worker"], body["watcher"]), ("stopped", "stopped"))
+            self.assertIs(body["starting"], True)
+
+    def test_the_boot_window_is_read_before_the_threads(self) -> None:
+        """Round 5, finding 2: the window closes right after both first
+        starts. A request straddling that moment must not read the threads
+        before the starts and the window after the clear - a stopped pair with
+        starting false, which the healthcheck fails. Here the starts complete
+        (and the window closes) during the worker read; every surface still
+        reports the window it saw first."""
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(_thread=None, fatal_error=None)
+
+        def the_starts_land_now(s: Any) -> tuple[bool, None]:
+            s.starting.clear()
+            return False, None
+
+        for route in ("/api/status", "/api/snapshot", "/metrics"):
+            with self.subTest(route=route):
+                app_module.state.starting.set()
+                try:
+                    with mock.patch.object(
+                        app_module, "_worker_state", side_effect=the_starts_land_now
+                    ):
+                        response = client.get(route)
+                finally:
+                    app_module.state.starting.clear()
+                if route == "/metrics":
+                    self.assertIn("shrinkray_starting 1", response.text)
+                else:
+                    body = response.json()
+                    body = body["status"] if route == "/api/snapshot" else body
+                    self.assertIs(body["starting"], True)
+
     def test_the_snapshots_giving_up_worker_is_stopped_with_the_reason(self) -> None:
         """The snapshot builder's running-with-error guard (issue #660 round
         14, finding 1): an alive thread with a non-null fatal_error must
@@ -302,6 +357,7 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         so run_app hands it to a thread and goes on to bind the server."""
         with (
             mock.patch.object(app_module, "allow_roots"),
+            mock.patch.object(app_module, "_allowed_roots", [Path(self.tmp.name)]),
             mock.patch.object(app_module, "AppState") as app_state,
             mock.patch.object(app_module, "auto_backlog") as backlog,
             mock.patch.object(app_module, "start_watch") as start_watch,
@@ -310,6 +366,18 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             mock.patch("shrinkray.service.all_problems", return_value=[]),
         ):
             app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=[Path(self.tmp.name)])
+
+            def supervisors() -> list[Any]:
+                return [
+                    call
+                    for call in thread.call_args_list
+                    if call.kwargs.get("target") is app_module._supervise_threads
+                ]
+
+            # issue #773 after #774: the supervisor is not started at boot, where
+            # it would take the not-yet-started worker for a dead one and start
+            # it beside the walk
+            self.assertEqual(supervisors(), [])
             recovery = [
                 call
                 for call in thread.call_args_list
@@ -324,12 +392,27 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             # recovery thread does, after the walk, through the shutdown barrier
             app_state.return_value.worker.start.assert_not_called()
             start_watch.assert_not_called()
+            # the boot window is open from before the thread starts until the
+            # watcher's step has run (issue #773)
+            starting = app_state.return_value.starting
+            starting.set.assert_called_once()
+            starting.clear.assert_not_called()
             starts["start_worker"]()
+            starting.clear.assert_not_called()
             barrier = app_state.return_value.start_unless_shutting_down
             self.assertIs(barrier.call_args.args[0], app_state.return_value.worker.start)
+            before_watcher = len(barrier.call_args_list)
             starts["start_watcher"]()
-            barrier.call_args.args[0]()
+            starting.clear.assert_called_once()
+            watcher_step, supervisor_step = (
+                call.args[0] for call in barrier.call_args_list[before_watcher:]
+            )
+            watcher_step()
             start_watch.assert_called_once()
+            # the supervisor comes last, through the same barrier
+            self.assertEqual(supervisors(), [])
+            supervisor_step()
+            self.assertEqual(len(supervisors()), 1)
             # round 6 follow-up: run_app itself never starts the backlog; the
             # recovery thread does, through after_walk, with the same arguments
             backlog.assert_not_called()
@@ -830,3 +913,250 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         from shrinkray.service import retained_recover_command
 
         self.assertIn(retained_recover_command(source.parent), warnings)
+
+
+class TestTheMetricsCarryTheLiveness(unittest.TestCase):
+    """Issue #773: /metrics exposes the worker's and the watcher's liveness
+    and the pause, computed from the same state /api/status reports."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        if app_module.state is not None:
+            app_module.state.shutdown()
+        app_module.state = None
+        self.tmp.cleanup()
+
+    def test_a_dead_worker_and_a_missing_watcher_read_zero(self) -> None:
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(
+            _thread=mock.Mock(is_alive=lambda: False), fatal_error=None
+        )
+        app_module.state.watch_thread = None
+        body = client.get("/metrics").text
+        self.assertIn("shrinkray_worker_up 0", body)
+        self.assertIn("shrinkray_watcher_up 0", body)
+        self.assertIn("shrinkray_paused 0", body)
+
+    def test_live_threads_read_one(self) -> None:
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(
+            _thread=mock.Mock(is_alive=lambda: True), fatal_error=None
+        )
+        app_module.state.watch_thread = mock.Mock(is_alive=lambda: True)
+        body = client.get("/metrics").text
+        self.assertIn("shrinkray_worker_up 1", body)
+        self.assertIn("shrinkray_watcher_up 1", body)
+
+    def test_a_giving_up_worker_reads_zero(self) -> None:
+        """The give-up window (an alive thread with a fatal_error) is a dead
+        worker for the gauge too, exactly as /api/status reports it."""
+        client = TestClient(fast_app)
+        app_module.state.worker = mock.Mock(
+            _thread=mock.Mock(is_alive=lambda: True),
+            fatal_error="the worker gave up after 5 consecutive failed iterations",
+        )
+        self.assertIn("shrinkray_worker_up 0", client.get("/metrics").text)
+
+    def test_an_operator_pause_reads_one(self) -> None:
+        from shrinkray.engine.pause import set_operator_paused
+
+        set_operator_paused(Path(self.tmp.name), True)
+        client = TestClient(fast_app)
+        self.assertIn("shrinkray_paused 1", client.get("/metrics").text)
+
+
+class TestAStoppedThreadFailsTheHealthcheck(unittest.TestCase):
+    """Issue #773's acceptance test: each thread is stopped for real, and
+    both signals an unattended operator watches - the container healthcheck
+    and the gauges - follow the payload."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        if app_module.state is not None:
+            app_module.state.shutdown()
+        app_module.state = None
+        self.tmp.cleanup()
+
+    def _cmdline(self) -> Path:
+        path = Path(self.tmp.name) / "cmdline"
+        path.write_bytes(b"serve\0")
+        return path
+
+    def _healthcheck(self, body: dict) -> int:
+        """Runs tools/healthcheck.py's main against one /api/status payload."""
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = json.dumps(body).encode("utf-8")
+        response.__enter__.return_value = response
+        with mock.patch.object(healthcheck.urllib.request, "urlopen", return_value=response):
+            return healthcheck.main(self._cmdline())
+
+    def test_a_stopped_worker_fails_the_check_and_reads_zero_on_the_gauge(self) -> None:
+        state = app_module.state
+        state.worker.start()
+        thread = state.worker._thread
+        assert thread is not None
+        state.worker.request_stop()
+        thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive())
+        client = TestClient(fast_app)
+        body = client.get("/api/status").json()
+        self.assertEqual(body["worker"], "stopped")
+        self.assertEqual(self._healthcheck(body), 1)
+        self.assertIn("shrinkray_worker_up 0", client.get("/metrics").text)
+
+    def test_a_stopped_watcher_fails_the_check_and_reads_zero_on_the_gauge(self) -> None:
+        with mock.patch.object(watch_mod, "watch", side_effect=OSError("the inbox vanished")):
+            app_module.start_watch(app_module.state, [Path(self.tmp.name)], None)
+        self.addCleanup(setattr, watch_mod, "WATCHER_ERROR", None)
+        thread = app_module.state.watch_thread
+        assert thread is not None
+        thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive())
+        client = TestClient(fast_app)
+        body = client.get("/api/status").json()
+        self.assertEqual(body["watcher"], "stopped")
+        self.assertEqual(self._healthcheck(body), 1)
+        self.assertIn("shrinkray_watcher_up 0", client.get("/metrics").text)
+
+    def test_healthy_threads_pass_the_check_and_read_one(self) -> None:
+        app_module.state.worker = mock.Mock(
+            _thread=mock.Mock(is_alive=lambda: True), fatal_error=None
+        )
+        app_module.state.watch_thread = mock.Mock(is_alive=lambda: True)
+        client = TestClient(fast_app)
+        body = client.get("/api/status").json()
+        self.assertEqual(self._healthcheck(body), 0)
+        metrics = client.get("/metrics").text
+        self.assertIn("shrinkray_worker_up 1", metrics)
+        self.assertIn("shrinkray_watcher_up 1", metrics)
+
+
+class TestTheSupervisorRestartsDeadThreads(unittest.TestCase):
+    """Issue #773's recovery: a dead thread is restarted; a thread that dies
+    again waits longer each time (capped), and a healthy streak resets the
+    backoff. The cycle body is driven directly, so no test pays a sleep.
+
+    A cycle visits both components, so every test starts with a live fake
+    watcher, and start_watch fails loudly unless a test patches it: a real
+    watcher here would take the process-wide single-instance lock that every
+    other test points at a temp file (issue #176), and its refusal would
+    leave WATCHER_ERROR set for whichever test runs next (round 3, finding 1).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        app_module.state.watch_thread = mock.Mock(is_alive=lambda: True)
+        for patcher in (
+            mock.patch.object(watch_mod, "WATCHER_ERROR", None),
+            mock.patch.object(
+                app_module,
+                "start_watch",
+                side_effect=AssertionError("a supervisor test started a real watcher"),
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        if app_module.state is not None:
+            app_module.state.shutdown()
+        app_module.state = None
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _memory() -> dict[str, app_module._RestartMemory]:
+        return {
+            "worker": app_module._RestartMemory(),
+            "watcher": app_module._RestartMemory(),
+        }
+
+    @staticmethod
+    def _dead_thread() -> threading.Thread:
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        thread.join()
+        return thread
+
+    def test_a_dead_worker_is_restarted_with_a_grown_backoff(self) -> None:
+        state = app_module.state
+        state.worker._thread = self._dead_thread()
+        memory = self._memory()
+        app_module._supervise_cycle(state, [Path(self.tmp.name)], None, memory, time.monotonic())
+        thread = state.worker._thread
+        assert thread is not None
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(memory["worker"].backoff, app_module.SUPERVISOR_INTERVAL_SECONDS * 2)
+
+    def test_a_too_early_restart_is_skipped(self) -> None:
+        state = app_module.state
+        dead = self._dead_thread()
+        state.worker._thread = dead
+        memory = self._memory()
+        memory["worker"].backoff = 60.0
+        memory["worker"].last_restart = time.monotonic() - 5.0
+        app_module._supervise_cycle(state, [Path(self.tmp.name)], None, memory, time.monotonic())
+        self.assertIs(state.worker._thread, dead)
+
+    def test_a_healthy_streak_resets_the_backoff(self) -> None:
+        state = app_module.state
+        state.worker._thread = mock.Mock(is_alive=lambda: True)
+        memory = self._memory()
+        memory["worker"].backoff = 480.0
+        memory["worker"].streak = app_module.SUPERVISOR_BACKOFF_RESET_CHECKS - 1
+        app_module._supervise_cycle(state, [Path(self.tmp.name)], None, memory, time.monotonic())
+        self.assertEqual(memory["worker"].backoff, app_module.SUPERVISOR_INTERVAL_SECONDS)
+
+    def test_a_dead_watcher_is_restarted_through_start_watch(self) -> None:
+        state = app_module.state
+        state.watch_thread = self._dead_thread()
+        memory = self._memory()
+
+        def fake_start_watch(state: AppState, roots: list[Path], output_dir: Path | None) -> None:
+            state.watch_thread = mock.Mock(is_alive=lambda: True)
+
+        with (
+            mock.patch.object(
+                app_module, "start_watch", side_effect=fake_start_watch
+            ) as start_watch,
+            mock.patch.object(app_module, "log") as log_mock,
+        ):
+            app_module._supervise_cycle(
+                state, [Path(self.tmp.name)], None, memory, time.monotonic()
+            )
+        start_watch.assert_called_once_with(state, [Path(self.tmp.name)], None)
+        # round 9: the restart is announced, like the worker's - never left to
+        # a racy is-alive check right after the start
+        lines = [str(call.args[0]) for call in log_mock.call_args_list if call.args]
+        self.assertTrue(
+            any(line.startswith("Supervisor: restarted the dead watcher") for line in lines), lines
+        )
+
+    def test_a_failing_cycle_does_not_end_the_supervisor(self) -> None:
+        """Issue #773 review, finding 4: one unexpected exception inside a
+        cycle must not end the supervisor - a dead supervisor is exactly
+        #773's broken state, minus the recovery. The loop keeps going and
+        ends only on shutdown."""
+        state = app_module.state
+        calls: list[int] = []
+
+        def flaky_cycle(state, roots, output_dir, memory, now):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("thread start failed")
+            if len(calls) >= 3:
+                state.app_shutdown.set()
+
+        with (
+            mock.patch.object(app_module, "_supervise_cycle", side_effect=flaky_cycle),
+            mock.patch.object(app_module, "SUPERVISOR_INTERVAL_SECONDS", 0.01),
+        ):
+            app_module._supervise_threads(state, [], None)
+        self.assertGreaterEqual(len(calls), 3, "the supervisor stopped after the failure")

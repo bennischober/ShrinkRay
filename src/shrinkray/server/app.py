@@ -18,8 +18,10 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import TypeVar
@@ -498,6 +500,12 @@ class AppState:
         # or a worker started after shutdown() stopped nothing runs on a closed
         # database. shutdown() passes through this lock after arming
         self._start_lock = threading.Lock()
+        # set by run_app while the boot's swap-recovery walk keeps the worker
+        # and the watcher from starting; cleared once both have had their
+        # first start. /api/status reports it as "starting", so the healthcheck
+        # and an operator can tell the wait from a dead thread (issue #773,
+        # the maintainer's decision for the boot window of #774)
+        self.starting = threading.Event()
 
     def start_unless_shutting_down(self, start: Callable[[], object]) -> bool:
         """Runs one late start step (the worker, the watcher) unless the
@@ -948,7 +956,20 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
     """
     s = get_state()
     root = _allowed_roots[0] if _allowed_roots else None
-    body = s.with_lock(lambda c: render_metrics(c, root))
+    # the gauges answer the same questions /api/status does (issue #773): is
+    # the worker serving, is the watcher watching, is the pause on, is the
+    # boot window still open. The window is read FIRST: it closes only after
+    # both first starts, so a false read here guarantees the thread reads
+    # below see the started threads (round 5, finding 2)
+    starting = s.starting.is_set()
+    alive, fatal = _worker_state(s)
+    liveness = {
+        "starting": 1 if starting else 0,
+        "worker": 1 if alive and not fatal else 0,
+        "watcher": 1 if _watcher_running(s) else 0,
+        "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
+    }
+    body = s.with_lock(lambda c: render_metrics(c, root, liveness))
     return Response(content=body, media_type=CONTENT_TYPE)
 
 
@@ -1027,6 +1048,31 @@ def _reveal_available() -> bool:
     return _shutil.which(opener) is not None
 
 
+def _worker_state(s: "AppState") -> tuple[bool, str | None]:
+    """Reads the worker's liveness and give-up reason in one fixed order.
+
+    The order is the #660 contract: alive first, then fatal_error - a give-up
+    records fatal_error before the thread exits, so this pair always renders
+    consistently, and both routes and /metrics must read it through here
+    instead of restating the reads.
+
+    Args:
+        s (AppState): The app state.
+
+    Returns:
+        tuple[bool, str | None]: (thread alive, give-up reason or None).
+    """
+    worker = s.worker
+    alive = bool(worker and worker._thread and worker._thread.is_alive())
+    fatal = worker.fatal_error if worker else None
+    return alive, fatal
+
+
+def _watcher_running(s: "AppState") -> bool:
+    """Tells whether the resident watch loop's thread is alive."""
+    return bool(s.watch_thread and s.watch_thread.is_alive())
+
+
 @app.get("/api/status")
 def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     """Returns the app status: queue depth, running job, watcher state.
@@ -1059,20 +1105,28 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # round 13, finding 2 / round 14, finding 2): a give-up landing between
     # the reads would render either running-with-error or
     # stopped-without-reason - both fields come from the same pair
-    alive = bool(s.worker and s.worker._thread and s.worker._thread.is_alive())
-    fatal = s.worker.fatal_error if s.worker else None
+    # the boot window is read before the thread reads: it closes only
+    # after both first starts, so starting=false read first means the
+    # reads below see the started threads, never a stopped pair with no
+    # window (issue #773 round 5, finding 2)
+    starting = s.starting.is_set()
+    alive, fatal = _worker_state(s)
     return {
         "queue": [j.to_dict() for j in running],
-        "watcher": "running" if s.watch_thread and s.watch_thread.is_alive() else "stopped",
+        "watcher": "running" if _watcher_running(s) else "stopped",
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
         "watcher_error": watch_mod.WATCHER_ERROR,
         # the worker's liveness and, when it gave up, why (issue #649). Both
         # also read stopped with a null error before they start: at every
         # start they wait for the interrupted-swap recovery walk (issue #774),
-        # a window nothing tells apart yet (issue #840)
+        # the window "starting" names (issue #773; the dashboard shows it
+        # with issue #840)
         "worker": "running" if alive and not fatal else "stopped",
         "worker_error": fatal,
+        # true while the boot's recovery walk holds the worker and the
+        # watcher back; false once both have had their first start
+        "starting": starting,
         "database": str(s.db_file),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
@@ -1289,21 +1343,26 @@ def snapshot(
         )
     # the same fixed-order read pair as /api/status (issue #660 round 14,
     # finding 2)
-    alive = bool(s.worker and s.worker._thread and s.worker._thread.is_alive())
-    fatal = s.worker.fatal_error if s.worker else None
+    # the boot window is read before the thread reads: it closes only
+    # after both first starts, so starting=false read first means the
+    # reads below see the started threads, never a stopped pair with no
+    # window (issue #773 round 5, finding 2)
+    starting = s.starting.is_set()
+    alive, fatal = _worker_state(s)
     return {
         "status": {
             "queue": [j.to_dict() for j in data["running"]],
-            "watcher": "running" if s.watch_thread and s.watch_thread.is_alive() else "stopped",
+            "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs
             "watcher_error": watch_mod.WATCHER_ERROR,
             # the worker's liveness and, when it gave up, why (issue #649). Both
             # also read stopped with a null error before they start: at every
-            # start they wait for the interrupted-swap recovery walk (issue #774),
-            # a window nothing tells apart yet (issue #840)
+            # start they wait for the interrupted-swap recovery walk (issue
+            # #774), the window "starting" names (issue #773)
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
+            "starting": starting,
             "database": str(s.db_file),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue
@@ -2138,6 +2197,151 @@ def _stop_signal_umbrella() -> Iterator[None]:
             signal.signal(sig, handler)
 
 
+# the supervisor's cadence and restart backoff (issue #773): a dead worker
+# or watcher thread is restarted, and a thread that dies again quickly waits
+# longer each time so a persistent crash cannot become a hot restart loop
+SUPERVISOR_INTERVAL_SECONDS = 30.0
+SUPERVISOR_MAX_BACKOFF_SECONDS = 600.0
+# healthy checks before a component's backoff resets to the base interval
+SUPERVISOR_BACKOFF_RESET_CHECKS = 5
+
+
+@dataclass
+class _RestartMemory:
+    """One supervised component's restart bookkeeping (issue #773)."""
+
+    backoff: float = SUPERVISOR_INTERVAL_SECONDS
+    streak: int = 0
+    last_restart: float | None = None
+
+
+def _supervise_cycle(
+    state: "AppState",
+    roots: list[Path],
+    output_dir: Path | None,
+    memory: dict[str, _RestartMemory],
+    now: float,
+) -> None:
+    """Restarts each dead thread the backoff allows (one supervisor wake).
+
+    Split from the loop so the tests can drive a wake with a synthetic clock
+    instead of paying the interval.
+
+    Args:
+        state (AppState): The app state (worker, watch thread, shutdown flag).
+        roots (list[Path]): The allowlisted folders the watcher watches.
+        output_dir (Path | None): Where the watcher's encodes go, or None for
+            in place.
+        memory (dict[str, _RestartMemory]): Per-component bookkeeping
+            ("worker" and "watcher"), mutated in place.
+        now (float): time.monotonic() at the wake.
+    """
+    if state.app_shutdown.is_set():
+        return
+    for name in ("worker", "watcher"):
+        entry = memory[name]
+        thread = state.worker._thread if name == "worker" else state.watch_thread
+        if thread is not None and thread.is_alive():
+            entry.streak += 1
+            if entry.streak >= SUPERVISOR_BACKOFF_RESET_CHECKS:
+                entry.backoff = SUPERVISOR_INTERVAL_SECONDS
+            continue
+        if entry.last_restart is not None and now - entry.last_restart < entry.backoff:
+            continue
+        # shutdown can arm between the cycle's entry check and here: a fresh
+        # worker started after the operator asked to stop would run until
+        # stop()'s cancel ends it (issue #773 review, finding 6). The barrier
+        # makes the check and the start one step under the start lock, as
+        # for the boot's own starts (issue #774)
+        if name == "worker":
+            if not state.start_unless_shutting_down(state.worker.start):
+                return
+            log("Supervisor: restarted the dead job worker")
+        else:
+            if not state.start_unless_shutting_down(lambda: start_watch(state, roots, output_dir)):
+                return
+            # logged like the worker's restart (round 9): whether the new
+            # thread then refuses (another watcher holds the lock) is known
+            # only after the start returns, so watch() reports a refusal
+            # itself, in the log and in WATCHER_ERROR
+            log(
+                "Supervisor: restarted the dead watcher (a refusal is logged by the"
+                " watcher and kept in the status)"
+            )
+        entry.last_restart = now
+        entry.streak = 0
+        entry.backoff = min(entry.backoff * 2.0, SUPERVISOR_MAX_BACKOFF_SECONDS)
+
+
+def _supervise_threads(
+    state: "AppState",
+    roots: list[Path],
+    output_dir: Path | None,
+) -> None:
+    """Keeps the worker and watcher threads alive (issue #773).
+
+    The issue offered restart-with-backoff or exit-non-zero; restart was
+    chosen because it recovers the instance even when the container runs
+    without a restart policy, where an exiting process would stay dead
+    (docs/docker.md records the choice). A restart that does not survive
+    waits longer each time instead of becoming a hot restart loop.
+
+    Args:
+        state (AppState): The app state; the loop ends when its shutdown flag
+            is set.
+        roots (list[Path]): The allowlisted folders the watcher watches.
+        output_dir (Path | None): Where the watcher's encodes go, or None for
+            in place.
+    """
+    memory = {"worker": _RestartMemory(), "watcher": _RestartMemory()}
+    while not state.app_shutdown.wait(SUPERVISOR_INTERVAL_SECONDS):
+        try:
+            _supervise_cycle(state, roots, output_dir, memory, time.monotonic())
+        except Exception as e:
+            # a supervisor that dies leaves the instance in exactly #773's
+            # broken state, minus the recovery this thread adds: log it and
+            # keep the loop, the same shape the watch loop's wrapper uses
+            log_error(f"Supervisor cycle failed: {e}")
+
+
+def _start_watcher_and_supervisor(
+    state: "AppState", roots: list[Path], output_dir: Path | None
+) -> None:
+    """The boot's watcher step: starts the watcher, then the supervisor.
+
+    The supervisor restarts a worker or watcher thread that is not alive, so
+    it must not run before their first start: started at boot it would take
+    the worker, not yet started while the swap-recovery walk runs, for a dead
+    one and start it beside the walk (issue #774 round 11's order; issue
+    #773). It starts here, after the worker's step and the watcher's, even
+    when the watcher's start raised - restarting it is the supervisor's job.
+    Both go through the shutdown barrier. It ends the boot window: the
+    state's `starting` flag is cleared here, whatever the starts did.
+
+    Args:
+        state (AppState): The app state.
+        roots (list[Path]): The allowlisted folders the watcher watches.
+        output_dir (Path | None): Where the encodes go, or None for in place.
+    """
+    try:
+        state.start_unless_shutting_down(lambda: start_watch(state, roots, output_dir))
+    finally:
+        try:
+            if roots:
+                state.start_unless_shutting_down(
+                    lambda: threading.Thread(
+                        target=_supervise_threads,
+                        args=(state, roots, output_dir),
+                        name="supervisor",
+                        daemon=True,
+                    ).start()
+                )
+        finally:
+            # both first starts have run (or raised, which the recovery
+            # thread logs): from here "stopped" means stopped
+            state.starting.clear()
+
+
 class StartupRefusal(ValueError):
     """A deliberate startup refusal, not a bug in the resident app.
 
@@ -2257,6 +2461,9 @@ def run_app(
     # backlog and the watcher enqueue encode jobs, and a job without the
     # folder stages inside the library - which a read-only mount refuses
     app_state = state  # bound now: the lambdas run later, in the thread
+    # until the watcher's step has run, the worker and the watcher are
+    # waiting for the walk, not dead (issue #773)
+    state.starting.set()
     threading.Thread(
         target=_recover_interrupted_swaps,
         args=(
@@ -2270,8 +2477,8 @@ def run_app(
         ),
         kwargs={
             "start_worker": lambda: app_state.start_unless_shutting_down(app_state.worker.start),
-            "start_watcher": lambda: app_state.start_unless_shutting_down(
-                lambda: start_watch(app_state, list(_allowed_roots), watch_output_path)
+            "start_watcher": lambda: _start_watcher_and_supervisor(
+                app_state, list(_allowed_roots), watch_output_path
             ),
         },
         name="swap-recovery",

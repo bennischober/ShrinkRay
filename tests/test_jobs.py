@@ -1966,6 +1966,68 @@ class TestJobs(unittest.TestCase):
         finally:
             worker.stop()
 
+    def test_a_giving_up_worker_retires_its_cancel_poller(self):
+        """Issue #773 review, finding 1: the give-up branch ends the loop but
+        not the cancel poller (its own loop reads _stop) - the poller must be
+        retired with the worker, or every later restart orphans one more
+        1-second poller thread."""
+        gate = threading.RLock()
+        queue = jobs.JobQueue(self.connection, connection_lock=gate)
+        worker = jobs.JobWorker(self.connection, queue, state_dir=Path(self.tmp.name))
+        with (
+            mock.patch.object(queue, "take_next", side_effect=RuntimeError("the db is gone")),
+            mock.patch.object(queue, "wait_for_work", side_effect=lambda timeout: False),
+        ):
+            worker.start()
+            worker._thread.join(timeout=10.0)
+            self.assertFalse(worker._thread.is_alive(), "the worker never gave up")
+            poller = worker._cancel_thread
+            assert poller is not None
+            poller.join(timeout=10.0)
+            self.assertFalse(poller.is_alive(), "the cancel poller outlived the give-up")
+
+    def test_a_restart_never_revives_a_poller_still_inside_its_poll(self):
+        """Issue #773 round 5, finding 4: the give-up sets the stop flag while
+        the cancel poller is inside a slow poll (a data-folder scan on a NAS);
+        a restart before it re-checks must not hand it a cleared flag, or it
+        runs on beside the new poller and every cancel is applied twice."""
+        gate = threading.RLock()
+        queue = jobs.JobQueue(self.connection, connection_lock=gate)
+        worker = jobs.JobWorker(self.connection, queue, state_dir=Path(self.tmp.name))
+        inside, release = threading.Event(), threading.Event()
+        first_poller: list[threading.Thread] = []
+
+        def slow_first_poll() -> None:
+            if not first_poller:
+                first_poller.append(threading.current_thread())
+                inside.set()
+                release.wait(10.0)
+
+        failing = [True]
+
+        def take_next() -> None:
+            # the first worker gives up; the restarted one idles, so nothing
+            # but the restart itself could stop the old poller
+            if failing[0]:
+                raise RuntimeError("the db is gone")
+
+        with (
+            mock.patch.object(worker, "_poll_cancel_requests", side_effect=slow_first_poll),
+            mock.patch.object(queue, "take_next", side_effect=take_next),
+            mock.patch.object(queue, "wait_for_work", side_effect=lambda timeout: False),
+        ):
+            worker.start()
+            self.assertTrue(inside.wait(10.0), "the first poll never ran")
+            worker._thread.join(timeout=10.0)
+            self.assertFalse(worker._thread.is_alive(), "the worker never gave up")
+            # the supervisor's restart lands while the old poller is mid-poll
+            failing[0] = False
+            worker.start()
+            release.set()
+            first_poller[0].join(timeout=10.0)
+            self.assertFalse(first_poller[0].is_alive(), "the old poller was revived")
+            worker.stop(join_timeout=10.0)
+
     def test_the_queue_takes_the_app_lock_around_its_connection_use(self):
         """Issue #660 round 1, finding 4: the root-cause fix - the queue's
         connection use must hold the SAME lock the routes hold (the app's
