@@ -639,7 +639,7 @@ libvmaf**, so no encode or probe can run there; use the `dev` target of the
 
 ### Container
 
-The published image is on GHCR — a `v*` tag builds, smoke-tests and pushes it
+The published image is on GHCR — a release tag builds, smoke-tests and pushes it
 (issue #165), so most deployments never build anything:
 
 ```bash
@@ -709,14 +709,7 @@ uv run ruff format <files>   # format the files you touched
 
 A bare `uv run mypy` checks only your own platform's view; the gate checks both.
 
-Releases are automated: push a tag, the workflow checks, builds and publishes.
-The release cut that precedes the tag bumps the version in `pyproject.toml`, and
-the image pin above must name the same version - the test suite fails until it does.
-
-```bash
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
+Releases are cut by tagging; [docs/releasing.md](docs/releasing.md) has the version rule, the release cut and the maintenance-branch recipe.
 
 ## Direction
 

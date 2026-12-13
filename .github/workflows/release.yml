@@ -23,6 +23,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --dev --locked
 
+      - name: Refuse a tag that is not the project version or the newest release
+        # before the gate, the build and every publish step, so a mis-tagged
+        # tag or one for an older release line publishes nothing: the steps
+        # below would otherwise publish it and move :latest (issue #842)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -o pipefail
+          git ls-remote --tags --refs origin | uv run python tools/release_tag.py "$TAG"
+
       - name: Run checks (the gate - ruff, mypy, tests)
         run: tools/gate.sh --no-cov
 
