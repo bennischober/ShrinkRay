@@ -1901,6 +1901,7 @@ def _encode_measured(
     from shrinkray.engine.lock import (
         EncodeBusyError,
         LockNotWritableError,
+        StaleLockNotTakenError,
         guard_encodes,
         restore_interrupted_source,
     )
@@ -2220,15 +2221,23 @@ def _encode_measured(
                 for lock_target in lock_targets:
                     try:
                         slots.enter_context(guard_encodes(lock_target, holder="encode-job"))
-                    except LockNotWritableError as e:
-                        # a library folder whose lock file can be neither
-                        # created nor found (read-only, a full disk, a share
-                        # refusing the create - round 32: os.access cannot
-                        # tell) holds no in-place run, which would need that
-                        # lock to stage or swap there: the output folder's
-                        # slot is enough. Read-only is the documented setup,
-                        # so this is not logged per file.
-                        if lock_target != source_folder or os.path.lexists(e.lock):
+                    except (LockNotWritableError, StaleLockNotTakenError) as e:
+                        # a library folder that holds no live encoder and
+                        # cannot take a lock file holds no in-place run,
+                        # which would need that lock to stage or swap there:
+                        # the output folder's slot is enough. Either no lock
+                        # file can be created and none exists (read-only, a
+                        # full disk, a share refusing the create - round 32:
+                        # os.access cannot tell), or a dead run's lock cannot
+                        # be taken aside (a read-only folder after a hard
+                        # kill, round 33). A lock file left by a failed stamp
+                        # cannot be told from a holder's and still refuses,
+                        # as does a lock that cannot be inspected. Read-only
+                        # is the documented setup, so this is not logged per
+                        # file.
+                        if lock_target != source_folder:
+                            raise
+                        if isinstance(e, LockNotWritableError) and os.path.lexists(e.lock):
                             raise
                 if partial_output is not None:
                     _claim_target(

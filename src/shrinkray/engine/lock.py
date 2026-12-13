@@ -115,6 +115,18 @@ class LockNotWritableError(EncodeSlotUnavailableError):
         self.lock = lock
 
 
+class StaleLockNotTakenError(EncodeSlotUnavailableError):
+    """Raised when a lock silent past the stale window cannot be taken away.
+
+    Its holder is dead (the window measures silence), but the folder refuses
+    the rename that takes the lock aside - a read-only folder after a hard
+    kill, typically. A subclass, so every encode path still answers "cannot
+    encode here"; a caller that only needs to know that no encoder is live
+    there (the mirrored job's source-folder slot, issue #775 round 33) can
+    tell it apart from a lock it cannot inspect.
+    """
+
+
 class LockUnreadableError(RuntimeError):
     """Raised when a lock file exists but cannot be inspected.
 
@@ -303,7 +315,7 @@ def acquire_encode_slot(output_dir: Path, holder: str = "encode") -> Path:
                 again = None
             raise EncodeBusyError(_busy_message(output_dir, lock, again or 0.0)) from None
         if outcome == "error":
-            raise EncodeSlotUnavailableError(
+            raise StaleLockNotTakenError(
                 f"could not take the stale encode lock in '{output_dir}' (see the log)"
             ) from None
         # "won" or "gone": the path is free, claim it again
