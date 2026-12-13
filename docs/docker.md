@@ -2,10 +2,11 @@
 
 Status: **built** (issue #34) **and published** (issue #165). `Dockerfile`
 defines two targets - `runtime` for deployment and `dev` for the gate - and
-`docker-compose.yml` is the deployment shape. Every `v*` tag builds the
-runtime image, smoke-tests it (boot + token-authenticated healthcheck) and
-pushes it to `ghcr.io/bennischober/shrinkray:<tag>` and `:latest` with OCI
-labels carrying the version - so the common install is `docker pull`, and the
+`docker-compose.yml` is the deployment shape. Every release tag
+([releasing.md](releasing.md)) builds the runtime image, smoke-tests it (boot +
+token-authenticated healthcheck) and pushes it to
+`ghcr.io/bennischober/shrinkray:<tag>` and `:latest` with OCI labels carrying
+the version - so the common install is `docker pull`, and the
 source build is the development path. The trade-offs recorded below are the
 ones the build actually had to respect; where a decision was made, it is
 stated with the reason.
@@ -38,7 +39,7 @@ the killed run's encode lock left to its heartbeat.
 
 ## What shipped
 
-- **Published to GHCR on release tags** (issue #165): a `v*` tag runs the
+- **Published to GHCR on release tags** (issue #165): a release tag runs the
   release job, then builds the runtime image, smoke-tests it (boot +
   token-authenticated `/api/status` healthcheck — the image must turn
   healthy before anything reaches the registry) and pushes
@@ -282,7 +283,7 @@ fresh" cost. Details below.
    systemd unit (`deploy/shrinkray.service`) was removed with the container
    path established (2026-10-25).
 4. **Registry.** ghcr.io (issue #165): the release workflow builds, smoke-tests
-   and pushes on `v*` tags; no extra secret is needed (`GITHUB_TOKEN` +
+   and pushes on release tags; no extra secret is needed (`GITHUB_TOKEN` +
    `packages: write`). Docker Hub can be added as a second push target later
    without rework if discovery ever matters.
 
