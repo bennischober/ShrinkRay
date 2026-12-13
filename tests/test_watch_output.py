@@ -1426,6 +1426,41 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
         self.assertEqual((self.out / "A" / self.movies[0].name).read_bytes(), b"AA")
 
+    def test_a_live_lock_that_cannot_be_put_back_still_refuses(self) -> None:
+        """Round 34: a lock judged stale whose holder beats just before the
+        rename is put back with os.link; on a filesystem without hard links
+        that fails and a live encoder holds the folder under a renamed lock.
+        That is not the refused-rename case, so the job never reads the
+        source unkeyed - it skips."""
+        from shrinkray.engine import lock as lock_module
+
+        job = self._watcher_jobs()[0]
+        folder = self.movies[0].parent.resolve()
+        library_lock = folder / ".shrinkray_encode.lock"
+        library_lock.write_text("1 encode-cli token", encoding="ascii")
+        os.utime(library_lock, (0, 0))  # judged stale
+        real_rename = os.rename
+
+        def holder_beats_first(src, dst, *args, **kwargs):
+            if Path(src) == library_lock:
+                os.utime(library_lock)  # the live holder's heartbeat
+            return real_rename(src, dst, *args, **kwargs)
+
+        def no_hard_links(*args, **kwargs):
+            raise PermissionError(1, "Operation not permitted")
+
+        try:
+            with (
+                patch.object(lock_module.os, "rename", side_effect=holder_beats_first),
+                patch.object(lock_module.os, "link", side_effect=no_hard_links),
+            ):
+                held = self._run(job, encode=AssertionError("never beside a live holder"))
+        finally:
+            for leftover in folder.glob(".shrinkray_encode.lock*"):
+                leftover.unlink()
+        self.assertEqual(held["outcomes"][0]["state"], "skipped")
+        self.assertIn("could not take the stale encode lock", held["outcomes"][0]["error"])
+
     def test_a_job_for_this_starts_output_folder_runs(self) -> None:
         """The check lets a job through when its folder is the one this start
         validated."""
