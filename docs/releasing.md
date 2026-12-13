@@ -51,8 +51,8 @@ Use a maintenance branch only when the latest release needs a fix now (a securit
 2. **The backport.** The fix lands on `main` first, through the normal process.
    - Branch `backport/X.Y/<N>-<slug>` from `release/X.Y`, then run `git cherry-pick -x -m 1 <the PR's merge commit>`. PRs land as merge commits, and `-m 1` takes the PR's net change.
    - Move the CHANGELOG bullet into the branch's `## [Unreleased]`.
-   - The backport PR says `Refs #N`, not `Closes #N`, and a human merges it.
+   - The backport PR targets the maintenance branch (`gh pr create --base release/X.Y`), says `Refs #N`, not `Closes #N`, and a human merges it.
 3. **The patch.** Cut and tag on `release/X.Y` as above.
-4. **Back to `main`.** A PR on `main` brings the release over: the `## [X.Y.Z]` section and its link reference, the shipped bullets removed from `main`'s `## [Unreleased]`, and the version files and README pin set to `X.Y.Z`.
+4. **Back to `main`.** A PR on `main` brings the release over: the `## [X.Y.Z]` section and its link reference, the shipped bullets removed from `main`'s `## [Unreleased]`, and the version files, `uv.lock` (run `uv lock`) and the README pin set to `X.Y.Z`.
 
 The branch is never merged into `main`, and it ends when the next minor ships.
