@@ -1900,8 +1900,6 @@ def _encode_measured(
     from shrinkray.config import refresh_config
     from shrinkray.engine.lock import (
         EncodeBusyError,
-        LockNotWritableError,
-        StaleLockNotTakenError,
         guard_encodes,
         restore_interrupted_source,
     )
@@ -2201,44 +2199,20 @@ def _encode_measured(
             # is the one key the CLI, the watcher and this job can all agree on.
             # A library root is not an identity - a job on /media and a watcher
             # on /media/Movies take two different locks for one file (#379).
-            # Two-directory mode keys on the output directory it writes into,
-            # and the mirrored resident mode (issue #775 round 31) ALSO on the
-            # movie's folder: a manual in-place CLI run of the same file keys
-            # there, and would otherwise swap the source under this read.
-            # Sorted, as the CLI's --replace takes its two, so the two lock
-            # orders agree. Per movie, never nested.
-            source_folder = movie.parent.resolve() if layout is not None else None
-            lock_targets = (
-                [movie.parent]
-                if in_place
-                else sorted({output_dir.resolve(), source_folder})
-                if source_folder is not None
-                else [output_dir]
-            )
+            # Two-directory mode, the mirrored resident mode included, keys on
+            # the output directory it writes into: with the variable set,
+            # nothing - not even a lock file - is written under the library
+            # (issue #775's Expected; round 35 withdrew rounds 31-34's
+            # source-folder slot, which wrote one). A manual in-place CLI run
+            # on a writable library is not coordinated with these jobs
+            # (docs/docker.md). Per movie, never nested.
+            lock_target = movie.parent if in_place else output_dir
             # the [i/N] prefix covers the record and swap lines too (issue
             # #471 round 1, finding 4): they are per-file lines
-            with file_scope(index + 1, total), contextlib.ExitStack() as slots:
-                for lock_target in lock_targets:
-                    try:
-                        slots.enter_context(guard_encodes(lock_target, holder="encode-job"))
-                    except (LockNotWritableError, StaleLockNotTakenError) as e:
-                        # a library folder that holds no live encoder and
-                        # cannot take a lock file holds no in-place run,
-                        # which would need that lock to stage or swap there:
-                        # the output folder's slot is enough. Either no lock
-                        # file can be created and none exists (read-only, a
-                        # full disk, a share refusing the create - round 32:
-                        # os.access cannot tell), or a dead run's lock cannot
-                        # be taken aside (a read-only folder after a hard
-                        # kill, round 33). A lock file left by a failed stamp
-                        # cannot be told from a holder's and still refuses,
-                        # as does a lock that cannot be inspected. Read-only
-                        # is the documented setup, so this is not logged per
-                        # file.
-                        if lock_target != source_folder:
-                            raise
-                        if isinstance(e, LockNotWritableError) and os.path.lexists(e.lock):
-                            raise
+            with (
+                file_scope(index + 1, total),
+                guard_encodes(lock_target, holder="encode-job"),
+            ):
                 if partial_output is not None:
                     _claim_target(
                         connection, movie, target, overwrite=bool(payload.get("overwrite"))

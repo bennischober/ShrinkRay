@@ -115,20 +115,6 @@ class LockNotWritableError(EncodeSlotUnavailableError):
         self.lock = lock
 
 
-class StaleLockNotTakenError(EncodeSlotUnavailableError):
-    """Raised when a lock silent past the stale window cannot be taken away.
-
-    Its holder is dead (the window measures silence), but the folder refuses
-    the rename that takes the lock aside - a read-only folder after a hard
-    kill, typically. Raised only for that refused rename: a lock renamed
-    aside that then cannot be inspected, or a live one that cannot be put
-    back, is a plain EncodeSlotUnavailableError (a holder may be live). A subclass, so every encode path still answers "cannot
-    encode here"; a caller that only needs to know that no encoder is live
-    there (the mirrored job's source-folder slot, issue #775 round 33) can
-    tell it apart from a lock it cannot inspect.
-    """
-
-
 class LockUnreadableError(RuntimeError):
     """Raised when a lock file exists but cannot be inspected.
 
@@ -316,13 +302,6 @@ def acquire_encode_slot(output_dir: Path, holder: str = "encode") -> Path:
             except LockUnreadableError:
                 again = None
             raise EncodeBusyError(_busy_message(output_dir, lock, again or 0.0)) from None
-        if outcome == "refused":
-            # only a refused rename: the lock is still at its path, silent
-            # past the window, and the folder would not let it be taken
-            # aside (issue #775 round 34)
-            raise StaleLockNotTakenError(
-                f"could not take the stale encode lock in '{output_dir}' (see the log)"
-            ) from None
         if outcome == "error":
             raise EncodeSlotUnavailableError(
                 f"could not take the stale encode lock in '{output_dir}' (see the log)"
@@ -344,10 +323,8 @@ def _steal(lock: Path) -> str:
 
     Returns:
         str: "won" (the path is free), "gone" (someone else took it), "live"
-            (the holder beat in the meantime and its lock was restored),
-            "refused" (the rename was refused: the lock is untouched at its
-            path; logged), or "error" (renamed aside, then it could not be
-            inspected or restored - a holder may be live; logged).
+            (the holder beat in the meantime and its lock was restored), or
+            "error" (the lock could not be inspected or restored; it is logged).
     """
     taken = lock.with_name(f"{lock.name}.stale.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
@@ -356,7 +333,7 @@ def _steal(lock: Path) -> str:
         return "gone"
     except OSError as e:
         log_error(f"Could not take the stale encode lock '{lock}' ({e}).")
-        return "refused"
+        return "error"
     try:
         silence = _silence_seconds(taken)
     except LockUnreadableError as e:

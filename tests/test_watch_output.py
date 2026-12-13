@@ -1299,167 +1299,28 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertNotIn("queue it again", outcome["error"])
         self.assertEqual(sorted(p.name for p in self.movies[0].parent.iterdir()), before)
 
-    def test_a_mirrored_job_waits_for_an_in_place_run_in_the_source_folder(self) -> None:
-        """Round 31: a manual in-place CLI run keys its slot on the movie's
-        folder; the mirrored job takes that slot too, so the two never run on
-        one source at once."""
-        from shrinkray.engine.lock import acquire_encode_slot, release_encode_slot
-
+    def test_a_mirrored_job_writes_nothing_under_the_library(self) -> None:
+        """Round 35: with the variable set nothing is written under the
+        library - not a lock file either (issue #775's Expected); the job's
+        encode slot is the output folder's."""
         job = self._watcher_jobs()[0]
-        movie_a = self.movies[0]
-        cli = acquire_encode_slot(movie_a.parent.resolve(), "encode-cli")
-        try:
-            busy = self._run(job, encode=AssertionError("no encode beside a live in-place run"))
-        finally:
-            release_encode_slot(cli)
-        self.assertEqual(busy["outcomes"][0]["state"], "skipped")
-        self.assertIn(str(movie_a.parent.resolve()), busy["outcomes"][0]["error"])
-
-    def test_a_library_folder_refusing_the_lock_file_still_encodes(self) -> None:
-        """Round 32: whether the library folder takes a lock file is decided
-        by trying, never by os.access (which says writable for a read-only
-        Windows folder or a share refusing the create). A folder whose lock
-        file can be neither created nor found holds no in-place run, so the
-        job encodes under the output folder's slot alone; a lock file that
-        exists there still refuses."""
-        import errno
-
+        before = sorted(p.relative_to(self.library) for p in self.library.rglob("*"))
         from shrinkray.engine import lock as lock_module
 
-        job = self._watcher_jobs()[0]
-        movie_a = self.movies[0]
-        refused = movie_a.parent.resolve() / ".shrinkray_encode.lock"
-        real_open = os.open
+        slots: list[Path] = []
+        real_guard = lock_module.guard_encodes
 
-        def open_refusing_the_library_lock(path, flags, *args):
-            # as a share refusing the create: EACCES unless the file exists,
-            # where a real O_CREAT|O_EXCL answers EEXIST first
-            if Path(path) == refused and flags & os.O_CREAT and not os.path.lexists(path):
-                raise PermissionError(errno.EACCES, "refused by the share", str(path))
-            return real_open(path, flags, *args)
+        def recording_guard(target, *args, **kwargs):
+            slots.append(Path(target))
+            return real_guard(target, *args, **kwargs)
 
-        with (
-            patch.object(lock_module.os, "access", return_value=True),
-            patch.object(lock_module.os, "open", side_effect=open_refusing_the_library_lock),
-        ):
-            encoded = self._run(job)
-        self.assertEqual(encoded["outcomes"][0]["state"], "encoded")
-        self.assertFalse(os.path.lexists(refused))
-
-        # a live lock file in that folder (another run's) is never ignored;
-        # a real O_CREAT|O_EXCL answers EEXIST, so this is the busy path
-        refused.write_text("1 encode-cli token", encoding="ascii")
-        try:
-            with patch.object(lock_module.os, "open", side_effect=open_refusing_the_library_lock):
-                held = self._run(job, encode=AssertionError("never beside a lock file"))
-        finally:
-            refused.unlink()
-        self.assertEqual(held["outcomes"][0]["state"], "skipped")
-
-    def test_a_lock_left_by_a_failed_stamp_in_the_library_folder_refuses(self) -> None:
-        """Round 33: the lexists clause. The lock file is created but its
-        stamp cannot be written and its removal fails, so LockNotWritableError
-        arrives WITH a lock file in the folder - which cannot be told from a
-        holder's. The job skips; it never encodes beside it."""
-        from shrinkray.engine import lock as lock_module
-
-        job = self._watcher_jobs()[0]
-        library_lock = self.movies[0].parent.resolve() / ".shrinkray_encode.lock"
-        real_open, real_fdopen, real_unlink = os.open, os.fdopen, Path.unlink
-        lock_fds: set[int] = set()
-
-        def track_the_library_lock(path, flags, *args):
-            fd = real_open(path, flags, *args)
-            if Path(path) == library_lock:
-                lock_fds.add(fd)
-            return fd
-
-        def no_space_for_the_stamp(fd, *args, **kwargs):
-            if fd in lock_fds:
-                lock_fds.discard(fd)  # closed next: its number is reused
-                raise OSError(28, "No space left on device")
-            return real_fdopen(fd, *args, **kwargs)
-
-        def the_lock_stays(path, missing_ok=False):
-            if path == library_lock:
-                raise PermissionError("cannot remove it")
-            return real_unlink(path, missing_ok=missing_ok)
-
-        try:
-            with (
-                patch.object(lock_module.os, "open", side_effect=track_the_library_lock),
-                patch.object(lock_module.os, "fdopen", side_effect=no_space_for_the_stamp),
-                patch.object(Path, "unlink", autospec=True, side_effect=the_lock_stays),
-            ):
-                held = self._run(job, encode=AssertionError("never beside a lock file"))
-        finally:
-            library_lock.unlink(missing_ok=True)
-        self.assertEqual(held["outcomes"][0]["state"], "skipped")
-        self.assertIn(
-            f"could not write the encode lock '{library_lock}'", held["outcomes"][0]["error"]
-        )
-
-    def test_a_dead_lock_in_a_read_only_library_folder_does_not_block_it(self) -> None:
-        """Round 33: a hard-killed in-place run leaves its lock; after the
-        switch to a read-only library that lock is silent past the window but
-        cannot be taken aside. No encoder is live there, so the job encodes
-        under the output folder's slot; the dead lock stays (the folder is
-        read-only)."""
-        from shrinkray.engine import lock as lock_module
-
-        job = self._watcher_jobs()[0]
-        library_lock = self.movies[0].parent.resolve() / ".shrinkray_encode.lock"
-        library_lock.write_text("999999 encode-cli deadbeef", encoding="ascii")
-        os.utime(library_lock, (0, 0))  # silent far past the stale window
-        real_rename = os.rename
-
-        def read_only_folder(src, dst, *args, **kwargs):
-            if Path(src) == library_lock:
-                raise PermissionError(13, "Read-only file system", str(src))
-            return real_rename(src, dst, *args, **kwargs)
-
-        try:
-            with patch.object(lock_module.os, "rename", side_effect=read_only_folder):
-                result = self._run(job)
-        finally:
-            library_lock.unlink(missing_ok=True)
+        with patch.object(lock_module, "guard_encodes", side_effect=recording_guard):
+            result = self._run(job)
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
-        self.assertEqual((self.out / "A" / self.movies[0].name).read_bytes(), b"AA")
-
-    def test_a_live_lock_that_cannot_be_put_back_still_refuses(self) -> None:
-        """Round 34: a lock judged stale whose holder beats just before the
-        rename is put back with os.link; on a filesystem without hard links
-        that fails and a live encoder holds the folder under a renamed lock.
-        That is not the refused-rename case, so the job never reads the
-        source unkeyed - it skips."""
-        from shrinkray.engine import lock as lock_module
-
-        job = self._watcher_jobs()[0]
-        folder = self.movies[0].parent.resolve()
-        library_lock = folder / ".shrinkray_encode.lock"
-        library_lock.write_text("1 encode-cli token", encoding="ascii")
-        os.utime(library_lock, (0, 0))  # judged stale
-        real_rename = os.rename
-
-        def holder_beats_first(src, dst, *args, **kwargs):
-            if Path(src) == library_lock:
-                os.utime(library_lock)  # the live holder's heartbeat
-            return real_rename(src, dst, *args, **kwargs)
-
-        def no_hard_links(*args, **kwargs):
-            raise PermissionError(1, "Operation not permitted")
-
-        try:
-            with (
-                patch.object(lock_module.os, "rename", side_effect=holder_beats_first),
-                patch.object(lock_module.os, "link", side_effect=no_hard_links),
-            ):
-                held = self._run(job, encode=AssertionError("never beside a live holder"))
-        finally:
-            for leftover in folder.glob(".shrinkray_encode.lock*"):
-                leftover.unlink()
-        self.assertEqual(held["outcomes"][0]["state"], "skipped")
-        self.assertIn("could not take the stale encode lock", held["outcomes"][0]["error"])
+        self.assertEqual(slots, [self.out])
+        self.assertEqual(
+            sorted(p.relative_to(self.library) for p in self.library.rglob("*")), before
+        )
 
     def test_a_job_for_this_starts_output_folder_runs(self) -> None:
         """The check lets a job through when its folder is the one this start
