@@ -3,8 +3,9 @@
 The image runs either mode: with no arguments it starts the resident server,
 with arguments it runs one CLI command and exits. Health only means something
 for the server - "/api/status answers 200 and says the job worker and the
-watcher are both running" (issue #773; a deliberate pause is not a failure) -
-so a one-shot container (no server, usually no token) reports healthy instead
+watcher are both running, or says "starting" while the boot's recovery walk
+holds both back" (issue #773; a deliberate pause is not a failure) - so a
+one-shot container (no server, usually no token) reports healthy instead
 of turning `unhealthy` for the hours an encode takes. PID 1's argv tells the
 two apart: the server is the `serve` command (or its hidden `app` alias).
 
