@@ -2260,11 +2260,14 @@ def _supervise_cycle(
         else:
             if not state.start_unless_shutting_down(lambda: start_watch(state, roots, output_dir)):
                 return
-            if state.watch_thread is None or not state.watch_thread.is_alive():
-                log(
-                    "Supervisor: the watcher did not restart; the reason is in"
-                    " WATCHER_ERROR and the log line above"
-                )
+            # logged like the worker's restart (round 9): whether the new
+            # thread then refuses (another watcher holds the lock) is known
+            # only after the start returns, so watch() reports a refusal
+            # itself, in the log and in WATCHER_ERROR
+            log(
+                "Supervisor: restarted the dead watcher (a refusal is logged by the"
+                " watcher and kept in the status)"
+            )
         entry.last_restart = now
         entry.streak = 0
         entry.backoff = min(entry.backoff * 2.0, SUPERVISOR_MAX_BACKOFF_SECONDS)

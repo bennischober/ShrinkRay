@@ -1122,13 +1122,22 @@ class TestTheSupervisorRestartsDeadThreads(unittest.TestCase):
         def fake_start_watch(state: AppState, roots: list[Path], output_dir: Path | None) -> None:
             state.watch_thread = mock.Mock(is_alive=lambda: True)
 
-        with mock.patch.object(
-            app_module, "start_watch", side_effect=fake_start_watch
-        ) as start_watch:
+        with (
+            mock.patch.object(
+                app_module, "start_watch", side_effect=fake_start_watch
+            ) as start_watch,
+            mock.patch.object(app_module, "log") as log_mock,
+        ):
             app_module._supervise_cycle(
                 state, [Path(self.tmp.name)], None, memory, time.monotonic()
             )
         start_watch.assert_called_once_with(state, [Path(self.tmp.name)], None)
+        # round 9: the restart is announced, like the worker's - never left to
+        # a racy is-alive check right after the start
+        lines = [str(call.args[0]) for call in log_mock.call_args_list if call.args]
+        self.assertTrue(
+            any(line.startswith("Supervisor: restarted the dead watcher") for line in lines), lines
+        )
 
     def test_a_failing_cycle_does_not_end_the_supervisor(self) -> None:
         """Issue #773 review, finding 4: one unexpected exception inside a
