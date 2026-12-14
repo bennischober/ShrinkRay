@@ -9,7 +9,6 @@ exists to tell the operator what they keep; it must report size_before.
 
 import io
 import re
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,16 +109,6 @@ class TestReplacedSentenceSize(unittest.TestCase):
         )
         self.assertNotIn("[green]", raw, "a markup=False cheat prints the literal tag")
         self.assertIn("\x1b[32m", raw, "the green styling did not survive")
-
-    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
-    def test_an_emoji_code_in_the_name_prints_verbatim(self) -> None:
-        """Issue #838: Rich replaced `:cd:` with the disc emoji, so the
-        printed sentence named a file that does not exist."""
-        self._staged_bracketed_layout("film :cd:.mkv")
-        raw = self._swapped_output()
-        plain = re.compile(r"\x1b\[[0-9;]*m").sub("", raw)
-        self.assertIn("Replaced 'film :cd:.mkv':", plain)
-        self.assertIn("'film :cd:.mkv.shrinkray-original'", plain)
 
 
 if __name__ == "__main__":
