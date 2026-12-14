@@ -1,5 +1,6 @@
 """Encode engine tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -1477,6 +1478,186 @@ class TestEncodeLock(unittest.TestCase):
                 self.assertEqual(captured["subtitle_languages"], [])
             finally:
                 connection.close()
+
+    def test_encode_summary_counts_and_exit_code(self):
+        """The run ends with one honest closing line and exits 1 when any
+        file failed (issue #792): a failure used to be logged and the command
+        still exited 0 with no summary at all."""
+        import tempfile
+
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "movies"
+            lib.mkdir()
+            out = root / "out"
+            first = lib / "first.mkv"
+            second = lib / "second.mkv"
+            first.write_bytes(b"x" * 16)
+            second.write_bytes(b"x" * 16)
+            calls = {"n": 0}
+
+            def fake_quality(movie_in, output_file, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+                    Path(output_file).write_bytes(b"y" * 8)
+                    return QualityResult(
+                        input=movie_in,
+                        output=output_file,
+                        success=True,
+                        chosen_crf=20,
+                        achieved_vmaf=96.0,
+                        input_size=1024**3,
+                        output_size=512 * 1024**2,
+                    )
+                return QualityResult(
+                    input=movie_in,
+                    output=output_file,
+                    success=False,
+                    error="boom",
+                    input_size=1024**3,
+                    output_size=0,
+                )
+
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch(
+                    "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                ),
+                mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib), str(out)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn(
+                "Encoded 1 file(s), skipped 0, failed 1: 2.00 GB -> 1.50 GB "
+                f"(25.0% saved). Sources are untouched; outputs are in '{out}'.",
+                result.output,
+            )
+            self.assertEqual(first.read_bytes(), b"x" * 16, "the source was touched")
+            self.assertEqual(second.read_bytes(), b"x" * 16, "the source was touched")
+
+    def test_encode_summary_of_an_all_skipped_run(self):
+        """A run where every file is skipped still ends with the honest
+        summary and exits 0 (issue #792)."""
+        import tempfile
+
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "movies"
+            lib.mkdir()
+            out = root / "out"
+            for name in ("first.mkv", "second.mkv"):
+                (lib / name).write_bytes(b"x" * 16)
+
+            def fake_quality(movie_in, output_file, **kwargs):
+                return QualityResult(
+                    input=movie_in,
+                    output=output_file,
+                    success=False,
+                    skipped_reason="no size gain",
+                    input_size=1024**3,
+                )
+
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch(
+                    "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                ),
+                mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib), str(out)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn(
+                "Encoded 0 file(s), skipped 2, failed 0: 2.00 GB -> 2.00 GB "
+                "(0.0% saved). No file was encoded; every source is untouched.",
+                result.output,
+            )
+
+    def test_encode_summary_is_absent_on_a_dry_run(self):
+        """A --dry-run never reaches the loop, so it prints no summary and
+        exits 0 (issue #792)."""
+        import tempfile
+
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "movies"
+            lib.mkdir()
+            out = root / "out"
+            (lib / "first.mkv").write_bytes(b"x" * 16)
+
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch("shrinkray.engine.pipeline.encode_with_quality") as fake_quality,
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib), str(out), "--dry-run"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertNotIn("file(s), skipped", result.output)
+            fake_quality.assert_not_called()
+
+    def test_encode_summary_is_not_printed_on_a_cancel(self):
+        """A cancel keeps its old behaviour: exit 1, no closing line - the
+        summary would claim a run that did not finish (issue #792)."""
+        import tempfile
+
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "movies"
+            lib.mkdir()
+            out = root / "out"
+            movie = lib / "first.mkv"
+            movie.write_bytes(b"x" * 16)
+            cancelled = threading.Event()
+            cancelled.set()
+
+            def fake_quality(movie_in, output_file, **kwargs):
+                return QualityResult(
+                    input=movie_in,
+                    output=output_file,
+                    success=True,
+                    chosen_crf=20,
+                    achieved_vmaf=96.0,
+                    input_size=1024**3,
+                    output_size=512 * 1024**2,
+                )
+
+            @contextlib.contextmanager
+            def fake_cancel_scope():
+                yield cancelled
+
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch(
+                    "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                ),
+                mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+                mock.patch(
+                    "shrinkray.__main__._cancel_on_terminal_close",
+                    side_effect=fake_cancel_scope,
+                ),
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib), str(out)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertNotIn("file(s), skipped", result.output)
+            self.assertEqual(movie.read_bytes(), b"x" * 16, "the source was touched")
 
     def test_build_vmaf_command_subsample(self):
         """n_subsample lands in the filtergraph only when > 1 (None/0/1

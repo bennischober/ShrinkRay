@@ -293,6 +293,10 @@ next start, and movies whose quality target is unreachable (e.g. already-efficie
 HEVC) or that would not shrink are remembered — future runs do not re-probe them.
 A stateless run (no `--db`) records nothing and decides every file afresh.
 
+**Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
+when at least one file failed. Every run ends with one summary line (encoded,
+skipped, failed and the byte totals), and a failed file is left untouched.
+
 ### `plan` — look before you leap
 
 ```bash

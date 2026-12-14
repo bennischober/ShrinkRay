@@ -46,6 +46,16 @@ class TestMain(unittest.TestCase):
         for command in ("encode", "plan", "serve", "retained", "doctor"):
             self.assertIn(command, proc.stdout)
 
+    def test_encode_help_summary_documents_the_exit_codes(self) -> None:
+        """`encode --help` states the exit codes the run now returns
+        (issue #792): 0 when every file was encoded or skipped, 1 when at
+        least one file failed."""
+        result = CliRunner().invoke(app, ["encode", "--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        text = " ".join(result.output.split())
+        self.assertIn("Exit code 0", text)
+        self.assertIn("at least one file failed", text)
+
     def test_get_category(self):
         from shrinkray.__main__ import get_category
 
