@@ -258,6 +258,81 @@ class TestDoctorCli(unittest.TestCase):
             self.assertEqual(result.exit_code, 1, result.output)
             self.assertIn(service.retained_recover_command(folder), out.getvalue().splitlines())
 
+    def test_the_no_database_line_prints_a_bracketed_db_path_verbatim(self) -> None:
+        """Issue #838: the styled no-database line escapes the db path - a
+        bracketed folder name is data, the [green] tag is style."""
+        import io
+
+        from rich.console import Console
+
+        missing = Path(self.tmp.name) / "[x265]" / "fresh.db"
+        out = io.StringIO()
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+            patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["doctor", "--db", str(missing)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"No database found at '{missing}'", out.getvalue())
+
+    def test_a_toolchain_problem_prints_a_bracketed_path_verbatim(self) -> None:
+        """Issue #838: a toolchain problem is interpolated into a styled
+        [red] line - the path it names is data, not markup."""
+        import io
+
+        from rich.console import Console
+
+        missing = Path(self.tmp.name) / "fresh.db"
+        out = io.StringIO()
+        with (
+            patch(
+                "shrinkray.service.all_problems",
+                return_value=["ffprobe missing at /opt/[x265]/bin/ffprobe"],
+            ),
+            patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+            patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["doctor", "--db", str(missing)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("ffprobe missing at /opt/[x265]/bin/ffprobe", out.getvalue())
+
+    def test_the_scratch_findings_table_prints_bracketed_cells_verbatim(self) -> None:
+        """Issue #838: the doctor's scratch-debris table carries paths and
+        details that are data - the cells are plain Text, never markup."""
+        import io
+
+        from rich.console import Console
+
+        from shrinkray.service import DoctorFinding
+
+        missing = Path(self.tmp.name) / "fresh.db"
+        movie_path = str(Path(self.tmp.name) / "[x265]" / "probe-1")
+        finding = DoctorFinding(
+            movie=movie_path,
+            issue="debris",
+            detail="leftover [x265] workdir",
+        )
+        out = io.StringIO()
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.service.stale_scratch_findings", return_value=[finding]),
+            patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["doctor", "--db", str(missing)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn(movie_path, out.getvalue())
+        self.assertIn("leftover [x265] workdir", out.getvalue())
+
     def test_doctor_without_a_database_checks_the_toolchain_only(self):
         """Issue #241: a fresh install has no database, and 'run doctor' is
         the last install step - the toolchain check must run WITHOUT a
@@ -1236,6 +1311,24 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn(f"{source}: restored the original", out.getvalue().splitlines())
 
+    def test_the_no_swap_line_prints_a_bracketed_dir_verbatim(self) -> None:
+        """Issue #838: the styled no-swap line escapes the directory - a
+        bracketed folder name is data, the [green] tag is style."""
+        import io
+
+        from rich.console import Console
+
+        empty = self.root / "[x265] films"
+        empty.mkdir()
+        out = io.StringIO()
+        with patch(
+            "shrinkray.__main__.console",
+            Console(file=out, width=200, color_system=None),
+        ):
+            result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(empty)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"No interrupted swap in '{empty}'.", out.getvalue())
+
     def test_a_path_that_is_not_a_folder_exits_1(self) -> None:
         """Round 10: a mistyped --dir walks nothing and must not read as a
         clean folder ("No interrupted swap", exit 0)."""
@@ -1971,6 +2064,62 @@ class TestRetainedCommand(unittest.TestCase):
         )
         self.assertNotIn("scan", text, "the CLI defines no scan command (issue #524)")
 
+    def test_a_bracketed_retained_path_prints_verbatim(self) -> None:
+        """Issue #838: retained list rows are whole-data lines - markup tags
+        and emoji codes in a retained path must survive verbatim."""
+        import io
+
+        from rich.console import Console
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "meta.db"
+            connection = db.connect(db_file)
+            try:
+                retained = root / "film [x265].mkv.shrinkray-original"
+                db.add_retained(
+                    connection,
+                    root / "film [x265].mkv",
+                    retained,
+                    encode_id=None,
+                    size_before=1024**3,
+                    size_after=512 * 1024**2,
+                )
+                emoji_retained = root / "Disc:one:.shrinkray-original"
+                db.add_retained(
+                    connection,
+                    root / "Disc:one:.mkv",
+                    emoji_retained,
+                    encode_id=None,
+                    size_before=1024**3,
+                    size_after=512 * 1024**2,
+                )
+                # an unmatched closing tag: a folder named "[" containing
+                # "x265]" reads "/[/x265]/" - as markup that was a
+                # MarkupError aborting the whole command
+                closing_retained = root / "[" / "x265]" / "film.mkv.shrinkray-original"
+                db.add_retained(
+                    connection,
+                    root / "[" / "x265]" / "film.mkv",
+                    closing_retained,
+                    encode_id=None,
+                    size_before=1024**3,
+                    size_after=512 * 1024**2,
+                )
+            finally:
+                connection.close()
+            out = io.StringIO()
+            with patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ):
+                result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn(str(retained), out.getvalue())
+            self.assertIn("1.00 GB -> 0.50 GB", out.getvalue())
+            self.assertIn(str(emoji_retained), out.getvalue())
+            self.assertIn(str(closing_retained), out.getvalue())
+
 
 class TestThreadsHelp(unittest.TestCase):
     """The --threads help states the fallback the code performs, and no help
@@ -1999,3 +2148,29 @@ class TestThreadsHelp(unittest.TestCase):
         self.assertEqual(cap_threads(4), 4)
         self.assertIsNone(cap_threads(0))
         self.assertIsNone(cap_threads(None))
+
+
+class TestProgressDescriptionColumn(unittest.TestCase):
+    """Issue #838: the progress bar's description column parsed markup and
+    emoji, so a movie named 'film [x265].mkv' lost its bracket segment and
+    ':one:' turned into an emoji on the bar."""
+
+    def test_the_description_column_prints_a_bracketed_name_verbatim(self) -> None:
+        import io
+
+        from rich.console import Console
+        from rich.progress import Progress, TextColumn
+
+        from shrinkray.__main__ import _PROGRESS_COLUMNS
+
+        column = next(c for c in _PROGRESS_COLUMNS if isinstance(c, TextColumn))
+        with Progress(
+            column,
+            console=Console(file=io.StringIO(), width=200, color_system=None),
+            transient=True,
+        ) as progress:
+            task_id = progress.add_task("Waiting...", total=100)
+            progress.update(task_id, description="Encoding 'film [x265].mkv' :one:")
+            text = column.render(progress.tasks[0])
+        self.assertIn("film [x265].mkv", text.plain)
+        self.assertIn(":one:", text.plain)
