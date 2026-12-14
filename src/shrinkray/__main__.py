@@ -938,6 +938,7 @@ def plan(
         table.add_column("Note", max_width=40, overflow="fold")
 
         total_input = total_output = 0
+        skipped_n = 0
         plans: list = []
         errors = 0
         waits = 0
@@ -1030,7 +1031,12 @@ def plan(
                     "-",
                     result.skipped_reason,
                 )
+                # a gate skip carries its real size with no output: counting
+                # only the input made every skipped movie read as fully saved
+                # (#788)
                 total_input += result.input_size
+                total_output += result.input_size
+                skipped_n += 1
                 continue
 
             est_gb = result.output_size / 1024**3
@@ -1070,10 +1076,15 @@ def plan(
                 log_error(f"None of the {errors} movie(s) could be planned; see the errors above.")
                 raise typer.Exit(1)
         if total_input > 0 and total_output > 0:
+            # the percentage comes from the byte totals, not the rounded GB
+            # strings (#788)
+            saved = round((1 - total_output / total_input) * 100, 1)
             console.print(
-                f"[green]Plan: {len(plans)} movies, estimated total "
-                f"{total_input / 1024**3:.2f} GB -> {total_output / 1024**3:.2f} GB "
-                f"({round((1 - total_output / total_input) * 100, 1)}% saved)[/green]"
+                f"[green]Plan: {len(plans)} of {len(movies)} movies "
+                f"({len(plans) - skipped_n} to encode, {skipped_n} skipped); "
+                f"estimated total {total_input / 1024**3:.2f} GB -> "
+                f"{total_output / 1024**3:.2f} GB ({saved}% saved)[/green]",
+                soft_wrap=True,
             )
         if any(r.hdr and r.skipped_reason is None for r in plans):
             # the HDR estimate bias (issue #98): say so where the estimate is shown

@@ -178,5 +178,109 @@ class TestPlanNoTable(unittest.TestCase):
         self.assertGreaterEqual(row[0], 1, "no plan decision was recorded")
 
 
+class TestPlanSummaryTotals(unittest.TestCase):
+    """The closing summary counts a skipped movie at its real size on both
+    sides (#788): a gate skip carries the input size and no output, so adding
+    only its input made every skipped file read as fully saved."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.a = self.root / "a.mkv"
+        self.a.write_bytes(b"x" * 8)
+        os.utime(self.a, (0, 0))
+        self.b = self.root / "b.mkv"
+        self.b.write_bytes(b"x" * 8)
+        os.utime(self.b, (0, 0))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, *argv: str) -> str:
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            result = runner.invoke(app, list(argv))
+            return result.output
+        finally:
+            os.chdir(previous)
+
+    def test_plan_summary_counts_skipped_movies_on_both_totals(self) -> None:
+        def fake_plan(movie: Path, **kwargs: object) -> QualityResult:
+            if movie.name == "a.mkv":
+                return QualityResult(
+                    input=movie,
+                    output=movie,
+                    success=False,
+                    skipped_reason="too short",
+                    input_size=1024**3,
+                )
+            return QualityResult(
+                input=movie,
+                output=movie,
+                success=True,
+                chosen_crf=22,
+                achieved_vmaf=95.2,
+                input_size=1024**3,
+                output_size=512 * 1024**2,
+            )
+
+        with (
+            _toolchain_present(),
+            patch("shrinkray.engine.plan.plan_quality", side_effect=fake_plan),
+        ):
+            output = self._run("plan", str(self.root), "--no-table")
+        self.assertIn(
+            "Plan: 2 of 2 movies (1 to encode, 1 skipped); estimated total "
+            "2.00 GB -> 1.50 GB (25.0% saved)",
+            output,
+        )
+
+    def test_plan_summary_with_every_movie_skipped_reports_zero_saving(self) -> None:
+        def fake_plan(movie: Path, **kwargs: object) -> QualityResult:
+            return QualityResult(
+                input=movie,
+                output=movie,
+                success=False,
+                skipped_reason="too short",
+                input_size=1024**3,
+            )
+
+        with (
+            _toolchain_present(),
+            patch("shrinkray.engine.plan.plan_quality", side_effect=fake_plan),
+        ):
+            output = self._run("plan", str(self.a), "--no-table")
+        self.assertIn(
+            "Plan: 1 of 1 movies (0 to encode, 1 skipped); estimated total "
+            "1.00 GB -> 1.00 GB (0.0% saved)",
+            output,
+        )
+
+    def test_plan_summary_percent_is_computed_from_bytes_not_rounded_gb(self) -> None:
+        def fake_plan(movie: Path, **kwargs: object) -> QualityResult:
+            return QualityResult(
+                input=movie,
+                output=movie,
+                success=True,
+                chosen_crf=22,
+                achieved_vmaf=95.2,
+                input_size=1_000_000_000,
+                output_size=500_000_000,
+            )
+
+        with (
+            _toolchain_present(),
+            patch("shrinkray.engine.plan.plan_quality", side_effect=fake_plan),
+        ):
+            output = self._run("plan", str(self.a), "--no-table")
+        # the two-decimal GB strings would give 49.5% here; the integer byte
+        # totals give 50.0%
+        self.assertIn("0.93 GB -> 0.47 GB (50.0% saved)", output)
+
+
 if __name__ == "__main__":
     unittest.main()
