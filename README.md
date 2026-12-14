@@ -297,7 +297,9 @@ A stateless run (no `--db`) records nothing and decides every file afresh.
 when at least one file failed or the run was cancelled or aborted. A run that
 completes ends with one summary line (encoded, skipped, failed and the byte
 totals); a `--dry-run`, a cancelled or an aborted run prints none. A failed file
-is left untouched.
+is left untouched, except when a swap moved the original aside and could neither
+put the new file in place nor restore the original: the source's path is then
+empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
 
 ### `plan` — look before you leap
 

@@ -45,6 +45,7 @@ from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
     STAGING_DIR_PREFIX,
+    retained_path_for,
     staging_only,
     staging_only_reason,
     swap_interrupted,
@@ -802,12 +803,15 @@ def _record_encodes(
                                 if swapped:
                                     encoded_count += 1
                                     bytes_after += result.output_size
-                                elif not movie.exists():
+                                elif not movie.exists() and retained_path_for(movie).exists():
                                     # a swap whose move into place AND restore
                                     # both failed left the source's path empty
                                     # (the original survives only under its
                                     # retained name; the swap logged where):
-                                    # a failure, never an untouched skip
+                                    # a failure, never an untouched skip. A
+                                    # source that vanished during the encode
+                                    # declines before any rename and stays a
+                                    # skip below, as the job classifies it
                                     failed_count += 1
                                     left_missing += 1
                                     bytes_after += result.input_size

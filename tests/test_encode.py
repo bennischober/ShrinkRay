@@ -1756,6 +1756,50 @@ class TestEncodeLock(unittest.TestCase):
             )
             self.assertNotIn("untouched", result.output)
 
+    def test_encode_summary_counts_a_source_that_vanished_mid_encode_as_skipped(self):
+        """A source deleted or moved during the encode declines the swap
+        before anything is renamed: no original was moved aside, so the run
+        neither claims a retained original nor counts a failure - the job
+        classifies a declined swap as skipped too (issue #792)."""
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+
+        def fake_quality(movie_in, output_file, **kwargs):
+            Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(output_file).write_bytes(b"y" * 8)
+            st = Path(movie_in).stat()
+            result = QualityResult(
+                input=movie_in,
+                output=output_file,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=st.st_size,
+                output_size=8,
+                input_mtime=st.st_mtime,
+            )
+            Path(movie_in).unlink()
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp).resolve() / "movies"
+            lib.mkdir()
+            (lib / "movie.mkv").write_bytes(b"x" * 16)
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch(
+                    "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                ),
+                mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
+            self.assertNotIn(".shrinkray-original", result.output)
+            self.assertEqual(list(lib.iterdir()), [], "a file was left in the library")
+
     def test_encode_summary_is_absent_on_a_dry_run(self):
         """A --dry-run never reaches the loop, so it prints no summary and
         exits 0 (issue #792)."""
