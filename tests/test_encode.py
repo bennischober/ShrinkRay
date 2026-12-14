@@ -1583,6 +1583,68 @@ class TestEncodeLock(unittest.TestCase):
                 result.output,
             )
 
+    def test_encode_summary_of_one_success_and_one_skip_exits_zero(self):
+        """The mixed case (the plan's IS-2 scenario): one encoded file and one
+        skip end in one honest summary and exit 0; the skipped file counts on
+        both sides of the saving (issue #792)."""
+        import tempfile
+
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "movies"
+            lib.mkdir()
+            out = root / "out"
+            first = lib / "first.mkv"
+            second = lib / "second.mkv"
+            first.write_bytes(b"x" * 16)
+            second.write_bytes(b"x" * 16)
+            calls = {"n": 0}
+
+            def fake_quality(movie_in, output_file, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+                    Path(output_file).write_bytes(b"y" * 8)
+                    return QualityResult(
+                        input=movie_in,
+                        output=output_file,
+                        success=True,
+                        chosen_crf=20,
+                        achieved_vmaf=96.0,
+                        input_size=1024**3,
+                        output_size=512 * 1024**2,
+                    )
+                return QualityResult(
+                    input=movie_in,
+                    output=output_file,
+                    success=False,
+                    skipped_reason="saving below minimum",
+                    input_size=1024**3,
+                    output_size=1024**3,
+                )
+
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch(
+                    "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                ),
+                mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+            ):
+                from typer.testing import CliRunner
+
+                result = CliRunner().invoke(app, ["encode", str(lib), str(out)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn(
+                "Encoded 1 file(s), skipped 1, failed 0: 2.00 GB -> 1.50 GB "
+                f"(25.0% saved). Sources are untouched; outputs are in '{out}'.",
+                result.output,
+            )
+            self.assertEqual(first.read_bytes(), b"x" * 16, "the source was touched")
+            self.assertEqual(second.read_bytes(), b"x" * 16, "the source was touched")
+
     def test_encode_summary_is_absent_on_a_dry_run(self):
         """A --dry-run never reaches the loop, so it prints no summary and
         exits 0 (issue #792)."""

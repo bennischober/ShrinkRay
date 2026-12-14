@@ -667,12 +667,6 @@ def _record_encodes(
                 # {'stage': 'encode', 'percent': ...} during the final
                 # encode; probing has no percent => the bar shows that stage
                 # as a spinning description.
-                manual_encode(state_dir_for_cli(db_file)),
-                # live progress for the whole quality run: a 4-hour encode
-                # must not look like a hang. The engine streams
-                # {'stage': 'encode', 'percent': ...} during the final
-                # encode; probing has no percent => the bar shows that stage
-                # as a spinning description.
                 Progress(*_PROGRESS_COLUMNS, console=console, transient=True) as progress,
             ):
                 progress_task = progress.add_task("Waiting for the first movie...", total=100)
