@@ -634,6 +634,9 @@ def _record_encodes(
         failed_count = 0
         bytes_before = 0
         bytes_after = 0
+        # sources whose path a failed swap left empty: the summary must never
+        # call those untouched
+        left_missing = 0
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -799,6 +802,15 @@ def _record_encodes(
                                 if swapped:
                                     encoded_count += 1
                                     bytes_after += result.output_size
+                                elif not movie.exists():
+                                    # a swap whose move into place AND restore
+                                    # both failed left the source's path empty
+                                    # (the original survives only under its
+                                    # retained name; the swap logged where):
+                                    # a failure, never an untouched skip
+                                    failed_count += 1
+                                    left_missing += 1
+                                    bytes_after += result.input_size
                                 else:
                                     # a DECLINED swap keeps the source, exactly
                                     # as the resident job classifies it
@@ -845,7 +857,12 @@ def _record_encodes(
             )
         else:
             totals = "0.00 GB -> 0.00 GB (no bytes to total)"
-        if encoded_count == 0:
+        if left_missing:
+            clause = (
+                f"{left_missing} source path(s) left empty by a failed swap; "
+                f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
+            )
+        elif encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:
             clause = f"Originals of encoded files are kept as '<name>{RETAINED_SUFFIX}'."
