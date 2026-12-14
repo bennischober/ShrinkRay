@@ -43,7 +43,9 @@ from shrinkray.engine.scan import (
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
+    RETAINED_SUFFIX,
     STAGING_DIR_PREFIX,
+    retained_path_for,
     staging_only,
     staging_only_reason,
     swap_interrupted,
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
 
     from rich.progress import TaskID
 
+    from shrinkray import service
     from shrinkray.config import Conf
 
 from shrinkray.service import (
@@ -372,7 +375,11 @@ def encode(
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
     ),
 ) -> None:
-    """Re-encodes the found movies with HandBrake to reduce their file size."""
+    """Re-encodes the found movies with HandBrake to reduce their file size.
+
+    Exit code 0 when every file was encoded or skipped; exit code 1 when at
+    least one file failed or the run was cancelled or aborted.
+    """
 
     config = load_config(config_file=config_file)
     # the flag wins; without it the config's required VMAF applies (issue #252)
@@ -476,7 +483,7 @@ def _swap_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
-) -> None:
+) -> "service.SwapOutcome":
     """Swaps a verified encode into the source's path, reporting it to the console.
 
     Thin CLI wrapper over `service.swap_encode_into_place` (issue #192): the
@@ -502,10 +509,10 @@ def _swap_into_place(
         connection, source, output, encode_id, error, input_size, input_mtime
     )
     if not outcome.replaced:
-        return
+        return outcome
     retained = outcome.retained_path
     if retained is None:  # unreachable when replaced, for mypy
-        return
+        return outcome
     gb = (outcome.size_before or 0) / (1024**3)
     if connection is not None:
         console.print(
@@ -524,6 +531,7 @@ def _swap_into_place(
             emoji=False,
             soft_wrap=True,
         )
+    return outcome
 
 
 def _quality_progress_callback(progress: Progress, task: "TaskID") -> Callable[[dict], None]:
@@ -622,6 +630,22 @@ def _record_encodes(
         encoded_paths = finished_movies(connection, movies, output_dir)
 
     if not dry_run:
+        encoded_count = 0
+        skipped_count = 0
+        failed_count = 0
+        bytes_before = 0
+        bytes_after = 0
+        # sources whose path a failed swap left empty: the summary must never
+        # call those untouched
+        left_missing = 0
+
+        def counted_size(path: Path) -> int:
+            """The source's current size for a skip's byte total (0 when unreadable)."""
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+
         try:
             # the slot is taken PER MOVIE, on the movie's own directory (issue
             # #230, #379): that is where the staging copy and the swap's two
@@ -655,6 +679,10 @@ def _record_encodes(
                     with file_scope(i, len(movies)):
                         if str(movie) in encoded_paths:
                             log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
+                            skipped_count += 1
+                            size = counted_size(movie)
+                            bytes_before += size
+                            bytes_after += size
                             continue
                         # the stability witness the watcher uses, before any
                         # gate or sample (issue #437): a one-shot CLI run on a
@@ -670,6 +698,10 @@ def _record_encodes(
                                 f"'{movie.name}' skipped: {unsettled}; "
                                 "run the encode again once the file is complete"
                             )
+                            skipped_count += 1
+                            size = counted_size(movie)
+                            bytes_before += size
+                            bytes_after += size
                             continue
                         progress.update(
                             progress_task, description=f"Probing '{movie.name}'...", completed=0
@@ -756,8 +788,9 @@ def _record_encodes(
                                     )
                                 else:
                                     outcome = None
+                                swapped = True
                                 if replace:
-                                    _swap_into_place(
+                                    swapped = _swap_into_place(
                                         connection,
                                         movie,
                                         output_dir / movie.name,
@@ -765,7 +798,29 @@ def _record_encodes(
                                         error=result.error,
                                         input_size=result.input_size,
                                         input_mtime=getattr(result, "input_mtime", None),
-                                    )
+                                    ).replaced
+                                bytes_before += result.input_size
+                                if swapped:
+                                    encoded_count += 1
+                                    bytes_after += result.output_size
+                                elif not movie.exists() and retained_path_for(movie).exists():
+                                    # a swap whose move into place AND restore
+                                    # both failed left the source's path empty
+                                    # (the original survives only under its
+                                    # retained name; the swap logged where):
+                                    # a failure, never an untouched skip. A
+                                    # source that vanished during the encode
+                                    # declines before any rename and stays a
+                                    # skip below, as the job classifies it
+                                    failed_count += 1
+                                    left_missing += 1
+                                    bytes_after += result.input_size
+                                else:
+                                    # a DECLINED swap keeps the source, exactly
+                                    # as the resident job classifies it
+                                    # (jobs.py): skipped, never failed
+                                    skipped_count += 1
+                                    bytes_after += result.input_size
                                 # a verification finding is logged by the engine's
                                 # tracks check (its own error line) and rides
                                 # result.error (issue #471 round 3, finding 1);
@@ -777,8 +832,14 @@ def _record_encodes(
                                 # so future runs do not re-probe
                                 if connection is not None:
                                     record_quality_results(connection, movie, result, config)
+                                skipped_count += 1
+                                bytes_before += result.input_size
+                                bytes_after += result.input_size
                             else:
                                 log_error(f"Encoding '{movie.name}' failed: {result.error}")
+                                failed_count += 1
+                                bytes_before += result.input_size
+                                bytes_after += result.input_size
         except _EncodeCancelled as e:
             # the disk watchdog fired (free space hit the floor mid-encode)
             # or the job/user cancel event set in - the partial output is
@@ -788,6 +849,41 @@ def _record_encodes(
         except (RuntimeError, FileNotFoundError) as e:
             log_error(str(e))
             raise typer.Exit(1) from e
+
+        # the closing line is printed AFTER the Progress context: its transient
+        # bar would swallow a line printed inside it. markup=False keeps an output
+        # directory's brackets literal in the console output.
+        if bytes_before:
+            saved_percent = round((1 - bytes_after / bytes_before) * 100, 1)
+            totals = (
+                f"{bytes_before / 1024**3:.2f} GB -> {bytes_after / 1024**3:.2f} GB "
+                f"({saved_percent:.1f}% saved)"
+            )
+        else:
+            totals = "0.00 GB -> 0.00 GB (no bytes to total)"
+        if left_missing:
+            clause = (
+                f"{left_missing} source path(s) left empty by a failed swap; "
+                f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
+            )
+        elif encoded_count == 0:
+            clause = "No file was encoded; every source is untouched."
+        elif replace:
+            clause = f"Originals of encoded files are kept as '<name>{RETAINED_SUFFIX}'."
+        else:
+            clause = f"Sources are untouched; outputs are in '{output_dir}'."
+        console.print(
+            f"Encoded {encoded_count} file(s), skipped {skipped_count}, "
+            f"failed {failed_count}: {totals}. {clause}",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
+        if failed_count:
+            # raised outside the try: typer.Exit subclasses RuntimeError, and a
+            # raise inside would be caught by the handler above and logged as a
+            # bogus error line
+            raise typer.Exit(1)
 
 
 @app.command()

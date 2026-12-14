@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -45,6 +46,19 @@ class TestMain(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for command in ("encode", "plan", "serve", "retained", "doctor"):
             self.assertIn(command, proc.stdout)
+
+    def test_encode_help_summary_documents_the_exit_codes(self) -> None:
+        """`encode --help` states the exit codes the run now returns
+        (issue #792): 0 when every file was encoded or skipped, 1 when at
+        least one file failed."""
+        result = CliRunner().invoke(app, ["encode", "--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        # CI renders the help with ANSI escapes and reflows the docstring, so a
+        # whitespace-only normalization misses a phrase split by escape bytes.
+        text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        text = " ".join(text.split())
+        self.assertIn("Exit code 0", text)
+        self.assertIn("at least one file failed", text)
 
     def test_get_category(self):
         from shrinkray.__main__ import get_category

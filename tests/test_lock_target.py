@@ -125,7 +125,10 @@ class TestInPlaceSlotKeying(unittest.TestCase):
             mock.patch.object(engine_pipeline, "encode_with_quality") as fake_encode,
         ):
             fake_encode.return_value = engine_pipeline.QualityResult(
-                input=self.source, output=self.source, success=False
+                input=self.source,
+                output=self.source,
+                success=False,
+                skipped_reason="lock target",
             )
             cli._record_encodes(
                 None,
@@ -163,7 +166,10 @@ class TestInPlaceSlotKeying(unittest.TestCase):
             mock.patch.object(engine_pipeline, "encode_with_quality") as fake_encode,
         ):
             fake_encode.return_value = engine_pipeline.QualityResult(
-                input=self.source, output=out / "movie.mkv", success=False
+                input=self.source,
+                output=out / "movie.mkv",
+                success=False,
+                skipped_reason="lock target",
             )
             cli._record_encodes(
                 None,
@@ -200,7 +206,10 @@ class TestInPlaceSlotKeying(unittest.TestCase):
             mock.patch.object(engine_pipeline, "encode_with_quality") as fake_encode,
         ):
             fake_encode.return_value = engine_pipeline.QualityResult(
-                input=self.source, output=self.source, success=False
+                input=self.source,
+                output=self.source,
+                success=False,
+                skipped_reason="lock target",
             )
             cli._record_encodes(
                 None,
@@ -234,7 +243,10 @@ class TestInPlaceSlotKeying(unittest.TestCase):
             mock.patch.object(engine_pipeline, "encode_with_quality") as fake_encode,
         ):
             fake_encode.return_value = engine_pipeline.QualityResult(
-                input=self.source, output=out / "movie.mkv", success=False
+                input=self.source,
+                output=out / "movie.mkv",
+                success=False,
+                skipped_reason="lock target",
             )
             cli._record_encodes(
                 None,
