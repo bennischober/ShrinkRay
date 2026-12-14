@@ -13,6 +13,7 @@ the doc telling the truth about history, which is exactly what we want docs
 to do. Anything else naming a missing surface fails.
 """
 
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -138,6 +139,32 @@ class TestDocsPinTheCurrentRelease(unittest.TestCase):
                     )
                 checked += 1
         self.assertGreaterEqual(checked, 1, "the docs stopped showing a pinned image?")
+
+
+class TestVersionFallbackMatchesPyproject(unittest.TestCase):
+    def test_the_fallback_version_matches_pyproject(self) -> None:
+        """Parses the source because an import reads installed metadata, which never drifts."""
+        tree = ast.parse((REPO / "src" / "shrinkray" / "__init__.py").read_text(encoding="utf-8"))
+        fallbacks = [
+            node.value.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ]
+        self.assertEqual(
+            len(fallbacks),
+            1,
+            "src/shrinkray/__init__.py must carry exactly one literal __version__ fallback",
+        )
+        match = PROJECT_VERSION_RE.search((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+        assert match is not None, "pyproject.toml has no version line"
+        self.assertEqual(
+            fallbacks[0],
+            match.group(1),
+            f"the __version__ fallback is {fallbacks[0]!r}, pyproject.toml says {match.group(1)!r}",
+        )
 
 
 if __name__ == "__main__":
