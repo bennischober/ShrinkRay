@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Any
 
 import typer
 from rich.console import Console
-from rich.progress import Progress
+from rich.markup import escape
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
@@ -74,6 +75,17 @@ app = typer.Typer(
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 console = Console()
+
+# the quality run's progress bar: the description column parses no markup and
+# no emoji, because the descriptions name the file being worked on and a
+# library path is data, not a style tag (issue #838) - the column is a module
+# constant so the render is testable without running an encode
+_PROGRESS_COLUMNS = (
+    SpinnerColumn(),
+    TextColumn("{task.description}", style="progress.description", markup=False),
+    BarColumn(bar_width=None),
+    TimeElapsedColumn(),
+)
 
 DB_FILE = Path("metadata.db")
 
@@ -503,16 +515,20 @@ def _swap_into_place(
     gb = (outcome.size_before or 0) / (1024**3)
     if connection is not None:
         console.print(
-            f"[green]Replaced '{source.name}': the original is retained at "
-            f"'{retained.name}' ({gb:.2f} GB); delete it "
-            f"when you are satisfied (see `shrinkray retained list`).[/green]"
+            f"[green]Replaced '{escape(source.name)}': the original is retained at "
+            f"'{escape(retained.name)}' ({gb:.2f} GB); delete it "
+            f"when you are satisfied (see `shrinkray retained list`).[/green]",
+            emoji=False,
+            soft_wrap=True,
         )
     else:
         console.print(
-            f"[green]Replaced '{source.name}': the original is retained at "
-            f"'{retained.name}' ({gb:.2f} GB); delete it "
+            f"[green]Replaced '{escape(source.name)}': the original is retained at "
+            f"'{escape(retained.name)}' ({gb:.2f} GB); delete it "
             f"when you are satisfied. This run used no database, so the swap is "
-            f"not in `retained list`.[/green]"
+            f"not in `retained list`.[/green]",
+            emoji=False,
+            soft_wrap=True,
         )
     return outcome
 
@@ -644,184 +660,176 @@ def _record_encodes(
                 )
             # a resident watcher on the same data folder yields while this
             # runs (issue #250); the marker goes away when the run ends
-            with manual_encode(state_dir_for_cli(db_file)):
+            with (
+                manual_encode(state_dir_for_cli(db_file)),
                 # live progress for the whole quality run: a 4-hour encode
                 # must not look like a hang. The engine streams
                 # {'stage': 'encode', 'percent': ...} during the final
                 # encode; probing has no percent => the bar shows that stage
                 # as a spinning description.
-                from rich.progress import (
-                    BarColumn,
-                    Progress,
-                    SpinnerColumn,
-                    TextColumn,
-                    TimeElapsedColumn,
-                )
-
-                progress_columns = (
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    BarColumn(bar_width=None),
-                    TimeElapsedColumn(),
-                )
-                with Progress(*progress_columns, console=console, transient=True) as progress:
-                    progress_task = progress.add_task("Waiting for the first movie...", total=100)
-                    quality_progress = _quality_progress_callback(progress, progress_task)
-                    for i, movie in enumerate(movies, 1):
-                        with file_scope(i, len(movies)):
-                            if str(movie) in encoded_paths:
-                                log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
-                                skipped_count += 1
-                                size = counted_size(movie)
-                                bytes_before += size
-                                bytes_after += size
-                                continue
-                            # the stability witness the watcher uses, before any
-                            # gate or sample (issue #437): a one-shot CLI run on a
-                            # file a mover is still writing must not decide on it
-                            # - torn probes and a cache entry under a torn identity
-                            # are the cost. A settled file costs no wait (#479); a
-                            # file that never settles, or a stalled sparse
-                            # download, is reported and skipped (NOT marked
-                            # encoded - a later run re-decides it).
-                            unsettled = wait_until_settled(movie, cancel=cancel)
-                            if unsettled is not None:
-                                log_error(
-                                    f"'{movie.name}' skipped: {unsettled}; "
-                                    "run the encode again once the file is complete"
-                                )
-                                skipped_count += 1
-                                size = counted_size(movie)
-                                bytes_before += size
-                                bytes_after += size
-                                continue
-                            progress.update(
-                                progress_task, description=f"Probing '{movie.name}'...", completed=0
+                manual_encode(state_dir_for_cli(db_file)),
+                # live progress for the whole quality run: a 4-hour encode
+                # must not look like a hang. The engine streams
+                # {'stage': 'encode', 'percent': ...} during the final
+                # encode; probing has no percent => the bar shows that stage
+                # as a spinning description.
+                Progress(*_PROGRESS_COLUMNS, console=console, transient=True) as progress,
+            ):
+                progress_task = progress.add_task("Waiting for the first movie...", total=100)
+                quality_progress = _quality_progress_callback(progress, progress_task)
+                for i, movie in enumerate(movies, 1):
+                    with file_scope(i, len(movies)):
+                        if str(movie) in encoded_paths:
+                            log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
+                            skipped_count += 1
+                            size = counted_size(movie)
+                            bytes_before += size
+                            bytes_after += size
+                            continue
+                        # the stability witness the watcher uses, before any
+                        # gate or sample (issue #437): a one-shot CLI run on a
+                        # file a mover is still writing must not decide on it
+                        # - torn probes and a cache entry under a torn identity
+                        # are the cost. A settled file costs no wait (#479); a
+                        # file that never settles, or a stalled sparse
+                        # download, is reported and skipped (NOT marked
+                        # encoded - a later run re-decides it).
+                        unsettled = wait_until_settled(movie, cancel=cancel)
+                        if unsettled is not None:
+                            log_error(
+                                f"'{movie.name}' skipped: {unsettled}; "
+                                "run the encode again once the file is complete"
                             )
-                            # the slot is keyed on the MOVIE'S OWN DIRECTORY in place:
-                            # the staging copy and the swap's two renames happen there,
-                            # so it is the key the job and the watcher can agree on
-                            # (#379); two-directory mode keys on the output directory.
-                            # `--output-dir X --replace` writes into X and swaps into the
-                            # movie's folder, so BOTH are contended and both are taken
-                            # (in sorted path order, never nested per directory).
-                            # one lock order, so two CLI runs cannot deadlock; the
-                            # paths are RESOLVED before deduping, or two spellings of one
-                            # directory (relative, a symlink) would take the same lock
-                            # twice and the run would refuse itself
-                            if in_place:
-                                # the staging directory is this run's own private
-                                # temp dir: nothing else ever locks it, so guarding it
-                                # excludes no one - only the movie's folder is contended
-                                targets = [movie.parent.resolve()]
-                            elif replace:
-                                targets = sorted({movie.parent.resolve(), output_dir.resolve()})
-                            else:
-                                targets = [output_dir]
-                            with contextlib.ExitStack() as slots:
-                                for target in targets:
-                                    slots.enter_context(guard_encodes(target, holder="encode-cli"))
-                                result = encode_with_quality(
-                                    movie,
-                                    output_dir / movie.name,
-                                    target_vmaf=target_vmaf,
-                                    min_saving_percent=config.min_saving_percent,
-                                    db_file=db_file,
-                                    encoder_threads=cap_threads(
-                                        threads or config.handbrake_max_threads
-                                    ),
-                                    progress=quality_progress,
-                                    force_reprobe=replan,
-                                    probe_encoder_preset=probe_encoder_preset,
-                                    encoder_preset=encoder_preset,
-                                    min_source_height=config.min_source_height,
-                                    min_source_width=config.min_source_width,
-                                    min_source_size_gb=config.min_source_size_gb,
-                                    candidate_codecs=tuple(config.candidate_codecs),
-                                    crop_sample_count=crop_samples,
-                                    sample_every=sample_every,
-                                    sample_count=sample_count,
-                                    sample_seconds=sample_seconds,
-                                    cancel=cancel,
-                                    audio_languages=config.handbrake_audio_languages,
-                                    subtitle_languages=config.handbrake_subtitle_languages,
-                                )
-                                if cancel is not None and cancel.is_set():
-                                    # a signal after the engine's last check (the
-                                    # encode finished, or a short probe it killed in
-                                    # our process group): honour it before anything
-                                    # is recorded or swapped - the source stays as is
-                                    raise _EncodeCancelled("cancelled by user")
-                                # NO green Verified print here (issue #471 round 2,
-                                # finding 2): the engine's verification line says the
-                                # same thing on stderr
-                                if result.success:
-                                    saved = result.saved_percent
-                                    # a successful encode is always a shrink (the engine
-                                    # refuses a grown output, issue #130), so this cannot
-                                    # read as a gain; assert it rather than print a lie
-                                    assert saved >= 0, (
-                                        f"success with saved={saved}%: {result.error}"
+                            skipped_count += 1
+                            size = counted_size(movie)
+                            bytes_before += size
+                            bytes_after += size
+                            continue
+                        progress.update(
+                            progress_task, description=f"Probing '{movie.name}'...", completed=0
+                        )
+                        # the slot is keyed on the MOVIE'S OWN DIRECTORY in place:
+                        # the staging copy and the swap's two renames happen there,
+                        # so it is the key the job and the watcher can agree on
+                        # (#379); two-directory mode keys on the output directory.
+                        # `--output-dir X --replace` writes into X and swaps into the
+                        # movie's folder, so BOTH are contended and both are taken
+                        # (in sorted path order, never nested per directory).
+                        # one lock order, so two CLI runs cannot deadlock; the
+                        # paths are RESOLVED before deduping, or two spellings of one
+                        # directory (relative, a symlink) would take the same lock
+                        # twice and the run would refuse itself
+                        if in_place:
+                            # the staging directory is this run's own private
+                            # temp dir: nothing else ever locks it, so guarding it
+                            # excludes no one - only the movie's folder is contended
+                            targets = [movie.parent.resolve()]
+                        elif replace:
+                            targets = sorted({movie.parent.resolve(), output_dir.resolve()})
+                        else:
+                            targets = [output_dir]
+                        with contextlib.ExitStack() as slots:
+                            for target in targets:
+                                slots.enter_context(guard_encodes(target, holder="encode-cli"))
+                            result = encode_with_quality(
+                                movie,
+                                output_dir / movie.name,
+                                target_vmaf=target_vmaf,
+                                min_saving_percent=config.min_saving_percent,
+                                db_file=db_file,
+                                encoder_threads=cap_threads(
+                                    threads or config.handbrake_max_threads
+                                ),
+                                progress=quality_progress,
+                                force_reprobe=replan,
+                                probe_encoder_preset=probe_encoder_preset,
+                                encoder_preset=encoder_preset,
+                                min_source_height=config.min_source_height,
+                                min_source_width=config.min_source_width,
+                                min_source_size_gb=config.min_source_size_gb,
+                                candidate_codecs=tuple(config.candidate_codecs),
+                                crop_sample_count=crop_samples,
+                                sample_every=sample_every,
+                                sample_count=sample_count,
+                                sample_seconds=sample_seconds,
+                                cancel=cancel,
+                                audio_languages=config.handbrake_audio_languages,
+                                subtitle_languages=config.handbrake_subtitle_languages,
+                            )
+                            if cancel is not None and cancel.is_set():
+                                # a signal after the engine's last check (the
+                                # encode finished, or a short probe it killed in
+                                # our process group): honour it before anything
+                                # is recorded or swapped - the source stays as is
+                                raise _EncodeCancelled("cancelled by user")
+                            # NO green Verified print here (issue #471 round 2,
+                            # finding 2): the engine's verification line says the
+                            # same thing on stderr
+                            if result.success:
+                                saved = result.saved_percent
+                                # a successful encode is always a shrink (the engine
+                                # refuses a grown output, issue #130), so this cannot
+                                # read as a gain; assert it rather than print a lie
+                                assert saved >= 0, f"success with saved={saved}%: {result.error}"
+                                # NO per-file green line here (issue #471 round 1,
+                                # finding 1): the engine's outcome line says the same
+                                # thing on stderr; two lines per event in docker logs
+                                # violated the one-line property
+                                if connection is not None:
+                                    outcome = record_quality_results(
+                                        connection,
+                                        movie,
+                                        result,
+                                        config,
+                                        # in place the artifact's real location is the
+                                        # source's own path once the swap succeeds
+                                        # (issue #232); the row records it up front and
+                                        # a DECLINED swap clears it, because the encode
+                                        # is then discarded with its staging directory
+                                        final_output=movie if replace else None,
                                     )
-                                    # NO per-file green line here (issue #471 round 1,
-                                    # finding 1): the engine's outcome line says the same
-                                    # thing on stderr; two lines per event in docker logs
-                                    # violated the one-line property
-                                    if connection is not None:
-                                        outcome = record_quality_results(
-                                            connection,
-                                            movie,
-                                            result,
-                                            config,
-                                            # in place the artifact's real location is the
-                                            # source's own path once the swap succeeds
-                                            # (issue #232); the row records it up front and
-                                            # a DECLINED swap clears it, because the encode
-                                            # is then discarded with its staging directory
-                                            final_output=movie if replace else None,
-                                        )
-                                    else:
-                                        outcome = None
-                                    swapped = True
-                                    if replace:
-                                        swapped = _swap_into_place(
-                                            connection,
-                                            movie,
-                                            output_dir / movie.name,
-                                            outcome.encode_id if outcome else None,
-                                            error=result.error,
-                                            input_size=result.input_size,
-                                            input_mtime=getattr(result, "input_mtime", None),
-                                        ).replaced
-                                    bytes_before += result.input_size
-                                    if swapped:
-                                        encoded_count += 1
-                                        bytes_after += result.output_size
-                                    else:
-                                        # a DECLINED swap keeps the source, exactly
-                                        # as the resident job classifies it
-                                        # (jobs.py): skipped, never failed
-                                        skipped_count += 1
-                                        bytes_after += result.input_size
-                                    # a verification finding is logged by the engine's
-                                    # tracks check (its own error line) and rides
-                                    # result.error (issue #471 round 3, finding 1);
-                                    # with replace, the swap above declined and kept
-                                    # the original
-                                elif result.skipped_reason is not None:
-                                    # NO per-file yellow line here (issue #471 round 1,
-                                    # finding 1): the engine's skip line says it; record
-                                    # so future runs do not re-probe
-                                    if connection is not None:
-                                        record_quality_results(connection, movie, result, config)
-                                    skipped_count += 1
-                                    bytes_before += result.input_size
-                                    bytes_after += result.input_size
                                 else:
-                                    log_error(f"Encoding '{movie.name}' failed: {result.error}")
-                                    failed_count += 1
-                                    bytes_before += result.input_size
+                                    outcome = None
+                                swapped = True
+                                if replace:
+                                    swapped = _swap_into_place(
+                                        connection,
+                                        movie,
+                                        output_dir / movie.name,
+                                        outcome.encode_id if outcome else None,
+                                        error=result.error,
+                                        input_size=result.input_size,
+                                        input_mtime=getattr(result, "input_mtime", None),
+                                    ).replaced
+                                bytes_before += result.input_size
+                                if swapped:
+                                    encoded_count += 1
+                                    bytes_after += result.output_size
+                                else:
+                                    # a DECLINED swap keeps the source, exactly
+                                    # as the resident job classifies it
+                                    # (jobs.py): skipped, never failed
+                                    skipped_count += 1
                                     bytes_after += result.input_size
+                                # a verification finding is logged by the engine's
+                                # tracks check (its own error line) and rides
+                                # result.error (issue #471 round 3, finding 1);
+                                # with replace, the swap above declined and kept
+                                # the original
+                            elif result.skipped_reason is not None:
+                                # NO per-file yellow line here (issue #471 round 1,
+                                # finding 1): the engine's skip line says it; record
+                                # so future runs do not re-probe
+                                if connection is not None:
+                                    record_quality_results(connection, movie, result, config)
+                                skipped_count += 1
+                                bytes_before += result.input_size
+                                bytes_after += result.input_size
+                            else:
+                                log_error(f"Encoding '{movie.name}' failed: {result.error}")
+                                failed_count += 1
+                                bytes_before += result.input_size
+                                bytes_after += result.input_size
         except _EncodeCancelled as e:
             # the disk watchdog fired (free space hit the floor mid-encode)
             # or the job/user cancel event set in - the partial output is
@@ -1034,7 +1042,7 @@ def plan(
             try:
                 stability = check_stability(movie)
             except OSError as e:
-                table.add_row(movie.name, "[red]error[/red]", "", "", "", "", str(e))
+                table.add_row(Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e)))
                 errors += 1
                 continue
             if not stability.settled:
@@ -1042,13 +1050,13 @@ def plan(
                 # the CLI builds no sentence of its own, so the wording
                 # lives with the verdict it explains
                 table.add_row(
-                    movie.name,
+                    Text(movie.name),
                     "[yellow]wait[/yellow]",
                     "",
                     "",
                     "",
                     "",
-                    stability.not_settled_reason,
+                    Text(stability.not_settled_reason),
                 )
                 wait_rows.append((movie.name, stability.not_settled_reason))
                 waits += 1
@@ -1078,7 +1086,7 @@ def plan(
                     cancel=cancel,
                 )
             except (RuntimeError, FileNotFoundError) as e:
-                table.add_row(movie.name, "[red]error[/red]", "", "", "", "", str(e))
+                table.add_row(Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e)))
                 errors += 1
                 continue
             # quicksave: persist the decision (CRF or skip verdict) so a
@@ -1091,20 +1099,22 @@ def plan(
                 try:
                     record_plan(connection, movie, result, config)
                 except (RuntimeError, FileNotFoundError) as e:
-                    table.add_row(movie.name, "[red]error[/red]", "", "", "", "", str(e))
+                    table.add_row(
+                        Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e))
+                    )
                     errors += 1
                     continue
             plans.append(result)
 
             if result.skipped_reason is not None:
                 table.add_row(
-                    movie.name,
+                    Text(movie.name),
                     "[yellow]skip[/yellow]",
                     str(result.chosen_crf or ""),
                     str(result.achieved_vmaf or ""),
                     "-",
                     "-",
-                    result.skipped_reason,
+                    Text(result.skipped_reason),
                 )
                 # a gate skip carries its real size with no output: counting
                 # only the input made every skipped movie read as fully saved
@@ -1119,7 +1129,7 @@ def plan(
             total_input += result.input_size
             total_output += result.output_size
             table.add_row(
-                movie.name,
+                Text(movie.name),
                 "[green]encode[/green]",
                 str(result.chosen_crf),
                 f"{result.achieved_vmaf:.2f}" if result.achieved_vmaf else "",
@@ -1137,7 +1147,11 @@ def plan(
             # rows, --no-table printed only a count
             if no_table:
                 for name, reason in wait_rows:
-                    console.print(f"[yellow]wait[/yellow] {name}: {reason}")
+                    console.print(
+                        f"[yellow]wait[/yellow] {escape(name)}: {escape(reason)}",
+                        emoji=False,
+                        soft_wrap=True,
+                    )
             console.print(
                 f"[yellow]{waits} file(s) not complete yet; plan them again later.[/yellow]"
             )
@@ -1269,7 +1283,11 @@ def retained(
             # for a command asked to inspect exactly this tree
             raise typer.Exit(1)
         if not report.resolved:
-            console.print(f"[green]No interrupted swap in '{directory}'.[/green]")
+            console.print(
+                f"[green]No interrupted swap in '{escape(str(directory))}'.[/green]",
+                emoji=False,
+                soft_wrap=True,
+            )
         return
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
@@ -1291,11 +1309,17 @@ def retained(
         total = sum(int(row["size_before"]) for row in rows)
         for row in rows:
             missing = "" if Path(row["retained_path"]).exists() else " (already removed)"
+            # the whole line is data: a retained path is a library path, and a
+            # markup tag or emoji code in it must not be parsed away (#838);
+            # soft_wrap: a long path is one unbroken line, the terminal wraps it
             console.print(
                 f"{row['retained_path']}  "
                 f"{int(row['size_before']) / (1024**3):.2f} GB -> "
                 f"{int(row['size_after']) / (1024**3):.2f} GB  "
-                f"{row['created_at']}{missing}"
+                f"{row['created_at']}{missing}",
+                markup=False,
+                emoji=False,
+                soft_wrap=True,
             )
         console.print(
             f"\n[green]{len(rows)} retained original(s), "
@@ -1342,7 +1366,7 @@ def doctor(
         # terminal AND the test runner's capture (the install check's whole
         # point is the message being seen, issue #241)
         log_error(problem)
-        console.print(f"[red]{problem}[/red]")
+        console.print(f"[red]{escape(problem)}[/red]", emoji=False, soft_wrap=True)
 
     if not db_file.is_file():
         # a fresh install: the library check cannot run (and must not
@@ -1371,15 +1395,19 @@ def doctor(
             table.add_column("Issue", overflow="fold")
             table.add_column("Detail", overflow="fold")
             for finding in scratch_findings:
-                table.add_row(finding.movie, finding.issue, finding.detail or "—")
+                # the cells carry paths: plain Text, so a bracketed folder
+                # name is not parsed as markup (issue #774 round 14, #838)
+                table.add_row(Text(finding.movie), Text(finding.issue), Text(finding.detail or "—"))
             console.print(table)
             raise typer.Exit(1)
         if problems:
             raise typer.Exit(1)
         console.print(
             "[green]Toolchain is healthy.[/green] No database found at "
-            f"'{db_file}' - the library check is skipped until a run "
-            "creates one."
+            f"'{escape(str(db_file))}' - the library check is skipped until a run "
+            "creates one.",
+            emoji=False,
+            soft_wrap=True,
         )
         return
 

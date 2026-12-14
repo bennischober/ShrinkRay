@@ -24,6 +24,7 @@ from pathlib import Path
 
 from shrinkray.config import (
     DEFAULT_ENCODER_PRESET,
+    DEFAULT_EXTENSIONS,
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
     encode_window_open,
@@ -954,7 +955,7 @@ def watch(
         if subtitle_languages is not None
         else default_subtitle_languages,
     )
-    extensions = extensions or [".mkv", ".mp4", ".avi", ".m4v", ".ts"]
+    extensions = extensions or list(DEFAULT_EXTENSIONS)
     # the pause state lives beside the database (issue #250): no database,
     # no resident app to pause
     state_dir = db_file.resolve().parent if db_file is not None else None

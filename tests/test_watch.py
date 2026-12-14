@@ -1423,3 +1423,37 @@ class TestWatcherEncodeWindow(unittest.TestCase):
                 sorted(seen), ["one.mkv", "two.mkv"], f"the window gate misfired: {window_calls}"
             )
             self.assertEqual(len(window_calls), 6, "a check did not run as expected")
+
+
+class TestWatchExtensionsDefault(unittest.TestCase):
+    def test_watch_without_extensions_uses_the_config_default(self) -> None:
+        from shrinkray.config import DEFAULT_EXTENSIONS
+
+        seen: list[list[str]] = []
+
+        def fake_find_new_movies(inbox, extensions, known):
+            seen.append(list(extensions))
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _isolated_lock(stack, tmp)
+            stack.enter_context(
+                patch.object(watch_mod, "find_new_movies", side_effect=fake_find_new_movies)
+            )
+            watch_mod.watch([Path(tmp) / "inbox"], None, once=True)
+        self.assertEqual(seen, [DEFAULT_EXTENSIONS])
+
+    def test_an_explicit_extensions_list_wins(self) -> None:
+        seen: list[list[str]] = []
+
+        def fake_find_new_movies(inbox, extensions, known):
+            seen.append(list(extensions))
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _isolated_lock(stack, tmp)
+            stack.enter_context(
+                patch.object(watch_mod, "find_new_movies", side_effect=fake_find_new_movies)
+            )
+            watch_mod.watch([Path(tmp) / "inbox"], None, once=True, extensions=[".mp4"])
+        self.assertEqual(seen, [[".mp4"]])
