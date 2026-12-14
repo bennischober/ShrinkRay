@@ -3,6 +3,7 @@
 parsed command, so it gets the same one.
 """
 
+import io
 import os
 import tempfile
 import unittest
@@ -280,6 +281,85 @@ class TestPlanSummaryTotals(unittest.TestCase):
         # the two-decimal GB strings would give 49.5% here; the integer byte
         # totals give 50.0%
         self.assertIn("0.93 GB -> 0.47 GB (50.0% saved)", output)
+
+
+class TestPlanPrintsNamesVerbatim(unittest.TestCase):
+    """Issue #838: every interpolated name, path and message in plan's Rich
+    output prints verbatim - Rich parses markup tags AND emoji codes out of
+    interpolated data, so a lowercase bracket segment vanished and an
+    unmatched closing tag aborted the command."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.out = io.StringIO()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _old_file(self, name: str) -> Path:
+        movie = self.root / name
+        movie.write_bytes(b"x" * 8)
+        os.utime(movie, (0, 0))  # old enough for the witness (#587)
+        return movie
+
+    def _run(self, *argv: str, **patches: object) -> None:
+        """Runs plan with the console captured into self.out.
+
+        width=200, color_system=None: no ANSI and no re-wrap, so the asserted
+        text is exactly what the command printed.
+        """
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with (
+                _toolchain_present(),
+                patch(
+                    "shrinkray.__main__.console",
+                    Console(file=self.out, width=200, color_system=None),
+                ),
+                patch("shrinkray.engine.plan.plan_quality", **patches),
+            ):
+                self.result = CliRunner().invoke(app, list(argv))
+        finally:
+            os.chdir(previous)
+
+    def test_the_table_prints_bracketed_and_emoji_names_verbatim(self) -> None:
+        self._old_file("film [x265].mkv")
+        self._old_file(":one: movie.mkv")
+        self._run("plan", str(self.root), side_effect=lambda m, **k: _encode_plan(m))
+        self.assertEqual(self.result.exit_code, 0, self.result.output)
+        self.assertIn("film [x265].mkv", self.out.getvalue())
+        self.assertIn(":one: movie.mkv", self.out.getvalue())
+
+    def test_an_error_row_prints_a_bracketed_message_verbatim(self) -> None:
+        self._old_file("film [x265].mkv")
+        # the message carries an unmatched closing tag too: a probe failure on
+        # a folder named "[" containing "x265]" reads "/m/[/x265]/film.mkv",
+        # and that string as markup was a MarkupError that aborted the command
+        self._run(
+            "plan",
+            str(self.root),
+            side_effect=RuntimeError("probe failed in /m/[/x265]/film.mkv"),
+        )
+        # an error row is exit 0 with the count line; the row itself is the point
+        self.assertIn("probe failed in /m/[/x265]/film.mkv", self.out.getvalue())
+        self.assertIn("film [x265].mkv", self.out.getvalue())
+
+    def test_the_wait_line_prints_a_bracketed_name_verbatim(self) -> None:
+        young = self.root / "young [x265].mkv"
+        young.write_bytes(b"x" * 8)  # fresh mtime: the witness must hold it back
+        with patch(
+            "shrinkray.engine.watch.time.time",
+            return_value=young.stat().st_mtime + 5.0,
+        ):
+            self._run(
+                "plan", str(self.root), "--no-table", side_effect=lambda m, **k: _encode_plan(m)
+            )
+        self.assertIn("wait young [x265].mkv:", self.out.getvalue())
 
 
 if __name__ == "__main__":

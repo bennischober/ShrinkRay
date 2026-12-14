@@ -7,6 +7,9 @@ retained ... (14.80 GB)" while the retained file held 29.05 GB. The sentence
 exists to tell the operator what they keep; it must report size_before.
 """
 
+import io
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,6 +68,58 @@ class TestReplacedSentenceSize(unittest.TestCase):
         text = "".join(str(call.args[0]) for call in fake_console.print.call_args_list)
         self.assertIn("29.05 GB", text)
         self.assertNotIn("14.80 GB", text)
+
+    def _staged_bracketed_layout(self, name: str) -> None:
+        """Stages a real swap layout whose source carries the given name."""
+        self.source = self.root / name
+        self.source.write_bytes(b"ORIGINAL" * 100)  # 800 bytes
+        self.output = self.root / "enc" / name
+        self.output.parent.mkdir(exist_ok=True)
+        self.output.write_bytes(b"NEW" * 100)  # 300 bytes: smaller, swap passes
+
+    def _swapped_output(self) -> str:
+        """Runs the swap under a colour-capable console, returns its output.
+
+        force_terminal with a standard colour system: the sentence is a styled
+        line, so the green tag must survive as ANSI - and NO_COLOR=1 in this
+        environment would otherwise suppress it.
+        """
+        from rich.console import Console
+
+        out = io.StringIO()
+        with patch(
+            "shrinkray.__main__.console",
+            Console(file=out, force_terminal=True, color_system="standard", no_color=False),
+        ):
+            _swap_into_place(self.connection, self.source, self.output)
+        return out.getvalue()
+
+    def test_a_bracketed_name_prints_verbatim_and_the_style_survives(self) -> None:
+        """Issue #838: the sentence is a styled line - the bracketed name is
+        data, the [green] tag is style. Markup parsing used to drop the
+        lowercase bracket segment; a markup=False cheat would print the
+        literal tag instead."""
+        self._staged_bracketed_layout("film [x265].mkv")
+        raw = self._swapped_output()
+        plain = re.compile(r"\x1b\[[0-9;]*m").sub("", raw)
+        self.assertIn(
+            "Replaced 'film [x265].mkv': the original is retained at "
+            "'film [x265].mkv.shrinkray-original' (0.00 GB); delete it when "
+            "you are satisfied (see `shrinkray retained list`).",
+            plain,
+        )
+        self.assertNotIn("[green]", raw, "a markup=False cheat prints the literal tag")
+        self.assertIn("\x1b[32m", raw, "the green styling did not survive")
+
+    @unittest.skipIf(sys.platform == "win32", "a colon is not legal in a Windows file name")
+    def test_an_emoji_code_in_the_name_prints_verbatim(self) -> None:
+        """Issue #838: Rich replaced `:cd:` with the disc emoji, so the
+        printed sentence named a file that does not exist."""
+        self._staged_bracketed_layout("film :cd:.mkv")
+        raw = self._swapped_output()
+        plain = re.compile(r"\x1b\[[0-9;]*m").sub("", raw)
+        self.assertIn("Replaced 'film :cd:.mkv':", plain)
+        self.assertIn("'film :cd:.mkv.shrinkray-original'", plain)
 
 
 if __name__ == "__main__":
