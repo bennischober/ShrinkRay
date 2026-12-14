@@ -1645,6 +1645,56 @@ class TestEncodeLock(unittest.TestCase):
             self.assertEqual(first.read_bytes(), b"x" * 16, "the source was touched")
             self.assertEqual(second.read_bytes(), b"x" * 16, "the source was touched")
 
+    def test_encode_summary_in_place_follows_the_swap_outcome(self):
+        """In place, an accepted swap counts as encoded and names where the
+        originals are kept; a declined swap keeps the source and counts as
+        skipped, as the resident job classifies it (issue #792)."""
+        from shrinkray.__main__ import app
+        from shrinkray.engine.plan import QualityResult
+        from shrinkray.service import SwapOutcome
+
+        def fake_quality(movie_in, output_file, **kwargs):
+            return QualityResult(
+                input=movie_in,
+                output=output_file,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=1024**3,
+                output_size=512 * 1024**2,
+            )
+
+        cases = [
+            (
+                SwapOutcome(replaced=True),
+                "Encoded 1 file(s), skipped 0, failed 0: 1.00 GB -> 0.50 GB (50.0% saved). "
+                "Originals of encoded files are kept as '<name>.shrinkray-original'.",
+            ),
+            (
+                SwapOutcome(replaced=False, reason="source changed"),
+                "Encoded 0 file(s), skipped 1, failed 0: 1.00 GB -> 1.00 GB (0.0% saved). "
+                "No file was encoded; every source is untouched.",
+            ),
+        ]
+        for swap, expected in cases:
+            with self.subTest(replaced=swap.replaced), tempfile.TemporaryDirectory() as tmp:
+                lib = Path(tmp).resolve() / "movies"
+                lib.mkdir()
+                (lib / "movie.mkv").write_bytes(b"x" * 16)
+                with (
+                    mock.patch("shrinkray.service.all_problems", return_value=[]),
+                    mock.patch(
+                        "shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_quality
+                    ),
+                    mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+                    mock.patch("shrinkray.__main__._swap_into_place", return_value=swap),
+                ):
+                    from typer.testing import CliRunner
+
+                    result = CliRunner().invoke(app, ["encode", str(lib)])
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn(expected, result.output)
+
     def test_encode_summary_is_absent_on_a_dry_run(self):
         """A --dry-run never reaches the loop, so it prints no summary and
         exits 0 (issue #792)."""

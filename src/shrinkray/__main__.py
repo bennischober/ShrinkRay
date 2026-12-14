@@ -377,7 +377,7 @@ def encode(
     """Re-encodes the found movies with HandBrake to reduce their file size.
 
     Exit code 0 when every file was encoded or skipped; exit code 1 when at
-    least one file failed.
+    least one file failed or the run was cancelled or aborted.
     """
 
     config = load_config(config_file=config_file)
@@ -848,7 +848,7 @@ def _record_encodes(
         if encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:
-            clause = f"Originals of encoded files are kept as '<name>{RETAINED_SUFFIX}'"
+            clause = f"Originals of encoded files are kept as '<name>{RETAINED_SUFFIX}'."
         else:
             clause = f"Sources are untouched; outputs are in '{output_dir}'."
         console.print(

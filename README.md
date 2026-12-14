@@ -294,8 +294,10 @@ HEVC) or that would not shrink are remembered — future runs do not re-probe th
 A stateless run (no `--db`) records nothing and decides every file afresh.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
-when at least one file failed. Every run ends with one summary line (encoded,
-skipped, failed and the byte totals), and a failed file is left untouched.
+when at least one file failed or the run was cancelled or aborted. A run that
+completes ends with one summary line (encoded, skipped, failed and the byte
+totals); a `--dry-run`, a cancelled or an aborted run prints none. A failed file
+is left untouched.
 
 ### `plan` — look before you leap
 
