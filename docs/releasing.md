@@ -26,7 +26,7 @@ Releases come from `main`, so a patch can only be cut while `main` is patch-clas
 ## Cutting a release
 
 1. **The release PR.** Open a `chore/release-X.Y.Z` PR on the branch the release comes from (`main`, or `release/X.Y` below). It:
-   - sets `pyproject.toml`'s `version` and the literal `__version__` fallback in `src/shrinkray/__init__.py` together, because bumping one leaves the other lying;
+   - sets `pyproject.toml`'s `version` and the literal `__version__` fallback in `src/shrinkray/__init__.py` together, because bumping one leaves the other lying; `tests/test_docs_alignment.py::TestVersionFallbackMatchesPyproject` fails the gate when they disagree;
    - runs `uv lock`, so `uv.lock` names the new version;
    - updates the README's image pin, which `tests/test_docs_alignment.py` requires to name the project version;
    - renames `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, puts a fresh empty `## [Unreleased]` above it, and adds `[X.Y.Z]: https://github.com/bennischober/ShrinkRay/releases/tag/vX.Y.Z` at the top of the link block;
