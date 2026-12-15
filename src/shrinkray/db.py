@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     started_at TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    stage INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS probe_cache (
@@ -464,6 +465,17 @@ MIGRATIONS = {
         "UPDATE encodes SET outcome = 'skipped' WHERE preset LIKE 'skipped%'",
         "UPDATE encodes SET outcome = 'discarded' "
         "WHERE output_file IS NULL AND source_file IS NOT NULL AND outcome = 'applied'",
+    ],
+    23: [
+        # the per-file stage rows (#602) need a real discriminator (issue
+        # #799): the payload's ``pipeline`` marker is how the UI and the
+        # resume path tell a stage row from a job, but the retention cap and
+        # the history window must not count stage rows against real jobs.
+        # Old rows are backfilled from the same marker the readers use today,
+        # so pre-migration stage rows are excluded from both limits too. The
+        # column is appended at the end, exactly where ALTER TABLE puts it.
+        "ALTER TABLE jobs ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
+        "UPDATE jobs SET stage = 1 WHERE json_extract(payload, '$.pipeline') IS NOT NULL",
     ],
 }
 

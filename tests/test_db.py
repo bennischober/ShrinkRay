@@ -489,6 +489,56 @@ class TestDb(unittest.TestCase):
             self.assertEqual(rows[3]["outcome"], "applied")
             migrated.close()
 
+    def test_migration_v22_to_v23_marks_stage_rows(self):
+        """Issue #799: the stage discriminator arrives with a backfill from
+        the payload's ``pipeline`` marker, so a database that already holds
+        stage rows migrates in place and the retention cap and the history
+        window can trust the column — pre-migration stage rows do not count
+        as real jobs afterwards."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v22.db"
+            connection = sqlite3.connect(db_path)
+            connection.executescript(
+                """
+                CREATE TABLE schema_version (version INTEGER NOT NULL);
+                INSERT INTO schema_version (version) VALUES (22);
+                CREATE TABLE jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                -- a real job: no pipeline marker in its payload
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('scan', '{"paths": ["/m"]}', 'done');
+                -- the per-file stage rows (#602): the marker the readers use
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('decision', '{"paths": ["/m/a.mkv"], "pipeline": "encode"}', 'done');
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('crf-search', '{"paths": ["/m/b.mkv"], "pipeline": "plan"}', 'running');
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            migrated = db.connect(db_path)
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            self.assertEqual(version["version"], db.SCHEMA_VERSION)
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            self.assertIn("stage", columns)
+            rows = migrated.execute("SELECT id, kind, stage FROM jobs ORDER BY id").fetchall()
+            self.assertEqual(rows[0]["stage"], 0)
+            self.assertEqual(rows[1]["stage"], 1)
+            self.assertEqual(rows[2]["stage"], 1)
+            migrated.close()
+
     def test_migration_v2_to_v3_absolute_paths(self):
         # v2 database with a relative path => migrated to absolute (or dropped)
         import tempfile
@@ -2261,6 +2311,47 @@ class TestDb(unittest.TestCase):
             body3 = third.json()
             self.assertIsInstance(body3["library"], list)
             self.assertNotEqual(body3["library_etag"], body["library_etag"])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
+    def test_snapshot_and_status_report_running_work_beyond_stage_rows(self):
+        """Issue #799: 300 terminated stage rows crowd every history window,
+        but the running folder job at a low id must still be reported —
+        /api/snapshot's running list and /api/status's queue derive from the
+        queue's live rows, not from the newest-N slice, and the snapshot's
+        jobs window carries the live rows alongside the history."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            queue = app_module.state.queue
+            folder = queue.enqueue(
+                jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+            )
+            running = queue.take_next()
+            self.assertEqual(running.id, folder.id)
+            for i in range(300):
+                row = queue.stage(
+                    jobs.JobKind.CRF_SEARCH,
+                    {"paths": [f"/m/file-{i}.mkv"], "pipeline": "encode"},
+                )
+                queue.finish_stage(row, {"n": i})
+
+            client = TestClient(fast_app)
+            body = client.get("/api/snapshot").json()
+            # the snapshot's running list is its status.queue (read() derives
+            # it from the queue's live rows); the jobs window is top-level
+            running_ids = [j["id"] for j in body["status"]["queue"]]
+            self.assertIn(folder.id, running_ids)
+            # the snapshot's jobs window itself keeps the live rows visible
+            self.assertIn(folder.id, [j["id"] for j in body["jobs"]])
+            status = client.get("/api/status").json()
+            self.assertIn(folder.id, [j["id"] for j in status["queue"]])
         finally:
             app_module.state.shutdown()
             app_module.state = None

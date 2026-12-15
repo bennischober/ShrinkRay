@@ -1095,9 +1095,12 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # it). Applying a change stays at file boundaries: a running encode keeps
     # the settings it started with.
     config_module.refresh_config()
-    running = s.with_lock(
-        lambda c: [j for j in s.queue.all_jobs(limit=10) if j.state.value in ("running", "queued")]
-    )
+    # the queue's live rows, never a history slice (issue #799): the newest-N
+    # window is the audit trail's limit, and stage rows crowd it — a running
+    # folder job and everything queued behind it dropped out of this list
+    # once ~30 files had been through, and the dashboard reported idle
+    # mid-run. queued_jobs() reads every running and queued row.
+    running = s.with_lock(lambda c: s.queue.queued_jobs())
 
     recent_encodes = s.with_lock(_recent_encodes)
     rss = rss_mib()
@@ -1228,7 +1231,11 @@ def snapshot(
     def read(c: sqlite3.Connection) -> dict:
         """Reads jobs, status and both fingerprints in one pass."""
         jobs = s.queue.all_jobs(limit=jobs_limit)
-        running = [j for j in jobs if j.state.value in ("running", "queued")]
+        # the queue's live rows, never a filter over the history window
+        # (issue #799): all_jobs' LIMIT is the audit trail's budget, and the
+        # per-file stage rows crowd it — the running folder job and the
+        # queue behind it must be reported whatever the window holds
+        running = s.queue.queued_jobs()
         fingerprint = c.execute(
             """
             SELECT COUNT(*), COALESCE(MAX(f.rowid), 0),

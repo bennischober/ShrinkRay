@@ -69,10 +69,20 @@ def partial_output_path(target: Path) -> Path:
 # Terminated rows are the job trail (outcomes, errors, retry affordances);
 # anything beyond the cap is hard-deleted on the next terminal write. The
 # library's own history lives in files/encodes and is NOT affected.
+# Stage rows (#602) never count against this cap — a folder job writes up to
+# three per file, so a long run would push its own row out with them — they
+# are pruned by age instead (issue #799).
 # the engine's live-progress callback: stage detail and counters, never persisted
 ProgressCallback = Callable[[dict], None]
 
 JOB_RETENTION = 100
+
+# how long a terminated per-file stage row stays (issue #799): stage rows are
+# the folder job's own work, so they are kept by AGE, not by the retention
+# cap — after this many hours the next terminal write deletes them, and the
+# history window stops serving them too. A stage row still running or queued
+# is live work and is never pruned by age.
+STAGE_RETENTION_HOURS = 24
 
 # how often the cancel-request poller looks at the data folder. It is its own
 # thread because the worker's idle loop does not turn during a running encode:
@@ -91,6 +101,24 @@ MAILBOX_SIZE = 64
 def utc_timestamp() -> str:
     """Returns the current UTC time in the jobs table's ``datetime('now')`` shape."""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def stage_cutoff() -> str:
+    """Returns the timestamp a stage row must be younger than to be kept.
+
+    The age window's edge (issue #799): ``STAGE_RETENTION_HOURS`` back, in
+    the jobs table's ``created_at`` shape, so the retention prune and the
+    history window agree on one boundary — a stage row is either served
+    and kept, or past both. Computed per call from the wall clock; tests
+    control the ages through the rows' own ``created_at`` values, never
+    through a sleep.
+
+    Returns:
+        str: The cutoff timestamp (UTC, ``YYYY-MM-DD HH:MM:SS``).
+    """
+    return time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - STAGE_RETENTION_HOURS * 3600)
+    )
 
 
 def merge_job_result(result: dict | None, extra: dict) -> dict:
@@ -451,7 +479,8 @@ class JobQueue:
         job = Job(kind=kind, payload=payload, state=JobState.RUNNING)
         with self._conn_gate():
             cursor = self._connection.execute(
-                "INSERT INTO jobs (kind, payload, state, started_at) VALUES (?, ?, ?, datetime('now'))",
+                "INSERT INTO jobs (kind, payload, state, started_at, stage) "
+                "VALUES (?, ?, ?, datetime('now'), 1)",
                 (kind.value, json.dumps(payload), JobState.RUNNING.value),
             )
             self._connection.commit()
@@ -593,28 +622,47 @@ class JobQueue:
             self._bus.forget(job.id)
 
     def _prune_history(self) -> None:
-        """Hard-deletes terminated jobs beyond the retention cap.
+        """Hard-deletes terminated jobs beyond the retention cap, and stage
+        rows beyond the age window.
 
         Called on every terminal write, so the table stays bounded without
-        a background sweeper: the newest ``JOB_RETENTION`` rows survive,
-        older terminated ones go. The table's whole content is the UI's
-        job trail (the DETAIL expansions, retry affordances, run outcomes)
-        — nothing outside the app reads it, and the library's own history
-        lives in ``encodes``/``files``, not here.
+        a background sweeper. The newest ``JOB_RETENTION`` real (non-stage)
+        terminated rows survive, older terminated ones go — stage rows
+        (#602) never count against the cap, or a long folder run would
+        delete its own row, the only place its per-file outcomes live, in
+        the same step that ends it (issue #799). Stage rows instead age out:
+        after ``STAGE_RETENTION_HOURS`` they are deleted here and stop being
+        served by ``all_jobs``. A stage row that is still running stays:
+        deleting a live row would lose the outcome its write is about to
+        record. The table's whole content is the UI's job trail (the DETAIL
+        expansions, retry affordances, run outcomes) — nothing outside the
+        app reads it, and the library's own history lives in
+        ``encodes``/``files``, not here.
         """
         with self._conn_gate():
             self._connection.execute(
                 """
                 DELETE FROM jobs
                  WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
+                   AND stage = 0
                    AND id NOT IN (
                        SELECT id FROM jobs
                         WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
+                          AND stage = 0
                         ORDER BY id DESC
                         LIMIT ?
                    )
                 """,
                 (JOB_RETENTION,),
+            )
+            self._connection.execute(
+                """
+                DELETE FROM jobs
+                 WHERE stage = 1
+                   AND state IN ('done', 'failed', 'cancelled', 'interrupted')
+                   AND created_at < ?
+                """,
+                (stage_cutoff(),),
             )
 
     def fail(self, job: Job, error: str) -> None:
@@ -938,15 +986,33 @@ class JobQueue:
     def all_jobs(self, limit: int = 100) -> list[Job]:
         """Returns the recent jobs (history), newest first.
 
+        The LIMIT counts real (non-stage) jobs only — the per-file stage
+        rows (#602) ride along when they are younger than the same age
+        window the retention prune deletes them at, so a folder run's
+        stage trail stays on the Jobs page without ever pushing a real job
+        out of the window (issue #799). Every running and queued row is
+        returned whatever its age and however full the window is: live
+        work is never history, and a full window of newer rows must not
+        make the dashboard report idle mid-run.
+
         Args:
-            limit (int): Maximum number of jobs to return.
+            limit (int): Maximum number of real jobs to return.
 
         Returns:
-            list[Job]: The recent jobs.
+            list[Job]: The recent jobs, live rows always included.
         """
         with self._conn_gate():
             rows = self._connection.execute(
-                "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)
+                """
+                SELECT * FROM jobs
+                 WHERE state IN ('queued', 'running')
+                    OR (stage = 1 AND created_at >= ?)
+                    OR id IN (
+                        SELECT id FROM jobs WHERE stage = 0 ORDER BY id DESC LIMIT ?
+                    )
+                 ORDER BY id DESC
+                """,
+                (stage_cutoff(), limit),
             ).fetchall()
         return [_row_to_job(row) for row in rows]
 
