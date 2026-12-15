@@ -27,6 +27,7 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
+from shrinkray.engine.scan import human_size
 from shrinkray.logger import log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
@@ -1048,6 +1049,52 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         # a present path whose claim is stale: a restored original (or an
         # out-of-place claim no file row can verify) is history, not a
         # vanished output - silence-only per the maintainer's decision.
+    # the retained ledger, checked against the disk (issue #790): the
+    # RESTORED-ORIGINAL case only - the newest retained row of a source
+    # whose original is gone while the source path no longer holds the
+    # encode (its size differs from the row's size_after, or equals
+    # size_before). A reclaimed original - the operator deleted the retained
+    # file and the encode stays - stays silent here, #706's outcome for the
+    # encode-claim path unchanged; `retained list`'s no-file line is where
+    # that row shows. A source gone entirely is the dead-path finding above,
+    # not this one. The trade, stated for the maintainer: a by-hand restore
+    # becomes a finding that never clears until the row is removed by hand,
+    # because no command deletes a retained row.
+    newest: dict[str, sqlite3.Row] = {}
+    for row in connection.execute("SELECT * FROM retained ORDER BY id"):
+        newest[row["source_path"]] = row
+    for source_path, row in newest.items():
+        if Path(row["retained_path"]).exists():
+            continue  # the original is still held: nothing drifted
+        source = Path(source_path)
+        try:
+            current_size = source.stat().st_size
+        except OSError:
+            continue  # a gone source is the files loop's finding, not this one
+        if current_size == int(row["size_after"]) and current_size != int(row["size_before"]):
+            continue  # the encode still in place: the reclaimed case, silent
+        staging = staging_path_for(source)
+        recover = retained_recover_command(source.parent) if staging.exists() else None
+        detail = (
+            f"the retained original at '{row['retained_path']}' is gone and the file at "
+            f"the source path is not the recorded encode (on disk: "
+            f"{human_size(current_size)}, recorded: {human_size(int(row['size_after']))}); "
+        )
+        if recover is not None:
+            detail += "resolve the staging state with the command below"
+        else:
+            detail += (
+                "the ledger row is stale history - keep or delete it by hand "
+                "(no command removes a retained row)"
+            )
+        findings.append(
+            DoctorFinding(
+                movie=source_path,
+                issue="restored original: the source no longer holds the encode",
+                detail=detail,
+                command=recover,
+            )
+        )
     findings.extend(stale_scratch_findings())
     return findings
 

@@ -37,6 +37,7 @@ from shrinkray.engine.scan import (
     find_movies,
     get_category,
     get_name,
+    human_size,
     resolve_input_paths,
     scan_movies,
 )
@@ -1351,24 +1352,42 @@ def retained(
         if not rows:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
-        total = sum(int(row["size_before"]) for row in rows)
+        total = 0
+        on_disk = 0
+        no_file = 0
         for row in rows:
-            missing = "" if Path(row["retained_path"]).exists() else " (already removed)"
+            exists = Path(row["retained_path"]).exists()
+            missing = "" if exists else " (already removed)"
+            if exists:
+                on_disk += 1
+                total += int(row["size_before"])
+            else:
+                no_file += 1
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
             console.print(
                 f"{row['retained_path']}  "
-                f"{int(row['size_before']) / (1024**3):.2f} GB -> "
-                f"{int(row['size_after']) / (1024**3):.2f} GB  "
+                f"{human_size(int(row['size_before']))} -> "
+                f"{human_size(int(row['size_after']))}  "
                 f"{row['created_at']}{missing}",
                 markup=False,
                 emoji=False,
                 soft_wrap=True,
             )
+        if no_file:
+            # a separate statement, not part of the reclaimable total: the
+            # ledger is trusted history, the disk is what is still held
+            # (issue #790 - the total used to claim space that was gone)
+            console.print(
+                f"{no_file} of {len(rows)} ledger rows have no file on disk.",
+                markup=False,
+                emoji=False,
+                soft_wrap=True,
+            )
         console.print(
-            f"\n[green]{len(rows)} retained original(s), "
-            f"{total / (1024**3):.2f} GB reclaimable.[/green] "
+            f"\n[green]{on_disk} retained original(s), "
+            f"{human_size(total)} reclaimable.[/green] "
             "ShrinkRay never deletes them: remove them yourself when satisfied."
         )
     finally:
