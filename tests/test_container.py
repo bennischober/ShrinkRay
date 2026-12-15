@@ -371,6 +371,23 @@ class TestInstallPs1(unittest.TestCase):
         self.assertLessEqual(named, commands, f"the installer names {named - commands}")
 
 
+class TestDockerDocsDatabaseGuidance(unittest.TestCase):
+    """docs/docker.md (issue #789): the container docs must name the
+    instance-database resolution and no longer send the operator through
+    --db for the commands that resolve it themselves."""
+
+    def test_the_console_guidance_matches_the_resolution(self) -> None:
+        text = (REPO / "docs" / "docker.md").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "retained list --db",
+            text,
+            "doctor and retained resolve the instance database; the flag "
+            "instruction is stale for them",
+        )
+        self.assertIn("instance's own database", text)
+        self.assertIn("records nothing", text)
+
+
 class TestConsoleBanner(unittest.TestCase):
     """tools/console_banner.py (issue #251): the console's printed manual must
     be true for the container it runs in, and name only real commands."""

@@ -291,7 +291,7 @@ class TestDoctorCli(unittest.TestCase):
         ):
             result = CliRunner().invoke(app, ["doctor", "--db", str(missing)])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn(f"No database found at '{missing}'", out.getvalue())
+        self.assertIn(f"no database found at '{missing}'", out.getvalue())
 
     def test_a_toolchain_problem_prints_a_bracketed_path_verbatim(self) -> None:
         """Issue #838: a toolchain problem is interpolated into a styled
@@ -2133,6 +2133,118 @@ class TestRetainedCommand(unittest.TestCase):
             self.assertIn("1.00 GB -> 0.50 GB", out.getvalue())
             self.assertIn(str(emoji_retained), out.getvalue())
             self.assertIn(str(closing_retained), out.getvalue())
+
+
+class TestInstanceDatabaseResolution(unittest.TestCase):
+    """Issue #789: doctor and retained resolve the container's instance
+    database without flags - the way setup already does, through
+    $SHRINKRAY_CONFIG - instead of looking for ./metadata.db in the working
+    directory (in the container: /app)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name) / "data"
+        self.data.mkdir()
+        # the working directory must not carry a metadata.db of its own: the
+        # pre-fix fallback (./metadata.db) would then find one and the test
+        # would not prove the instance database was read
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+
+    def tearDown(self) -> None:
+        os.chdir(self.old_cwd)
+        self.tmp.cleanup()
+
+    def test_doctor_opens_the_instance_database_without_db_flag(self) -> None:
+        """With $SHRINKRAY_CONFIG set and no --db, doctor reads the instance
+        database: a dead path recorded there becomes a finding."""
+        import io
+
+        from rich.console import Console
+
+        dead = self.data / "movies" / "gone.mkv"
+        connection = db.connect(self.data / "metadata.db")
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=dead, mtime=1.0, size=100, name="gone", category="Movies"),
+            )
+        finally:
+            connection.close()
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.data / "config.json")}),
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+            patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)),
+        ):
+            result = CliRunner().invoke(app, ["doctor"])
+        self.assertEqual(result.exit_code, 1, out.getvalue())
+        self.assertIn("dead path", out.getvalue())
+        self.assertIn(str(dead), out.getvalue())
+
+    def test_retained_list_opens_the_instance_database_without_db_flag(self) -> None:
+        """With $SHRINKRAY_CONFIG set and no --db, retained list reads the
+        instance database: the ledger row it holds is printed."""
+        import io
+
+        from rich.console import Console
+
+        source = self.data / "movies" / "film.mkv"
+        original = self.data / "movies" / "film.mkv.shrinkray-original"
+        connection = db.connect(self.data / "metadata.db")
+        try:
+            db.add_retained(
+                connection,
+                source,
+                original,
+                encode_id=None,
+                size_before=1024**3,
+                size_after=512 * 1024**2,
+            )
+        finally:
+            connection.close()
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.data / "config.json")}),
+            patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)),
+        ):
+            result = CliRunner().invoke(app, ["retained", "list"])
+        self.assertEqual(result.exit_code, 0, out.getvalue())
+        self.assertIn(str(original), out.getvalue())
+        self.assertIn("1 retained original(s)", out.getvalue())
+
+    def test_doctor_without_the_env_states_the_library_was_not_checked(self) -> None:
+        """No $SHRINKRAY_CONFIG and no database in the working directory: the
+        FIRST line states the library was not checked, the toolchain verdict
+        follows, and the exit code stays 0 (the #241 install-check pin)."""
+        import io
+
+        from rich.console import Console
+
+        out = io.StringIO()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        os.environ.pop("SHRINKRAY_CONFIG", None)
+        cwd = tempfile.TemporaryDirectory()
+        os.chdir(cwd.name)
+        try:
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+                patch(
+                    "shrinkray.__main__.console", Console(file=out, width=200, color_system=None)
+                ),
+            ):
+                result = CliRunner().invoke(app, ["doctor"])
+        finally:
+            os.chdir(self.old_cwd)
+            cwd.cleanup()
+            env.stop()
+        self.assertEqual(result.exit_code, 0, out.getvalue())
+        first_line = out.getvalue().splitlines()[0]
+        self.assertIn("not checked", first_line)
+        self.assertIn("Toolchain is healthy", out.getvalue())
 
 
 class TestThreadsHelp(unittest.TestCase):

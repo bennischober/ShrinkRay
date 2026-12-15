@@ -379,6 +379,12 @@ to encode one file and list retained originals, and the dashboard's token. It pr
 only, so `docker exec <container> <command>` output stays clean; the shell itself runs as
 `PUID`/`PGID` (see *Running as your user*).
 
+Every command in that shell works on the instance's own database without flags: `doctor`
+and `retained` resolve `/data/metadata.db` through `SHRINKRAY_CONFIG`, the same resolution
+`setup` uses (issue #789). A console `encode` is the exception: without `--db` it is the
+stateless CLI and records nothing - its result and any retained original appear neither on
+the dashboard nor in `retained list`.
+
 ## Adding files to the library
 
 The watcher, `shrinkray encode`, `shrinkray plan` and the server's jobs leave a file alone until it looks complete: its last write is at least a minute old and, where the mount reports how much of a file is allocated, at least 90 % of its size is actually written to disk (`docs/encode-decision.md`, *Before any gate: is the file complete?*). A container that starts while a copy into `/media` is still being written reports the file in its boot backlog with the reason and leaves it for a later pass (#586); a `plan` run during a copy lists the file as not decidable yet and neither probes nor records it (#587). The scan itself leaves the file unprobed until it settles: it is catalogued from the `stat()` alone and re-probed on a later pass (#738). And the witness cannot see everything. A download that reserves its whole size up front and then stalls looks complete, and so does a sparse download that stalls with less than 10 % left to write. On a mount that reports no allocation (0 blocks; the Unraid user share's reporting is not yet measured), only the age check applies, so any stalled download looks complete after a minute. A file on a network mount that caches metadata can look complete too.
@@ -439,10 +445,12 @@ stateless CLI as a native install. Things to know:
 - **The config is `/data/config.json`**, as for the server: mount the same `/data`
   volume to share the server's settings. Without a `/data` volume the run creates a
   throwaway copy of the image's defaults inside the container (issue #247).
-- **A stateless run records nothing**, so `shrinkray retained list` has no database
-  to read: the original sits beside the encoded file as `<name>.shrinkray-original`.
-  To list what the *resident* app retained, run `retained list --db /data/metadata.db`
-  with its `/data` volume mounted.
+- **A stateless run records nothing**, so a console `encode` without `--db` writes no row:
+  the original sits beside the encoded file as `<name>.shrinkray-original`. `doctor` and
+  `retained` are different: they resolve the instance's own database through
+  `SHRINKRAY_CONFIG` (`/data/metadata.db` beside the config), so in a container with the
+  `/data` volume mounted they work without flags (issue #789) and read what the resident
+  app recorded.
 - **Detach anything long.** An encode runs for as long as the container does; start it
   with `-d` instead of `--rm` in the foreground and follow it with `docker logs -f`, so
   a closed terminal cannot take it down mid-run. A cancelled encode leaves the source in
