@@ -678,9 +678,10 @@ def finished_movies(
         connection: The database connection.
         movies (list[Path]): The movie files of the run.
         output_dir (Path): The output directory of the run.
-        layout (MirroredLayout | None): Where the resident jobs write (issue
-            #775), or None for the flat `output_dir / name` the CLI's
-            two-folder mode still writes (issue #837).
+        layout (MirroredLayout | None): Where the encodes land (issue #775):
+            the resident jobs' mirrored output, and the CLI's two-folder mode
+            since issue #837. None is the flat `output_dir / name` the
+            resident jobs' in-place runs fall back to.
 
     Returns:
         set[str]: The movie paths (as strings) that can be skipped.
@@ -713,7 +714,7 @@ def finished_movies(
             continue
         from shrinkray.logger import log_warning
 
-        # the flat two-folder mode writes over it; the mirrored layout
+        # without the layout the output is written over; the mirrored layout
         # never overwrites a file, so the job encodes only into a free
         # mirrored path - which may differ from the recorded one (#775)
         consequence = (
@@ -729,11 +730,10 @@ def finished_movies(
             # release, same running time) must not stay finished (invariant
             # 9), so its size is compared with the one the encode was made
             # from (#775 rounds 25-27); the job then never writes over the
-            # earlier output. The CLI's flat mode is left as it was: there
-            # the finished set is the only guard before the engine writes
-            # over the output (issue #837). An in-place row records the
-            # source's own path, where the swapped-in output is by design
-            # smaller than its input (round 28): it is not compared
+            # earlier output. The CLI's two-folder mode passes the layout
+            # since issue #837, so the guard covers it too. An in-place row
+            # records the source's own path, where the swapped-in output is
+            # by design smaller than its input (round 28): it is not compared
             latest = db.get_latest_encode(connection, int(file_row["id"]))
             try:
                 current_size = movie.stat().st_size

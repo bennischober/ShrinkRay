@@ -56,7 +56,10 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > **Both shapes run today.** `encode` takes a file, a folder or a glob, and omitting the
 > output directory re-encodes **in place**: the verified output takes the source's own path
 > and the original is renamed aside and kept. No database is created unless you pass `--db`.
-> Naming an output directory instead writes a second copy there.
+> Naming an output directory instead writes a second copy there, mirroring the library's
+> folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
+> never collide; a file already at an output path is kept, never overwritten — pass
+> `--overwrite` to re-encode it.
 
 ## What does it do?
 
@@ -257,7 +260,8 @@ other services keep their cores.
 # quality-measured, in place (the default: original renamed aside, kept)
 uv run shrinkray encode 'D:\Movies'
 
-# write a second copy into an output directory instead
+# write a second copy into an output directory instead (mirrored:
+# 'D:\Movies\A\x.mkv' lands at 'D:\Encoded\A\x.mkv')
 uv run shrinkray encode 'D:\Movies' 'D:\Encoded'
 
 # with options

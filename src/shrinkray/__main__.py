@@ -6,6 +6,7 @@ options and the console presentation.
 """
 
 import contextlib
+import os
 import signal
 import sys
 import tempfile
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from shrinkray.config import Conf
 
 from shrinkray.service import (
+    MirroredLayout,
     finished_movies,
     record_plan,
     record_quality_results,
@@ -433,6 +435,15 @@ def encode(
         except FileNotFoundError as e:
             log_error(str(e))
             raise typer.Exit(1) from e
+        # the layout root (issue #837): a folder or glob mirrors under the
+        # resolved root (a glob's leading literal directory); a single FILE
+        # argument stands for itself - resolve_input_paths returns its parent
+        # as the root, and the parent would make the layout's inside-library
+        # guard refuse an output folder beside the source. library_root_of
+        # treats an existing file as its own folder, so the single-file
+        # target stays `output_dir / name`.
+        named_file = not any(char in path for char in "*?") and Path(path).is_file()
+        layout_root = files[0] if named_file else root
         _, movies, _ = scan_movies(
             root, config, connection=connection, exclude=output_dir, files=files, walked=walked
         )
@@ -469,6 +480,7 @@ def encode(
                 output_dir is None or replace,
                 in_place=output_dir is None,
                 cancel=cancel,
+                layout_root=layout_root,
             )
     finally:
         if connection is not None:
@@ -590,13 +602,15 @@ def _record_encodes(
     replace: bool = False,
     in_place: bool = False,
     cancel: "threading.Event | None" = None,
+    layout_root: Path | None = None,
 ) -> None:
     """Runs the encoding and records the results in the database.
 
     Args:
         connection: The database connection.
         movies (list[Path]): The movie files to encode.
-        output_dir (Path): Directory for the encoded files.
+        output_dir (Path): Directory for the encoded files (each file at its
+            library-relative path below it in two-folder mode, issue #837).
         config (Conf): The config settings.
         dry_run (bool): Only show what would be encoded.
         overwrite (bool): Whether existing output files may be replaced.
@@ -613,6 +627,12 @@ def _record_encodes(
         in_place (bool): True when no output directory was given, so the
             directory the run writes into is its own private staging directory:
             nothing else ever locks it, and only each movie's folder is contended.
+        layout_root (Path | None): The folder the output directory mirrors:
+            the resolved input root (a folder argument, or a glob's leading
+            literal directory), or the file itself for a single-file argument
+            (issue #837). None (an in-place run) builds no layout - the
+            staging directory sits inside the library, where the layout's
+            guards would refuse every file.
     """
     # one precedence for every entry point (issue #526): an explicit flag,
     # then quality.sample_count when set, then quality.sample_every (density,
@@ -623,11 +643,21 @@ def _record_encodes(
     )
     from shrinkray.engine.pipeline import encode_with_quality
 
+    # the output folder mirrors the library (issue #837, the resident jobs'
+    # helper from #775): each file writes its own path below the output
+    # folder, so same-named files never share one output path. In place the
+    # run's staging directory sits INSIDE the library, where the layout's
+    # guards would refuse every file - the layout is a two-folder-mode
+    # concept only.
+    layout: MirroredLayout | None = None
+    if layout_root is not None and not in_place:
+        layout = MirroredLayout.of(output_dir, [layout_root])
+
     # already encoded AND output still present? (unless --overwrite)
     # => batch resume: an interrupted run skips everything it finished before
     encoded_paths: set[str] = set()
     if not overwrite and not dry_run and connection is not None:
-        encoded_paths = finished_movies(connection, movies, output_dir)
+        encoded_paths = finished_movies(connection, movies, output_dir, layout)
 
     if not dry_run:
         encoded_count = 0
@@ -703,6 +733,54 @@ def _record_encodes(
                             bytes_before += size
                             bytes_after += size
                             continue
+                        # the mirrored target (issue #837): formed before any
+                        # probing, so a refused path costs no CRF search, and
+                        # the occupied rule is decided before a slot is held.
+                        # The flat name stays for in-place runs, where the
+                        # layout does not apply.
+                        target = output_dir / movie.name
+                        if layout is not None:
+                            try:
+                                target = layout.target(movie)
+                            except ValueError as e:
+                                # a per-file refusal (a target inside the
+                                # library, a symlink or hardlink target): the
+                                # file is skipped, the run continues
+                                log_error(f"'{movie.name}' skipped: {e}")
+                                skipped_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
+                            if not overwrite:
+                                # the resident job's occupied-target rule
+                                # (server/jobs.py, issue #775): a file at the
+                                # mirrored target is kept, never overwritten
+                                # or unlinked implicitly (invariant 3) -
+                                # deleting an output the operator may keep is
+                                # never implicit. The db-less run cannot
+                                # cross-check encode rows, so the rule
+                                # degenerates to the same keep-behavior
+                                # without the db (issue #837).
+                                if connection is not None:
+                                    from shrinkray.server.jobs import _occupied_reason
+
+                                    reason = _occupied_reason(connection, movie, target)
+                                elif os.path.lexists(target):
+                                    reason = (
+                                        f"the output path '{target}' already holds a file; "
+                                        "it is kept, never overwritten - remove it to "
+                                        "have the file re-encoded"
+                                    )
+                                else:
+                                    reason = None
+                                if reason is not None:
+                                    log(f"Skipping '{movie.name}': {reason}")
+                                    skipped_count += 1
+                                    size = counted_size(movie)
+                                    bytes_before += size
+                                    bytes_after += size
+                                    continue
                         progress.update(
                             progress_task, description=f"Probing '{movie.name}'...", completed=0
                         )
@@ -727,11 +805,11 @@ def _record_encodes(
                         else:
                             targets = [output_dir]
                         with contextlib.ExitStack() as slots:
-                            for target in targets:
-                                slots.enter_context(guard_encodes(target, holder="encode-cli"))
+                            for slot_dir in targets:
+                                slots.enter_context(guard_encodes(slot_dir, holder="encode-cli"))
                             result = encode_with_quality(
                                 movie,
-                                output_dir / movie.name,
+                                target,
                                 target_vmaf=target_vmaf,
                                 min_saving_percent=config.min_saving_percent,
                                 db_file=db_file,
@@ -793,7 +871,7 @@ def _record_encodes(
                                     swapped = _swap_into_place(
                                         connection,
                                         movie,
-                                        output_dir / movie.name,
+                                        target,
                                         outcome.encode_id if outcome else None,
                                         error=result.error,
                                         input_size=result.input_size,
