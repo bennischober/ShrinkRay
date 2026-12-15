@@ -1696,6 +1696,277 @@ class TestEncodeInPlace(unittest.TestCase):
         self.assertEqual(self.movie.read_bytes(), b"x" * 100, "the source was touched")
 
 
+class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
+    """Issue #837: the two-folder mode writes each encode at its
+    library-relative path below the output folder — the mirrored layout the
+    resident jobs already use (#775/#828) — so same-named files never share
+    one output path, a not-smaller result unlinks only its own output, and a
+    file already at a mirrored target is kept, never overwritten
+    (--overwrite overrides; invariant 3)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.library = self.root / "lib"
+        (self.library / "A").mkdir(parents=True)
+        (self.library / "B").mkdir()
+        self.movie_a = self.library / "A" / "x.mkv"
+        self.movie_b = self.library / "B" / "x.mkv"
+        self.movie_a.write_bytes(b"a" * 100)
+        self.movie_b.write_bytes(b"b" * 100)
+        self.out = self.root / "out"
+        # the skip/refusal reports the run printed (loguru writes stderr,
+        # which CliRunner does not capture): captured through the suite's
+        # standard seam, __main__'s log/log_error
+        self.messages: list[str] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _encode(self, *argv: str, fake=None) -> "object":
+        """Runs encode with the engine faked to write a per-source output.
+
+        Returns (result, calls): the CliRunner result and the movie paths the
+        engine was handed, so a test can tell an encode from a skip.
+        """
+        from shrinkray.engine.plan import QualityResult
+
+        def default_fake(movie, output, **kwargs):
+            source = Path(movie)
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(f"enc:{source.parent.name}/{source.name}".encode())
+            return QualityResult(
+                input=source,
+                output=target,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=source.stat().st_size,
+                output_size=target.stat().st_size,
+            )
+
+        engine_fake = fake or default_fake
+        calls: list[Path] = []
+        self.messages = []
+
+        def recording_fake(movie, output, **kwargs):
+            calls.append(Path(movie))
+            return engine_fake(movie, output, **kwargs)
+
+        def recording_message(message, *args, **kwargs):
+            self.messages.append(str(message))
+
+        runner = CliRunner()
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            from shrinkray.engine import watch as watch_mod
+
+            with (
+                patch(
+                    "shrinkray.engine.pipeline.encode_with_quality",
+                    side_effect=recording_fake,
+                ),
+                patch("shrinkray.tools.handbrake.find_handbrake", return_value="hb"),
+                patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
+                patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
+                patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+                patch("shrinkray.__main__.log", side_effect=recording_message),
+                patch("shrinkray.__main__.log_error", side_effect=recording_message),
+                # the stability constants (issue #437): the real seam runs
+                # instantly - no test sleeps
+                patch.object(watch_mod, "STABLE_MIN_AGE", 0.0),
+                patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+            ):
+                result = runner.invoke(app, list(argv))
+        finally:
+            os.chdir(previous)
+        return result, calls
+
+    def test_two_folder_encodes_to_mirrored_paths(self) -> None:
+        """Two same-named sources in different folders each keep their own
+        output at the source's library-relative path (issue #837)."""
+        result, _calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_a_not_smaller_encode_keeps_the_earlier_output(self) -> None:
+        """A not-smaller encode unlinks only its own mirrored path; the first
+        file's output survives (issue #837: the flat name let the gate delete
+        another file's encode)."""
+        from shrinkray.engine.plan import QualityResult
+
+        def fake(movie, output, **kwargs):
+            source = Path(movie)
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.parent.name == "B":
+                target.write_bytes(b"grown")
+                # the engine's not-smaller gate: write, then unlink
+                # (engine/pipeline.py encode_with_quality)
+                target.unlink()
+                return QualityResult(
+                    input=source,
+                    output=target,
+                    success=False,
+                    skipped_reason="output not smaller",
+                    error="skipped: the encode did not shrink the file (100 -> 5 bytes)",
+                    input_size=source.stat().st_size,
+                    output_size=source.stat().st_size,
+                )
+            target.write_bytes(b"enc:A/x.mkv")
+            return QualityResult(
+                input=source,
+                output=target,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=100,
+                output_size=11,
+            )
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=fake
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertFalse(
+            (self.out / "B" / "x.mkv").exists(),
+            "B's own output survived its not-smaller gate",
+        )
+
+    def test_two_folder_a_replaced_source_is_re_decided(self) -> None:
+        """With --db, a source replaced since its encode (another release,
+        same running time) is not "already encoded": the layout makes
+        finished_movies compare the source's size with the one the encode was
+        made from (issue #837's second hazard), and the earlier output at the
+        mirrored target is kept."""
+        db_file = self.root / "metadata.db"
+        from shrinkray import service
+
+        connection = db.connect(db_file)
+        try:
+            file_id = service.ensure_file_row(connection, self.movie_a)
+            db.add_encode(
+                connection,
+                file_id,
+                "VMAF>95",
+                "svt_av1",
+                self.movie_a.stat().st_size,
+                50,
+                50.0,
+                output_file=str(self.out / "A" / "x.mkv"),
+            )
+        finally:
+            connection.close()
+        (self.out / "A").mkdir(parents=True)
+        (self.out / "A" / "x.mkv").write_bytes(b"o" * 50)
+        self.movie_a.write_bytes(b"z" * 105)  # another release, same running time
+        result, calls = self._encode(
+            "encode", str(self.library), str(self.out), "--db", str(db_file), "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("already encoded", "\n".join(self.messages), result.output)
+        self.assertIn("changed since its encode", "\n".join(self.messages))
+        self.assertIn("kept, never overwritten", "\n".join(self.messages))
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"o" * 50, result.output)
+        self.assertNotIn(self.movie_a, calls, "the replaced source was re-encoded")
+
+    def test_two_folder_occupied_target_is_kept(self) -> None:
+        """A file already at the mirrored target is kept, never overwritten
+        or unlinked implicitly (invariant 3, the resident occupied-target
+        rule #775); the skip says so (issue #837, the db-less run)."""
+        (self.out / "A").mkdir(parents=True)
+        (self.out / "A" / "x.mkv").write_bytes(b"keep me")
+        result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"keep me", result.output)
+        self.assertIn("kept, never overwritten", "\n".join(self.messages))
+        self.assertNotIn(self.movie_a, calls, "the occupied target was re-encoded")
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_occupied_target_is_kept_with_a_db(self) -> None:
+        """With a database the resident occupied-target rule runs in full:
+        a file at the mirrored target that no encode row claims (the first,
+        db-less run wrote it) is named and kept (issue #837)."""
+        # the first run is db-less: the outputs land, no encode rows exist
+        result, _calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        # the second run opens a database: the file at the mirrored target is
+        # not any row's recorded output, and it is kept
+        db_file = self.root / "metadata.db"
+        second, second_calls = self._encode(
+            "encode", str(self.library), str(self.out), "--db", str(db_file), "--quality"
+        )
+        self.assertEqual(second.exit_code, 0, second.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", second.output)
+        self.assertIn("never overwritten", "\n".join(self.messages))
+        self.assertEqual(second_calls, [], "an occupied target was re-encoded")
+
+    def test_two_folder_overwrite_overrides_the_occupied_target(self) -> None:
+        """--overwrite is the explicit opt-in to replace the file at the
+        mirrored target (issue #837)."""
+        (self.out / "A").mkdir(parents=True)
+        (self.out / "A" / "x.mkv").write_bytes(b"keep me")
+        result, calls = self._encode(
+            "encode", str(self.library), str(self.out), "--overwrite", "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(self.movie_a, calls, "--overwrite did not re-encode")
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+
+    def test_two_folder_a_refused_target_is_skipped_and_the_run_continues(self) -> None:
+        """A per-file ValueError refusal (a symlink at the mirrored target)
+        is reported, that file is skipped, and the run continues with the
+        rest (issue #837)."""
+        (self.out / "A").mkdir(parents=True)
+        victim = self.root / "victim.txt"
+        victim.write_bytes(b"do not touch")
+        (self.out / "A" / "x.mkv").symlink_to(victim)
+        result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("symbolic link", "\n".join(self.messages))
+        self.assertEqual(victim.read_bytes(), b"do not touch", "the write went through the link")
+        self.assertNotIn(self.movie_a, calls, "the refused file was encoded")
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_an_output_folder_inside_the_library_refuses_every_file(self) -> None:
+        """An output folder inside the scanned folder used to be only excluded
+        from the scan, so the engine could be handed a source file as its
+        output path; the layout's inside-library guard now refuses every file
+        and the run reports it per file instead of writing (issue #837's
+        second hazard)."""
+        inside = self.library / "out"
+        result, calls = self._encode("encode", str(self.library), str(inside), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("lies inside the library", "\n".join(self.messages))
+        self.assertEqual(calls, [], "a file was encoded into the library")
+        self.assertFalse((inside / "A" / "x.mkv").exists())
+        self.assertFalse((inside / "x.mkv").exists())
+
+    def test_a_single_file_argument_writes_the_flat_name(self) -> None:
+        """A single-file argument passes the file itself as the layout root,
+        so its output stays `output_dir / name` — no folder level is added
+        (issue #837's single-file decision)."""
+        result, _calls = self._encode("encode", str(self.movie_a), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertFalse((self.out / "A").exists(), "a folder level was added")
+
+    def test_a_glob_mirrors_under_its_leading_directory(self) -> None:
+        """A glob mirrors under its leading literal directory (issue #837's
+        glob decision): out/A/x.mkv and out/B/x.mkv, never a flat name."""
+        pattern = str(self.library / "*" / "*.mkv")
+        result, _calls = self._encode("encode", pattern, str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+        self.assertFalse((self.out / "x.mkv").exists(), "a flat name was written")
+
+
 class TestToolchainPreflight(unittest.TestCase):
     """Issue #132: an unusable toolchain is refused before any work starts.
 

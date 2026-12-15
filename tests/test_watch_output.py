@@ -1317,7 +1317,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         """Round 25: with the mirrored layout the output's identity says
         nothing about the source; a source replaced at its path (other bytes,
         same running time) is not reported finished, and the warning says
-        why. The CLI's flat mode is out of scope (round 27, issue #837)."""
+        why. The CLI's two-folder mode passes the layout too (issue #837)."""
         from shrinkray import db
         from shrinkray import service as service_module
 
