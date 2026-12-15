@@ -63,6 +63,25 @@ describe('JobsPage render', () => {
     expect(screen.getAllByText('DETAIL').length).toBe(2)
   })
 
+  it('the header counts the rows the page renders, not the stage rows (issue #799)', () => {
+    // #602's stage rows ride the history payload, the page never renders
+    // them; the header that counted history.length read "55 of 55 entries"
+    // above twelve visible rows
+    const stage = job({
+      id: 17,
+      kind: 'crf-search',
+      state: 'done',
+      payload: { paths: ['/m/a.mkv'], pipeline: 'encode' },
+      result: { skipped: true },
+    })
+    const rows = [job(), job({ id: 2, kind: 'scan' }), job({ id: 3 }), job({ id: 4 })]
+    render(JobsPage, { history: [stage, ...rows], onopenMovie: () => {} })
+    expect(screen.getByText(/4 of 4 entries/)).toBeTruthy()
+    expect(screen.queryByText(/5 of 5 entries/)).toBeNull()
+    // the difference between the payload and the page is the stage rows
+    expect(screen.getByText(/stage rows are the running job's own work, not jobs/)).toBeTruthy()
+  })
+
   it('marks a done job with failed outcomes as PARTIAL; the dashboard renders no RETRY', () => {
     const j = job({
       state: 'done',

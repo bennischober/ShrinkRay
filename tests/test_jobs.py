@@ -1665,6 +1665,108 @@ class TestJobs(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(oldest, total - JOB_RETENTION + 1)
 
+    def _write_stage_rows(self, count: int) -> None:
+        """Writes ``count`` terminated per-file stage rows the way a folder
+        job does (issue #602): through stage() and finish_stage(), one commit
+        each, so the retention and window code sees its real input."""
+        for i in range(count):
+            row = self.queue.stage(
+                jobs.JobKind.CRF_SEARCH, {"paths": [f"/m/file-{i}.mkv"], "pipeline": "encode"}
+            )
+            self.queue.finish_stage(row, {"n": i})
+
+    def test_stage_rows_carry_the_discriminator_and_real_jobs_do_not(self):
+        """Issue #799: the stage rows get a real column, not only the payload
+        marker the UI and the resume path read — the retention cap and the
+        history window must be able to tell the two apart in SQL."""
+        job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
+        row = self.queue.stage(jobs.JobKind.DECISION, {"paths": ["/m/a.mkv"], "pipeline": "plan"})
+        stages = {
+            row["id"]: row["stage"]
+            for row in self.connection.execute("SELECT id, stage FROM jobs").fetchall()
+        }
+        self.assertEqual(stages[job.id], 0)
+        self.assertEqual(stages[row.id], 1)
+
+    def test_stage_rows_do_not_push_live_rows_out_of_the_window(self):
+        """Issue #799, the snapshot's idle mechanism: 300 terminated stage
+        rows newer than the running folder job must not push it (or a queued
+        job behind them) out of the history window — every running and queued
+        row rides along whatever the LIMIT holds, and the stage rows younger
+        than the age window are still served as the audit trail they are."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        running = self.queue.take_next()
+        self.assertEqual(running.id, folder.id)
+        self._write_stage_rows(300)
+        listed = self.queue.all_jobs(limit=100)
+        ids = [j.id for j in listed]
+        self.assertIn(folder.id, ids)
+        # a queued row behind the stage rows is live work, never history
+        queued = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "next"}))
+        ids = [j.id for j in self.queue.all_jobs(limit=100)]
+        self.assertIn(queued.id, ids)
+        # the stage rows are still served (younger than the age window)
+        stage_rows = [j for j in self.queue.all_jobs(limit=100) if j.payload.get("pipeline")]
+        self.assertEqual(len(stage_rows), 300)
+
+    def test_retention_cap_ignores_stage_rows_and_prunes_them_by_age(self):
+        """Issue #799: the 100-row retention cap counts real jobs only — a
+        finished folder job's row (the only place its per-file outcomes live)
+        survives its own 300 stage rows — while the stage rows are pruned by
+        age instead: once older than 24 h they go, younger ones remain. The
+        clock is the rows' own created_at, seeded 25 h and 1 h back; nothing
+        sleeps."""
+        for i in range(150):
+            self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": i}))
+            taken = self.queue.take_next()
+            self.queue.finish(taken, {"n": i})
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        taken = self.queue.take_next()
+        self._write_stage_rows(300)
+        self.queue.finish(taken, {"movies": 300})
+
+        def real_terminated() -> int:
+            return self.connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE stage = 0 AND state = 'done'"
+            ).fetchone()[0]
+
+        # the newest 100 REAL terminated rows survive, the folder job among
+        # them: its row is newer than every scan and older than its stages
+        self.assertEqual(real_terminated(), 100)
+        self.assertEqual(
+            self.connection.execute("SELECT state FROM jobs WHERE id = ?", (folder.id,)).fetchone()[
+                "state"
+            ],
+            "done",
+        )
+        # every stage row is younger than the age window and still there
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM jobs WHERE stage = 1").fetchone()[0],
+            300,
+        )
+
+        # 25 hours ago, seeded on the rows themselves: the next terminal
+        # write prunes them by age, the 1 h young ones stay
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute(
+            "UPDATE jobs SET created_at = ? WHERE stage = 1 AND id <= ?",
+            (old, folder.id + 50),
+        )
+        self.connection.commit()
+        self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "tail"}))
+        taken = self.queue.take_next()
+        self.queue.finish(taken, {"n": "tail"})
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM jobs WHERE stage = 1").fetchone()[0],
+            250,
+        )
+        # the age prune never touches the real rows' cap
+        self.assertEqual(real_terminated(), 100)
+
     def test_cancel_queued_job(self):
         job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={}))
         self.assertTrue(self.queue.cancel(job.id))

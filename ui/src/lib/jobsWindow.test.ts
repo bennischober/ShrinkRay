@@ -1,0 +1,167 @@
+import { describe, expect, it } from 'vitest'
+import type { ViteDevServer } from 'vite'
+import { fixtureMock, jobsWindow } from '../../fixtureMock.js'
+import { busy } from '../../fixtures/generated.js'
+import type { Job } from './api'
+
+/** The fixture mock's jobs window (issue #799): the mock must answer the
+ * way the resident app's `all_jobs` does after the fix — the limit counts
+ * real (non-stage) jobs only, young stage rows ride along, and every
+ * running or queued row is served whatever the limit holds. A naive first-N
+ * slice of the fixture array would reproduce the exact crowd-out that made
+ * the dashboard report idle mid-run. */
+
+const NOW = Date.parse('2026-12-15T12:00:00Z')
+
+function job(
+  id: number,
+  state: Job['state'],
+  kind: Job['kind'],
+  createdHoursAgo: number,
+  stage = false,
+): Job {
+  const created = new Date(NOW - createdHoursAgo * 3600_000).toISOString()
+  return {
+    id,
+    kind,
+    state,
+    payload: stage
+      ? { paths: [`/m/file-${id}.mkv`], pipeline: 'encode' }
+      : { paths: [`/m/file-${id}.mkv`] },
+    result: null,
+    error: null,
+    created_at: created,
+    started_at: state === 'queued' ? null : created,
+    finished_at: state === 'done' || state === 'failed' ? created : null,
+  }
+}
+
+/** The #799 shape: real terminated rows at low ids, stage rows newer. */
+function crowdedHistory(realCount: number, stageCount: number): Job[] {
+  const jobs: Job[] = []
+  for (let i = 0; i < stageCount; i += 1) {
+    jobs.push(job(realCount + 1 + i, 'done', 'crf-search', 1, true))
+  }
+  for (let i = realCount; i >= 1; i -= 1) {
+    jobs.push(job(i, 'done', 'encode', 2))
+  }
+  return jobs
+}
+
+describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
+  it('the limit counts real jobs only; young stage rows ride along', () => {
+    const window = jobsWindow(crowdedHistory(150, 300), 100)
+    const ids = window.map((j) => j.id as number)
+    // the newest 100 real rows survive the limit, the stage rows do not
+    // count against it: all 300 are served alongside
+    expect(window.length).toBe(400)
+    expect(ids.filter((id) => id <= 150)).toEqual(
+      Array.from({ length: 100 }, (_, i) => 150 - i),
+    )
+    expect(ids.filter((id) => id > 150).length).toBe(300)
+  })
+
+  it('a stage row older than the age window is not served', () => {
+    const jobs = [
+      job(2, 'done', 'crf-search', 25, true),
+      job(3, 'done', 'crf-search', 1, true),
+      job(1, 'done', 'encode', 2),
+    ]
+    const ids = jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id)
+    expect(ids).toEqual([3, 1])
+  })
+
+  it('every running and queued row rides along whatever the window holds', () => {
+    const jobs: Job[] = [
+      job(1, 'running', 'encode', 3),
+      job(2, 'queued', 'encode', 0),
+    ]
+    for (let i = 152; i >= 3; i -= 1) jobs.push(job(i, 'done', 'encode', 2))
+    const ids = jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id as number)
+    // a full window of newer real rows must not hide the live work
+    expect(ids).toContain(1)
+    expect(ids).toContain(2)
+    expect(ids.length).toBe(102)
+  })
+
+  it('the result is newest-id first and carries every row once', () => {
+    const jobs: Job[] = [
+      job(10, 'running', 'crf-search', 0, true),
+      job(1, 'running', 'encode', 3),
+      job(9, 'done', 'encode', 1),
+    ]
+    const window = jobsWindow(jobs, 2, new Date(NOW))
+    const ids = window.map((j) => j.id)
+    expect(ids).toEqual([10, 9, 1])
+  })
+
+  it('a non-positive limit empties the window but keeps the live rows', () => {
+    const jobs: Job[] = [job(1, 'running', 'encode', 3), job(2, 'done', 'encode', 2)]
+    const ids = jobsWindow(jobs, 0, new Date(NOW)).map((j) => j.id)
+    expect(ids).toEqual([1])
+  })
+})
+
+/** The mock's middleware applied to the generated busy fixture: the wiring
+ * under test, not only the rule. */
+type MiddlewareHandler = (req: unknown, res: unknown, next: () => void) => void
+
+function driveMiddleware(url: string): { body: string | undefined } {
+  let handler: MiddlewareHandler | undefined
+  const plugin = fixtureMock('/nonexistent')
+  const hook = plugin.configureServer
+  // Vite's Plugin hooks are ObjectHooks: the function itself, or {handler}.
+  // The mock's configureServer uses no `this`, so the hook is called as a
+  // plain function here.
+  const register = (typeof hook === 'function' ? hook : hook?.handler) as (
+    server: ViteDevServer,
+  ) => void
+  if (!register) throw new Error('the mock never registered its middleware')
+  register({
+    middlewares: {
+      use: (h: MiddlewareHandler) => {
+        handler = h
+      },
+    },
+  } as unknown as ViteDevServer)
+  if (!handler) throw new Error('the mock never registered its middleware')
+  const res = {
+    statusCode: 0,
+    setHeader: () => {},
+    end: (body?: string) => {
+      res.body = body
+    },
+    body: undefined as string | undefined,
+  }
+  handler({ url, headers: {} }, res, () => {
+    throw new Error(`next() called for ${url}`)
+  })
+  return res
+}
+
+describe('fixtureMock honours the jobs limit (issue #799)', () => {
+  it('the snapshot route slices with the window rule, not first-N', () => {
+    const response = driveMiddleware('/api/snapshot?fixture=busy&jobs_limit=5')
+    const body = JSON.parse(response.body!) as { jobs: Job[] }
+    const ids = body.jobs.map((j) => j.id as number)
+    // busy carries one running stage row (1000), the running folder job (1),
+    // 40 queued rows (2-41) and 300 finished rows (42-341): at limit 5 the
+    // window is the five newest real rows, and the live rows ride along
+    expect(body.jobs.length).toBe(47)
+    for (let id = 337; id <= 341; id += 1) expect(ids).toContain(id)
+    expect(ids).not.toContain(336)
+    expect(ids).toContain(1)
+    expect(ids).toContain(1000)
+    // the fixture's own array starts with the stage row: a naive first-N
+    // slice would have answered 1000 first and never 341
+    expect(busy().jobs.slice(0, 5).map((j) => j.id)).toEqual([1000, 1, 2, 3, 4])
+  })
+
+  it('the jobs route answers through the same window rule', () => {
+    const response = driveMiddleware('/api/jobs?fixture=busy&limit=3')
+    const body = JSON.parse(response.body!) as Job[]
+    // 3 newest real rows + the 42 live rows (folder, queue, stage)
+    expect(body.length).toBe(45)
+    expect(body.map((j) => j.id as number)).toContain(1)
+  })
+})

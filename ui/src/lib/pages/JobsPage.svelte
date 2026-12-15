@@ -184,12 +184,18 @@
   const groups = $derived(groupJobs(filteredHistory.filter((j) => !isStageRow(j))))
   const activeRows = $derived([...groups.running, ...groups.queued])
   const pastRows = $derived(groups.history)
+  // the header counts what the page renders (issue #799): the non-stage,
+  // grouped set — the stage rows in the payload are the running job's own
+  // work, never entries of their own, so counting them read "55 of 55
+  // entries" above twelve visible rows
+  const shownRows = $derived(activeRows.length + pastRows.length)
+  const totalRows = $derived(history.filter((j) => !isStageRow(j)).length)
 </script>
 
 <div class="page page-in">
   <PageHeader
     title="Jobs"
-    description={`${filteredHistory.length} of ${history.length} entries · the full audit trail${history.length !== filteredHistory.length ? ` · stage rows are the running job's own work, not jobs` : ''}`}
+    description={`${shownRows} of ${totalRows} entries · the full audit trail${history.length !== totalRows ? ` · stage rows are the running job's own work, not jobs` : ''}`}
   >
     {#if history.length > 0}
       <div class="filters">
