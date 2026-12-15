@@ -90,6 +90,30 @@ _PROGRESS_COLUMNS = (
 
 DB_FILE = Path("metadata.db")
 
+
+def _resolve_cli_db(db_file: Path | None) -> Path:
+    """Resolves the database a CLI command reads.
+
+    An explicit --db wins. Without it, the instance database beside
+    $SHRINKRAY_CONFIG is used, so doctor and retained work in the container
+    without flags (issue #789) - the same resolution setup already applies
+    (state_dir_for_cli). With the variable unset the working directory's
+    metadata.db stays the default, as before.
+
+    Args:
+        db_file (Path | None): The command's --db, when given.
+
+    Returns:
+        Path: The database file to read.
+    """
+    if db_file is not None:
+        return db_file
+    from shrinkray.engine.pause import state_dir_for_cli
+
+    state_dir = state_dir_for_cli(None)
+    return state_dir / DB_FILE if state_dir is not None else DB_FILE
+
+
 # re-exports for backwards compatibility (tests and third parties import
 # these from __main__)
 __all__ = [
@@ -1259,7 +1283,12 @@ def retained(
         "below it as the scan does (the boot recovery walks the whole tree; pass a "
         "folder to redo it by hand).",
     ),
-    db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
+    db_file: Path | None = typer.Option(
+        None,
+        "--db",
+        help="Path of the sqlite database file (default in the container: the "
+        "instance's own, beside $SHRINKRAY_CONFIG; else ./metadata.db).",
+    ),
 ) -> None:
     """Lists the originals a swap retained, or resolves an interrupted swap.
 
@@ -1307,6 +1336,7 @@ def retained(
     if action != "list":
         log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
         raise typer.Exit(1)
+    db_file = _resolve_cli_db(db_file)
     if not db_file.is_file():
         log_error(
             f"Database '{db_file}' not found. It is created by the resident app"
@@ -1347,7 +1377,12 @@ def retained(
 
 @app.command()
 def doctor(
-    db_file: Path = typer.Option(DB_FILE, "--db", help="Path of the sqlite database file."),
+    db_file: Path | None = typer.Option(
+        None,
+        "--db",
+        help="Path of the sqlite database file (default in the container: the "
+        "instance's own, beside $SHRINKRAY_CONFIG; else ./metadata.db).",
+    ),
     probe_all: bool = typer.Option(
         False,
         "--probe-all",
@@ -1368,10 +1403,27 @@ def doctor(
     With no database (a fresh install) the library check is skipped and
     the TOOLCHAIN check still runs: "run doctor" is the last install
     step on every route (issue #241) - a host that cannot measure a
-    single file is not usable, database or not.
+    single file is not usable, database or not. The first line then
+    states that the library was not checked (issue #789): "toolchain
+    healthy" alone read as a verdict on a library no run had ever
+    opened.
     """
     from shrinkray.service import all_problems
     from shrinkray.service import doctor as run_doctor
+
+    db_file = _resolve_cli_db(db_file)
+    no_database = not db_file.is_file()
+    if no_database:
+        # the FIRST line, before any toolchain verdict: what this run did
+        # not do is the fact the operator needs first (issue #789); it is
+        # not a health claim, so the toolchain check below keeps its
+        # first-among-the-verdicts order
+        console.print(
+            f"Library was not checked: no database found at '{escape(str(db_file))}' - "
+            "the library check is skipped until a run creates one.",
+            emoji=False,
+            soft_wrap=True,
+        )
 
     # the toolchain is checked FIRST: "library is healthy" on a host that
     # cannot measure a single file is the honest-failure rule broken
@@ -1383,7 +1435,7 @@ def doctor(
         log_error(problem)
         console.print(f"[red]{escape(problem)}[/red]", emoji=False, soft_wrap=True)
 
-    if not db_file.is_file():
+    if no_database:
         # a fresh install: the library check cannot run (and must not
         # create a database just to report on it); the toolchain result
         # above is the install check (issue #241). The SCRATCH check still
@@ -1418,9 +1470,7 @@ def doctor(
         if problems:
             raise typer.Exit(1)
         console.print(
-            "[green]Toolchain is healthy.[/green] No database found at "
-            f"'{escape(str(db_file))}' - the library check is skipped until a run "
-            "creates one.",
+            "[green]Toolchain is healthy.[/green]",
             emoji=False,
             soft_wrap=True,
         )
