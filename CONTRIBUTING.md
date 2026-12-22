@@ -5,10 +5,10 @@ community — installed by strangers, pointed at video libraries that cannot be
 re-acquired, run unattended. That standard, not "it works on my machine",
 is what your contribution is held to. This file covers the human-facing part
 (how to propose a change, what will not be accepted); the machine-facing part
-lives in [AGENTS.md](AGENTS.md), which documents the same gate, conventions
-and issue workflow for coding agents, together with the working method and
-the hard invariants every change is held to. **The two must not drift**, so
-when you change one, check the other.
+lives in [AGENTS.md](AGENTS.md) (working method, hard invariants, conventions
+and commands), and the issue-to-`main` process for agents is defined in the
+workflow `.claude/workflows/issue.js`. **The two must not drift**, so when you
+change one, check the other.
 
 ## Before you start
 
@@ -56,8 +56,8 @@ The gate is one script, and CI, the release job and the dev image run the same o
 - Conventional Commits (`feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `style`), with the body explaining why.
 - Fill in the pull request template: the problem and its root cause, the change, how it was verified (a PR that cannot state its verification is not ready), the edge cases considered, and what a reviewer should look at. Reference the issue (`Closes #N`) so it links and closes on merge.
 - Every PR that changes code or docs adds a `CHANGELOG.md` entry under `## [Unreleased]`, in the section that sets the next release's class (`Added`, `Changed`, `Removed`: a minor; `Fixed`, `Docs`: a patch; see [docs/releasing.md](docs/releasing.md)), ending in a linked reference — the issue it closes plus the PR that carried it, e.g. `- **Short statement** ([#N](https://github.com/bennischober/ShrinkRay/issues/N), [#M](https://github.com/bennischober/ShrinkRay/pull/M)): ...` (each omitted when it does not exist). Plain `#N` does not autolink in a repository file, so references are markdown links.
-- **Every PR gets a reader who did not write it.** For a human contributor that is the maintainer's review; AGENTS.md describes the independent review agents run. A PR by an agent is merged only when every CI check has passed, it has no conflicts, the agent's review loop ended in a clean review (a PR parked on its issue's `needs-decision` or on `needs-human-review` is never merged by its author), and every review finding has been answered.
-- **Some changes always wait for a maintainer**, whoever wrote them: anything that changes the behaviour of the replace, retain or rename path; the encode decision (eligibility gates, CRF search, VMAF target, encoder choice, crop); server authentication, path containment or routes; a database migration; a new dependency; CI, the gate, the release workflow, AGENTS.md or this file; a pull request into a `release/X.Y` branch; or the first `Added`/`Changed`/`Removed` entry after a release while fixes wait to ship or a patch milestone is open. When unsure whether one applies, it applies. These carry the `needs-human-review` label; a maintainer adds it if you cannot, and the PR body then opens with the template's `For the human reviewer` brief — what the change does, why a human is needed, what to check first, one minutes-level spot-check with its expected outcome (or the honest declaration that none exists for this class), and what was not verified — so the maintainer gets into the loop in minutes without reading the whole diff.
+- **Every PR gets a reader who did not write it.** For a human contributor that is the maintainer's review; the issue workflow `.claude/workflows/issue.js` describes the independent review agents run. A PR by an agent is merged only when every CI check has passed, it has no conflicts, the agent's review loop ended in a clean review (a PR parked on its issue's `needs-decision` or on `needs-human-review` is never merged by its author), and every review finding has been answered.
+- **Some changes always wait for a maintainer**, whoever wrote them: anything that changes the behaviour of the replace, retain or rename path; the encode decision (eligibility gates, CRF search, VMAF target, encoder choice, crop); server authentication, path containment or routes; a database migration; a new dependency; CI, the gate, the release workflow, AGENTS.md or this file; a pull request into a `release/X.Y` branch; or the first `Added`/`Changed`/`Removed` entry after a release while fixes wait to ship or a patch milestone is open. When unsure whether one applies, it applies. These carry the `needs-human-review` label; a maintainer adds it if you cannot, and the PR body then opens with the template's `For the human reviewer` brief — what the change does, why a human is needed, what to check first, one minutes-level spot-check with its expected outcome (or the honest declaration that none exists for this class), and what was not verified — so the maintainer gets into the loop in minutes without reading the whole diff. AGENTS.md Part II, "Merging and human review", carries the same trigger list and brief requirements for agents and the issue workflow; update both together.
 - **Never merge a PR that still carries `review-open`, whatever CI shows** — the label means the review-fix cycle is unfinished, and green CI says nothing about it; its absence, posted together with the clean review that earned it, means done. The sole exception is the maintainer resolving a `needs-human-review` park, who removes `review-open` before merging. A contributor without push access can add neither the label nor an assignee: open the PR with neither and say so in the body; a maintainer adds both in one act — an unowned PR is never a free PR. When a merge lands with the label on anyway, the merge stands and a fresh independent review round runs against `main`; its findings become follow-up fixes (the #412 repair is the precedent).
 
 ## What a change to the quality decision requires
@@ -74,7 +74,7 @@ Open an issue first for anything that changes the product's shape —
 especially anything near the scope boundary (AGENTS.md, hard invariant "Bytes, never identity"), anything destructive
 (there is no code path that deletes a source media file, and requests to add
 one will be declined), and anything that changes the encode target (AV1-only,
-VMAF-driven, per PRODUCT.md). As a human contributor, small, uncontroversial fixes (docs, typos, test gaps) can go straight to a PR that states the problem in the template; agents always start from an issue (AGENTS.md, Process).
+VMAF-driven, per PRODUCT.md). As a human contributor, small, uncontroversial fixes (docs, typos, test gaps) can go straight to a PR that states the problem in the template; agents always start from an issue (AGENTS.md Part I, "From issue to `main`").
 
 ## Security issues
 
