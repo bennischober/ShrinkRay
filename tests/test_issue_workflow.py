@@ -125,6 +125,18 @@ class TestWorkflowText(unittest.TestCase):
         ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn(".tmp/", [line.strip() for line in ignored])
 
+    def test_workflow_changes_are_a_human_review_trigger(self) -> None:
+        doc_lines = [
+            ("AGENTS.md", "The triggers:"),
+            ("CONTRIBUTING.md", "Some changes always wait for a maintainer"),
+            (".github/pull_request_template.md", "The part most likely to be wrong"),
+        ]
+        for name, marker in doc_lines:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            line = next(line for line in text.splitlines() if marker in line)
+            with self.subTest(doc=name):
+                self.assertIn("`.claude/workflows/`", line)
+
 
 @unittest.skipUnless(NODE, "needs Node")
 class TestIssueWorkflow(unittest.TestCase):
@@ -136,6 +148,9 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn(f"commit to review: {SHA}", review_prompt)
         self.assertIn('"/r-wt-12"', review_prompt)
         self.assertNotIn("<main checkout>-wt-12", review_prompt)
+        self.assertIn("headRefOid", review_prompt)
+        self.assertIn("must both equal " + SHA, review_prompt)
+        self.assertIn("git-common-dir", review_prompt)
         self.assertIn("Independent review", review_prompt)
         self.assertIn("Brief check", review_prompt)
         self.assertIn("review-open", review_prompt)
@@ -152,6 +167,10 @@ class TestIssueWorkflow(unittest.TestCase):
         cases = {
             "branch": {"branch": "12-x"},
             "worktree": {"worktree": "/elsewhere"},
+            "worktree_relative": {"worktree": "foo-wt-12"},
+            "worktree_traversal": {"worktree": "/scratch/../foo-wt-12"},
+            "worktree_quote": {"worktree": '/scratch/x"; touch /scratch/pwn -wt-12'},
+            "worktree_dollar": {"worktree": "/scratch/$(id)-wt-12"},
             "pr": {"pr": "not-a-number"},
             "head_sha": {"head_sha": "short"},
             "head_sha_prefix": {"head_sha": "a" * 7},
@@ -315,6 +334,8 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("never merged by its author", merge_prompt)
         self.assertIn("Repair PR metadata", merge_prompt)
         self.assertIn("return needs_answer", merge_prompt)
+        self.assertIn(f"equal {SHA}", merge_prompt)
+        self.assertIn("headRefOid", merge_prompt)
         stacked = merge_prompt.split("5. What this merge would carry", 1)[1].split("6. Merge", 1)[0]
         self.assertIn(
             "re-verify it against the final diff as the last act before applying the label", stacked
@@ -322,13 +343,40 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn('worktree remove "/r-wt-12"', stacked)
         self.assertIn("branch -d docs/12-x", stacked)
 
-    def test_needs_answer_from_merge_routes_to_author_then_review(self) -> None:
+    def test_needs_answer_without_a_commit_returns_to_merge_without_another_review(self) -> None:
         result, calls = run(
             **{
                 "merge #12 a1": {
                     "status": "needs_answer",
                     "findings": FINDING,
                     "note": "finding 1 has no answer",
+                },
+            }
+        )
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 1))
+        self.assertEqual(
+            labels_of(calls),
+            [
+                "implement #12",
+                "review #12 r1",
+                "merge #12 a1",
+                "answer #12 m1",
+                "merge #12 a2",
+            ],
+        )
+
+    def test_needs_answer_with_a_commit_re_enters_review(self) -> None:
+        result, calls = run(
+            **{
+                "merge #12 a1": {
+                    "status": "needs_answer",
+                    "findings": FINDING,
+                    "note": "finding 1 has no answer",
+                },
+                "answer #12 m1": {
+                    "committed": True,
+                    "head_sha": SHA2,
+                    "answers_markdown": "1. fixed",
                 },
             }
         )
@@ -344,6 +392,36 @@ class TestIssueWorkflow(unittest.TestCase):
                 "merge #12 a2",
             ],
         )
+
+    def test_non_committing_needs_answer_at_the_round_limit_does_not_park(self) -> None:
+        result, calls = run(
+            **{
+                **{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 5)},
+                "merge #12 a1": {
+                    "status": "needs_answer",
+                    "findings": FINDING,
+                    "note": "last finding has no answer",
+                },
+            }
+        )
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 5))
+        self.assertNotIn("park #12", labels_of(calls))
+        self.assertIn("merge #12 a2", labels_of(calls))
+
+    def test_non_committing_needs_answer_at_the_merge_attempt_limit_parks_with_a_true_reason(
+        self,
+    ) -> None:
+        result, calls = run(
+            **{
+                "merge #12 a1": {"status": "needs_answer", "findings": FINDING, "note": "1"},
+                "merge #12 a2": {"status": "needs_answer", "findings": FINDING, "note": "2"},
+                "merge #12 a3": {"status": "needs_answer", "findings": FINDING, "note": "3"},
+            }
+        )
+        self.assertEqual(result["outcome"], "needs_human_review")
+        park_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "park #12")
+        self.assertIn("returned needs_answer in 3 merge attempts", park_prompt)
+        self.assertNotIn("branch changed", park_prompt)
 
     def test_merge_needs_round_re_enters_review(self) -> None:
         result, calls = run(

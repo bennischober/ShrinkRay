@@ -95,6 +95,15 @@ const reviewPassed = (rev, head) => counts(rev, head) && rev.findings.length ===
 
 const branchPattern = () => new RegExp(`^(?:feat|fix|docs|test|chore|refactor|perf|build|ci|style)/${iid}-[a-z0-9][a-z0-9-]*$`)
 const posix = p => p.replace(/\\/g, '/').replace(/\/+$/, '')
+const safeWorktree = p => {
+  if (typeof p !== 'string' || !p || p.length > 1024) return false
+  // Quoted into shell commands and prompts by later agents: refuse control characters and
+  // anything inside double quotes that could expand (quotes, $, backtick, backslash).
+  if (/[\u0000-\u001f\u007f"'`$\\]/.test(p)) return false
+  if (!/^(?:\/|[A-Za-z]:\/)/.test(p)) return false
+  if (/(?:^|\/)\.{1,2}(?:\/|$)/.test(posix(p))) return false
+  return posix(p).endsWith(`-wt-${iid}`) && posix(p).length > `-wt-${iid}`.length + 1
+}
 
 const IMPL_SCHEMA = {
   type: 'object',
@@ -183,7 +192,7 @@ Steps:
 4. Failing test first (run it, see it fail for the issue's reason), then the code, then the docs AGENTS.md names (Part I, 5), all in scope of the issue only (Part I, 3). A change without behaviour that can be tested (docs only) has no test; the ${F.MR} body then says so. Problems found on the way become NEW issues (title names the need, why, "Done when", label; AGENTS.md Part I, 8) — not part of this diff.
 5. Check that the new test fails without the change (revert/falsify, see red, restore). Run the full check command of AGENTS.md Part II (Commands): green. Where AGENTS.md asks for more after changes to certain files (UI checks, dependency audit, smoke tests with real binaries), do that or say in the ${F.MR} why you could not. Think through the edge cases AGENTS.md Part II (Edge cases) names, as far as they apply, and those the change brings itself.
 6. Read your own diff \`git diff origin/${MAIN}...HEAD\` as a stranger would (Part I, 6). Commit with a Conventional Commit message and push the branch (\`git push -u origin <branch>\`).
-7. Open the ${F.request} if none is open for this branch, otherwise update its body from the repository's pull request template. It carries the label \`${LABELS.reviewOpen}\` and assignee @me (\`${F.mrCreate('<type>/<iid>-<slug>', MAIN, '<worktree>/.tmp/' + iid + '-pr-body.md')}\`; keep "Closes #${iid}"). Fill EVERY section of the template: the \`For the human reviewer\` brief blockquote at the top (Does: one sentence, artifact not effect; Why a human: the trigger area or "n/a"; Check first or "none"; Spot-check: one minutes-level action with expected outcome or the honest "no minutes-level check exists for this class"; Not verified), Problem and root cause, Change, Verification (including the falsification result and the check result line), Edge cases considered, Risk, and the Independent review section saying the review comments are below. Write the body to "<worktree>/.tmp/${iid}-pr-body.md" (absolute path), search it for local absolute paths and replace each by its placeholder (see Environment), then post or edit it. Do NOT start the review yourself.
+7. Open the ${F.request} if none is open for this branch, otherwise update its body from the repository's pull request template. It carries the label \`${LABELS.reviewOpen}\` and assignee @me (\`${F.mrCreate('<type>/<iid>-<slug>', MAIN, '<worktree>/.tmp/' + iid + '-pr-body.md')}\`; keep "Closes #${iid}"). Fill EVERY section of the template: the \`For the human reviewer\` brief blockquote at the top (Does: one sentence, artifact not effect; Why a human: the trigger area or "n/a"; Check first or "none"; Spot-check: one minutes-level action with expected outcome or the honest "no minutes-level check exists for this class"; Not verified), Problem and root cause, Change, Verification (including the falsification result and the check result line), Edge cases considered, Risk, and the Independent review section saying the review comments are below. Write the body to "<worktree>/.tmp/${iid}-pr-body.md" (absolute path), search it for local absolute paths and replace each by its placeholder (see Environment), then post or edit it. After creating or updating it, verify \`gh pr view <pr> --json headRefOid -q .headRefOid\` equals the full HEAD sha you pushed; if not, stop and return failed. Do NOT start the review yourself.
 If at ANY point the issue turns out to need a human decision (AGENTS.md Part I, 1, "Ask or decide"): stop, comment the concrete question on the issue, add the label \`${LABELS.decision}\` (\`${F.issueLabel(iid, LABELS.decision)}\`), push what is useful only if it is consistent, and return status needs_decision. If it fails for other reasons, return failed with what is done/missing.
 Return status ready, the issue title, branch, absolute worktree path, full HEAD sha after push, the ${F.MR} number, and a note.`,
   { label: `implement #${iid}`, phase: 'Implement', schema: IMPL_SCHEMA })
@@ -202,9 +211,10 @@ if (!branchPattern().test(impl.branch)) {
   return result('failed', `not reviewed: branch "${impl.branch}" is not <type>/${iid}-<slug> (Conventional Commit type, kebab-case slug): ${impl.note}`)
 }
 // The reviewers and the merge/park agents use the worktree path the implementer returned; it
-// must be this issue's sibling worktree, or it names a folder that is not the issue's own.
-if (!posix(impl.worktree).endsWith(`-wt-${iid}`)) {
-  return result('failed', `not reviewed: the worktree path "${impl.worktree}" is not the sibling worktree ending -wt-${iid} ("${WT(iid)}"): ${impl.note}`)
+// must be an absolute, quote-safe path ending in this issue's -wt-<iid> sibling suffix. The
+// reviewer verifies it is the sibling of <main checkout> via the git common dir before work.
+if (!safeWorktree(impl.worktree)) {
+  return result('failed', `not reviewed: the worktree path ${JSON.stringify(impl.worktree)} is not an absolute, quote-safe sibling path ending -wt-${iid} ("${WT(iid)}"): ${impl.note}`)
 }
 
 head = impl.head_sha
@@ -214,6 +224,7 @@ let note = null
 let lastRound = null // {round, valid, findings, note}
 let invalidRounds = 0
 let mergeAttempts = 0
+let skipReviewOnce = false
 
 // Every park path requires a real park: a dead or failed park agent is a failed run, never a
 // falsely reported needs_human_review.
@@ -251,14 +262,15 @@ Do not leave a finding without an answer. Return answers_markdown verbatim as po
 
 outer: while (true) {
   // ---- review rounds: fresh reviewer on the same commit; answers; another round after a commit ----
-  let passed = false
+  let passed = skipReviewOnce
+  skipReviewOnce = false
   while (!passed && round < MAX_ROUNDS) {
     round++
     phase('Review')
     const reviewBrief = `Review by subagent, round ${round}, for the pull request #${pr} of issue #${iid} (${F.name} project of the \`origin\` remote).
 Branch: ${impl.branch} — commit to review: ${head}. Worktree (READ-ONLY for you): "${impl.worktree}".
 Issue and pull request: read them yourself — \`${F.issueView(iid)}\`, \`gh pr view ${pr} --comments\`, the full diff \`gh pr diff ${pr}\` (or \`git diff origin/${MAIN}...${head}\`). You have no summary, plan or opinion from the author; the prompt names only the issue, PR, branch, commit and worktree the review needs, plus the process rules.
-Before you start, verify the PR carries the label \`${LABELS.reviewOpen}\`; if it does not, add it (\`gh pr edit ${pr} --add-label ${LABELS.reviewOpen}\`) and treat the cycle as unverified: review the whole change (not only earlier answers).
+Before you start, verify the review target: \`git -C "${impl.worktree}" rev-parse HEAD\` and \`gh pr view ${pr} --json headRefOid -q .headRefOid\` must both equal ${head}, and the worktree must be the sibling of <main checkout> ending -wt-${iid} (compare \`dirname "$(git -C "${impl.worktree}" rev-parse --path-format=absolute --git-common-dir)"\` with <main checkout>). If any of these differs, do not review: set checks_run false, explain the mismatch in note, leave the label on, and report it. Also verify the PR carries the label \`${LABELS.reviewOpen}\`; if it does not, add it (\`gh pr edit ${pr} --add-label ${LABELS.reviewOpen}\`) and treat the cycle as unverified: review the whole change (not only earlier answers).
 ${REVIEW_RULES}
 What to look for: correctness defects and violations of the hard invariants in AGENTS.md Part II; the code around the change and the split of modules in AGENTS.md Part II (Layout); the docs and claims against the code; the PR brief. Report only what you found, with no guidance on result or weights.
 Checks: you MUST run the check command of AGENTS.md Part II (Commands) yourself on commit ${head} in a COPY outside the repo: e.g. \`git clone --no-hardlinks "${impl.worktree}" <scratch>/review-${iid}-r${round}\` or \`git -C "<main checkout>" worktree add --detach <scratch path> ${head}\`; set the copy up as AGENTS.md Part II (Commands) says so the checks run against the copy's code, and remove it afterwards. A report counts only if it names the full 40-character reviewed commit and attests that you ran the check command yourself with its result line. If your environment cannot run it, do not report checks_run true; report what failed.
@@ -348,7 +360,7 @@ You are an independent reviewer. You change neither the branch nor the worktree 
   const m = await agent(`You bring pull request #${pr} for issue #${iid} (branch ${impl.branch}, worktree "${impl.worktree}") to ${MAIN} or hand it to a human: the verified review state, the human-review gate, CI, merge or hand-over, and cleanup, in the steps below. ${ENV}
 The last review round passed on commit ${head}: the fresh independent reviewer named that commit, ran the check command itself, reported no findings, and removed \`${LABELS.reviewOpen}\` after posting its clean \`Independent review\` comment.
 Steps:
-1. \`git fetch\`. If HEAD of the branch is not ${head}: return failed. If the branch does not contain origin/${MAIN}: merge origin/${MAIN} into the branch (merge, not rebase), resolve every conflict, run the check command green, push, add the label \`${LABELS.reviewOpen}\` (any push after a clean review re-opens the cycle), post a PR comment saying what you resolved and why (no local paths), and return needs_round with the new head_sha. Do not go on in that case.
+1. \`git fetch\`. Verify that BOTH the worktree HEAD (\`git -C "${impl.worktree}" rev-parse HEAD\`) AND the PR's remote head (\`gh pr view ${pr} --json headRefOid -q .headRefOid\`) equal ${head}; if either differs, return failed with the mismatch (do not review or merge a commit that is not the PR's head). If the branch does not contain origin/${MAIN}: merge origin/${MAIN} into the branch (merge, not rebase), resolve every conflict, run the check command green, push, add the label \`${LABELS.reviewOpen}\` (any push after a clean review re-opens the cycle), post a PR comment saying what you resolved and why (no local paths), and return needs_round with the new head_sha. Do not go on in that case.
 2. Verify the PR state on ${F.name}: the PR is open for this branch and carries neither \`${LABELS.reviewOpen}\` nor \`${LABELS.humanReview}\` (a PR carrying \`${LABELS.humanReview}\` is parked and is never merged by its author: stop and return needs_human_review without changing it); the issue does not carry \`${LABELS.decision}\` (if it does, stop and return needs_human_review); every section of the repository's pull request template is filled in (brief, Problem and root cause, Change, Verification, Edge cases considered, Risk, Independent review) and \`Closes #${iid}\` is present. Repair PR metadata you can edit yourself instead of opening another review round: fill a missing template section, add \`Closes #${iid}\`, and update the Independent review section with links or pointers to the clean review comment and the answer reply. If the review state does not hold — \`${LABELS.reviewOpen}\` is still present, the latest \`Independent review\` comment does not report no findings on this commit or does not postdate the last commit — add \`${LABELS.reviewOpen}\` if it was missing, post a PR comment saying what is missing, and return needs_round with the current head_sha (a fresh review round is owed); do not merge. If a numbered finding in an \`Independent review\` comment has no answer in a later comment, do not merge and return needs_answer with those findings in \`findings\` (read them from the PR thread).
 3. Human-review gate (fail closed): read AGENTS.md Part II (Merging and human review), then inspect the final diff \`git diff origin/${MAIN}...HEAD\` (paths, dependencies and lockfiles, and the release changes AGENTS.md Part II names). If the change matches ANY human-review trigger, or you are unsure whether one applies, it applies:
    - Update the \`For the human reviewer\` brief at the top of the PR body (template blockquote: Does, Why a human, Check first, Spot-check, Not verified), preserving every other section; every claim backed by a pointer or under Not verified; update the Independent review section with the clean review comment and the reply that answers findings (their links or finding pointers).
@@ -393,8 +405,30 @@ Steps:
       note = parked.note
       break
     }
+    if (ans.committed) {
+      if (mergeAttempts >= MAX_MERGE_ATTEMPTS) {
+        const reason = `The branch changed in ${MAX_MERGE_ATTEMPTS} merge attempts in a row without reaching a merge. Last merge step: ${m.note}`
+        const parked = await parkPr(reason, head)
+        const failure = expectParked(parked, reason)
+        if (failure) { outcome = failure; note = failure; break }
+        outcome = 'needs_human_review'
+        note = parked.note
+        break
+      }
+      if (round >= MAX_ROUNDS) {
+        const reason = `The branch changed after ${MAX_ROUNDS} review rounds; it needs another review round, which is the run's limit. Last merge step: ${m.note}`
+        const parked = await parkPr(reason, head)
+        const failure = expectParked(parked, reason)
+        if (failure) { outcome = failure; note = failure; break }
+        outcome = 'needs_human_review'
+        note = parked.note
+        break
+      }
+      note = null
+      continue outer // a new commit needs another review round
+    }
     if (mergeAttempts >= MAX_MERGE_ATTEMPTS) {
-      const reason = `The branch changed in ${MAX_MERGE_ATTEMPTS} merge attempts in a row without reaching a merge. Last merge step: ${m.note}`
+      const reason = `The merge step returned needs_answer in ${MAX_MERGE_ATTEMPTS} merge attempts without reaching a merge; no branch change is owed a review round. Last merge step: ${m.note}`
       const parked = await parkPr(reason, head)
       const failure = expectParked(parked, reason)
       if (failure) { outcome = failure; note = failure; break }
@@ -402,15 +436,7 @@ Steps:
       note = parked.note
       break
     }
-    if (round >= MAX_ROUNDS) {
-      const reason = `The branch changed after ${MAX_ROUNDS} review rounds; it needs another review round, which is the run's limit. Last merge step: ${m.note}`
-      const parked = await parkPr(reason, head)
-      const failure = expectParked(parked, reason)
-      if (failure) { outcome = failure; note = failure; break }
-      outcome = 'needs_human_review'
-      note = parked.note
-      break
-    }
+    skipReviewOnce = true // the answers created no commit; go back to the merge step, no review round is owed
     note = null
     continue outer
   }
