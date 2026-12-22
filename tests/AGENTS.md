@@ -1,6 +1,6 @@
 # tests/ — the suite
 
-Flat `test_*.py` modules plus `conftest.py` and an empty `__init__.py`; every test class is a `unittest.TestCase`.
+Flat `test_*.py` modules plus `conftest.py`, the `run_issue_workflow.mjs` fake-agent runner, and an empty `__init__.py`; every test class is a `unittest.TestCase`.
 
 Flat by design: `tests/fixtures/` is the only subdirectory, and no `tests/engine/`-style mirror exists yet. A file is named after its *concern*, not its module — the table below is the map.
 

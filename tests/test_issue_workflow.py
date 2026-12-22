@@ -185,8 +185,30 @@ class TestIssueWorkflow(unittest.TestCase):
         prompt = calls[0]["prompt"]
         self.assertIn("post_merge_review_owed", prompt)
         self.assertIn("Before the closed-issue check", prompt)
-        self.assertIn("carried the label `review-open` when it was merged", prompt)
+        self.assertIn("exact closing reference to #12", prompt)
+        self.assertIn("issues/<pr>/timeline", prompt)
+        self.assertIn("state at merge", prompt)
         self.assertIn("has not run", prompt)
+        self.assertIn("contributor carve-out", prompt)
+        self.assertIn("How the issue gets to main step by step is what this prompt says", prompt)
+
+    def test_uppercase_shas_are_normalized_for_target_checks(self) -> None:
+        result, calls = run(
+            **{
+                "implement #12": {"head_sha": SHA.upper()},
+                "review #12 r1": {"findings": FINDING},
+                "answer #12 r1": {
+                    "committed": True,
+                    "head_sha": SHA2.upper(),
+                    "answers_markdown": "1. fixed",
+                },
+            }
+        )
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
+        self.assertIn(f"commit to review: {SHA}", calls[1]["prompt"])
+        self.assertNotIn(f"commit to review: {SHA.upper()}", calls[1]["prompt"])
+        self.assertIn(f"commit to review: {SHA2}", calls[3]["prompt"])
+        self.assertNotIn(f"commit to review: {SHA2.upper()}", calls[3]["prompt"])
 
     def test_implement_ready_with_bad_branch_worktree_or_pr_is_rejected(self) -> None:
         cases = {
@@ -392,6 +414,11 @@ class TestIssueWorkflow(unittest.TestCase):
             f'git -C "/r-wt-12" log --merges --format=%s origin/main..{SHA}', merge_prompt
         )
         self.assertNotIn("This repository does not delete", merge_prompt)
+        for number in ("2", "4", "6"):
+            with self.subTest(step=number):
+                step = merge_prompt.split(f"\n{number}. ", 1)[1].split("\n", 1)[0]
+                self.assertIn('worktree remove "/r-wt-12"', step)
+                self.assertIn("branch -d docs/12-x", step)
         stacked = merge_prompt.split("5. What this merge would carry", 1)[1].split("6. Merge", 1)[0]
         self.assertIn(
             "re-verify it against the final diff as the last act before applying the label", stacked
