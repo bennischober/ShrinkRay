@@ -126,9 +126,15 @@ class TestWorkflowText(unittest.TestCase):
         self.assertIn(".tmp/", [line.strip() for line in ignored])
 
     def test_part_one_has_no_project_specific_tool_example(self) -> None:
-        part_one = "\n".join(_headings("I"))
-        self.assertNotIn("libvmaf", part_one)
-        self.assertNotIn("shrinkray", _parts().get("I", "").lower())
+        part_one = _parts().get("I", "")
+        self.assertNotIn("libvmaf", part_one.lower())
+        self.assertNotIn("shrinkray", part_one.lower())
+
+    def test_command_hints_quote_body_paths_with_double_quotes(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("--body-file '", script)
+        self.assertIn('--body-file "${body}"', script)
+        self.assertIn('--body-file "${f}"', script)
 
     def test_workflow_changes_are_a_human_review_trigger(self) -> None:
         doc_lines = [
@@ -168,11 +174,19 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("post the comment first, then remove the label", review_prompt)
 
     def test_implement_failure_and_needs_decision_stop_before_review(self) -> None:
-        for status in ("failed", "needs_decision"):
+        for status in ("failed", "needs_decision", "post_merge_review_owed"):
             with self.subTest(status=status):
                 result, calls = run(**{"implement #12": {"status": status, "note": "stopped"}})
                 self.assertEqual(result["outcome"], status)
                 self.assertEqual(labels_of(calls), ["implement #12"])
+
+    def test_implement_prompt_reports_owed_post_merge_review_before_closed_return(self) -> None:
+        _, calls = run()
+        prompt = calls[0]["prompt"]
+        self.assertIn("post_merge_review_owed", prompt)
+        self.assertIn("Before the closed-issue check", prompt)
+        self.assertIn("carried the label `review-open` when it was merged", prompt)
+        self.assertIn("has not run", prompt)
 
     def test_implement_ready_with_bad_branch_worktree_or_pr_is_rejected(self) -> None:
         cases = {
@@ -206,6 +220,8 @@ class TestIssueWorkflow(unittest.TestCase):
                 result, calls = run(**{"implement #12": {"worktree": worktree}})
                 self.assertEqual(result["outcome"], "merged")
                 self.assertIn(f'"{expected}"', calls[1]["prompt"])
+                self.assertIn('--body-file "<worktree>/.tmp/12-pr-body.md"', calls[0]["prompt"])
+                self.assertIn('--body-file "<file>"', calls[1]["prompt"])
 
     def test_author_summary_and_title_are_not_in_the_review_prompt(self) -> None:
         _, calls = run(
@@ -258,7 +274,14 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn(f"commit to review: {SHA}", calls[3]["prompt"])
 
     def test_an_invalid_report_does_not_pass_or_get_answered(self) -> None:
-        for answer in ({"checks_run": False}, {"reviewed_commit": "f" * 40}, None):
+        for answer in (
+            {"checks_run": False},
+            {"reviewed_commit": "f" * 40},
+            {"check_result_line": ""},
+            {"check_result_line": "   "},
+            {"note": "posting the comment failed"},
+            None,
+        ):
             with self.subTest(answer=answer):
                 result, calls = run(**{"review #12 r1": answer})
                 self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
@@ -427,6 +450,9 @@ class TestIssueWorkflow(unittest.TestCase):
         )
         answer_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "answer #12 m1")
         self.assertIn("add the label `review-open` back immediately after pushing", answer_prompt)
+        self.assertIn("must both equal " + SHA, answer_prompt)
+        self.assertIn("git-common-dir", answer_prompt)
+        self.assertEqual(result["findings"][1]["head"], SHA2)
 
     def test_committing_answer_at_the_round_limit_parks_with_review_open_restored(self) -> None:
         result, calls = run(
