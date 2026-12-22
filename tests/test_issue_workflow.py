@@ -119,6 +119,7 @@ class TestWorkflowText(unittest.TestCase):
         for label in ("review-open", "needs-human-review", "needs-decision"):
             self.assertIn(f"'{label}'", script)
         self.assertIn("maxRounds: 5", script)
+        self.assertIn("maxInvalidRounds: 3", script)
 
     def test_tmp_is_gitignored(self) -> None:
         ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
@@ -133,6 +134,8 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertEqual(labels_of(calls), ["implement #12", "review #12 r1", "merge #12 a1"])
         review_prompt = calls[1]["prompt"]
         self.assertIn(f"commit to review: {SHA}", review_prompt)
+        self.assertIn('"/r-wt-12"', review_prompt)
+        self.assertNotIn("<main checkout>-wt-12", review_prompt)
         self.assertIn("Independent review", review_prompt)
         self.assertIn("Brief check", review_prompt)
         self.assertIn("review-open", review_prompt)
@@ -151,6 +154,7 @@ class TestIssueWorkflow(unittest.TestCase):
             "worktree": {"worktree": "/elsewhere"},
             "pr": {"pr": "not-a-number"},
             "head_sha": {"head_sha": "short"},
+            "head_sha_prefix": {"head_sha": "a" * 7},
         }
         for field, override in cases.items():
             with self.subTest(field=field):
@@ -159,9 +163,29 @@ class TestIssueWorkflow(unittest.TestCase):
                 self.assertIn("not reviewed", result["note"])
                 self.assertEqual(labels_of(calls), ["implement #12"])
 
-    def test_author_summary_is_not_in_the_review_prompt(self) -> None:
-        _, calls = run(**{"implement #12": {"note": "AUTHOR-NOTE-SENTINEL-xyz"}})
+    def test_author_summary_and_title_are_not_in_the_review_prompt(self) -> None:
+        _, calls = run(
+            **{
+                "implement #12": {
+                    "note": "AUTHOR-NOTE-SENTINEL-xyz",
+                    "title": "AUTHOR-TITLE-SENTINEL-xyz",
+                },
+            }
+        )
         self.assertNotIn("AUTHOR-NOTE-SENTINEL-xyz", calls[1]["prompt"])
+        self.assertNotIn("AUTHOR-TITLE-SENTINEL-xyz", calls[1]["prompt"])
+
+    def test_a_short_commit_prefix_does_not_make_a_round_count(self) -> None:
+        result, calls = run(**{"review #12 r1": {"reviewed_commit": SHA[:7]}})
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
+        self.assertEqual(
+            labels_of(calls),
+            ["implement #12", "review #12 r1", "review #12 r2", "merge #12 a1"],
+        )
+
+    def test_reviewer_note_is_kept_in_the_result(self) -> None:
+        result, _ = run(**{"review #12 r1": {"note": "posting the comment failed"}})
+        self.assertEqual(result["findings"][0]["reviewer_note"], "posting the comment failed")
 
     def test_findings_answer_fix_then_clean_round_merges(self) -> None:
         result, calls = run(
@@ -192,8 +216,7 @@ class TestIssueWorkflow(unittest.TestCase):
     def test_an_invalid_report_does_not_pass_or_get_answered(self) -> None:
         for answer in ({"checks_run": False}, {"reviewed_commit": "f" * 40}, None):
             with self.subTest(answer=answer):
-                override = {"review #12 r1": answer}
-                result, calls = run(**override)  # type: ignore[arg-type]
+                result, calls = run(**{"review #12 r1": answer})
                 self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
                 self.assertEqual(
                     labels_of(calls),
@@ -206,6 +229,18 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("park #12", labels_of(calls))
         self.assertNotIn("merge #12 a1", labels_of(calls))
         self.assertFalse(any(label.startswith("answer") for label in labels_of(calls)))
+
+    def test_an_invalid_final_round_is_named_in_the_park_reason(self) -> None:
+        result, calls = run(
+            **{
+                **{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 5)},
+                "review #12 r5": {"checks_run": False},
+            }
+        )
+        self.assertEqual(result["outcome"], "needs_human_review")
+        park_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "park #12")
+        self.assertIn("last round's report did not count", park_prompt)
+        self.assertNotIn("still had findings", park_prompt)
 
     def test_five_rounds_with_findings_park_without_merging(self) -> None:
         result, calls = run(**{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 6)})
@@ -242,6 +277,73 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertEqual(result["outcome"], "needs_human_review")
         self.assertIn("park #12", labels_of(calls))
         self.assertFalse(any(label.startswith("merge") for label in labels_of(calls)))
+
+    def test_a_commit_before_an_escalation_is_used_by_the_park_step(self) -> None:
+        result, calls = run(
+            **{
+                "review #12 r1": {"findings": FINDING},
+                "answer #12 r1": {
+                    "committed": True,
+                    "head_sha": SHA2,
+                    "needs_human_review": True,
+                    "note": "one fixed, one needs a human",
+                },
+            }
+        )
+        self.assertEqual(result["outcome"], "needs_human_review")
+        park_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "park #12")
+        self.assertIn(f"git diff origin/main...{SHA2}", park_prompt)
+        self.assertNotIn(f"git diff origin/main...{SHA}", park_prompt)
+
+    def test_a_dead_or_failed_park_agent_is_a_failed_run(self) -> None:
+        for parked in (None, {"status": "failed", "note": "could not edit"}):
+            with self.subTest(parked=parked):
+                result, _ = run(
+                    **{
+                        **{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 6)},
+                        "park #12": parked,
+                    }
+                )
+                self.assertTrue(result["outcome"].startswith("failed"), result["outcome"])
+
+    def test_merge_prompt_checks_blocking_labels_repairs_metadata_and_states_stacked_handover(
+        self,
+    ) -> None:
+        _, calls = run()
+        merge_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "merge #12 a1")
+        self.assertIn("neither `review-open` nor `needs-human-review`", merge_prompt)
+        self.assertIn("never merged by its author", merge_prompt)
+        self.assertIn("Repair PR metadata", merge_prompt)
+        self.assertIn("return needs_answer", merge_prompt)
+        stacked = merge_prompt.split("5. What this merge would carry", 1)[1].split("6. Merge", 1)[0]
+        self.assertIn(
+            "re-verify it against the final diff as the last act before applying the label", stacked
+        )
+        self.assertIn('worktree remove "/r-wt-12"', stacked)
+        self.assertIn("branch -d docs/12-x", stacked)
+
+    def test_needs_answer_from_merge_routes_to_author_then_review(self) -> None:
+        result, calls = run(
+            **{
+                "merge #12 a1": {
+                    "status": "needs_answer",
+                    "findings": FINDING,
+                    "note": "finding 1 has no answer",
+                },
+            }
+        )
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
+        self.assertEqual(
+            labels_of(calls),
+            [
+                "implement #12",
+                "review #12 r1",
+                "merge #12 a1",
+                "answer #12 m1",
+                "review #12 r2",
+                "merge #12 a2",
+            ],
+        )
 
     def test_merge_needs_round_re_enters_review(self) -> None:
         result, calls = run(

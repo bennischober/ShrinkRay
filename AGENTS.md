@@ -38,11 +38,11 @@ Do what the issue asks, completely, and nothing more. Problems you notice along 
 
 Nothing is done until all of this holds:
 
-- **The checks pass**: the commands in Part II (Commands) — `tools/gate.sh`; if `ui/` changed, the UI checks; if dependencies changed, the audit; if the scan, probe, encode, watch or replace path changed, the smoke tests or the PR says why they were not run.
+- **The checks pass**: every command Part II (Commands) requires for the change — the full check, plus any extra check Part II asks for when certain files or behaviour change; what could not run is said in the PR.
 - **A test fails without the change** and passes with it.
 - **The edge cases are thought through.** Part II (Edge cases) names the ones this project always considers, as far as they apply, and the change brings its own.
 - **Docs and changelog** that describe the behaviour are updated in the same PR.
-- **Compatibility is handled**: a schema change is a migration, an old config either loads or fails loudly, an API field is added to `ui/src/lib/api.ts` too.
+- **Compatibility is handled**: a schema change is a migration, an old config either loads or fails loudly, and a changed interface is updated everywhere it is mirrored.
 
 ## 6. Review your own diff
 
@@ -64,7 +64,7 @@ Before opening the PR, read `git diff origin/main...HEAD` top to bottom as if a 
 
 **No work without an issue.** Every change to the repo — code, tests, docs, this file, a typo — goes through an issue, a branch and a pull request. If the user asks for a change directly ("please change X"), that is the order to start this procedure, not permission to shorten it: first create an issue (the title names the need, not the solution; why; "Done when"; label), then work it. Only reading, researching, answering questions and local experiments that are not committed need no issue.
 
-**The workflow `issue` is the process.** `.claude/workflows/issue.js` takes one issue the user names and brings it towards `main`: a worktree and a branch of its own, failing test, code and docs, the checks, the independent review, the pull request, and the merge — or the hand-over where a person merges. How that goes — the steps, labels, review rounds, what counts as passed, the human-review gate, who merges and the cleanup — is defined there, in its `CONFIG` block and its prompts, and nowhere else; this file does not repeat it. Whoever works an issue by hand reads the steps there and follows them.
+**The workflow `issue` is the process.** `.claude/workflows/issue.js` takes one issue the user names and brings it towards `main`: a worktree and a branch of its own, failing test, code and docs, the checks, the independent review, the pull request, and the merge — or the hand-over where a person merges. How that goes — the steps, labels, review rounds, what counts as passed, the human-review gate, who merges and the cleanup — is defined there, in its settings and its prompts, and nowhere else; this file does not repeat it. Whoever works an issue by hand reads the steps there and follows them.
 
 - **Workflows live in `.claude/workflows/`.** Each `*.js` file defines one repeatable process; the directory can hold more than one (the issue process is `issue.js`). A process that belongs in a workflow is not repeated as prose here.
 - **Start it by path** (`scriptPath` `.claude/workflows/issue.js`, `args` `{issue: 12}`), in a session started in the main checkout after `git pull --ff-only`. Started by name, a session can use an older copy of the script after the file changed; re-read it or start by path.
@@ -158,6 +158,7 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 - **The triggers:** anything that changes the behaviour of the replace, retain or rename path; the encode decision (eligibility gates, CRF search, VMAF target, encoder choice, crop); server authentication, path containment or routes; a database migration; a new dependency; CI, `tools/gate.sh`, the release workflow, `AGENTS.md` or `CONTRIBUTING.md`; any PR into a `release/X.Y` branch; or the first `Added`/`Changed`/`Removed` bullet since the last release while `## [Unreleased]` holds a `Fixed` bullet or a patch milestone is open (so the maintainer can tag the patch first, see `docs/releasing.md`). When unsure whether one applies, it applies.
 - **The label:** such a PR carries `needs-human-review`. A maintainer adds it if an agent cannot, and a human merges it.
 - **The brief:** the PR body opens with the template's `For the human reviewer` blockquote: what the change does (one sentence, artifact not effect), why a human is needed (the trigger area, or "n/a" when no label is needed), what to check first (the finding or dispute that outranks everything else, or "none"), one minutes-level spot-check with its expected outcome (a command, a CI run link, a declared reading task — or the honest declaration that no minutes-level check exists for this class), and what was not verified. Every claim is backed by a pointer (a command, a link, a finding number, a file+function) or belongs under Not verified; never unsupported prose. Re-verify the brief against the final diff as the last act before applying the label — re-run the declared spot-check and re-check a "none" declaration against the final diff — so the label means "brief verified against this diff"; an edit after the review gets a one-line PR comment saying so.
+- **A human merge that lands with `review-open` on does not revert the merge:** the merge stands, a fresh independent review round runs against `main`, and its findings become follow-up fixes (#412). This is a human exception outside the single-issue workflow; a workflow run that meets it reports the owed review instead of continuing or hiding it.
 
 ## Where to read more
 

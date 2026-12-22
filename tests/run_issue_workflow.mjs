@@ -18,7 +18,7 @@ const answers = {
     const matched = prompt.match(/commit to review: ([0-9a-f]{7,40})/)
     return {
       reviewed_commit: matched ? matched[1] : SHA, checks_run: true, check_result_line: 'GATE PASSED',
-      findings: [], report_markdown: 'Independent review\n\nNo findings.\n\nBrief check\n- n/a',
+      findings: [], report_markdown: 'Independent review\n\nNo findings.\n\nBrief check\n- n/a', note: '',
     }
   },
   answer: { answers_markdown: 'ANSWERS', head_sha: SHA, committed: false, needs_decision: false, needs_human_review: false, note: '' },
