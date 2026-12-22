@@ -50,7 +50,7 @@ Before opening the PR, read `git diff origin/main...HEAD` top to bottom as if a 
 
 ## 7. Report honestly
 
-- **"Verified" means you ran it and saw the result.** Otherwise write "believed, not verified" and say why. Name what you could not do (no libvmaf, a platform you do not have).
+- **"Verified" means you ran it and saw the result.** Otherwise write "believed, not verified" and say why. Name what you could not do (no GPU, no network, no real data, a platform you do not have).
 - **Lay out trade-offs** instead of silently picking one.
 - **Disagree openly.** If a better solution conflicts with the issue as written, neither ignore it nor silently override the issue: state the option, why it is better, and ask. This is for meaningful trade-offs, not style.
 - **Own mistakes.** If you got something wrong, say so plainly in the PR or issue and fix it.
