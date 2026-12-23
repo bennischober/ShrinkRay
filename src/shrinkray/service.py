@@ -920,9 +920,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     """Checks the library's health: db reality vs disk reality.
 
     Composes existing primitives into one report (B6): dead paths,
-    soft-missing counters, encode rows whose output vanished, catalog rows
-    that still describe an encode after its original was restored, sources that
-    no longer probe cleanly, orphaned outputs (an encode row's output
+    soft-missing counters, encode rows whose output vanished, swapped files
+    whose original was restored or whose encode changed before a scan read
+    them, sources that no longer probe cleanly, orphaned outputs (an encode row's output
     file whose source row is gone), the interrupted-swap states (issue
     #774) - a missing source with its retained original AND staging copy,
     and a staging copy silent past the scratch floor beside a present
@@ -1103,20 +1103,22 @@ def _shell_quoted(path: Path, *, windows: bool) -> str:
 def _stale_catalog_findings(
     connection: sqlite3.Connection, files: dict[str, sqlite3.Row]
 ) -> list[DoctorFinding]:
-    """Reports swapped files that changed on disk after the catalog's last look.
+    """Reports restored originals and changed encodes no scan has read yet.
 
     After a by-hand restore the file at the path is the original again while
     the `files` row keeps the encode's size and codec (issue #790). The next
     scan that reads the file corrects the row, and the finding ends with it:
     from then on the ledger row is history, which doctor leaves alone (the
-    maintainer's decision on issue #706).
+    maintainer's decision on issue #706). An encode that was replaced or edited
+    is reported while the row still holds the swap's encode. Once a scan has
+    recorded another version, further changes to it are ordinary ones.
 
     Args:
         connection (sqlite3.Connection): The database connection.
         files (dict[str, sqlite3.Row]): The catalog rows by path.
 
     Returns:
-        list[DoctorFinding]: One finding per source whose row is stale.
+        list[DoctorFinding]: At most one finding per swapped source.
     """
     findings: list[DoctorFinding] = []
     newest: dict[str, sqlite3.Row] = {}

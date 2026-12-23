@@ -2782,7 +2782,7 @@ class TestDb(unittest.TestCase):
 
     def test_doctor_does_not_call_another_file_a_restored_original(self):
         """A new release at the path is not the original: the finding says the
-        file was replaced, and ends with the scan like the restored one."""
+        file changed, and ends with the scan like the restored one."""
         from shrinkray import service
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2861,6 +2861,33 @@ class TestDb(unittest.TestCase):
         self.assertEqual(
             [finding.issue for finding in findings], ["original restored, catalog not updated yet"]
         )
+
+    def test_doctor_leaves_a_swap_without_a_catalog_row_alone(self):
+        """The ledger keeps its row when the catalog has dropped the file."""
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 1000)
+            db.add_retained(
+                self.connection,
+                movie,
+                replace.retained_path_for(movie),
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+            self.assertEqual(service.doctor(self.connection), [])
+
+    def test_an_original_whose_folder_became_a_file_is_gone(self):
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "film"
+            self._swapped(folder / "movie.mkv", catalog_size=400)
+            folder.write_bytes(b"a file")
+            states = service.retained_states(db.list_retained(self.connection))
+        self.assertEqual([state.status for state in states], ["gone"])
 
     def test_doctor_reports_a_missing_swapped_source_once(self):
         from shrinkray import service

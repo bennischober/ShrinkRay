@@ -445,11 +445,11 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   for more than an hour (an interrupted staging step); the finding names the recover
   command that removes it.
 
-It also reports an encoded file that changed after the catalog last looked at it: you put
-the original back by hand, or replaced or edited the encode. The next scan that can read the
-file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
-app on one of its next passes (at its next start at the latest), which encodes the file again
-if it is still eligible.
+It also reports an encoded file whose original you put back by hand, and an encode you
+replaced or edited. The next scan that can read the file corrects the entry and ends the
+finding: a `plan` run on it with `--db`, or the resident app on one of its next passes (at
+its next start at the latest), which encodes the file again if it is still eligible. After
+that, further changes to a replaced or edited file are ordinary ones and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless
