@@ -149,6 +149,13 @@ class TestDecisionWorkflowText(unittest.TestCase):
         self.assertIn("**Real media**", body or "", f"the real-media rule is not under {section}")
         self.assertIn("test_media/", body or "", f"the real-media paths are not under {section}")
 
+    def test_env_requires_quoting_paths_that_can_contain_spaces(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(
+            script,
+            r"(?s)const ENV = `.*?Paths can contain spaces: always quote them\.",
+        )
+
     def test_part_one_and_contributing_name_the_workflow_and_when_to_start_it(self) -> None:
         part_one = _parts().get("I", "")
         self.assertIn(".claude/workflows/make-decision.js", part_one)
@@ -207,6 +214,12 @@ class TestDecisionWorkflow(unittest.TestCase):
                 "synthesize #12",
             ],
         )
+
+    def test_every_prompt_requires_quoting_paths_that_can_contain_spaces(self) -> None:
+        _, calls = run()
+        for call in calls:
+            with self.subTest(label=call["opts"]["label"]):
+                self.assertIn("Paths can contain spaces: always quote them.", call["prompt"])
 
     def test_frame_prompt_frames_the_question_options_constraints_and_evidence(self) -> None:
         _, calls = run()
@@ -387,11 +400,12 @@ class TestDecisionWorkflow(unittest.TestCase):
                 self.assertNotIn("synthesize #12", labels_of(calls))
 
     def test_synthesis_validation_rejects_missing_parts_and_forbidden_side_effects(self) -> None:
+        short_brief = "## Decision brief\n\n### Question\nWhy?"
         cases = [
             (None, "synthesis"),
             ({"status": "failed", "note": "could not post"}, "could not post"),
             ({"comment_url": ""}, "comment"),
-            ({"brief_markdown": "## Decision brief\n\n### Question\nWhy?"}, "Options"),
+            ({"brief_markdown": short_brief}, "Options"),
             ({"brief_markdown": BRIEF_WITHOUT_ASSUMED}, "assumed"),
             ({"brief_markdown": BRIEF_WITHOUT_MEASURED}, "measured"),
             ({"recommendation": ""}, "recommendation"),
@@ -408,6 +422,15 @@ class TestDecisionWorkflow(unittest.TestCase):
                 result, _ = run(**{"synthesize #12": override})
                 self.assertEqual(result["outcome"], "failed")
                 self.assertIn(needle, result["note"])
+                if (
+                    override is not None
+                    and "status" not in override
+                    and "comment_url" not in override
+                ):
+                    self.assertEqual(result["comment_url"], COMMENT_URL)
+                    self.assertIn("brief_markdown", result)
+                    if "brief_markdown" in override:
+                        self.assertEqual(result["brief_markdown"], override["brief_markdown"])
 
     def test_synthesis_validation_requires_exact_sections_in_order_and_label_forms(self) -> None:
         reordered = VALID_BRIEF.replace(
@@ -435,6 +458,16 @@ class TestDecisionWorkflow(unittest.TestCase):
                 result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
                 self.assertEqual(result["outcome"], "failed")
                 self.assertIn(needle, result["note"])
+                self.assertEqual(result["comment_url"], COMMENT_URL)
+                self.assertEqual(result["brief_markdown"], brief)
+
+    def test_synthesis_forbidden_side_effects_fail_even_when_the_run_stops(self) -> None:
+        for status in ("closed", "already_decided", "failed"):
+            for flag in ("changed_tracked_files", "committed", "pushed", "merged"):
+                with self.subTest(status=status, flag=flag):
+                    result, _ = run(**{"synthesize #12": {"status": status, flag: True}})
+                    self.assertEqual(result["outcome"], "failed")
+                    self.assertIn(flag, result["note"])
 
     def test_synthesis_closed_or_decided_issue_is_not_a_posted_brief(self) -> None:
         for status in ("closed", "already_decided"):

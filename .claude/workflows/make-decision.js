@@ -63,7 +63,7 @@ if (!Number.isInteger(iid) || iid <= 0) throw new Error('Pass the one issue to i
 
 const ENV = `
 Environment (check it yourself; nothing here was checked by the orchestrator):
-- The repository is the project of the \`origin\` remote; <main checkout> is the top folder of its main checkout, found with \`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"\` run inside the repository. Shell state does not carry over between commands: write absolute paths out in every command, except in anything posted to ${F.name}, where local absolute paths are replaced with <main checkout>, <scratch>, or a short <name>.
+- The repository is the project of the \`origin\` remote; <main checkout> is the top folder of its main checkout, found with \`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"\` run inside the repository. Shell state does not carry over between commands: write absolute paths out in every command, except in anything posted to ${F.name}, where local absolute paths are replaced with <main checkout>, <scratch>, or a short <name>. Paths can contain spaces: always quote them.
 - The issue is ${F.name} issue #${iid} of the \`origin\` project. \`${F.cli}\` finds it from inside the repository and must be logged in to its host (\`${F.auth}\`). Use ${F.cli} for issues, comments, labels and API reads (\`${F.cli} api\` where needed); the ${F.cli} commands named below are hints: if your version refuses one, read its --help.
 - This workflow changes no tracked files and merges nothing. Do not edit, create, delete, commit, stage, stash or push repository files or branches, do not open or change a pull request, do not merge, and do not close or reopen the issue. When a measurement needs a scratch checkout, use a scratch copy or detached worktree under <scratch> outside the repository, never the main checkout, and remove it afterwards. Follow the local-media rule in AGENTS.md Part II (Code and conventions): never touch, name or quote files from ignored/local media data in anything you write; use sample sizes and abstract descriptions.
 - Check yourself whether a GPU, Docker, a network service, a dataset or a real model is available before relying on it; whatever you could not run is reported as "not measured" (AGENTS.md Part I, 7 ("Report honestly")).
@@ -312,6 +312,14 @@ Return status posted (or closed, already_decided, failed), title, comment_url, t
   { label: `synthesize #${iid}`, phase: 'Synthesize', schema: SYNTHESIS_SCHEMA })
 
 if (!synth) return result('failed', 'synthesis agent died before posting the decision brief')
+const brief = typeof synth.brief_markdown === 'string' ? synth.brief_markdown : ''
+const forbidden = ['changed_tracked_files', 'committed', 'pushed', 'merged'].filter(key => synth[key] === true)
+if (forbidden.length) {
+  return result('failed', `synthesis agent reported forbidden side effects: ${forbidden.join(', ')}`, {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
+}
 if (synth.status === 'closed' || synth.status === 'already_decided') {
   return result(synth.status, synth.note || `issue became ${synth.status} before the brief was posted`)
 }
@@ -321,7 +329,6 @@ if (synth.status !== 'posted') {
 if (typeof synth.comment_url !== 'string' || !synth.comment_url.trim()) {
   return result('failed', 'synthesis agent returned no comment URL for the posted decision brief')
 }
-const brief = typeof synth.brief_markdown === 'string' ? synth.brief_markdown : ''
 if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown')
 const briefLines = brief.split(/\r?\n/)
 const headings = []
@@ -333,10 +340,16 @@ for (let i = 0; i < briefLines.length; i++) {
 const headingTexts = headings.map(h => h.text)
 const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
 if (missingSections.length) {
-  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, { comment_url: synth.comment_url })
+  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 if (headingTexts.length !== BRIEF_SECTIONS.length || headingTexts.some((heading, i) => heading !== BRIEF_SECTIONS[i])) {
-  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, { comment_url: synth.comment_url })
+  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 const evidenceHeadingIndex = headings.findIndex(h => h.text === EVIDENCE_SECTION)
 const evidence = briefLines.slice(headings[evidenceHeadingIndex].index + 1, headings[evidenceHeadingIndex + 1].index).join('\n')
@@ -345,20 +358,28 @@ const hasLabel = label => new RegExp(
 ).test(evidence)
 const missingLabels = EVIDENCE_LABELS.filter(label => !hasLabel(label))
 if (missingLabels.length) {
-  return result('failed', `decision brief is missing evidence classification label(s): ${missingLabels.join(', ')}`, { comment_url: synth.comment_url })
+  return result('failed', `decision brief is missing evidence classification label(s): ${missingLabels.join(', ')}`, {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 if (typeof synth.recommendation !== 'string' || !synth.recommendation.trim()) {
-  return result('failed', 'decision brief returned no recommendation', { comment_url: synth.comment_url })
+  return result('failed', 'decision brief returned no recommendation', {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 if (typeof synth.confidence !== 'string' || !synth.confidence.trim()) {
-  return result('failed', 'decision brief returned no confidence statement', { comment_url: synth.comment_url })
+  return result('failed', 'decision brief returned no confidence statement', {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 if (typeof synth.what_would_change_it !== 'string' || !synth.what_would_change_it.trim()) {
-  return result('failed', 'decision brief returned no what would change it statement', { comment_url: synth.comment_url })
-}
-const forbidden = ['changed_tracked_files', 'committed', 'pushed', 'merged'].filter(key => synth[key] === true)
-if (forbidden.length) {
-  return result('failed', `synthesis agent reported forbidden side effects: ${forbidden.join(', ')}`, { comment_url: synth.comment_url })
+  return result('failed', 'decision brief returned no what would change it statement', {
+    comment_url: synth.comment_url,
+    brief_markdown: brief,
+  })
 }
 if (synth.label_present !== true) {
   return result('failed', `the decision brief was posted but the ${LABELS.decision} label is not on the issue: ${synth.note || 'label missing'}`, {
