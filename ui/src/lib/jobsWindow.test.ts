@@ -5,8 +5,8 @@ import { busy } from '../../fixtures/generated.js'
 import type { Job } from './api'
 
 /** The fixture mock's jobs window (issue #799): the mock must answer the
- * way the resident app's `all_jobs` does after the fix — the limit counts
- * real (non-stage) jobs only, young stage rows ride along, and every
+ * way the resident app's `all_jobs` does after the fix — real (non-stage)
+ * jobs and young stage rows each get the limit for themselves, and every
  * running or queued row is served whatever the limit holds. A naive first-N
  * slice of the fixture array would reproduce the exact crowd-out that made
  * the dashboard report idle mid-run. */
@@ -49,16 +49,18 @@ function crowdedHistory(realCount: number, stageCount: number): Job[] {
 }
 
 describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
-  it('the limit counts real jobs only; young stage rows ride along', () => {
-    const window = jobsWindow(crowdedHistory(150, 300), 100)
+  it('real jobs and stage rows each get the limit for themselves', () => {
+    const window = jobsWindow(crowdedHistory(150, 300), 100, new Date(NOW))
     const ids = window.map((j) => j.id as number)
-    // the newest 100 real rows survive the limit, the stage rows do not
-    // count against it: all 300 are served alongside
-    expect(window.length).toBe(400)
+    // the newest 100 real rows survive the limit, and the newest 100 of the
+    // 300 stage rows are served beside them, never instead of them
+    expect(window.length).toBe(200)
     expect(ids.filter((id) => id <= 150)).toEqual(
       Array.from({ length: 100 }, (_, i) => 150 - i),
     )
-    expect(ids.filter((id) => id > 150).length).toBe(300)
+    expect(ids.filter((id) => id > 150)).toEqual(
+      Array.from({ length: 100 }, (_, i) => 450 - i),
+    )
   })
 
   it('a stage row older than the age window is not served', () => {

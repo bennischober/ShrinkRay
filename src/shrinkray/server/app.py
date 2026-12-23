@@ -1157,7 +1157,8 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
     """Returns the recent job history, newest first.
 
     Args:
-        limit (int): Maximum number of jobs.
+        limit (int): Maximum number of jobs, and of per-file stage rows; every
+            running and queued row is returned on top (JobQueue.all_jobs).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1207,7 +1208,8 @@ def snapshot(
     available (curl, scripts, tests).
 
     Args:
-        jobs_limit (int): Maximum number of jobs in the history.
+        jobs_limit (int): Maximum number of jobs, and of per-file stage rows,
+            in the history; running and queued rows come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:

@@ -12,8 +12,8 @@ import { isStageRow } from './src/lib/format.js'
 const STAGE_RETENTION_HOURS = 24
 
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
- * fixtures: the limit counts real (non-stage) jobs only, a stage row younger
- * than the age window is still served, and every running or queued row rides
+ * fixtures: real (non-stage) jobs and the stage rows inside the age window
+ * each get the limit for themselves, and every running or queued row rides
  * along whatever the limit holds — so the running folder job can never drop
  * out of a page the way it dropped out of the resident app's 100-row window.
  * A naive first-N slice would reproduce exactly that crowd-out inside the
@@ -42,16 +42,19 @@ export function jobsWindow<
     const created = createdMs(job)
     return isStageRow(job) && created !== null && created >= cutoff
   }
-  // the newest `limit` real jobs, ranked by id like the server's
+  // the newest `limit` rows of a kind, ranked by id like the server's
   // ORDER BY id DESC; a non-positive limit is an empty window
-  const ranked = jobs
-    .filter((job) => !isStageRow(job))
-    .sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
-  const windowIds = new Set((limit > 0 ? ranked.slice(-limit) : []).map((job) => job.id))
+  const newest = (rows: T[]) =>
+    limit > 0 ? rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-limit) : []
+  const windowIds = new Set(
+    [...newest(jobs.filter((job) => !isStageRow(job))), ...newest(jobs.filter(youngStage))].map(
+      (job) => job.id,
+    ),
+  )
   const kept = new Map<number, T>()
   for (const job of jobs) {
     const inWindow = job.id !== null && windowIds.has(job.id)
-    if (!live(job) && !youngStage(job) && !inWindow) continue
+    if (!live(job) && !inWindow) continue
     if (job.id !== null) kept.set(job.id, job)
   }
   return [...kept.values()].sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).reverse()

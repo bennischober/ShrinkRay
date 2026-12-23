@@ -951,10 +951,10 @@ class JobQueue:
         This is a database read, not the in-memory `_pending` snapshot, so it
         also returns a job the worker has already taken (`take_next` removed it
         from `_pending`) while the database still says `running` (issue #626).
-        Its one caller, the boot backlog's dedupe, now reads the queue before
-        the worker starts (issue #774 round 11), so at boot no row is running
-        yet; the running rows still count, so a read made while the worker
-        runs cannot miss the job in progress.
+        The boot backlog's dedupe reads it before the worker starts (issue
+        #774 round 11), so at boot no row is running yet; `/api/status` and
+        `/api/snapshot` read it while the worker runs (issue #799), so the
+        running rows count and the job in progress is never missed.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
@@ -986,17 +986,19 @@ class JobQueue:
     def all_jobs(self, limit: int = 100) -> list[Job]:
         """Returns the recent jobs (history), newest first.
 
-        The LIMIT counts real (non-stage) jobs only — the per-file stage
-        rows (#602) ride along when they are younger than the same age
-        window the retention prune deletes them at, so a folder run's
-        stage trail stays on the Jobs page without ever pushing a real job
-        out of the window (issue #799). Every running and queued row is
-        returned whatever its age and however full the window is: live
-        work is never history, and a full window of newer rows must not
-        make the dashboard report idle mid-run.
+        Real jobs and the per-file stage rows (#602) each get the limit for
+        themselves, so stage rows never push a real job out of the window
+        (issue #799). The stage rows are the newest ones inside the age
+        window the retention prune deletes them at; they are bounded too,
+        because a folder run writes them per file: unbounded, one pass over a
+        large library would put thousands of rows into every snapshot. Every
+        running and queued row is returned whatever its age and however full
+        the window is: live work is never history, and a full window of newer
+        rows must not make the dashboard report idle mid-run.
 
         Args:
-            limit (int): Maximum number of real jobs to return.
+            limit (int): Maximum number of real jobs, and of stage rows, to
+                return.
 
         Returns:
             list[Job]: The recent jobs, live rows always included.
@@ -1006,13 +1008,17 @@ class JobQueue:
                 """
                 SELECT * FROM jobs
                  WHERE state IN ('queued', 'running')
-                    OR (stage = 1 AND created_at >= ?)
                     OR id IN (
                         SELECT id FROM jobs WHERE stage = 0 ORDER BY id DESC LIMIT ?
                     )
+                    OR id IN (
+                        SELECT id FROM jobs
+                         WHERE stage = 1 AND created_at >= ?
+                         ORDER BY id DESC LIMIT ?
+                    )
                  ORDER BY id DESC
                 """,
-                (stage_cutoff(), limit),
+                (limit, stage_cutoff(), limit),
             ).fetchall()
         return [_row_to_job(row) for row in rows]
 

@@ -1692,8 +1692,8 @@ class TestJobs(unittest.TestCase):
         """Issue #799, the snapshot's idle mechanism: 300 terminated stage
         rows newer than the running folder job must not push it (or a queued
         job behind them) out of the history window — every running and queued
-        row rides along whatever the LIMIT holds, and the stage rows younger
-        than the age window are still served as the audit trail they are."""
+        row rides along whatever the LIMIT holds, and the newest stage rows
+        are still served, within a limit of their own."""
         folder = self.queue.enqueue(
             jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
         )
@@ -1707,9 +1707,17 @@ class TestJobs(unittest.TestCase):
         queued = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "next"}))
         ids = [j.id for j in self.queue.all_jobs(limit=100)]
         self.assertIn(queued.id, ids)
-        # the stage rows are still served (younger than the age window)
+        # the stage rows are still served, the newest ones up to the limit:
+        # served without a bound, the payload grew with the library (one pass
+        # over 5000 files made every snapshot carry 5000 rows)
         stage_rows = [j for j in self.queue.all_jobs(limit=100) if j.payload.get("pipeline")]
-        self.assertEqual(len(stage_rows), 300)
+        newest = [
+            row["id"]
+            for row in self.connection.execute(
+                "SELECT id FROM jobs WHERE stage = 1 ORDER BY id DESC LIMIT 100"
+            )
+        ]
+        self.assertEqual([j.id for j in stage_rows], newest)
 
     def test_retention_cap_ignores_stage_rows_and_prunes_them_by_age(self):
         """Issue #799: the 100-row retention cap counts real jobs only — a
