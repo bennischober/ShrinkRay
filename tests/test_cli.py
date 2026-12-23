@@ -2266,7 +2266,8 @@ class TestRetainedCommand(unittest.TestCase):
 
             with patch("shrinkray.service.os.stat", side_effect=refuse):
                 text = self._list(root / "meta.db")
-        self.assertIn("(could not be checked: Permission denied)", text)
+        # both swaps of the file name the reason, the older one too
+        self.assertEqual(text.count("(could not be checked: Permission denied)"), 2, text)
         self.assertNotIn("already removed", text)
         self.assertNotIn("have no file on disk", text)
         self.assertIn("2 of 2 ledger rows could not be checked and are not in the total", text)

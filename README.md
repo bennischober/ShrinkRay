@@ -446,8 +446,8 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   command that removes it.
 
 It also reports an encoded file whose original you put back by hand, and an encode you
-replaced or edited. The next scan that can read the file corrects the entry and ends the
-finding: a `plan` run on it with `--db`, or the resident app on one of its next passes (at
+replaced or edited after a scan had cataloged it. The next scan that can read the file
+corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident app on one of its next passes (at
 its next start at the latest), which encodes the file again if it is still eligible. After
 that, further changes to a replaced or edited file are ordinary ones and are not reported.
 
