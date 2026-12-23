@@ -268,7 +268,7 @@ class TestMetrics(unittest.TestCase):
         self.assertNotIn("\nshrinkray_retained_originals ", body)
         self.assertNotIn("\nshrinkray_retained_bytes ", body)
         self.assertIn("# TYPE shrinkray_retained_originals gauge", body)
-        self.assertIn("1 could not be checked (permission denied)", body)
+        self.assertIn("1 ledger row(s) could not be checked (permission denied)", body)
 
     def test_the_disk_gauge_is_absent_without_a_root(self) -> None:
         body = self._render(None)

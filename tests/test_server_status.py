@@ -22,7 +22,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
-from shrinkray import replace
+from shrinkray import db, replace
 from shrinkray.engine import lock as lock_mod
 from shrinkray.engine import watch as watch_mod
 from shrinkray.server.app import AppState
@@ -50,6 +50,7 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
         share. /api/status needs the same lock and is the container's
         healthcheck, so it must answer meanwhile."""
         answered: list[int] = []
+        during_the_check: list[int] = []
 
         def slow_check(rows):
             other = threading.Thread(
@@ -58,11 +59,32 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
             )
             other.start()
             other.join(timeout=5)
+            # read here: once the scrape ends, a waiting request gets its answer
+            during_the_check.extend(answered)
             return []
 
         with mock.patch.object(app_module, "retained_states", side_effect=slow_check):
             self.assertEqual(TestClient(fast_app).get("/metrics").status_code, 200)
-        self.assertEqual(answered, [200], "/api/status waited for the scrape")
+        self.assertEqual(during_the_check, [200], "/api/status waited for the scrape")
+
+    def test_metrics_serves_the_retained_gauges(self) -> None:
+        """Issue #790: the route hands the checked ledger to the renderer,
+        which leaves the gauges out without it."""
+        kept = Path(self.tmp.name) / "film.mkv.shrinkray-original"
+        kept.write_bytes(b"K")
+        app_module.state.with_lock(
+            lambda c: db.add_retained(
+                c,
+                Path(self.tmp.name) / "film.mkv",
+                kept,
+                encode_id=None,
+                size_before=9,
+                size_after=3,
+            )
+        )
+        lines = TestClient(fast_app).get("/metrics").text.splitlines()
+        self.assertIn("shrinkray_retained_originals 1", lines)
+        self.assertIn("shrinkray_retained_bytes 9", lines)
 
     def test_a_stopped_watcher_names_the_reason(self) -> None:
         client = TestClient(fast_app)

@@ -2805,23 +2805,29 @@ class TestDb(unittest.TestCase):
             self.assertEqual(service.doctor(self.connection), [])
 
     def test_doctor_judges_a_twice_encoded_file_by_its_newest_swap(self):
-        """A re-encode leaves an older ledger row behind; it must not report a
-        file that holds the newest encode."""
+        """A re-encode leaves an older ledger row behind: the newest one says
+        whether the file holds its encode or was restored, exactly once."""
         from shrinkray import replace, service
 
         with tempfile.TemporaryDirectory() as tmp:
             movie = Path(tmp).resolve() / "movie.mkv"
-            movie.write_bytes(b"x" * 300)
-            self._swapped(movie, catalog_size=300)
+            movie.write_bytes(b"x" * 400)
+            self._swapped(movie, catalog_size=400)
             db.add_retained(
                 self.connection,
                 movie,
                 replace.retained_path_for(movie),
                 encode_id=None,
                 size_before=900,
-                size_after=300,
+                size_after=400,
             )
             self.assertEqual(service.doctor(self.connection), [])
+            movie.write_bytes(b"x" * 900)  # the second original, put back
+            findings = service.doctor(self.connection)
+            self.assertEqual(
+                [finding.issue for finding in findings],
+                ["original restored, catalog still describes the encode"],
+            )
 
     def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
         """Issue #774: a source missing between the swap's two renames has

@@ -446,8 +446,8 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   command that removes it.
 
 It also reports a file whose catalog entry still describes an encode that is no longer
-there, because you put the original back by hand or replaced the file. The next scan of the
-file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
+there, because you put the original back by hand or replaced the file. The next scan that
+can read the file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
 app on one of its next passes (at its next start at the latest), which encodes the file again
 if it is still eligible.
 

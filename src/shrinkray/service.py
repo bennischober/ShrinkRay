@@ -1143,7 +1143,7 @@ def _stale_catalog_findings(
                 ),
                 detail=(
                     f"catalog: {human_size(encode_size)}, on disk: {human_size(size)}; "
-                    "the next scan of this file corrects the catalog: a plan run on it with "
+                    "the next scan that can read this file corrects the catalog: a plan run on it with "
                     "--db, or the resident app on one of its next passes (at its next start "
                     "at the latest), which encodes the file again if it is still eligible"
                 ),
@@ -1159,8 +1159,9 @@ class RetainedState:
     Attributes:
         row (sqlite3.Row): The ledger row.
         status (str): "held" (the original this row describes is on disk),
-            "gone" (nothing is at its path), "superseded" (a newer swap of the
-            same file uses the path) or "unchecked" (the path cannot be read).
+            "gone" (nothing is at its path), "superseded" (the original there
+            belongs to a newer swap of the same file) or "unchecked" (the path
+            cannot be read).
         error (str | None): Why the path could not be read, or None.
     """
 
@@ -1189,21 +1190,26 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
         list[RetainedState]: One entry per row, in the same order.
     """
     states: list[RetainedState] = []
-    seen: set[str] = set()
+    newest: dict[str, RetainedState] = {}
     for row in rows:
         path = row["retained_path"]
-        if path in seen:
-            states.append(RetainedState(row, "superseded"))
+        current = newest.get(path)
+        if current is not None:
+            # only a file that is there can belong to the newer swap; with
+            # nothing (or nothing readable) at the path, both rows lack it
+            status = "superseded" if current.status == "held" else current.status
+            states.append(RetainedState(row, status, current.error))
             continue
-        seen.add(path)
         try:
             os.stat(path)
         except (FileNotFoundError, NotADirectoryError):
-            states.append(RetainedState(row, "gone"))
+            state = RetainedState(row, "gone")
         except OSError as e:
-            states.append(RetainedState(row, "unchecked", e.strerror or str(e)))
+            state = RetainedState(row, "unchecked", e.strerror or str(e))
         else:
-            states.append(RetainedState(row, "held"))
+            state = RetainedState(row, "held")
+        newest[path] = state
+        states.append(state)
     return states
 
 

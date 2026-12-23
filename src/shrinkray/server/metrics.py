@@ -233,7 +233,8 @@ def _retained_sample(name: str, value: int, retained: list[RetainedState]) -> li
     errors = [state.error for state in retained if state.status == "unchecked"]
     if errors:
         return [
-            f"# retained originals unavailable: {len(errors)} could not be checked ({errors[0]})"
+            f"# retained originals unavailable: {len(errors)} ledger row(s) could not be "
+            f"checked ({errors[0]})"
         ]
     return [f"{name} {value}"]
 

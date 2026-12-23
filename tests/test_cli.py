@@ -2165,6 +2165,27 @@ class TestRetainedCommand(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         return out.getvalue()
 
+    def test_two_swaps_without_an_original_are_two_rows_without_a_file(self) -> None:
+        """Issue #790: with nothing at the path, neither swap has a file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            connection = db.connect(root / "meta.db")
+            try:
+                for _ in range(2):
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        root / "film.mkv.shrinkray-original",
+                        encode_id=None,
+                        size_before=900,
+                        size_after=300,
+                    )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("2 of 2 ledger rows have no file on disk", text)
+        self.assertNotIn("an earlier swap", text)
+
     def test_two_swaps_of_one_file_count_its_one_original_once(self) -> None:
         """Issue #790: encoded, restored by hand, encoded again leaves two
         ledger rows for one retained name; the disk holds one original."""
