@@ -31,6 +31,15 @@ def _headings(part: str) -> list[str]:
     return re.findall(r"^#{2,3} (.+)$", _parts().get(part, ""), flags=re.M)
 
 
+def _section_body(part: str, name: str) -> str | None:
+    match = re.search(
+        rf"^#{{2,3}} {re.escape(name)}\n(.*?)(?=^#{{2,3}} |\Z)",
+        _parts().get(part, ""),
+        flags=re.M | re.S,
+    )
+    return match.group(1) if match else None
+
+
 def run_scenario(scenario: dict) -> dict:
     if NODE is None:
         raise unittest.SkipTest("needs Node")
@@ -128,6 +137,17 @@ class TestDecisionWorkflowText(unittest.TestCase):
             self.assertRegex(part_one, rf"(?m)^{number}\. ", f"no section {number} in Part I")
         for name in named:
             self.assertIn(name, part_two, f"no section {name} in Part II")
+
+    def test_local_media_rule_pointer_names_the_section_that_holds_the_rule(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        match = re.search(r"local-media rule in AGENTS\.md Part II \(([^)]+)\)", script)
+        if match is None:
+            self.fail("script names no AGENTS.md Part II section for the local-media rule")
+        section = match.group(1)
+        body = _section_body("II", section)
+        self.assertIsNotNone(body, f"no section {section} in AGENTS.md Part II")
+        self.assertIn("**Real media**", body or "", f"the real-media rule is not under {section}")
+        self.assertIn("test_media/", body or "", f"the real-media paths are not under {section}")
 
     def test_part_one_and_contributing_name_the_workflow_and_when_to_start_it(self) -> None:
         part_one = _parts().get("I", "")
