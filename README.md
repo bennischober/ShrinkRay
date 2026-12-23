@@ -59,8 +59,10 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > Naming an output directory instead writes a second copy there, mirroring the library's
 > folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
 > never collide; a file already at an output path is kept, never overwritten — pass
-> `--overwrite` to re-encode it. The output directory must lie outside the folder you encode:
-> inside it, every file is refused, because an output could land on another source.
+> `--overwrite` to re-encode it. Only an AV1 file is replaced then, because ShrinkRay writes
+> nothing else: a file in another codec could be a source. The output directory must lie
+> outside the folder you encode: inside it, every file is refused, because an output could
+> land on another source.
 
 ## What does it do?
 
@@ -281,7 +283,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--target-vmaf N` | quality floor, at most one decimal (default: `96`) |
 | `--probe-encoder-preset N` | the PROBES' encoder speed preset (default: the `handbrake.probe_encoder_preset` config value, shipped as `5`; SVT-AV1 speed -1 to 10, higher = faster (a lower preset is slower and compresses better); a measurement setting — changing it invalidates stored plans) |
 | `--encoder-preset N` | the FINAL encode's speed preset (default: the `handbrake.encoder_preset` config value, shipped as `5`; an output setting — the probes run `--probe-encoder-preset`) |
-| `--replace` | with an output directory: also swap the verified output into the source's path, renaming the original aside (never deleted). Implied when no output directory is given |
+| `--replace` | with an output directory: encode there, then swap the verified output into the source's path, renaming the original aside (never deleted); no copy stays in the output directory. Implied when no output directory is given |
 | `--crop-samples N` | cropdetect windows for the sampled fallback detector (more samples can only shrink the crop) |
 | `--sample-count N` | the number of probe windows (default: unset — density from `quality.sample_every` applies; set `quality.sample_count` to pin a fixed number; plans stored under the old encode-mode fingerprint re-probe once) |
 | `--sample-every S` | seconds of runtime per probe window — the default (`quality.sample_every`, 240 s, i.e. one per 4 minutes); a configured `quality.sample_count` overrides it ([#526](https://github.com/bennischober/ShrinkRay/issues/526)) |
@@ -290,13 +292,14 @@ removed it: an unmeasured encode can take a library file's path).
 | `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
-| `--overwrite` | re-encode even if the output already exists |
+| `--overwrite` | re-encode even if the output already exists; a file at the output path that is not AV1 is still kept |
 
 **Batch-safe, with a database:** with `--db` (or in the resident app) every
 finished encode is recorded, so an interrupted run skips its completed work on the
 next start, and movies whose quality target is unreachable (e.g. already-efficient
 HEVC) or that would not shrink are remembered — future runs do not re-probe them.
-A stateless run (no `--db`) records nothing and decides every file afresh.
+A stateless run (no `--db`) records nothing and decides every file afresh; with an output
+directory it skips the files whose output is already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
 when at least one file failed or the run was cancelled or aborted. A run that

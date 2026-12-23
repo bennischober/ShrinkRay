@@ -1096,6 +1096,27 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertFalse(partial.exists(), "the encode moved onto the output name")
 
+    def test_the_mirrored_folder_is_held_during_the_encode(self) -> None:
+        """Issue #837: a CLI run into a subfolder of the output folder writes
+        the same file and the same partial name as this job, so the job holds
+        the folder the file lands in as well as the output folder."""
+        from shrinkray.engine.lock import EncodeBusyError, guard_encodes
+
+        refused = []
+
+        def contended(movie, output, *args, **kwargs):
+            for folder in (self.out, Path(output).parent):
+                try:
+                    with guard_encodes(folder, holder="other"):
+                        pass
+                except EncodeBusyError:
+                    refused.append(folder)
+            return _encoded(movie, output, *args, **kwargs)
+
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a, encode=contended)["outcomes"][0]["state"], "encoded")
+        self.assertEqual(refused, [self.out, self.out / "A"])
+
     def test_a_link_at_the_partial_name_is_never_written_through(self) -> None:
         """Round 21: a symbolic link left at the partial name is removed, not
         followed, so the encode never writes into the file it points at."""
@@ -1480,7 +1501,8 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
     def test_a_mirrored_job_writes_nothing_under_the_library(self) -> None:
         """Round 35: with the variable set nothing is written under the
         library - not a lock file either (issue #775's Expected); the job's
-        encode slot is the output folder's."""
+        encode slots are the output folder's and the mirrored folder's below
+        it (issue #837)."""
         job = self._watcher_jobs()[0]
         before = sorted(p.relative_to(self.library) for p in self.library.rglob("*"))
         from shrinkray.engine import lock as lock_module
@@ -1495,7 +1517,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         with patch.object(lock_module, "guard_encodes", side_effect=recording_guard):
             result = self._run(job)
         self.assertEqual(result["outcomes"][0]["state"], "encoded")
-        self.assertEqual(slots, [self.out])
+        self.assertEqual(slots, [self.out, self.out / "A"])
         self.assertEqual(
             sorted(p.relative_to(self.library) for p in self.library.rglob("*")), before
         )

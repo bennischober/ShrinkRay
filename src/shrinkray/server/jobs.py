@@ -1689,6 +1689,7 @@ def _encode_measured(
         claim_target,
         finished_movies,
         occupied_reason,
+        output_slots,
         partial_output_path,
         publish_output,
         record_plan,
@@ -1978,19 +1979,22 @@ def _encode_measured(
             # A library root is not an identity - a job on /media and a watcher
             # on /media/Movies take two different locks for one file (#379).
             # Two-directory mode, the mirrored resident mode included, keys on
-            # the output directory it writes into: with the variable set,
+            # the output directory and the folder the file lands in, which a
+            # CLI run into a subfolder shares (output_slots): with the variable set,
             # nothing - not even a lock file - is written under the library
             # (issue #775's Expected; round 35 withdrew rounds 31-34's
             # source-folder slot, which wrote one). A manual in-place CLI run
             # on a writable library is not coordinated with these jobs
             # (docs/docker.md). Per movie, never nested.
-            lock_target = movie.parent if in_place else output_dir
+            lock_targets = [movie.parent] if in_place else output_slots(output_dir, target)
             # the [i/N] prefix covers the record and swap lines too (issue
             # #471 round 1, finding 4): they are per-file lines
             with (
                 file_scope(index + 1, total),
-                guard_encodes(lock_target, holder="encode-job"),
+                contextlib.ExitStack() as slots,
             ):
+                for folder in lock_targets:
+                    slots.enter_context(guard_encodes(folder, holder="encode-job"))
                 if partial_output is not None:
                     claim_target(
                         connection, movie, target, overwrite=bool(payload.get("overwrite"))

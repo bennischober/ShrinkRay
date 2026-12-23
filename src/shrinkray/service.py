@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
+from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
 
 if TYPE_CHECKING:
@@ -540,7 +541,9 @@ def library_root_of(roots: list[Path]) -> Path:
 
 @dataclass(frozen=True)
 class MirroredLayout:
-    """Where the resident jobs write encodes in an output folder (issue #775).
+    """Where encodes land in an output folder (issues #775, #837).
+
+    The resident jobs and the CLI's two-folder mode use the same layout.
 
     The output folder mirrors the library (the maintainer's decision):
     `/media/A/x.mkv` encodes to `/output/A/x.mkv`, so two library files with
@@ -551,23 +554,32 @@ class MirroredLayout:
     roots `/mnt/user/movies` and `/mnt/user/tv` is a valid output folder.
 
     Attributes:
-        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT).
+        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT, or the
+            CLI's output directory).
         library_root (Path): The resolved folder the layout is relative to.
         roots (tuple[Path, ...]): The resolved scanned roots: folders, or
             the file a single-file job names.
+        linked (dict[Path, Path]): Movies whose file lies outside the library,
+            mapped to the path below library_root that leads to them
+            (`engine.scan.linked_sources`). Only the CLI has them: a resident
+            job refuses such a file.
     """
 
     output_dir: Path
     library_root: Path
     roots: tuple[Path, ...]
+    linked: dict[Path, Path] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, output_dir: Path, roots: list[Path]) -> MirroredLayout:
+    def of(
+        cls, output_dir: Path, roots: list[Path], linked: dict[Path, Path] | None = None
+    ) -> MirroredLayout:
         """Builds the layout for an output folder and the scanned roots.
 
         Args:
             output_dir (Path): The output folder.
             roots (list[Path]): The scanned roots (see library_root_of).
+            linked (dict[Path, Path] | None): The linked movies' places.
 
         Returns:
             MirroredLayout: The layout.
@@ -575,7 +587,12 @@ class MirroredLayout:
         Raises:
             ValueError: The roots share no common folder.
         """
-        return cls(output_dir, library_root_of(roots), tuple(root.resolve() for root in roots))
+        return cls(
+            output_dir,
+            library_root_of(roots),
+            tuple(root.resolve() for root in roots),
+            linked or {},
+        )
 
     def target(self, movie: Path) -> Path:
         """Returns the output path of a movie.
@@ -592,7 +609,8 @@ class MirroredLayout:
             Path: `output_dir / <the movie's path below library_root>`.
 
         Raises:
-            ValueError: The movie's folder is not inside library_root, the
+            ValueError: The movie's folder is not inside library_root (and the
+                movie is not a linked one), the
                 target folder resolves outside output_dir (a symlinked
                 subfolder would carry the write elsewhere), the target itself
                 is a symbolic link or a hard-linked file (the same, one level
@@ -600,10 +618,13 @@ class MirroredLayout:
                 lies inside a scanned root (an output folder overlapping the
                 library).
         """
-        folder = movie.parent.resolve()
-        if not folder.is_relative_to(self.library_root):
-            raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
-        target = self.output_dir / folder.relative_to(self.library_root) / movie.name
+        place = self.linked.get(movie)
+        if place is None:
+            folder = movie.parent.resolve()
+            if not folder.is_relative_to(self.library_root):
+                raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
+            place = folder.relative_to(self.library_root) / movie.name
+        target = self.output_dir / place
         target_folder = target.parent.resolve()
         if not target_folder.is_relative_to(self.output_dir.resolve()):
             raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
@@ -784,6 +805,54 @@ def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: 
     )
 
 
+def output_slots(output_dir: Path, target: Path) -> list[Path]:
+    """The folders an encode into an output folder holds (issue #837).
+
+    The output folder keeps two runs into it apart. The folder the file lands
+    in is the one every writer of that file shares: `encode lib out` and
+    `encode lib/A/x.mkv out/A` name different output folders and write the same
+    `out/A/x.mkv`, under the same partial name.
+
+    Args:
+        output_dir (Path): The run's output folder.
+        target (Path): The output path below it.
+
+    Returns:
+        list[Path]: The resolved folders, each once, in one order for all runs.
+    """
+    return sorted({output_dir.resolve(), target.parent.resolve()})
+
+
+def _overwrite_refusal(target: Path) -> str | None:
+    """Why `--overwrite` must not replace the file at `target`, or None.
+
+    `--overwrite` re-encodes an earlier output. Another source at that path
+    would be gone with no original kept (invariants 1 and 3). ShrinkRay writes
+    AV1 only and never takes AV1 as a source, so the codec tells them apart.
+
+    Args:
+        target (Path): The output path.
+
+    Returns:
+        str | None: The reason, or None when the path is free or holds AV1.
+    """
+    if not os.path.lexists(target):
+        return None
+    try:
+        video = get_video_stream(run_ffprobe(target).get("streams", []))
+    except RuntimeError as e:
+        found = f"a file that cannot be read ({e})"
+    else:
+        codec = video.get("codec_name") if video else None
+        if codec == "av1":
+            return None
+        found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
+    return (
+        f"the output path '{target}' holds {found}; it is kept, also with "
+        "--overwrite - move it away to have the file encoded there"
+    )
+
+
 def claim_target(
     connection: sqlite3.Connection | None,
     movie: Path,
@@ -804,16 +873,27 @@ def claim_target(
             for a stateless run.
         movie (Path): The source file.
         target (Path): Its mirrored output path.
-        overwrite (bool): The payload's explicit opt-in to write over `target`.
+        overwrite (bool): The explicit opt-in to replace an earlier output.
 
     Raises:
         TargetOccupied: `target` holds a file this job must not replace, or
             the stale partial cannot be removed.
     """
-    if not overwrite:
-        reason = occupied_reason(connection, movie, target)
-        if reason is not None:
-            raise TargetOccupied(reason)
+    reason = _overwrite_refusal(target) if overwrite else occupied_reason(connection, movie, target)
+    if reason is not None:
+        raise TargetOccupied(reason)
+    clear_stale_partial(target)
+
+
+def clear_stale_partial(target: Path) -> None:
+    """Removes the partial an interrupted run left for `target`, under the slot.
+
+    Args:
+        target (Path): The mirrored output path.
+
+    Raises:
+        TargetOccupied: The stale partial cannot be removed.
+    """
     partial = partial_output_path(target)
     if os.path.lexists(partial):
         try:
@@ -828,8 +908,10 @@ def claim_target(
 def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
-    Runs under the encode slot, right after the record. Without `overwrite`
-    the move never replaces a file: a hard link fails when `target` exists,
+    Runs under the encode slot, right after the record. With `overwrite` the
+    move replaces an earlier output, never another source (_overwrite_refusal,
+    asked again because the encode took hours). Without it the move never
+    replaces a file: a hard link fails when `target` exists,
     and where the filesystem has no hard links, the name is checked and the
     file renamed (no other ShrinkRay encoder writes this name meanwhile; the
     slot holds the folder).
@@ -837,7 +919,7 @@ def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | Non
     Args:
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path.
-        overwrite (bool): The payload's explicit opt-in to write over `target`.
+        overwrite (bool): The explicit opt-in to replace an earlier output.
 
     Returns:
         str | None: None once the output stands at `target`; otherwise why it
@@ -846,6 +928,10 @@ def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | Non
     """
     try:
         if overwrite:
+            refusal = _overwrite_refusal(target)
+            if refusal is not None:
+                discard_partial(partial)
+                return refusal
             os.replace(partial, target)
             return None
         try:

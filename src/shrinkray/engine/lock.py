@@ -16,7 +16,9 @@ silent race.
 
 Which directory is contended depends on the mode (issue #230):
 
-- two-directory mode: the output directory — every writer writes into it.
+- two-directory mode: the output directory, and the folder below it the file
+  lands in (`service.output_slots`). The output mirrors the library, so runs
+  with output folders `out` and `out/A` can write the same file (#837).
 - in place: the MOVIE'S OWN DIRECTORY. That is where `replace.stage` writes
   `<source>.shrinkray-staging` and where `replace.swap` performs its two
   renames, so it is the only key every writer can agree on. A key on a library

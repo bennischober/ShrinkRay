@@ -176,7 +176,7 @@ def resolve_input_paths(
             ]
             if bracketed:
                 return (
-                    Path(argument).parent.resolve(),
+                    _literal_folder(argument).resolve(),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
@@ -199,10 +199,51 @@ def resolve_input_paths(
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    root = Path(argument).parent
-    while any(char in str(root) for char in "*?["):
-        root = root.parent
-    return root.resolve(), sorted(dict.fromkeys(matches)), False
+    return _literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+
+
+def _literal_folder(pattern: str) -> Path:
+    """The leading folder of a glob pattern that holds no wildcard, as written."""
+    folder = Path(pattern).parent
+    while any(char in str(folder) for char in "*?["):
+        folder = folder.parent
+    return folder
+
+
+def linked_sources(argument: str, root: Path, movies: list[Path]) -> dict[Path, Path]:
+    """Finds where the library shows the movies whose files lie outside it.
+
+    The scan hands on real paths. A file reached through a symbolic link can
+    lie outside `root` then, so its place in the library is only known from
+    the path it was found at. The library is walked again for that, and only
+    when there is such a file.
+
+    Args:
+        argument (str): The folder or glob pattern from the CLI.
+        root (Path): Its category root (see resolve_input_paths).
+        movies (list[Path]): The resolved movie files.
+
+    Returns:
+        dict[Path, Path]: The real path of each such movie, mapped to its
+            path below `root` (the first in sorted order, when several links
+            lead to one file).
+    """
+    outside = {movie for movie in movies if not movie.is_relative_to(root)}
+    if not outside:
+        return {}
+    # the same reading of the argument as resolve_input_paths
+    if not any(char in argument for char in "*?") and Path(argument).is_dir():
+        base = Path(argument)
+        found = sorted(base.rglob("*"))
+    else:
+        base = _literal_folder(argument)
+        found = sorted(Path(match) for match in glob.glob(argument, recursive=True))
+    places: dict[Path, Path] = {}
+    for path in found:
+        real = path.resolve()
+        if real in outside:
+            places.setdefault(real, path.relative_to(base))
+    return places
 
 
 def _is_within(path: Path, directory: Path) -> bool:
