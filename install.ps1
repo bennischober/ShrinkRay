@@ -115,6 +115,15 @@ if ($handbrake) {
 }
 
 # ── 5. the repository ───────────────────────────────────────────────────
+Write-Step "Checking git"
+$gitCommand = Get-Command git -ErrorAction SilentlyContinue
+if (-not $gitCommand) {
+    Write-Host "    Git is not on PATH - install Git for Windows (https://git-scm.com/download/win)," -ForegroundColor Yellow
+    Write-Host "    then open a NEW terminal and re-run this script." -ForegroundColor Yellow
+    exit 1
+}
+$gitExe = $gitCommand.Source
+
 Write-Step "Checking the repository ($installDir)"
 if (Test-Path (Join-Path $installDir ".git")) {
     Write-Skip "repository exists"
@@ -125,7 +134,7 @@ if (Test-Path (Join-Path $installDir ".git")) {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $rawPull = & git pull --ff-only 2>&1
+        $rawPull = & $gitExe pull --ff-only 2>&1
         $pullExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousEap
@@ -144,7 +153,7 @@ if (Test-Path (Join-Path $installDir ".git")) {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $rawClone = & git clone $repoUrl $installDir 2>&1
+        $rawClone = & $gitExe clone $repoUrl $installDir 2>&1
         $cloneExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousEap

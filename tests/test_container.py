@@ -387,6 +387,10 @@ class TestInstallPs1(unittest.TestCase):
         )
         self.assertIsNotNone(matched, "install.ps1 has no checked pull before its success line")
         assert matched is not None
+        self.assertIn("Get-Command git", text)
+        self.assertIn("$gitExe = $gitCommand.Source", text)
+        self.assertIn("& $gitExe pull --ff-only 2>&1", text)
+        self.assertIn("& $gitExe clone $repoUrl $installDir 2>&1", text)
         self.assertGreaterEqual(text.count('$ErrorActionPreference = "Continue"'), 2)
         block = matched.group("block")
         self.assertIn("$pullExit -ne 0", block)
@@ -407,7 +411,11 @@ class TestInstallPs1(unittest.TestCase):
         self.assertIn("$cloneExit = $LASTEXITCODE", text)
         self.assertIn("$cloneExit -ne 0", text)
 
-    @unittest.skipUnless(shutil.which("pwsh") and shutil.which("git"), "needs PowerShell and git")
+    @unittest.skipIf(sys.platform == "win32", "POSIX shell stubs")
+    @unittest.skipUnless(
+        shutil.which("pwsh") and shutil.which("git") and shutil.which("sh"),
+        "needs PowerShell, git and sh",
+    )
     def test_the_installer_pull_and_clone_behavior_under_pwsh(self) -> None:
         """Issue #830: execute install.ps1 with fake tools around a real git
         repository. A failed pull over a dirty tracked config.json exits
@@ -428,11 +436,25 @@ class TestInstallPs1(unittest.TestCase):
             install_dir = home / ".shrinkray"
             remote = root / "remote.git"
             work = root / "work"
+            empty_config = root / "empty.gitconfig"
+            empty_config.write_text("", encoding="utf-8")
+            base_env = os.environ.copy()
+            base_env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                    "GIT_CONFIG_GLOBAL": str(empty_config),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                }
+            )
 
             def git(*args: str, cwd: Path | None = None) -> None:
                 subprocess.run(
                     [real_git, *args],
                     cwd=str(cwd) if cwd else str(root),
+                    env=base_env,
                     check=True,
                     capture_output=True,
                     text=True,
@@ -448,6 +470,8 @@ class TestInstallPs1(unittest.TestCase):
                     "user.name=Test",
                     "-c",
                     "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
                     "commit",
                     "-m",
                     message,
@@ -488,14 +512,13 @@ class TestInstallPs1(unittest.TestCase):
                 'exec "$REAL_GIT" "$@"\n',
             )
 
-            env = os.environ.copy()
+            env = base_env.copy()
             env.update(
                 {
                     "USERPROFILE": str(home),
                     "ProgramFiles": str(root / "pf"),
                     "LOCALAPPDATA": str(root / "lad"),
                     "REAL_GIT": real_git,
-                    "GIT_CONFIG_NOSYSTEM": "1",
                     "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
                 }
             )
