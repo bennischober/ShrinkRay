@@ -115,15 +115,56 @@ if ($handbrake) {
 }
 
 # ── 5. the repository ───────────────────────────────────────────────────
+Write-Step "Checking git"
+$gitCommand = Get-Command git -ErrorAction SilentlyContinue
+if (-not $gitCommand) {
+    Write-Host "    Git is not on PATH - install Git for Windows (https://git-scm.com/download/win)," -ForegroundColor Yellow
+    Write-Host "    then open a NEW terminal and re-run this script." -ForegroundColor Yellow
+    exit 1
+}
+$gitExe = $gitCommand.Source
+
 Write-Step "Checking the repository ($installDir)"
 if (Test-Path (Join-Path $installDir ".git")) {
     Write-Skip "repository exists"
     Push-Location $installDir
-    git pull --ff-only 2>$null | Out-Null
-    Pop-Location
+    # Windows PowerShell 5.1 turns native stderr redirected with 2>&1 into a
+    # terminating ErrorRecord under EAP Stop; run git under Continue, capture
+    # its exit code immediately, normalize the records to text and restore EAP.
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawPull = & $gitExe pull --ff-only 2>&1
+        $pullExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+        Pop-Location
+    }
+    $pullOutput = @($rawPull | ForEach-Object { "$_" })
+    if ($pullExit -ne 0) {
+        Write-Host "    git pull --ff-only failed (exit $pullExit):" -ForegroundColor Yellow
+        $pullOutput | ForEach-Object { Write-Host "      $_" }
+        Write-Host "    Commit, stash or restore your local changes (for example config.json),"
+        Write-Host "    or run 'git -C `"$installDir`" pull --ff-only' manually, then re-run this script." -ForegroundColor Yellow
+        exit 1
+    }
     Write-Ok "updated to latest main"
 } else {
-    git clone $repoUrl $installDir
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawClone = & $gitExe clone $repoUrl $installDir 2>&1
+        $cloneExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    $cloneOutput = @($rawClone | ForEach-Object { "$_" })
+    if ($cloneExit -ne 0) {
+        Write-Host "    git clone failed (exit $cloneExit):" -ForegroundColor Yellow
+        $cloneOutput | ForEach-Object { Write-Host "      $_" }
+        Write-Host "    Check network access and the install folder, then re-run this script." -ForegroundColor Yellow
+        exit 1
+    }
     Write-Ok "cloned"
 }
 
