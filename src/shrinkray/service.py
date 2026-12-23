@@ -7,6 +7,7 @@ presentation logic — the CLI prints, this module decides and records.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -27,7 +28,7 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
-from shrinkray.logger import log_error
+from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
@@ -652,6 +653,251 @@ class MirroredLayout:
         return target
 
 
+# a mirrored encode writes '.shrinkray-partial-<hash><suffix>' beside its output
+# and moves it onto the output name only once recorded (issue #775): a name in
+# ShrinkRay's own namespace, so an interrupted partial is never confused with
+# a file at the output name, which is never removed
+PARTIAL_OUTPUT_PREFIX = ".shrinkray-partial-"
+
+
+def partial_output_path(target: Path) -> Path:
+    """The name a mirrored encode writes before its output is recorded.
+
+    A fixed-length name derived from the output name: unique per output in
+    its folder, and never longer than any filesystem's name limit, however
+    long the output name is (a name built on the output's own stem was 18
+    characters longer and could exceed the limit the output fits).
+
+    Args:
+        target (Path): The mirrored output path.
+
+    Returns:
+        Path: `.shrinkray-partial-<16 hex digits><suffix>` beside `target`.
+    """
+    digest = hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
+    return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{digest}{target.suffix}")
+
+
+def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: Path) -> Path | None:
+    """The movie's latest recorded output path when the file at `target` matches it.
+
+    Matching is `has_output_for_latest_encode`'s identity rule (the applied
+    row's size); the recorded path may differ from `target` (a moved or
+    remounted output folder), so the caller names it.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+
+    Returns:
+        Path | None: The path the latest applied encode recorded (the target
+            itself for a row without one), or None when the file at `target`
+            is not that encode.
+    """
+    file_row = db.get_file_by_path(connection, movie)
+    if file_row is None or not db.has_output_for_latest_encode(
+        connection, int(file_row["id"]), target
+    ):
+        return None
+    return db.get_latest_encode_output(connection, int(file_row["id"])) or target
+
+
+class TargetOccupied(Exception):
+    """The mirrored output path holds a file this job must not write over."""
+
+
+def _source_change(connection: sqlite3.Connection, movie: Path) -> str | None:
+    """How the source differs from the one its latest encode was made from.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+
+    Returns:
+        str | None: "<now> bytes now, <then> when encoded", or None when the
+            size is the encoded one or cannot be read.
+    """
+    file_row = db.get_file_by_path(connection, movie)
+    latest = db.get_latest_encode(connection, int(file_row["id"])) if file_row else None
+    try:
+        now = movie.stat().st_size
+    except OSError:
+        return None
+    if latest is None or int(latest["input_size"]) == now:
+        return None
+    return f"{now} bytes now, {int(latest['input_size'])} when encoded"
+
+
+def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: Path) -> str | None:
+    """Why an encode must not write `target`, or None (issues #775, #837).
+
+    This movie's own finished output was filtered out before, so a file at
+    `target` is either one matching this movie's last recorded encode that
+    the finished check did not accept, or one ShrinkRay never wrote (a
+    user's copy, another source under a second mount, a two-folder CLI run).
+    Both are kept: an encode never writes over or removes a file at its
+    output name, and deleting an output the operator may keep is never
+    implicit (invariant 3).
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run, which cannot tell whose file it is.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+
+    Returns:
+        str | None: The skip reason, or None when `target` is free.
+    """
+    if target.name.startswith(PARTIAL_OUTPUT_PREFIX):
+        return (
+            f"the output name '{target.name}' is in ShrinkRay's own "
+            f"'{PARTIAL_OUTPUT_PREFIX}' namespace; rename the source to encode it"
+        )
+    if not os.path.lexists(target):
+        return None
+    if connection is None:
+        return (
+            f"the output path '{target}' already holds a file; it is kept, never "
+            "overwritten - remove it to have the file re-encoded"
+        )
+    recorded = _recorded_output_path(connection, movie, target)
+    if recorded is not None:
+        changed = _source_change(connection, movie)
+        if changed is not None:
+            # the source was replaced since its encode (#775 round 26): the
+            # earlier output is still never written over, and the skip says
+            # why the file is not re-decided
+            return (
+                f"the source changed since its encode ({changed}); its earlier output "
+                f"at '{target}' is kept, never overwritten - remove it to have the "
+                "file re-encoded"
+            )
+        return (
+            f"the output path '{target}' holds a file matching this file's "
+            f"last recorded encode (recorded at '{recorded}') that this run "
+            "did not accept as finished; it is kept, never overwritten"
+        )
+    return (
+        f"the output path '{target}' already holds a file that is not "
+        "this file's recorded output; it is never overwritten"
+    )
+
+
+def claim_target(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    target: Path,
+    *,
+    overwrite: bool,
+) -> None:
+    """Prepares `target`'s partial name for this encode, under the slot (issue #775).
+
+    Runs inside `guard_encodes`, so nothing another encoder writes into the
+    output folder is classified as debris (engine/AGENTS.md: the slot before
+    the debris filter). The output name is checked again (a file may have
+    appeared while the search ran) and a partial an interrupted run left
+    under ShrinkRay's own partial name is removed.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or None
+            for a stateless run.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+        overwrite (bool): The payload's explicit opt-in to write over `target`.
+
+    Raises:
+        TargetOccupied: `target` holds a file this job must not replace, or
+            the stale partial cannot be removed.
+    """
+    if not overwrite:
+        reason = occupied_reason(connection, movie, target)
+        if reason is not None:
+            raise TargetOccupied(reason)
+    partial = partial_output_path(target)
+    if os.path.lexists(partial):
+        try:
+            partial.unlink()
+        except OSError as e:
+            raise TargetOccupied(
+                f"the interrupted partial output '{partial}' cannot be removed: {e}"
+            ) from e
+        log(f"Removed the interrupted partial output '{partial}'")
+
+
+def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | None:
+    """Moves a recorded encode from its partial name onto `target` (issue #775).
+
+    Runs under the encode slot, right after the record. Without `overwrite`
+    the move never replaces a file: a hard link fails when `target` exists,
+    and where the filesystem has no hard links, the name is checked and the
+    file renamed (no other ShrinkRay encoder writes this name meanwhile; the
+    slot holds the folder).
+
+    Args:
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+        overwrite (bool): The payload's explicit opt-in to write over `target`.
+
+    Returns:
+        str | None: None once the output stands at `target`; otherwise why it
+            does not (the partial is then removed, so nothing half-claimed
+            stays behind).
+    """
+    try:
+        if overwrite:
+            os.replace(partial, target)
+            return None
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            if os.path.lexists(target):
+                raise FileExistsError(target) from None
+            os.rename(partial, target)
+            return None
+    except FileExistsError:
+        reason = (
+            f"a file appeared at the output path '{target}' during the encode; "
+            "it is kept, never overwritten"
+        )
+    except OSError as e:
+        reason = f"the output could not be moved to '{target}': {e}"
+    else:
+        # the link IS the publish: the output stands at its name, so a
+        # failure to drop the partial name never discards the encode
+        try:
+            partial.unlink()
+        except OSError as e:
+            log_error(
+                f"The output '{target}' is in place, but its partial name "
+                f"'{partial}' could not be removed ({e}); remove it by hand"
+            )
+        return None
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as e:
+        log_error(f"Could not remove the partial output '{partial}': {e}")
+    return reason
+
+
+def discard_partial(partial: Path) -> None:
+    """Removes what an encode left under its partial name, if anything.
+
+    The engine unlinks its file only on a cancel, a stall or a not-smaller
+    result; a failed or truncated encode leaves it. An error is reported, not
+    raised: the next encode of the file clears the name again (claim_target).
+
+    Args:
+        partial (Path): The partial name (see partial_output_path).
+    """
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as e:
+        log_error(f"Could not remove the partial output '{partial}': {e}")
+
+
 def finished_movies(
     connection: sqlite3.Connection,
     movies: list[Path],
@@ -776,10 +1022,10 @@ def record_quality_results(
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
             as vanished and broke the generation chain. The resident jobs'
-            mirrored output (issue #775) passes its output name too: the
-            engine writes a partial name that is moved there once recorded.
-            None when the engine's output path IS the artifact's location
-            (the CLI's two-folder mode).
+            mirrored output (issue #775) and the CLI's two-folder mode (issue
+            #837) pass the output name too: the engine writes a partial name
+            that is moved there once recorded. None when the engine's output
+            path IS the artifact's location.
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).

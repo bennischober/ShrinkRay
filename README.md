@@ -59,7 +59,8 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > Naming an output directory instead writes a second copy there, mirroring the library's
 > folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
 > never collide; a file already at an output path is kept, never overwritten — pass
-> `--overwrite` to re-encode it.
+> `--overwrite` to re-encode it. The output directory must lie outside the folder you encode:
+> inside it, every file is refused, because an output could land on another source.
 
 ## What does it do?
 

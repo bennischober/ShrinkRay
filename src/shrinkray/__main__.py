@@ -6,7 +6,6 @@ options and the console presentation.
 """
 
 import contextlib
-import os
 import signal
 import sys
 import tempfile
@@ -66,7 +65,13 @@ if TYPE_CHECKING:
 
 from shrinkray.service import (
     MirroredLayout,
+    TargetOccupied,
+    claim_target,
+    discard_partial,
     finished_movies,
+    occupied_reason,
+    partial_output_path,
+    publish_output,
     record_plan,
     record_quality_results,
 )
@@ -763,6 +768,7 @@ def _record_encodes(
                         # The flat name stays for in-place runs, where the
                         # layout does not apply.
                         target = output_dir / movie.name
+                        written = target
                         if layout is not None:
                             try:
                                 target = layout.target(movie)
@@ -776,28 +782,17 @@ def _record_encodes(
                                 bytes_before += size
                                 bytes_after += size
                                 continue
+                            # the engine writes a partial name that is moved
+                            # onto the target once the encode is verified: a
+                            # failed or killed encode never stands at a name
+                            # the next run keeps as a finished output
+                            written = partial_output_path(target)
                             if not overwrite:
-                                # the resident job's occupied-target rule
-                                # (server/jobs.py, issue #775): a file at the
-                                # mirrored target is kept, never overwritten
-                                # or unlinked implicitly (invariant 3) -
-                                # deleting an output the operator may keep is
-                                # never implicit. The db-less run cannot
-                                # cross-check encode rows, so the rule
-                                # degenerates to the same keep-behavior
-                                # without the db (issue #837).
-                                if connection is not None:
-                                    from shrinkray.server.jobs import _occupied_reason
-
-                                    reason = _occupied_reason(connection, movie, target)
-                                elif os.path.lexists(target):
-                                    reason = (
-                                        f"the output path '{target}' already holds a file; "
-                                        "it is kept, never overwritten - remove it to "
-                                        "have the file re-encoded"
-                                    )
-                                else:
-                                    reason = None
+                                # the resident job's rule (issue #775): a file
+                                # at the target is kept, never written over.
+                                # Asked before any probing, and again under
+                                # the slot (claim_target)
+                                reason = occupied_reason(connection, movie, target)
                                 if reason is not None:
                                     log(f"Skipping '{movie.name}': {reason}")
                                     skipped_count += 1
@@ -831,9 +826,23 @@ def _record_encodes(
                         with contextlib.ExitStack() as slots:
                             for slot_dir in targets:
                                 slots.enter_context(guard_encodes(slot_dir, holder="encode-cli"))
+                            if layout is not None:
+                                try:
+                                    claim_target(connection, movie, target, overwrite=overwrite)
+                                except TargetOccupied as e:
+                                    log(f"Skipping '{movie.name}': {e}")
+                                    skipped_count += 1
+                                    size = counted_size(movie)
+                                    bytes_before += size
+                                    bytes_after += size
+                                    continue
+                                # before the slot is released, however the
+                                # encode ends; a published output is gone from
+                                # this name already
+                                slots.callback(discard_partial, written)
                             result = encode_with_quality(
                                 movie,
-                                target,
+                                written,
                                 target_vmaf=target_vmaf,
                                 min_saving_percent=config.min_saving_percent,
                                 db_file=db_file,
@@ -886,12 +895,28 @@ def _record_encodes(
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
                                         # is then discarded with its staging directory
-                                        final_output=movie if replace else None,
+                                        final_output=movie if replace else target,
                                     )
                                 else:
                                     outcome = None
                                 swapped = True
-                                if replace:
+                                if layout is not None:
+                                    reason = publish_output(written, target, overwrite=overwrite)
+                                    if reason is not None:
+                                        log_error(f"'{movie.name}': {reason}")
+                                        swapped = False
+                                        if (
+                                            connection is not None
+                                            and outcome is not None
+                                            and outcome.encode_id is not None
+                                        ):
+                                            # clearing the path is the discard:
+                                            # the row must not claim the file
+                                            # that stands there
+                                            db.set_encode_output(
+                                                connection, outcome.encode_id, None, reason
+                                            )
+                                if replace and swapped:
                                     swapped = _swap_into_place(
                                         connection,
                                         movie,

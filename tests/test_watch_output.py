@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import uvicorn
 
+from shrinkray import service
 from shrinkray.engine import watch as watch_mod
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs as jobs_module
@@ -999,7 +1000,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             )
 
         self._run(job_b, encode=not_smaller)
-        self.assertEqual(handed, [jobs_module.partial_output_path(self.out / "B" / "movie.mkv")])
+        self.assertEqual(handed, [service.partial_output_path(self.out / "B" / "movie.mkv")])
         self.assertEqual((self.out / "A" / "movie.mkv").read_bytes(), b"AA")
 
     def test_a_symlinked_output_subfolder_is_refused(self) -> None:
@@ -1082,7 +1083,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         through), and the output name only ever holds a recorded encode."""
         target = self.out / "A" / self.movies[0].name
         target.parent.mkdir()
-        partial = jobs_module.partial_output_path(target)
+        partial = service.partial_output_path(target)
         partial.write_bytes(b"trunc")
 
         def engine_writing_a_fresh_name(movie, output, *args, **kwargs):
@@ -1102,7 +1103,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         target.parent.mkdir()
         elsewhere = self.base / "elsewhere.mkv"
         elsewhere.write_bytes(b"KEEP")
-        _symlink_or_skip(self, jobs_module.partial_output_path(target), elsewhere)
+        _symlink_or_skip(self, service.partial_output_path(target), elsewhere)
         job_a = self._watcher_jobs()[0]
         self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
         self.assertEqual(elsewhere.read_bytes(), b"KEEP")
@@ -1113,7 +1114,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         partial name is logged, never reported as a discarded encode."""
         target = self.out / "A" / self.movies[0].name
         target.parent.mkdir()
-        partial = jobs_module.partial_output_path(target)
+        partial = service.partial_output_path(target)
         partial.write_bytes(b"AA")
         real_unlink = Path.unlink
 
@@ -1126,7 +1127,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             patch.object(Path, "unlink", failing_unlink),
             patch("shrinkray.server.jobs.log_error") as logged,
         ):
-            reason = jobs_module._publish_output(partial, target, overwrite=False)
+            reason = service.publish_output(partial, target, overwrite=False)
         self.assertIsNone(reason)
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertIn("remove it by hand", logged.call_args[0][0])
@@ -1139,20 +1140,18 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         free, taken = folder / "free.mkv", folder / "taken.mkv"
         taken.write_bytes(b"THEIRS")
         for target in (free, taken):
-            jobs_module.partial_output_path(target).write_bytes(b"OURS")
+            service.partial_output_path(target).write_bytes(b"OURS")
         with patch("shrinkray.server.jobs.os.link", side_effect=PermissionError("no links")):
             self.assertIsNone(
-                jobs_module._publish_output(
-                    jobs_module.partial_output_path(free), free, overwrite=False
-                )
+                service.publish_output(service.partial_output_path(free), free, overwrite=False)
             )
-            reason = jobs_module._publish_output(
-                jobs_module.partial_output_path(taken), taken, overwrite=False
+            reason = service.publish_output(
+                service.partial_output_path(taken), taken, overwrite=False
             )
         self.assertEqual(free.read_bytes(), b"OURS")
         self.assertIn("appeared", reason or "")
         self.assertEqual(taken.read_bytes(), b"THEIRS")
-        self.assertFalse(jobs_module.partial_output_path(taken).exists())
+        self.assertFalse(service.partial_output_path(taken).exists())
 
     def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
         """Round 12: a failed or truncated encode writes a partial the engine
@@ -1226,7 +1225,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         is kept and the file skipped, never removed."""
         target = self.out / "A" / self.movies[0].name
         target.parent.mkdir()
-        jobs_module.partial_output_path(target).write_bytes(b"trunc")
+        service.partial_output_path(target).write_bytes(b"trunc")
         # the round-20 reproduction: the former marker's name beside a file
         # the job never wrote; nothing at the output name is ever removed
         target.with_name(target.name + ".shrinkray-partial").touch()
@@ -1521,7 +1520,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         slot and encodes."""
         target = self.out / "A" / self.movies[0].name
         target.parent.mkdir()
-        partial = jobs_module.partial_output_path(target)
+        partial = service.partial_output_path(target)
         partial.write_bytes(b"trunc")
         job_a = self._watcher_jobs()[0]
 
@@ -1552,7 +1551,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         """Round 14: an OSError removing an interrupted partial (here a
         directory at the partial name) is a per-file skip, never a failed
         job."""
-        jobs_module.partial_output_path(self.out / "A" / self.movies[0].name).mkdir(parents=True)
+        service.partial_output_path(self.out / "A" / self.movies[0].name).mkdir(parents=True)
         job_a, job_b = self._watcher_jobs()
         result = self._run(job_a, encode=AssertionError("an unremovable partial must not encode"))
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
@@ -1637,7 +1636,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertIn("appeared", result["outcomes"][0]["error"])
         self.assertEqual(target.read_bytes(), b"APPEARED")
-        self.assertFalse(jobs_module.partial_output_path(target).exists(), "the encode is removed")
+        self.assertFalse(service.partial_output_path(target).exists(), "the encode is removed")
         self.assertIsNone(db.get_latest_encode_output(self.state.connection, file_id))
 
     def test_the_partial_name_fits_wherever_the_output_name_fits(self) -> None:
@@ -1651,7 +1650,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             "\U0001f3ac" * 10 + "x" * 220 + ".mkv",
             "é" * 120 + ".mkv",
         ):
-            partial = jobs_module.partial_output_path(folder / name)
+            partial = service.partial_output_path(folder / name)
             self.assertLessEqual(len(partial.name), 40)
             self.assertTrue(partial.name.startswith(jobs_module.PARTIAL_OUTPUT_PREFIX))
             self.assertEqual(partial.suffix, ".mkv")
@@ -1702,7 +1701,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         """Round 20: a source whose output name lies in ShrinkRay's partial
         namespace could collide with another file's partial; it is refused."""
         target = self.out / "A" / (jobs_module.PARTIAL_OUTPUT_PREFIX + "0123456789abcdef.mkv")
-        reason = jobs_module._occupied_reason(self.state.connection, self.movies[0], target)
+        reason = service.occupied_reason(self.state.connection, self.movies[0], target)
         self.assertIn("namespace", reason or "")
 
     def test_a_target_that_is_the_source_itself_is_refused(self) -> None:
