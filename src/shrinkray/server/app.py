@@ -1095,11 +1095,8 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # it). Applying a change stays at file boundaries: a running encode keeps
     # the settings it started with.
     config_module.refresh_config()
-    # the queue's live rows, never a history slice (issue #799): the newest-N
-    # window is the audit trail's limit, and stage rows crowd it — a running
-    # folder job and everything queued behind it dropped out of this list
-    # once ~30 files had been through, and the dashboard reported idle
-    # mid-run. queued_jobs() reads every running and queued row.
+    # the queue's live rows, never a filter over the job history (issue #799):
+    # queued_jobs() returns exactly the running and queued ones, oldest first
     running = s.with_lock(lambda c: s.queue.queued_jobs())
 
     recent_encodes = s.with_lock(_recent_encodes)
@@ -1157,9 +1154,9 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
     """Returns the recent job history, newest first.
 
     Args:
-        limit (int): Maximum number of finished jobs, and of finished per-file
-            stage rows; every running and queued row is returned on top
-            (JobQueue.all_jobs).
+        limit (int): Maximum number of finished runs, of the watcher's finished
+            one-file jobs, and of finished per-file stage rows; every running
+            and queued row is returned on top (JobQueue.all_jobs).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1209,9 +1206,9 @@ def snapshot(
     available (curl, scripts, tests).
 
     Args:
-        jobs_limit (int): Maximum number of finished jobs, and of finished
-            per-file stage rows, in the history; running and queued rows come
-            on top.
+        jobs_limit (int): Maximum number of finished runs, of the watcher's
+            finished one-file jobs, and of finished per-file stage rows, in
+            the history; running and queued rows come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:
@@ -1235,10 +1232,9 @@ def snapshot(
     def read(c: sqlite3.Connection) -> dict:
         """Reads jobs, status and both fingerprints in one pass."""
         jobs = s.queue.all_jobs(limit=jobs_limit)
-        # the queue's live rows, never a filter over the history window
-        # (issue #799): all_jobs' LIMIT is the audit trail's budget, and the
-        # per-file stage rows crowd it — the running folder job and the
-        # queue behind it must be reported whatever the window holds
+        # the queue's live rows, never a filter over the job history (issue
+        # #799): queued_jobs() returns exactly the running and queued ones,
+        # oldest first
         running = s.queue.queued_jobs()
         fingerprint = c.execute(
             """
@@ -2680,7 +2676,8 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         it below the roots' common folder and refuses a target inside any
         of them (issue #775).
         """
-        payload: dict = {"paths": [str(movie)], "quality": True}
+        # `watcher` marks the one-file job for the job history (issue #799)
+        payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
             payload["roots"] = [str(root) for root in roots]

@@ -734,7 +734,7 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         self.state.shutdown()
         self.tmp.cleanup()
 
-    def _captured_submit(self, output_dir: Path, roots=None):
+    def _captured_submit(self, output_dir: Path | None, roots=None):
         """Starts the watcher with watch() faked away and returns the submit
         callback the watch loop would call for a discovered file (roots:
         the tmp folder unless given)."""
@@ -749,6 +749,20 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         assert thread is not None
         thread.join(timeout=10.0)
         return captured["submit"]
+
+    def test_only_the_watchers_jobs_are_marked_as_one_file_jobs(self) -> None:
+        """Issue #799: the job history gives the marked jobs a limit of their
+        own, so they never push the boot backlog's folder run out."""
+        root = Path(self.tmp.name)
+        movie = root / "movie.mkv"
+        movie.write_bytes(b"x")
+        app_module.auto_backlog(self.state, [root], enabled=True)
+        backlog = {job.id for job in self.state.queue.queued_jobs()}
+        self.assertTrue(backlog)
+        self._captured_submit(None)(movie)
+        for job in self.state.queue.queued_jobs():
+            with self.subTest(kind=job.kind.value, paths=job.payload["paths"]):
+                self.assertEqual("watcher" in job.payload, job.id not in backlog)
 
     def test_the_watcher_submitted_payload_carries_the_output_dir(self) -> None:
         # no env var here: the env reaches start_watch only through run_app

@@ -539,6 +539,28 @@ class TestDb(unittest.TestCase):
             self.assertEqual(rows[2]["stage"], 1)
             migrated.close()
 
+    def test_migration_to_v23_completes_after_a_kill_behind_the_new_column(self):
+        """Issue #799: SQLite commits the ALTER on its own, so a kill can leave
+        the stage column without its backfill. The next open finishes it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "killed.db"
+            connection = db.connect(db_path)
+            connection.execute(
+                "INSERT INTO jobs (kind, payload, state) VALUES"
+                """ ('encode', '{"paths": ["/m"]}', 'done'),"""
+                """ ('decision', '{"paths": ["/m/a.mkv"], "pipeline": "encode"}', 'done')"""
+            )
+            connection.execute("UPDATE schema_version SET version = 22")
+            connection.commit()
+            connection.close()
+
+            reopened = db.connect(db_path)
+            rows = reopened.execute("SELECT stage FROM jobs ORDER BY id").fetchall()
+            version = reopened.execute("SELECT version FROM schema_version").fetchone()
+            reopened.close()
+        self.assertEqual([row["stage"] for row in rows], [0, 1])
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+
     def test_migration_v2_to_v3_absolute_paths(self):
         # v2 database with a relative path => migrated to absolute (or dropped)
         import tempfile

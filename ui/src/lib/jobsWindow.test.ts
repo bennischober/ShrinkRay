@@ -97,6 +97,17 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(ids).toEqual([10, 9, 1])
   })
 
+  it("the watcher's one-file jobs have a limit of their own", () => {
+    const jobs: Job[] = [job(1, 'done', 'encode', 2)]
+    for (let i = 2; i <= 151; i += 1) {
+      const file = job(i, 'done', 'encode', 1)
+      jobs.push({ ...file, payload: { ...file.payload, watcher: true } })
+    }
+    const ids = jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id)
+    expect(ids).toHaveLength(101)
+    expect(ids).toContain(1)
+  })
+
   it('a deep queue does not use up the limit of the finished rows', () => {
     const jobs: Job[] = [job(1, 'done', 'encode', 2)]
     for (let i = 2; i <= 121; i += 1) jobs.push(job(i, 'queued', 'encode', 0))

@@ -1734,6 +1734,33 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(len(listed), 121)
         self.assertEqual(listed[folder.id].result["outcomes"][0]["state"], "failed")
 
+    def test_the_watchers_one_file_jobs_do_not_push_a_folder_run_out(self):
+        """Issue #799: on a first start the watcher queues one job per file
+        behind the boot backlog's folder run (#780). A hundred of them must
+        not delete the only record of what the folder run did."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        files = [
+            self.queue.enqueue(
+                jobs.Job(
+                    kind=jobs.JobKind.ENCODE,
+                    payload={"paths": [f"/media/{i}.mkv"], "watcher": True},
+                )
+            )
+            for i in range(150)
+        ]
+        outcomes = {"outcomes": [{"movie": "a.mkv", "state": "failed"}]}
+        for job, result in [(folder, outcomes), *((job, {}) for job in files)]:
+            self.assertEqual(self.queue.take_next().id, job.id)
+            self.queue.finish(job, result)
+        listed = {job.id: job for job in self.queue.all_jobs(limit=100)}
+        self.assertEqual(listed[folder.id].result, outcomes)
+        # the one-file jobs keep a limit of their own: the newest hundred
+        self.assertEqual(sorted(listed)[1:], [job.id for job in files[50:]])
+        stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        self.assertEqual(stored, 101)
+
     def test_a_limit_below_one_returns_live_rows_only(self):
         """SQLite reads a negative LIMIT as none, so -1 returned the table."""
         self._write_stage_rows(3)

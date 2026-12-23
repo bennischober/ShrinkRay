@@ -71,11 +71,12 @@ def partial_output_path(target: Path) -> Path:
 # library's own history lives in files/encodes and is NOT affected.
 # Stage rows (#602) never count against this cap — a folder job writes up to
 # three per file, so a long run would push its own row out with them — they
-# are pruned by age instead (issue #799).
+# are pruned by age instead (issue #799). The watcher's one-file jobs are
+# counted on their own.
+JOB_RETENTION = 100
+
 # the engine's live-progress callback: stage detail and counters, never persisted
 ProgressCallback = Callable[[dict], None]
-
-JOB_RETENTION = 100
 
 # how long a terminated per-file stage row stays (issue #799): stage rows are
 # the folder job's own work, so they are kept by AGE, not by the retention
@@ -626,16 +627,19 @@ class JobQueue:
         rows beyond the age window.
 
         Called on every terminal write, so the table stays bounded without
-        a background sweeper. The newest ``JOB_RETENTION`` real (non-stage)
-        terminated rows survive, older terminated ones go — stage rows
-        (#602) never count against the cap, or a long folder run would
-        delete its own row, the only place its per-file outcomes live, in
-        the same step that ends it (issue #799). Stage rows instead age out:
+        a background sweeper. The newest ``JOB_RETENTION`` finished runs and
+        as many finished one-file jobs of the watcher survive, older ones go;
+        ``all_jobs`` serves by the same rule. The watcher's have a cap of
+        their own because a first start queues hundreds of them behind the
+        boot backlog's folder run (#780). Stage rows (#602) never count
+        against the cap, or a long folder run would delete its own row,
+        the only place its per-file outcomes live, in the same step that ends
+        it (issue #799). Stage rows instead age out:
         ``STAGE_RETENTION_HOURS`` after they ended they are deleted here and
-        stop being served by ``all_jobs``. The table's whole content is the UI's job trail (the DETAIL
-        expansions, retry affordances, run outcomes) — nothing outside the
-        app reads it, and the library's own history lives in
-        ``encodes``/``files``, not here.
+        stop being served by ``all_jobs``. The table's whole content is the
+        UI's job trail (the DETAIL expansions, retry affordances, run
+        outcomes) — nothing outside the app reads it, and the library's own
+        history lives in ``encodes``/``files``, not here.
         """
         with self._conn_gate():
             self._connection.execute(
@@ -644,11 +648,14 @@ class JobQueue:
                  WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
                    AND stage = 0
                    AND id NOT IN (
-                       SELECT id FROM jobs
-                        WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
-                          AND stage = 0
-                        ORDER BY id DESC
-                        LIMIT ?
+                       SELECT id FROM (
+                           SELECT id, ROW_NUMBER() OVER (
+                                      PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
+                                      ORDER BY id DESC
+                                  ) AS position
+                             FROM jobs
+                            WHERE stage = 0 AND state NOT IN ('queued', 'running')
+                       ) WHERE position <= ?
                    )
                 """,
                 (JOB_RETENTION,),
@@ -986,30 +993,37 @@ class JobQueue:
 
         Every running and queued row is returned: live work is never history,
         so it neither falls out of the window nor uses up its limit (issue
-        #799). Of the terminated rows, real jobs and the per-file stage rows
-        (#602) each get the limit for themselves, so stage rows never push a
-        real job out. The stage rows are the newest ones inside the age
+        #799). Of the terminated rows, runs, the watcher's one-file jobs and
+        the per-file stage rows (#602) each get the limit for themselves, so
+        neither of the last two pushes a run out. The stage rows are the
+        newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
         large library would put thousands of rows into every snapshot.
 
         Args:
-            limit (int): Maximum number of terminated real jobs, and of
-                terminated stage rows, to return; below 1 none are.
+            limit (int): Maximum number of terminated runs, of the watcher's
+                terminated one-file jobs, and of terminated stage rows, to
+                return; below 1 none are.
 
         Returns:
             list[Job]: The recent jobs, live rows always included.
         """
-        limit = max(limit, 0)  # SQLite reads a negative LIMIT as none
+        limit = max(limit, 0)  # SQLite reads a negative LIMIT as no limit
         with self._conn_gate():
             rows = self._connection.execute(
                 """
                 SELECT * FROM jobs
                  WHERE state IN ('queued', 'running')
                     OR id IN (
-                        SELECT id FROM jobs
-                         WHERE stage = 0 AND state NOT IN ('queued', 'running')
-                         ORDER BY id DESC LIMIT ?
+                        SELECT id FROM (
+                            SELECT id, ROW_NUMBER() OVER (
+                                       PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
+                                       ORDER BY id DESC
+                                   ) AS position
+                              FROM jobs
+                             WHERE stage = 0 AND state NOT IN ('queued', 'running')
+                        ) WHERE position <= ?
                     )
                     OR id IN (
                         SELECT id FROM jobs

@@ -12,13 +12,13 @@ import { isStageRow } from './src/lib/format.js'
 const STAGE_RETENTION_HOURS = 24
 
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
- * fixtures: finished real (non-stage) jobs and the finished stage rows
- * inside the age window each get the limit for themselves, and every running
- * or queued row comes on top — so the running folder job can never drop
- * out of a page the way it dropped out of the resident app's 100-row window.
- * A naive first-N slice would reproduce exactly that crowd-out inside the
- * fixture. The input is the fixture's jobs array in any order; the output is
- * newest-id first, every row once. */
+ * fixtures: finished runs, the watcher's finished one-file jobs and the
+ * finished stage rows inside the age window each get the limit for
+ * themselves, and every running or queued row comes on top — so the running
+ * folder job can never drop out of a page the way it dropped out of the
+ * resident app's 100-row window. A naive first-N slice would reproduce
+ * exactly that crowd-out inside the fixture. The input is the fixture's jobs
+ * array in any order; the output is newest-id first, every row once. */
 export function jobsWindow<
   T extends {
     id: number | null
@@ -42,13 +42,15 @@ export function jobsWindow<
     const finished = finishedMs(job)
     return isStageRow(job) && finished !== null && finished >= cutoff
   }
+  const fromWatcher = (job: T) => job.payload.watcher != null
   // the newest `limit` rows of a kind, ranked by id like the server's
   // ORDER BY id DESC; a non-positive limit is an empty window
   const newest = (rows: T[]) =>
     limit > 0 ? rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-limit) : []
   const windowIds = new Set(
     [
-      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job))),
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
       ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
     ].map((job) => job.id),
   )
