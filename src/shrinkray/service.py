@@ -1142,8 +1142,9 @@ def _stale_catalog_findings(
                 ),
                 detail=(
                     f"catalog: {human_size(encode_size)}, on disk: {human_size(size)}; "
-                    "the next scan of this file corrects the catalog (the resident app's "
-                    "own pass, or a plan or encode run on it with --db)"
+                    "the next scan of this file corrects the catalog: a plan run on it "
+                    "with --db, or the resident app's next start (which encodes the file "
+                    "again if it is still eligible)"
                 ),
             )
         )
