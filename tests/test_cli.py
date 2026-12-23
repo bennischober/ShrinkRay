@@ -2187,7 +2187,10 @@ class TestRetainedCommand(unittest.TestCase):
                 connection.close()
             text = self._list(root / "meta.db")
         self.assertIn("1 retained original(s), 2.00 GB reclaimable", text)
-        self.assertIn("1 of 2 ledger rows have no file on disk", text)
+        # the path is on disk, so the older row is not called removed
+        self.assertIn("(an earlier swap of the same file)", text)
+        self.assertNotIn("already removed", text)
+        self.assertNotIn("no file on disk", text)
 
     def test_an_original_that_cannot_be_checked_is_not_called_removed(self) -> None:
         """Issue #790: a folder the system refuses to read says nothing about

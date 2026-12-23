@@ -14,9 +14,10 @@ import shutil
 import sqlite3
 import stat
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from shrinkray import db
 from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET
@@ -1142,9 +1143,9 @@ def _stale_catalog_findings(
                 ),
                 detail=(
                     f"catalog: {human_size(encode_size)}, on disk: {human_size(size)}; "
-                    "the next scan of this file corrects the catalog: a plan run on it "
-                    "with --db, or the resident app's next start (which encodes the file "
-                    "again if it is still eligible)"
+                    "the next scan of this file corrects the catalog: a plan run on it with "
+                    "--db, or the resident app on one of its next passes (at its next start "
+                    "at the latest), which encodes the file again if it is still eligible"
                 ),
             )
         )
@@ -1157,48 +1158,52 @@ class RetainedState:
 
     Attributes:
         row (sqlite3.Row): The ledger row.
-        on_disk (bool): True when the original this row describes is there.
-        error (str | None): Why that could not be checked, or None.
+        status (str): "held" (the original this row describes is on disk),
+            "gone" (nothing is at its path), "superseded" (a newer swap of the
+            same file uses the path) or "unchecked" (the path cannot be read).
+        error (str | None): Why the path could not be read, or None.
     """
 
     row: sqlite3.Row
-    on_disk: bool
+    status: Literal["held", "gone", "superseded", "unchecked"]
     error: str | None = None
 
 
-def retained_states(connection: sqlite3.Connection) -> list[RetainedState]:
-    """Checks every retained-ledger row against the disk (issue #790).
+def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
+    """Checks retained-ledger rows against the disk (issue #790).
 
     The ledger only grows, so it says what was kept, not what is still held.
     The retained name derives from the source's name: a file that was encoded,
     restored and encoded again has several rows for one path, and the file
-    there is the newest row's original. An unmounted share reads like deleted
-    files (the path does not exist); only a path the system refuses to read
-    is reported as unchecked.
+    there belongs to the newest. An unmounted share reads like deleted files
+    (the path does not exist); only a path the system refuses to read is
+    "unchecked". One stat per path, which a slow share can hold up: a caller
+    that shares its database connection reads the rows first and calls this
+    after releasing it.
 
     Args:
-        connection (sqlite3.Connection): The database connection.
+        rows (Iterable[sqlite3.Row]): The ledger rows, newest first
+            (`db.list_retained`).
 
     Returns:
-        list[RetainedState]: One entry per ledger row, newest first.
+        list[RetainedState]: One entry per row, in the same order.
     """
     states: list[RetainedState] = []
     seen: set[str] = set()
-    for row in db.list_retained(connection):
+    for row in rows:
         path = row["retained_path"]
-        superseded = path in seen
+        if path in seen:
+            states.append(RetainedState(row, "superseded"))
+            continue
         seen.add(path)
-        error: str | None = None
-        on_disk = False
-        if not superseded:
-            try:
-                os.stat(path)
-                on_disk = True
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except OSError as e:
-                error = e.strerror or str(e)
-        states.append(RetainedState(row, on_disk, error))
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            states.append(RetainedState(row, "gone"))
+        except OSError as e:
+            states.append(RetainedState(row, "unchecked", e.strerror or str(e)))
+        else:
+            states.append(RetainedState(row, "held"))
     return states
 
 

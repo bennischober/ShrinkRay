@@ -45,6 +45,25 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
         app_module.state = None
         self.tmp.cleanup()
 
+    def test_metrics_checks_the_originals_without_holding_the_lock(self) -> None:
+        """Issue #790: one stat per retained original can hang on a slow
+        share. /api/status needs the same lock and is the container's
+        healthcheck, so it must answer meanwhile."""
+        answered: list[int] = []
+
+        def slow_check(rows):
+            other = threading.Thread(
+                target=lambda: answered.append(TestClient(fast_app).get("/api/status").status_code),
+                daemon=True,
+            )
+            other.start()
+            other.join(timeout=5)
+            return []
+
+        with mock.patch.object(app_module, "retained_states", side_effect=slow_check):
+            self.assertEqual(TestClient(fast_app).get("/metrics").status_code, 200)
+        self.assertEqual(answered, [200], "/api/status waited for the scrape")
+
     def test_a_stopped_watcher_names_the_reason(self) -> None:
         client = TestClient(fast_app)
         with mock.patch.object(

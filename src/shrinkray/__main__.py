@@ -1349,17 +1349,18 @@ def retained(
         raise typer.Exit(1)
     connection = db.connect(db_file)
     try:
-        states = retained_states(connection)
+        states = retained_states(db.list_retained(connection))
         if not states:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
         for state in states:
             row = state.row
-            note = ""
-            if state.error is not None:
-                note = f" (could not be checked: {state.error})"
-            elif not state.on_disk:
-                note = " (already removed)"
+            note = {
+                "held": "",
+                "gone": " (already removed)",
+                "superseded": " (an earlier swap of the same file)",
+                "unchecked": f" (could not be checked: {state.error})",
+            }[state.status]
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
@@ -1374,9 +1375,9 @@ def retained(
             )
         # the ledger keeps every swap; the total covers only what the disk
         # still holds, and what is left out of it is said (issue #790)
-        held = [int(state.row["size_before"]) for state in states if state.on_disk]
-        unchecked = sum(state.error is not None for state in states)
-        gone = len(states) - len(held) - unchecked
+        held = [int(state.row["size_before"]) for state in states if state.status == "held"]
+        gone = sum(state.status == "gone" for state in states)
+        unchecked = sum(state.status == "unchecked" for state in states)
         if gone:
             console.print(f"{gone} of {len(states)} ledger rows have no file on disk.")
         if unchecked:

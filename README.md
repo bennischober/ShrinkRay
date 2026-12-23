@@ -448,7 +448,8 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
 It also reports a file whose catalog entry still describes an encode that is no longer
 there, because you put the original back by hand or replaced the file. The next scan of the
 file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
-app's next start, which encodes the file again if it is still eligible.
+app on one of its next passes (at its next start at the latest), which encodes the file again
+if it is still eligible.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless

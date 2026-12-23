@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from shrinkray import db
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
+from shrinkray.service import retained_states
 
 
 class TestMetrics(unittest.TestCase):
@@ -27,7 +28,8 @@ class TestMetrics(unittest.TestCase):
         self.tmp.cleanup()
 
     def _render(self, root: Path | None = None) -> str:
-        return render_metrics(self.connection, root)
+        retained = retained_states(db.list_retained(self.connection))
+        return render_metrics(self.connection, root, retained=retained)
 
     def _sample(self, body: str, name: str) -> str:
         for line in body.splitlines():
@@ -262,8 +264,11 @@ class TestMetrics(unittest.TestCase):
             side_effect=OSError(errno.EACCES, "permission denied"),
         ):
             body = self._render()
-        self.assertNotIn("shrinkray_retained_originals", body)
-        self.assertNotIn("shrinkray_retained_bytes", body)
+        # the families stay with the reason, the samples go
+        self.assertNotIn("\nshrinkray_retained_originals ", body)
+        self.assertNotIn("\nshrinkray_retained_bytes ", body)
+        self.assertIn("# TYPE shrinkray_retained_originals gauge", body)
+        self.assertIn("1 could not be checked (permission denied)", body)
 
     def test_the_disk_gauge_is_absent_without_a_root(self) -> None:
         body = self._render(None)
