@@ -11,20 +11,25 @@ import { isStageRow } from './src/lib/format.js'
  * A literal here, because the mock cannot import the Python constant. */
 const STAGE_RETENTION_HOURS = 24
 
+/** The server's SERVED_RESULT_BYTES, a literal for the same reason. */
+const SERVED_RESULT_BYTES = 2 * 1024 * 1024
+
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
  * fixtures: finished runs, the watcher's finished one-file jobs and the
  * finished stage rows inside the age window each get the limit for
- * themselves, and every running or queued row comes on top — so the running
- * folder job can never drop out of a page the way it dropped out of the
- * resident app's 100-row window. A naive first-N slice would reproduce
- * exactly that crowd-out inside the fixture. The input is the fixture's jobs
- * array in any order; the output is newest-id first, every row once. */
+ * themselves (runs also end at a size of result data), and every running or
+ * queued row comes on top — so the running folder job can never drop out of a
+ * page the way it dropped out of the resident app's 100-row window. A naive
+ * first-N slice would reproduce exactly that crowd-out inside the fixture.
+ * The input is the fixture's jobs array in any order; the output is newest-id
+ * first, every row once. */
 export function jobsWindow<
   T extends {
     id: number | null
     state: string
     payload: Record<string, unknown>
     finished_at?: string | null
+    result?: unknown
   },
 >(jobs: readonly T[], limit: number, now: Date = new Date()): T[] {
   /** The server writes UTC without a zone (`YYYY-MM-DD HH:MM:SS`); the
@@ -47,10 +52,23 @@ export function jobsWindow<
   // ORDER BY id DESC; a non-positive limit is an empty window
   const newest = (rows: T[]) =>
     limit > 0 ? rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-limit) : []
+  // a run is left out once the newer ones hold enough result data
+  const withinBudget = (rows: T[]) => {
+    let newer = 0
+    return rows.reverse().filter((job) => {
+      const fits = newer < SERVED_RESULT_BYTES
+      newer += job.result ? JSON.stringify(job.result).length : 0
+      return fits
+    })
+  }
   const windowIds = new Set(
     [
-      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
-      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
+      ...withinBudget(
+        newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
+      ),
+      ...withinBudget(
+        newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
+      ),
       ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
     ].map((job) => job.id),
   )

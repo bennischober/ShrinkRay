@@ -75,6 +75,12 @@ def partial_output_path(target: Path) -> Path:
 # counted on their own.
 JOB_RETENTION = 100
 
+# how much result data the history window serves. A run stores an entry per
+# file, about 200 bytes, so 100 kept runs over 5000 files are 55 MB: too much
+# for a list the dashboard loads again at every job change. The window ends
+# with the run that reaches this size; older ones stay readable by id.
+SERVED_RESULT_BYTES = 2 * 1024 * 1024
+
 # the engine's live-progress callback: stage detail and counters, never persisted
 ProgressCallback = Callable[[dict], None]
 
@@ -999,7 +1005,9 @@ class JobQueue:
         newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
-        large library would put thousands of rows into every snapshot.
+        large library would put thousands of rows into every snapshot. Runs
+        are bounded by ``SERVED_RESULT_BYTES`` as well: a run is left out
+        once the newer ones hold that much result data.
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
@@ -1017,13 +1025,19 @@ class JobQueue:
                  WHERE state IN ('queued', 'running')
                     OR id IN (
                         SELECT id FROM (
-                            SELECT id, ROW_NUMBER() OVER (
-                                       PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
-                                       ORDER BY id DESC
-                                   ) AS position
+                            SELECT id,
+                                   ROW_NUMBER() OVER newest_first AS position,
+                                   SUM(LENGTH(COALESCE(result, ''))) OVER (
+                                       newest_first
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                                   ) AS newer_bytes
                               FROM jobs
                              WHERE stage = 0 AND state NOT IN ('queued', 'running')
-                        ) WHERE position <= ?
+                            WINDOW newest_first AS (
+                                PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
+                                ORDER BY id DESC
+                            )
+                        ) WHERE position <= ? AND COALESCE(newer_bytes, 0) < ?
                     )
                     OR id IN (
                         SELECT id FROM jobs
@@ -1033,7 +1047,7 @@ class JobQueue:
                     )
                  ORDER BY id DESC
                 """,
-                (limit, stage_cutoff(), limit),
+                (limit, SERVED_RESULT_BYTES, stage_cutoff(), limit),
             ).fetchall()
         return [_row_to_job(row) for row in rows]
 

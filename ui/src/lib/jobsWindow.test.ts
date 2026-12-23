@@ -108,6 +108,14 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(ids).toContain(1)
   })
 
+  it('ends once the newer runs hold enough result data', () => {
+    const jobs: Job[] = [1, 2, 3, 4].map((id) => ({
+      ...job(id, 'done', 'encode', 1),
+      result: { outcomes: ['x'.repeat(1024 * 1024)] } as unknown as Job['result'],
+    }))
+    expect(jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id)).toEqual([4, 3])
+  })
+
   it('a deep queue does not use up the limit of the finished rows', () => {
     const jobs: Job[] = [job(1, 'done', 'encode', 2)]
     for (let i = 2; i <= 121; i += 1) jobs.push(job(i, 'queued', 'encode', 0))

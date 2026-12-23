@@ -1761,6 +1761,35 @@ class TestJobs(unittest.TestCase):
         stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         self.assertEqual(stored, 101)
 
+    def test_large_results_are_kept_but_not_all_served(self):
+        """Issue #799: a run over a large library stores an entry per file. A
+        hundred kept runs would put tens of megabytes into every snapshot, so
+        the window ends once the newer runs hold enough result data."""
+        runs = []
+        for i in range(4):
+            run = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": i}))
+            self.queue.take_next()
+            self.queue.finish(run, {"outcomes": ["x" * 400]})
+            runs.append(run.id)
+        for budget, served in ((10_000, runs), (600, runs[2:]), (1, runs[3:])):
+            with (
+                self.subTest(budget=budget),
+                mock.patch.object(jobs, "SERVED_RESULT_BYTES", budget),
+            ):
+                self.assertEqual(sorted(job.id for job in self.queue.all_jobs()), served)
+        self.assertEqual(self.queue.get(runs[0]).result, {"outcomes": ["x" * 400]})
+
+    def test_a_stage_row_past_the_age_window_is_not_served(self):
+        """The window ends at the same age as the retention, also when no
+        terminal write has pruned the row yet."""
+        row = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        self.queue.finish_stage(row, {"encoded": True})
+        self.assertEqual([job.id for job in self.queue.all_jobs()], [row.id])
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (old, row.id))
+        self.connection.commit()
+        self.assertEqual(self.queue.all_jobs(), [])
+
     def test_a_limit_below_one_returns_live_rows_only(self):
         """SQLite reads a negative LIMIT as none, so -1 returned the table."""
         self._write_stage_rows(3)
