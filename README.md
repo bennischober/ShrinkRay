@@ -59,10 +59,11 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > Naming an output directory instead writes a second copy there, mirroring the library's
 > folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
 > never collide; a file already at an output path is kept, never overwritten — pass
-> `--overwrite` to re-encode it. Only an earlier output of the same file is replaced then: an
-> AV1 file with the source's running time that the database, if you use one, does not know as
-> another file. Do not point `--overwrite` at a folder that holds library files: without a
-> database, a copy of the same film that was encoded in place looks like an earlier output.
+> `--overwrite` to re-encode it. Only an output that the database (`--db`) records for the same
+> file is replaced then. An AV1 file with the source's running time is most likely an earlier
+> output too, but could be a library file: it is renamed aside and kept as
+> `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
+> source is skipped.
 > The output directory must lie outside the folder you encode: inside it, every file is
 > refused, because an output could land on another source. When one folder below the output
 > directory cannot be used, its files are reported and the run goes on with the others.
@@ -295,7 +296,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
-| `--overwrite` | re-encode even if the output already exists; only an earlier output of the same file is replaced, any other file at the output path is kept |
+| `--overwrite` | re-encode even if the output already exists; an output the database records for the file is replaced, one that only looks like an earlier output is kept as `<name>.shrinkray-original`, any other file stays and the source is skipped |
 
 **Batch-safe, with a database:** with `--db` (or in the resident app) every
 finished encode is recorded, so an interrupted run skips its completed work on the

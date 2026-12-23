@@ -307,8 +307,9 @@ def encode(
     overwrite: bool = typer.Option(
         False,
         "--overwrite",
-        help="Re-encode files even if the output already exists. Only an earlier output "
-        "of the same file is replaced.",
+        help="Re-encode files even if the output already exists. Only an output the "
+        "database records for the same file is replaced; one that merely looks like an "
+        "earlier output is kept beside it as '<name>.shrinkray-original'.",
     ),
     quality: bool = typer.Option(
         True,

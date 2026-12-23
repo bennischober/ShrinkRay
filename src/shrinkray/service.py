@@ -853,57 +853,16 @@ def removing_empty_folders(output_dir: Path, target: Path) -> Iterator[None]:
         for folder in missing:  # the deepest first
             try:
                 folder.rmdir()
+            except FileNotFoundError:
+                continue  # it was never made, its parent may have been
             except OSError:
-                break  # it holds a file, or was never made
+                break  # it holds a file
 
 
-def _overwrite_refusal(
+def _is_recorded_output(
     connection: sqlite3.Connection | None, movie: Path, target: Path
-) -> str | None:
-    """Why `--overwrite` must not replace the file at `target`, or None.
-
-    `--overwrite` re-encodes this movie's earlier output. Any other file at
-    that path would be gone with no original kept (invariants 1 and 3). An
-    earlier output is AV1, since ShrinkRay writes nothing else. AV1 alone is no
-    proof: an in-place encode is the library file itself. So the database
-    decides where it knows the file, and the running time where it does not.
-    What stays open is a file of the same film and length, encoded in place,
-    that this run's database does not know (or without one): the README names it.
-
-    Args:
-        connection (sqlite3.Connection | None): The database connection, or
-            None for a stateless run.
-        movie (Path): The source file.
-        target (Path): The output path.
-
-    Returns:
-        str | None: The reason, or None when the path is free or holds this
-            movie's earlier output.
-    """
-    if not os.path.lexists(target):
-        return None
-    try:
-        video = get_video_stream(run_ffprobe(target).get("streams", []))
-    except RuntimeError as e:
-        found = f"a file that cannot be read ({e})"
-    else:
-        codec = video.get("codec_name") if video else None
-        if codec != "av1":
-            found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
-        elif (other := _not_an_output_of(connection, movie, target)) is None:
-            return None
-        else:
-            found = other
-    return (
-        f"the output path '{target}' holds {found}; it is kept, also with "
-        "--overwrite - move it away to have the file encoded there"
-    )
-
-
-def _not_an_output_of(
-    connection: sqlite3.Connection | None, movie: Path, target: Path
-) -> str | None:
-    """Says what the AV1 file at `target` is, unless it is an encode of `movie`.
+) -> bool | None:
+    """Asks the database whether the file at `target` is an encode of `movie`.
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -912,29 +871,110 @@ def _not_an_output_of(
         target (Path): The output path; a file stands there.
 
     Returns:
-        str | None: What the file is, or None for an encode of `movie`.
+        bool | None: True for a recorded encode of `movie`, False for a file
+            the database knows as something else, None when it does not know
+            the file.
+
+    Raises:
+        OSError: The file at `target` cannot be read.
+    """
+    if connection is None:
+        return None
+    real = target.resolve()
+    encode = db.latest_ancestry(connection, str(real), real.stat().st_size)
+    if encode is not None:
+        source = db.get_file_by_path(connection, movie)
+        return source is not None and encode["file_id"] == source["id"]
+    return None if db.get_file_by_path(connection, real) is None else False
+
+
+def _overwrite_refusal(
+    connection: sqlite3.Connection | None, movie: Path, target: Path
+) -> str | None:
+    """Why `--overwrite` must keep the file at `target` where it is, or None.
+
+    `--overwrite` re-encodes this movie's earlier output. An earlier output is
+    AV1, since ShrinkRay writes nothing else, and has the source's running
+    time. That is a likeness, not a proof: an in-place encode is the library
+    file itself, and two episodes can be equally long. So a file that passes
+    here without being recorded is set aside, never replaced (publish_output).
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        target (Path): The output path.
+
+    Returns:
+        str | None: The reason, or None when the path is free or holds what
+            can be this movie's earlier output.
     """
     from shrinkray.engine.pipeline import durations_match
 
+    if not os.path.lexists(target):
+        return None
+    try:
+        video = get_video_stream(run_ffprobe(target).get("streams", []))
+        recorded = _is_recorded_output(connection, movie, target)
+    except (RuntimeError, OSError) as e:
+        found = f"a file that cannot be read ({e})"
+    else:
+        codec = video.get("codec_name") if video else None
+        if codec != "av1":
+            found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
+        elif recorded:
+            return None
+        elif recorded is False:
+            found = "a file the database knows as another one"
+        elif probe_duration(target) is None or probe_duration(movie) is None:
+            found = "a file whose running time could not be compared with the source's"
+        elif not durations_match(movie, target):
+            found = "a file with another running time than the source"
+        elif os.path.lexists(retained_path_for(target)):
+            return (
+                f"the output path '{target}' holds a file that is not recorded as this file's "
+                "encode, and the one an earlier run set aside, "
+                f"'{retained_path_for(target).name}', is still there - move or delete that one "
+                "to have the file encoded again"
+            )
+        else:
+            return None
+    return (
+        f"the output path '{target}' holds {found}; it is kept, also with "
+        "--overwrite - move it away to have the file encoded there"
+    )
+
+
+def _replace_output(
+    connection: sqlite3.Connection | None, movie: Path, partial: Path, target: Path
+) -> None:
+    """Puts an encode in the place of the earlier output at `target`.
+
+    A recorded encode of `movie` is replaced. Any other file is renamed aside
+    as `<name>.shrinkray-original`, as the in-place swap does with a source.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path; a file stands there.
+
+    Raises:
+        OSError: A move failed; the file at `target` is where it was.
+        SwapError: The same, from the move aside.
+    """
+    if _is_recorded_output(connection, movie, target):
+        os.replace(partial, target)
+        return
+    size_before, size_after = target.stat().st_size, partial.stat().st_size
+    retained = swap_into_library(target, partial)
+    log(
+        f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
+        f"it was an encode of '{movie.name}'; delete it once you do not need it"
+    )
     if connection is not None:
-        real = target.resolve()
-        try:
-            size = real.stat().st_size
-        except OSError as e:
-            return f"a file that cannot be read ({e})"
-        encode = db.latest_ancestry(connection, str(real), size)
-        source = db.get_file_by_path(connection, movie)
-        if encode is not None:
-            if source is not None and encode["file_id"] == source["id"]:
-                return None
-            return "the encode of another file"
-        if db.get_file_by_path(connection, real) is not None:
-            return "a file of the library in the database"
-    if probe_duration(target) is None or probe_duration(movie) is None:
-        return "a file whose running time could not be compared with the source's"
-    if not durations_match(movie, target):
-        return "a file with another running time than the source"
-    return None
+        db.add_retained(connection, target, retained, None, size_before, size_after)
 
 
 def claim_target(
@@ -1000,8 +1040,8 @@ def publish_output(
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
     Runs under the encode slot, right after the record. With `overwrite` the
-    move replaces this movie's earlier output, never another file
-    (_overwrite_refusal, asked again because the encode took hours). Without it the move never
+    move takes the place of an earlier output (_replace_output), if it still
+    may (_overwrite_refusal, asked again because the encode took hours). Without it the move never
     replaces a file: a hard link fails when `target` exists,
     and where the filesystem has no hard links, the name is checked and the
     file renamed (no other ShrinkRay encoder writes this name meanwhile; the
@@ -1024,12 +1064,12 @@ def publish_output(
         OSError: The move itself failed, and the partial is removed too.
     """
     try:
-        if overwrite:
+        if overwrite and os.path.lexists(target):
             refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
                 discard_partial(partial)
                 return refusal
-            os.replace(partial, target)
+            _replace_output(connection, movie, partial, target)
             return None
         try:
             os.link(partial, target)
@@ -1046,7 +1086,7 @@ def publish_output(
             f"a file appeared at the output path '{target}' during the encode; "
             "it is kept, never overwritten"
         )
-    except OSError as e:
+    except (OSError, SwapError) as e:
         discard_partial(partial)
         raise OSError(f"the output could not be moved to '{target}': {e}") from e
     else:
@@ -1141,12 +1181,10 @@ def finished_movies(
         from shrinkray.logger import log_warning
 
         # without the layout the output is written over; the mirrored layout
-        # never overwrites a file, so the job encodes only into a free
-        # mirrored path - which may differ from the recorded one (#775)
+        # never overwrites a file (#775). Whether the file is encoded again
+        # then depends on the mirrored path, and the skip says so itself
         consequence = (
-            "it will be re-encoded"
-            if layout is None
-            else "it is kept; the file is encoded again only if its mirrored output path is free"
+            "it will be re-encoded" if layout is None else "it is kept, never written over"
         )
         if layout is not None and os.path.normcase(
             os.path.abspath(output_file)
