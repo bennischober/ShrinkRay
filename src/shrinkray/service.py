@@ -1123,16 +1123,18 @@ def _stale_catalog_findings(
     for swap in db.list_retained(connection):  # newest first
         newest.setdefault(swap["source_path"], swap)
     for source, swap in newest.items():
-        encode_size = int(swap["size_after"])
-        if source not in files or files[source]["size"] != encode_size:
-            continue  # the catalog does not claim the encode
+        if source not in files:
+            continue
+        cataloged = int(files[source]["size"])
         try:
             size = os.stat(source).st_size
         except OSError:
             continue  # a missing source is the dead-path finding
-        if size == encode_size:
-            continue
         restored = size == int(swap["size_before"])
+        # the original's size says "restored" whatever the catalog holds; any
+        # other file is only reported while the catalog claims the encode
+        if size == cataloged or not (restored or cataloged == int(swap["size_after"])):
+            continue
         findings.append(
             DoctorFinding(
                 movie=source,
@@ -1142,7 +1144,7 @@ def _stale_catalog_findings(
                     else "file replaced, catalog still describes the encode"
                 ),
                 detail=(
-                    f"catalog: {human_size(encode_size)}, on disk: {human_size(size)}; "
+                    f"catalog: {human_size(cataloged)}, on disk: {human_size(size)}; "
                     "the next scan that can read this file corrects the catalog: a plan run on it with "
                     "--db, or the resident app on one of its next passes (at its next start "
                     "at the latest), which encodes the file again if it is still eligible"
@@ -1162,11 +1164,13 @@ class RetainedState:
             "gone" (nothing is at its path), "superseded" (the original there
             belongs to a newer swap of the same file) or "unchecked" (the path
             cannot be read).
+        size (int): The bytes the row's original holds on disk; 0 unless held.
         error (str | None): Why the path could not be read, or None.
     """
 
     row: sqlite3.Row
     status: Literal["held", "gone", "superseded", "unchecked"]
+    size: int = 0
     error: str | None = None
 
 
@@ -1198,16 +1202,18 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
             # only a file that is there can belong to the newer swap; with
             # nothing (or nothing readable) at the path, both rows lack it
             status = "superseded" if current.status == "held" else current.status
-            states.append(RetainedState(row, status, current.error))
+            states.append(RetainedState(row, status, error=current.error))
             continue
         try:
-            os.stat(path)
+            size = os.stat(path).st_size
         except (FileNotFoundError, NotADirectoryError):
             state = RetainedState(row, "gone")
         except OSError as e:
-            state = RetainedState(row, "unchecked", e.strerror or str(e))
+            state = RetainedState(row, "unchecked", error=e.strerror or str(e))
         else:
-            state = RetainedState(row, "held")
+            # the size there, not the recorded one: a run without a database
+            # leaves an original at this name that no row describes
+            state = RetainedState(row, "held", size=size)
         newest[path] = state
         states.append(state)
     return states

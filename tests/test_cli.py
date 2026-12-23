@@ -2120,14 +2120,14 @@ class TestRetainedCommand(unittest.TestCase):
             connection = db.connect(db_file)
             try:
                 kept = root / "kept.mkv.shrinkray-original"
-                kept.write_bytes(b"K")  # the ledger's size is what is totalled
+                kept.write_bytes(b"K" * 3072)
                 db.add_retained(
                     connection,
                     root / "kept.mkv",
                     kept,
                     encode_id=None,
-                    size_before=1024**3,
-                    size_after=512 * 1024**2,
+                    size_before=3072,
+                    size_after=1024,
                 )
                 removed = root / "gone.mkv.shrinkray-original"  # never created
                 db.add_retained(
@@ -2149,7 +2149,7 @@ class TestRetainedCommand(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             text = out.getvalue()
             self.assertIn("1 of 2 ledger rows have no file on disk", text)
-            self.assertIn("1 retained original(s), 1.00 GB reclaimable", text)
+            self.assertIn("1 retained original(s), 3.00 KB reclaimable", text)
             self.assertNotIn("2 retained original(s)", text)
             self.assertIn("(already removed)", text)
 
@@ -2192,35 +2192,35 @@ class TestRetainedCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             kept = root / "film.mkv.shrinkray-original"
-            kept.write_bytes(b"K")
+            kept.write_bytes(b"K" * 2048)
             connection = db.connect(root / "meta.db")
             try:
-                for size_before in (3 * 1024**3, 2 * 1024**3):
+                for size_before in (3072, 2048):
                     db.add_retained(
                         connection,
                         root / "film.mkv",
                         kept,
                         encode_id=None,
                         size_before=size_before,
-                        size_after=1024**3,
+                        size_after=1024,
                     )
             finally:
                 connection.close()
             text = self._list(root / "meta.db")
-        self.assertIn("1 retained original(s), 2.00 GB reclaimable", text)
+        self.assertIn("1 retained original(s), 2.00 KB reclaimable", text)
         # the path is on disk, so the older row is not called removed
         self.assertIn("(an earlier swap of the same file)", text)
         self.assertNotIn("already removed", text)
         self.assertNotIn("no file on disk", text)
 
-    def test_an_original_that_cannot_be_checked_is_not_called_removed(self) -> None:
-        """Issue #790: a folder the system refuses to read says nothing about
-        the original, so the row is neither "already removed" nor totalled."""
-        import errno
-
+    def test_the_total_is_the_size_on_disk(self) -> None:
+        """Issue #790: a run without a database leaves no ledger row, so the
+        file at the retained name can be another original than the recorded
+        one. What the operator gets back is the file that is there."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             kept = root / "film.mkv.shrinkray-original"
+            kept.write_bytes(b"K" * 2048)
             connection = db.connect(root / "meta.db")
             try:
                 db.add_retained(
@@ -2228,9 +2228,33 @@ class TestRetainedCommand(unittest.TestCase):
                     root / "film.mkv",
                     kept,
                     encode_id=None,
-                    size_before=1024**3,
-                    size_after=512 * 1024**2,
+                    size_before=5120,
+                    size_after=1024,
                 )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("1 retained original(s), 2.00 KB reclaimable", text)
+
+    def test_an_original_that_cannot_be_checked_is_not_called_removed(self) -> None:
+        """Issue #790: a folder the system refuses to read says nothing about
+        the original, so no row of it is "already removed" or totalled."""
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            connection = db.connect(root / "meta.db")
+            try:
+                for _ in range(2):  # an earlier swap of the file is as unknown
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        kept,
+                        encode_id=None,
+                        size_before=1024**3,
+                        size_after=512 * 1024**2,
+                    )
             finally:
                 connection.close()
             real_stat = os.stat
@@ -2245,7 +2269,7 @@ class TestRetainedCommand(unittest.TestCase):
         self.assertIn("(could not be checked: Permission denied)", text)
         self.assertNotIn("already removed", text)
         self.assertNotIn("have no file on disk", text)
-        self.assertIn("1 of 1 ledger rows could not be checked and are not in the total", text)
+        self.assertIn("2 of 2 ledger rows could not be checked and are not in the total", text)
 
     def test_sizes_use_a_unit_that_fits_the_value(self) -> None:
         """Issue #790: a sub-5 MB original prints in a fitting unit, not
@@ -2260,7 +2284,7 @@ class TestRetainedCommand(unittest.TestCase):
             connection = db.connect(db_file)
             try:
                 small = root / "small.mkv.shrinkray-original"
-                small.write_bytes(b"S")
+                small.write_bytes(b"S" * 2 * 1024 * 1024)
                 db.add_retained(
                     connection,
                     root / "small.mkv",

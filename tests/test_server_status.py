@@ -71,14 +71,14 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
         """Issue #790: the route hands the checked ledger to the renderer,
         which leaves the gauges out without it."""
         kept = Path(self.tmp.name) / "film.mkv.shrinkray-original"
-        kept.write_bytes(b"K")
+        kept.write_bytes(b"K" * 9)
         app_module.state.with_lock(
             lambda c: db.add_retained(
                 c,
                 Path(self.tmp.name) / "film.mkv",
                 kept,
                 encode_id=None,
-                size_before=9,
+                size_before=12,
                 size_after=3,
             )
         )

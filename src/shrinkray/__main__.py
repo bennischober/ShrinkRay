@@ -1375,7 +1375,7 @@ def retained(
             )
         # the ledger keeps every swap; the total covers only what the disk
         # still holds, and what is left out of it is said (issue #790)
-        held = [int(state.row["size_before"]) for state in states if state.status == "held"]
+        held = [state.size for state in states if state.status == "held"]
         gone = sum(state.status == "gone" for state in states)
         unchecked = sum(state.status == "unchecked" for state in states)
         if gone:

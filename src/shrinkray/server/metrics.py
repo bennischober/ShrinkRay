@@ -181,7 +181,7 @@ def render_metrics(
     )
 
     if retained is not None:
-        held = [int(state.row["size_before"]) for state in retained if state.status == "held"]
+        held = [state.size for state in retained if state.status == "held"]
         for name, help_text, value in (
             (
                 "shrinkray_retained_originals",

@@ -2804,6 +2804,23 @@ class TestDb(unittest.TestCase):
             self._swapped(movie, catalog_size=400)
             self.assertEqual(service.doctor(self.connection), [])
 
+    def test_doctor_reports_a_restore_after_the_encode_was_edited(self):
+        """A tag edit changes the encode by a few bytes and a scan records it:
+        the catalog no longer holds the swap's size, but the original put back
+        is still not what the catalog describes."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 405)
+            self._swapped(movie, catalog_size=405)
+            self.assertEqual(service.doctor(self.connection), [])
+            movie.write_bytes(b"x" * 1000)
+            findings = service.doctor(self.connection)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("original restored", findings[0].issue)
+        self.assertIn("catalog: 405 B, on disk: 1000 B", findings[0].detail or "")
+
     def test_doctor_judges_a_twice_encoded_file_by_its_newest_swap(self):
         """A re-encode leaves an older ledger row behind: the newest one says
         whether the file holds its encode or was restored, exactly once."""
