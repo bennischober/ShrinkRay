@@ -1,0 +1,405 @@
+"""The decision workflow is the process for open decision issues.
+
+`.claude/workflows/make-decision.js` frames one open `needs-decision` issue, measures what the
+repo can measure, researches what is researchable, debates the judgement from independent
+perspectives and posts one evidence-backed decision brief, changing no tracked files and merging
+nothing. The fake-agent tests need Node; without it they are skipped. The static tests always run.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / ".claude" / "workflows" / "make-decision.js"
+AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+CONTRIBUTING = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+NODE = shutil.which("node")
+COMMENT_URL = "https://github.com/example/example/issues/12#issuecomment-1"
+
+
+def _parts() -> dict[str, str]:
+    pieces = re.split(r"^# Part (I|II):.*$", AGENTS, flags=re.M)
+    return dict(zip(pieces[1::2], pieces[2::2], strict=False))
+
+
+def _headings(part: str) -> list[str]:
+    return re.findall(r"^#{2,3} (.+)$", _parts().get(part, ""), flags=re.M)
+
+
+def run_scenario(scenario: dict) -> dict:
+    if NODE is None:
+        raise unittest.SkipTest("needs Node")
+    done = subprocess.run(
+        [
+            NODE,
+            str(ROOT / "tests" / "run_issue_workflow.mjs"),
+            str(SCRIPT),
+            json.dumps(scenario),
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def run(**agents: dict | None) -> tuple[dict, list[dict]]:
+    out = run_scenario({"agents": agents})
+    assert out["error"] is None, out["error"]
+    return out["result"], out["calls"]
+
+
+def labels_of(calls: list[dict]) -> list[str]:
+    return [c["opts"]["label"] for c in calls]
+
+
+def prompt_for(calls: list[dict], label: str) -> str:
+    return next(c["prompt"] for c in calls if c["opts"]["label"] == label)
+
+
+BRIEF_WITHOUT_ASSUMED = """## Decision brief
+
+### Question
+Which option?
+
+### Options
+- Option A
+- Option B
+
+### Evidence for and against each option
+- (measured) Option A saves time.
+- (read) Option B is simpler.
+
+### Trade-offs
+A costs more.
+
+### Dissent
+Somebody dissents.
+
+### Open questions and not measured
+None.
+
+### Recommendation
+Option A.
+
+### What the maintainer must decide
+Choose.
+"""
+
+
+class TestDecisionWorkflowText(unittest.TestCase):
+    def test_script_exists_and_names_its_meta_and_labels(self) -> None:
+        self.assertTrue(SCRIPT.is_file())
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("name: 'make-decision'", script)
+        self.assertIn("scriptPath", script)
+        self.assertIn("forge: 'github'", script)
+        self.assertIn("'needs-decision'", script)
+        self.assertNotIn("--remove-label", script)
+
+    @unittest.skipUnless(NODE, "needs Node")
+    def test_script_parses_with_node(self) -> None:
+        done = subprocess.run(
+            [NODE, "--check", str(SCRIPT)], capture_output=True, encoding="utf-8", timeout=30
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_agents_md_has_every_part_the_script_names(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        numbered = set(re.findall(r"Part I, (\d+)", script))
+        named = set(re.findall(r"AGENTS\.md Part II \(([^)]+)\)", script))
+        self.assertTrue(numbered)
+        self.assertTrue(
+            {"Hard invariants", "Commands", "Edge cases", "Where to read more", "Traps"} <= named
+        )
+        part_one = "\n".join(_headings("I"))
+        part_two = _headings("II")
+        for number in numbered:
+            self.assertRegex(part_one, rf"(?m)^{number}\. ", f"no section {number} in Part I")
+        for name in named:
+            self.assertIn(name, part_two, f"no section {name} in Part II")
+
+    def test_part_one_and_contributing_name_the_workflow_and_when_to_start_it(self) -> None:
+        part_one = _parts().get("I", "")
+        self.assertIn(".claude/workflows/make-decision.js", part_one)
+        self.assertIn("needs-decision", part_one)
+        self.assertRegex(part_one, re.compile(r"before the decision is asked", re.I))
+        self.assertIn(".claude/workflows/make-decision.js", CONTRIBUTING)
+        self.assertIn("needs-decision", CONTRIBUTING)
+        self.assertRegex(CONTRIBUTING, re.compile(r"before the .*decision.*asked", re.I))
+
+    def test_changelog_docs_bullet_names_the_issue(self) -> None:
+        docs = CHANGELOG.split("### Docs", 1)[1].split("## [0.7.0]", 1)[0]
+        self.assertIn("https://github.com/bennischober/ShrinkRay/issues/866", docs)
+        self.assertIn(".claude/workflows/make-decision.js", docs)
+
+    @unittest.skipUnless(NODE, "needs Node")
+    def test_workflow_works_one_issue_per_run(self) -> None:
+        for args, needle in (
+            ({"issues": [12, 13]}, "one issue per run"),
+            ({}, "args = {issue: 12}"),
+            (None, "args = {issue: 12}"),
+            ("#not-a-number", "args = {issue: 12}"),
+        ):
+            with self.subTest(args=args):
+                out = run_scenario({"agents": {}, "args": args})
+                self.assertEqual(out["calls"], [])
+                self.assertIn(needle, out["error"])
+        for args in (12, "12", "#12", {"issue": "12"}):
+            with self.subTest(accepted=args):
+                out = run_scenario({"agents": {}, "args": args})
+                self.assertIsNone(out["error"])
+                self.assertEqual(out["result"]["iid"], 12)
+
+
+@unittest.skipUnless(NODE, "needs Node")
+class TestDecisionWorkflow(unittest.TestCase):
+    def test_full_flow_posts_one_brief_after_frame_measure_research_and_debate(self) -> None:
+        result, calls = run()
+        self.assertEqual(result["iid"], 12)
+        self.assertEqual(result["outcome"], "brief_posted")
+        self.assertEqual(result["title"], "A decision")
+        self.assertEqual(result["comment_url"], COMMENT_URL)
+        self.assertTrue(result["label_present"])
+        self.assertEqual(result["recommendation"], "Option A")
+        self.assertEqual(result["confidence"], "medium")
+        self.assertEqual(result["what_would_change_it"], "new evidence")
+        self.assertEqual(
+            labels_of(calls),
+            [
+                "frame #12",
+                "measure #12",
+                "research #12",
+                "debate #12 skeptic",
+                "debate #12 pragmatist",
+                "debate #12 architect",
+                "debate #12 operator",
+                "synthesize #12",
+            ],
+        )
+
+    def test_frame_prompt_frames_the_question_options_constraints_and_evidence(self) -> None:
+        _, calls = run()
+        prompt = prompt_for(calls, "frame #12")
+        for needle in (
+            "gh issue view 12 --comments",
+            "linked issues and pull requests",
+            'AGENTS.md Part I, 1 ("Ask or decide")',
+            "AGENTS.md Part II (Hard invariants)",
+            "AGENTS.md Part II (Where to read more)",
+            "restate the decision question",
+            "options",
+            "constraints",
+            "what would count as evidence",
+            "status closed",
+            "already_decided",
+            "changes no tracked files",
+            "merges nothing",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, prompt)
+
+    def test_measure_prompt_demands_commands_environment_numbers_and_honest_gaps(self) -> None:
+        _, calls = run()
+        prompt = prompt_for(calls, "measure #12")
+        for needle in (
+            "AGENTS.md Part II (Commands)",
+            "AGENTS.md Part II (Edge cases)",
+            "AGENTS.md Part II (Hard invariants)",
+            "FRAME",
+            "scratch copy or detached worktree",
+            "exact command",
+            "environment",
+            "numbers",
+            "sample size",
+            "not_measured",
+            "required work",
+            "never fake",
+            "no preferred answer",
+            "changes no tracked files",
+            "merges nothing",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, prompt)
+
+    def test_research_prompt_distinguishes_read_facts_from_inference_and_cites_sources(
+        self,
+    ) -> None:
+        _, calls = run()
+        prompt = prompt_for(calls, "research #12")
+        for needle in (
+            "AGENTS.md Part II (Where to read more)",
+            'AGENTS.md Part I, 1 ("Ask or decide")',
+            "FRAME",
+            "release notes",
+            "changelog",
+            "version",
+            "source",
+            "read facts",
+            "inferred",
+            "library code",
+            "no preferred answer",
+            "changes no tracked files",
+            "merges nothing",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, prompt)
+
+    def test_debate_prompt_has_independent_perspectives_on_the_same_evidence(self) -> None:
+        result, calls = run(
+            **{
+                "frame #12": {
+                    "frame_markdown": "FRAME-SENTINEL",
+                    "constraints": ["CONSTRAINT-SENTINEL"],
+                },
+                "measure #12": {
+                    "report_markdown": "MEASURE-SENTINEL",
+                    "not_measured": ["NOT-MEASURED-SENTINEL"],
+                },
+                "research #12": {"report_markdown": "RESEARCH-SENTINEL"},
+                "debate #12 skeptic": {"argument_markdown": "SKEPTIC-ARG-SENTINEL"},
+            }
+        )
+        self.assertEqual(result["outcome"], "brief_posted")
+        debates = [c for c in calls if c["opts"]["label"].startswith("debate ")]
+        self.assertGreaterEqual(len(debates), 3)
+        perspectives = []
+        for call in debates:
+            prompt = call["prompt"]
+            match = re.search(r"^Perspective:\s*([a-z-]+)$", prompt, flags=re.M)
+            self.assertIsNotNone(match, prompt[:400])
+            perspectives.append(match.group(1))
+            for needle in (
+                "same evidence and constraints",
+                "no preferred answer",
+                "trade-offs",
+                "risks",
+                "dissent",
+                "FRAME-SENTINEL",
+                "MEASURE-SENTINEL",
+                "NOT-MEASURED-SENTINEL",
+                "RESEARCH-SENTINEL",
+                "CONSTRAINT-SENTINEL",
+                "changes no tracked files",
+                "merges nothing",
+            ):
+                with self.subTest(perspective=match.group(1), needle=needle):
+                    self.assertIn(needle, prompt)
+            self.assertNotIn("SKEPTIC-ARG-SENTINEL", prompt)
+        self.assertEqual(len(set(perspectives)), len(perspectives))
+        self.assertIn("skeptic", perspectives)
+        synth_prompt = prompt_for(calls, "synthesize #12")
+        self.assertIn("SKEPTIC-ARG-SENTINEL", synth_prompt)
+
+    def test_synthesis_prompt_requires_every_brief_section_and_leaves_the_decision_open(
+        self,
+    ) -> None:
+        _, calls = run()
+        prompt = prompt_for(calls, "synthesize #12")
+        for needle in (
+            "## Decision brief",
+            "### Question",
+            "### Options",
+            "### Evidence for and against each option",
+            "### Trade-offs",
+            "### Dissent",
+            "### Open questions and not measured",
+            "### Recommendation",
+            "### What the maintainer must decide",
+            "`measured`",
+            "`read`",
+            "`assumed`",
+            "confidence",
+            "what would change it",
+            "not measured",
+            "required work",
+            "never remove the `needs-decision` label",
+            'gh issue comment 12 --body-file "<file>"',
+            "gh issue edit 12 --add-label needs-decision",
+            "ask the maintainer to decide",
+            "no local absolute paths",
+            "no secrets",
+            "no tracked files",
+            "never merge",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, prompt)
+
+    def test_closed_or_already_decided_issue_stops_after_framing_without_posting(self) -> None:
+        for status in ("closed", "already_decided", "failed"):
+            with self.subTest(status=status):
+                result, calls = run(**{"frame #12": {"status": status, "note": "why"}})
+                self.assertEqual(result["outcome"], status)
+                self.assertEqual(labels_of(calls), ["frame #12"])
+                self.assertNotIn("comment_url", result)
+
+    def test_incomplete_frame_fails_before_investigation(self) -> None:
+        for override in ({"question": "  "}, {"options": []}):
+            with self.subTest(override=override):
+                result, calls = run(**{"frame #12": override})
+                self.assertEqual(result["outcome"], "failed")
+                self.assertEqual(labels_of(calls), ["frame #12"])
+
+    def test_a_dead_or_empty_investigation_or_debate_agent_fails_without_posting(self) -> None:
+        cases = [
+            ({"measure #12": None}, "measurement"),
+            ({"research #12": None}, "research"),
+            ({"measure #12": {"report_markdown": "  "}}, "measurement"),
+            ({"research #12": {"report_markdown": ""}}, "research"),
+            ({"debate #12 skeptic": None}, "skeptic"),
+            ({"debate #12 architect": {"argument_markdown": ""}}, "architect"),
+        ]
+        for overrides, needle in cases:
+            with self.subTest(needle=needle):
+                result, calls = run(**overrides)
+                self.assertEqual(result["outcome"], "failed")
+                self.assertIn(needle, result["note"])
+                self.assertNotIn("synthesize #12", labels_of(calls))
+
+    def test_synthesis_validation_rejects_missing_parts_and_forbidden_side_effects(self) -> None:
+        cases = [
+            (None, "synthesis"),
+            ({"status": "failed", "note": "could not post"}, "could not post"),
+            ({"comment_url": ""}, "comment"),
+            ({"brief_markdown": "## Decision brief\n\n### Question\nWhy?"}, "Options"),
+            ({"brief_markdown": BRIEF_WITHOUT_ASSUMED}, "assumed"),
+            ({"recommendation": ""}, "recommendation"),
+            ({"confidence": ""}, "confidence"),
+            ({"what_would_change_it": "  "}, "what would change"),
+            ({"label_present": False}, "needs-decision"),
+            ({"changed_tracked_files": True}, "changed_tracked_files"),
+            ({"committed": True}, "committed"),
+            ({"pushed": True}, "pushed"),
+            ({"merged": True}, "merged"),
+        ]
+        for override, needle in cases:
+            with self.subTest(needle=needle):
+                result, _ = run(**{"synthesize #12": override})
+                self.assertEqual(result["outcome"], "failed")
+                self.assertIn(needle, result["note"])
+
+    def test_synthesis_closed_or_decided_issue_is_not_a_posted_brief(self) -> None:
+        for status in ("closed", "already_decided"):
+            with self.subTest(status=status):
+                result, calls = run(
+                    **{
+                        "synthesize #12": {
+                            "status": status,
+                            "comment_url": "",
+                            "note": "state changed",
+                        }
+                    }
+                )
+                self.assertEqual(result["outcome"], status)
+                self.assertEqual(result["note"], "state changed")
+                self.assertIn("synthesize #12", labels_of(calls))
+
+
+if __name__ == "__main__":
+    unittest.main()
