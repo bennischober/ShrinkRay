@@ -370,6 +370,211 @@ class TestInstallPs1(unittest.TestCase):
         self.assertTrue(named)
         self.assertLessEqual(named, commands, f"the installer names {named - commands}")
 
+    def test_a_failed_pull_is_reported_and_never_prints_success(self) -> None:
+        """Issue #830: the installer swallowed `git pull --ff-only`'s exit code
+        and always printed `updated to latest main`, so a dirty tracked file
+        (for example a saved `config.json`) left a user on an old checkout while
+        the installer reported success. The failure path must show git's output
+        and the remedy, exit non-zero, and never print the success line."""
+        import re
+
+        text = (REPO / "install.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("git pull --ff-only 2>$null | Out-Null", text)
+        matched = re.search(
+            r"\$pullExit = \$LASTEXITCODE\n(?P<block>.*?)(?P<ok>Write-Ok \"updated to latest main\")",
+            text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(matched, "install.ps1 has no checked pull before its success line")
+        assert matched is not None
+        self.assertIn("Get-Command git", text)
+        self.assertIn("$gitExe = $gitCommand.Source", text)
+        self.assertIn("& $gitExe pull --ff-only 2>&1", text)
+        self.assertIn("& $gitExe clone $repoUrl $installDir 2>&1", text)
+        self.assertGreaterEqual(text.count('$ErrorActionPreference = "Continue"'), 2)
+        block = matched.group("block")
+        self.assertIn("$pullExit -ne 0", block)
+        self.assertIn("$pullOutput", block)
+        self.assertIn("stash", block.lower())
+        self.assertIn("pull --ff-only", block)
+        failure = re.search(
+            r"if \(\$pullExit -ne 0\) \{\n(?P<fail>.*?)\n    \}\n    Write-Ok \"updated to latest main\"",
+            text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(
+            failure, "exit 1 must sit inside the failure branch, before the success line"
+        )
+        assert failure is not None
+        self.assertIn("exit 1", failure.group("fail"))
+        self.assertIn("$pullOutput", failure.group("fail"))
+        self.assertIn("$cloneExit = $LASTEXITCODE", text)
+        self.assertIn("$cloneExit -ne 0", text)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX shell stubs")
+    @unittest.skipUnless(
+        shutil.which("pwsh") and shutil.which("git") and shutil.which("sh"),
+        "needs PowerShell, git and sh",
+    )
+    def test_the_installer_pull_and_clone_behavior_under_pwsh(self) -> None:
+        """Issue #830: execute install.ps1 with fake tools around a real git
+        repository. A failed pull over a dirty tracked config.json exits
+        non-zero, shows git's real error output and the remedy and never prints
+        the success line; a successful pull and clone whose git writes to
+        stderr still succeed under Windows PowerShell 5.1's EAP rules (here
+        PowerShell 7 on PATH; 5.1's redirect behavior is guarded by the
+        Continue/normalize shape checked above)."""
+        pwsh = shutil.which("pwsh")
+        real_git = shutil.which("git")
+        assert pwsh is not None and real_git is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            home = root / "home"
+            home.mkdir()
+            install_dir = home / ".shrinkray"
+            remote = root / "remote.git"
+            work = root / "work"
+            empty_config = root / "empty.gitconfig"
+            empty_config.write_text("", encoding="utf-8")
+            base_env = os.environ.copy()
+            base_env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                    "GIT_CONFIG_GLOBAL": str(empty_config),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                }
+            )
+
+            def git(*args: str, cwd: Path | None = None) -> None:
+                subprocess.run(
+                    [real_git, *args],
+                    cwd=str(cwd) if cwd else str(root),
+                    env=base_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            def commit(message: str) -> None:
+                git("-C", str(work), "add", "config.json")
+                git(
+                    "-C",
+                    str(work),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    message,
+                )
+
+            git("init", "--bare", "--initial-branch=main", str(remote))
+            git("init", "--initial-branch=main", str(work))
+            git("-C", str(work), "remote", "add", "origin", str(remote))
+            (work / "config.json").write_text("{}\n", encoding="utf-8")
+            commit("initial")
+            git("-C", str(work), "push", "origin", "main")
+            git("clone", str(remote), str(install_dir))
+            (work / "config.json").write_text('{"changed": true}\n', encoding="utf-8")
+            commit("change config")
+            git("-C", str(work), "push", "origin", "main")
+            (install_dir / "config.json").write_text('{"local": true}\n', encoding="utf-8")
+            (install_dir / "ui" / "dist").mkdir(parents=True)
+            (install_dir / "ui" / "dist" / "index.html").write_text("", encoding="utf-8")
+
+            def fake(name: str, body: str) -> None:
+                script = bin_dir / name
+                script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                script.chmod(0o755)
+
+            fake("winget", "exit 0\n")
+            fake("uv", "exit 0\n")
+            fake("node", "exit 0\n")
+            fake("npm", "exit 0\n")
+            fake("ffmpeg", "echo ' cropdetect libvmaf '\n")
+            fake("HandBrakeCLI", "echo 'HandBrake 1.7.0'\n")
+            fake(
+                "git",
+                'if [ "$1" = "clone" ]; then\n'
+                '  mkdir -p "$3/ui/dist" && : > "$3/ui/dist/index.html"\n'
+                "  printf '%s\\n' \"$FAKE_GIT_CLONE_OUT\" >&2\n"
+                '  exit "${FAKE_GIT_CLONE_EXIT:-0}"\n'
+                "fi\n"
+                'exec "$REAL_GIT" "$@"\n',
+            )
+
+            env = base_env.copy()
+            env.update(
+                {
+                    "USERPROFILE": str(home),
+                    "ProgramFiles": str(root / "pf"),
+                    "LOCALAPPDATA": str(root / "lad"),
+                    "REAL_GIT": real_git,
+                    "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                }
+            )
+
+            def run_installer() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [pwsh, "-NoProfile", "-File", str(REPO / "install.ps1")],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+
+            # Failed pull with a dirty tracked config.json.
+            failed = run_installer()
+            output = failed.stdout + failed.stderr
+            self.assertNotEqual(failed.returncode, 0, output)
+            self.assertIn("git pull --ff-only failed (exit 1)", output)
+            self.assertIn("config.json", output)
+            self.assertIn("overwritten", output)
+            self.assertIn("stash", output.lower())
+            self.assertNotIn("updated to latest main", output)
+
+            # Successful pull real git performs; the remote commit lands.
+            git("-C", str(install_dir), "checkout", "--", "config.json")
+            pulled = run_installer()
+            output = pulled.stdout + pulled.stderr
+            self.assertEqual(pulled.returncode, 0, output)
+            self.assertIn("updated to latest main", output)
+            self.assertNotIn("git pull --ff-only failed", output)
+            self.assertEqual(
+                (install_dir / "config.json").read_text(encoding="utf-8"),
+                '{"changed": true}\n',
+            )
+
+            # Failed clone reports the failure and never prints the cloned line.
+            shutil.rmtree(install_dir)
+            env["FAKE_GIT_CLONE_EXIT"] = "1"
+            env["FAKE_GIT_CLONE_OUT"] = "fatal: unable to access the remote"
+            clone_failed = run_installer()
+            output = clone_failed.stdout + clone_failed.stderr
+            self.assertNotEqual(clone_failed.returncode, 0, output)
+            self.assertIn("git clone failed (exit 1)", output)
+            self.assertIn("fatal: unable to access the remote", output)
+            self.assertNotRegex(output, r"(?m)^    cloned$")
+
+            # Successful clone whose git writes to stderr.
+            env["FAKE_GIT_CLONE_EXIT"] = "0"
+            env["FAKE_GIT_CLONE_OUT"] = "Cloning into '.shrinkray'...\ndone."
+            cloned = run_installer()
+            output = cloned.stdout + cloned.stderr
+            self.assertEqual(cloned.returncode, 0, output)
+            self.assertRegex(output, r"(?m)^    cloned$")
+            self.assertNotIn("git clone failed", output)
+
 
 class TestDockerDocsDatabaseGuidance(unittest.TestCase):
     """docs/docker.md (issue #789): the container docs must name the
