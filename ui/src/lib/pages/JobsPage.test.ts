@@ -76,6 +76,20 @@ describe('JobsPage render', () => {
     load.mockRestore()
   })
 
+  it('tries again after a load that failed while the row was closed', async () => {
+    let fail: (e: Error) => void = () => {}
+    const load = vi.spyOn(api, 'job').mockImplementation(() => new Promise((_, reject) => (fail = reject)))
+    render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    await fireEvent.click(screen.getByText('HIDE'))
+    fail(new Error('server is gone'))
+    await new Promise((resolve) => setTimeout(resolve))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/could not be loaded/)).toBeNull()
+    load.mockRestore()
+  })
+
   it('an open DETAIL loads the results when its run becomes an older one', async () => {
     const load = vi.spyOn(api, 'job').mockResolvedValue(job())
     const onopenMovie = vi.fn()

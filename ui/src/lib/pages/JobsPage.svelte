@@ -149,10 +149,11 @@
   function toggleExpand(id: number | null) {
     if (id === null) return
     const next = new Set(expanded)
-    if (next.has(id)) {
-      next.delete(id)
+    if (next.has(id)) next.delete(id)
+    else {
+      next.add(id)
       delete loadErrors[id] // opening the row again tries again
-    } else next.add(id)
+    }
     expanded = next
   }
   // not in toggleExpand: a run can become an older one while its row is open

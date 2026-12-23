@@ -194,7 +194,8 @@ class Job:
         result (dict | None): The engine summary after completion.
         error (str | None): The failure message if the job failed.
         result_omitted (bool): True when `result` was left out of the list the
-            job comes from (`JobQueue.all_jobs`); `JobQueue.get` has it.
+            job comes from (`JobQueue.all_jobs`, `queued_jobs`);
+            `JobQueue.get` has it.
     """
 
     kind: JobKind
@@ -973,15 +974,24 @@ class JobQueue:
         `/api/snapshot` read it while the worker runs (issue #799), so the
         running rows count and the job in progress is never missed.
 
+        A resumed run holds the results from before the stop, an entry per
+        file. They are left out (`Job.result_omitted`): the dashboard gets
+        these rows with every poll, also when nothing has changed.
+
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
         """
         with self._conn_gate():
             rows = self._connection.execute(
-                "SELECT * FROM jobs WHERE state IN (?, ?) ORDER BY id",
+                "SELECT id, kind, payload, state, NULL AS result, error, created_at, "
+                "started_at, finished_at, result IS NOT NULL AS has_result "
+                "FROM jobs WHERE state IN (?, ?) ORDER BY id",
                 (JobState.QUEUED.value, JobState.RUNNING.value),
             ).fetchall()
-        return [_row_to_job(row) for row in rows]
+        waiting = [_row_to_job(row) for row in rows]
+        for job, row in zip(waiting, rows, strict=True):
+            job.result_omitted = bool(row["has_result"])
+        return waiting
 
     def interrupted_jobs(self) -> list[Job]:
         """Returns the jobs an interruption left behind, oldest first.
