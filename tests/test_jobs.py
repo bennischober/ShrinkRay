@@ -1,5 +1,6 @@
 """Job queue and API path validation tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
+import json
 import os
 import sys
 import tempfile
@@ -1794,6 +1795,24 @@ class TestJobs(unittest.TestCase):
                     stored = self.queue.get(run)
                     self.assertFalse(stored.result_omitted)
                     self.assertEqual(listed[run].result, None if run in omitted else stored.result)
+
+    def test_a_stopped_run_never_takes_the_results_of_the_last_finished_one(self):
+        """A stopped run stores a "cancelled" entry for every file it did not
+        reach, and keeps them when it is resumed. The overview reads the last
+        finished run, so its results stay in the list."""
+        done = self._finished(jobs.JobKind.ENCODE, {"outcomes": [{"state": "failed"}]}, n=0)
+        unreached = json.dumps({"outcomes": ["x" * 400]})
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 1):
+            for state in ("cancelled", "interrupted", "queued", "running"):
+                with self.subTest(state=state):
+                    self.connection.execute(
+                        "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', ?, ?)",
+                        (state, unreached),
+                    )
+                    self.connection.commit()
+                    listed = {job.id: job for job in self.queue.all_jobs()}
+                    self.assertFalse(listed[done].result_omitted)
+                    self.assertEqual(listed[done].result, {"outcomes": [{"state": "failed"}]})
 
     def test_a_stage_row_past_the_age_window_is_not_served(self):
         """The window ends at the same age as the retention, also when no

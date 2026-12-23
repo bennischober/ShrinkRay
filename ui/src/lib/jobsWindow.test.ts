@@ -120,6 +120,15 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(listed.filter((j) => j.result === null).map((j) => j.id)).toEqual([4, 1])
   })
 
+  it('a stopped run never takes the results of the last finished one', () => {
+    const run = (id: number, state: Job['state']): Job => ({
+      ...job(id, state, 'encode', 1),
+      result: { outcomes: ['x'.repeat(600 * 1024)] } as unknown as Job['result'],
+    })
+    const jobs = [run(1, 'done'), run(2, 'cancelled'), run(3, 'running')]
+    expect(jobsWindow(jobs, 100, new Date(NOW)).filter((j) => j.result_omitted)).toEqual([])
+  })
+
   it('a deep queue does not use up the limit of the finished rows', () => {
     const jobs: Job[] = [job(1, 'done', 'encode', 2)]
     for (let i = 2; i <= 121; i += 1) jobs.push(job(i, 'queued', 'encode', 0))

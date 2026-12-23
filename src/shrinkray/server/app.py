@@ -1202,8 +1202,10 @@ def snapshot(
     while status stays fresh. The jobs fingerprint covers (id, state) of
     the returned window: a job row never mutates except on a state
     transition (result/error are written with the final state), so the
-    pair is a sound change signal. The three individual endpoints remain
-    available (curl, scripts, tests).
+    pair is a sound change signal. An older run comes without its per-file
+    results (`result_omitted`, see `JobQueue.all_jobs`); `/api/jobs/{id}`
+    returns them. The three individual endpoints remain available (curl,
+    scripts, tests).
 
     Args:
         jobs_limit (int): Maximum number of finished runs, of the watcher's

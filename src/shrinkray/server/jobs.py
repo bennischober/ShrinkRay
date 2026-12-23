@@ -76,11 +76,11 @@ def partial_output_path(target: Path) -> Path:
 # counted on their own.
 JOB_RETENTION = 100
 
-# how much result data of one kind of run the job list carries. A run stores an
-# entry per file: with 5000 files, a list of 100 kept runs was 62 MiB, too much
-# to load again at every job change. Once the
-# newer runs of its kind hold this much, a run is listed without its results;
-# `JobQueue.get` still returns them.
+# how much result data the job list carries of one kind and state of run. A run
+# stores an entry per file: with 5000 files, a list of 100 kept runs was 62 MiB,
+# too much to load again at every job change. Once the newer runs like it hold
+# this much, a run is listed without its results; `JobQueue.get` still returns
+# them.
 SERVED_RESULT_BYTES = 512 * 1024
 
 # the engine's live-progress callback: stage detail and counters, never persisted
@@ -1013,7 +1013,8 @@ class JobQueue:
         because a folder run writes them per file: unbounded, one pass over a
         large library would put thousands of rows into every snapshot. Every
         run in the window is listed, an older one without its results
-        (``SERVED_RESULT_BYTES``, `Job.result_omitted`).
+        (``SERVED_RESULT_BYTES``, `Job.result_omitted`). The newest run of a
+        kind and state always has them.
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
@@ -1053,9 +1054,11 @@ class JobQueue:
                 (limit, stage_cutoff(), limit),
             ).fetchall()
             served = [_row_to_job(row) for row in rows]
-            newer_bytes: Counter[tuple[str, int, bool]] = Counter()
+            # per state: a stopped run holds an entry for every file it did not
+            # reach, and must not take the results of the last finished one
+            newer_bytes: Counter[tuple[str, str, int, bool]] = Counter()
             for job, row in zip(served, rows, strict=True):
-                like = (row["kind"], row["stage"], "watcher" in job.payload)
+                like = (row["kind"], row["state"], row["stage"], "watcher" in job.payload)
                 job.result_omitted = (
                     row["result_size"] > 0 and newer_bytes[like] >= SERVED_RESULT_BYTES
                 )

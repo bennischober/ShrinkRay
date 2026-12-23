@@ -21,7 +21,7 @@ const SERVED_RESULT_BYTES = 512 * 1024
  * folder job can never drop out of a page the way it dropped out of the
  * resident app's 100-row window. A naive first-N slice would reproduce
  * exactly that crowd-out inside the fixture. An older run comes without its
- * results once the newer ones of its kind hold enough of them. The input is
+ * results once the newer ones of its kind and state hold enough of them. The input is
  * the fixture's jobs array in any order; the output is newest-id first, every
  * row once. */
 export function jobsWindow<
@@ -71,7 +71,7 @@ export function jobsWindow<
   return [...kept.values()]
     .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))
     .map((job) => {
-      const like = `${job.kind} ${isStageRow(job)} ${fromWatcher(job)}`
+      const like = `${job.kind} ${job.state} ${isStageRow(job)} ${fromWatcher(job)}`
       const newer = newerBytes.get(like) ?? 0
       const size = job.result ? JSON.stringify(job.result).length : 0
       newerBytes.set(like, newer + size)
