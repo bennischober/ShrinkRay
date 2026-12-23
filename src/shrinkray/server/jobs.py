@@ -79,9 +79,8 @@ JOB_RETENTION = 100
 
 # how long a terminated per-file stage row stays (issue #799): stage rows are
 # the folder job's own work, so they are kept by AGE, not by the retention
-# cap — after this many hours the next terminal write deletes them, and the
-# history window stops serving them too. A stage row still running or queued
-# is live work and is never pruned by age.
+# cap — this many hours after they ended the next terminal write deletes them,
+# and the history window stops serving them too.
 STAGE_RETENTION_HOURS = 24
 
 # how often the cancel-request poller looks at the data folder. It is its own
@@ -107,11 +106,12 @@ def stage_cutoff() -> str:
     """Returns the timestamp a stage row must be younger than to be kept.
 
     The age window's edge (issue #799): ``STAGE_RETENTION_HOURS`` back, in
-    the jobs table's ``created_at`` shape, so the retention prune and the
-    history window agree on one boundary — a stage row is either served
-    and kept, or past both. Computed per call from the wall clock; tests
-    control the ages through the rows' own ``created_at`` values, never
-    through a sleep.
+    the jobs table's timestamp shape, so the retention prune and the history
+    window agree on one boundary. It is compared with ``finished_at``: a
+    stage can run longer than the window, and measured from its creation it
+    would be deleted by the write that records its outcome. Computed per call
+    from the wall clock; tests control the ages through the rows' own
+    ``finished_at`` values, never through a sleep.
 
     Returns:
         str: The cutoff timestamp (UTC, ``YYYY-MM-DD HH:MM:SS``).
@@ -631,10 +631,8 @@ class JobQueue:
         (#602) never count against the cap, or a long folder run would
         delete its own row, the only place its per-file outcomes live, in
         the same step that ends it (issue #799). Stage rows instead age out:
-        after ``STAGE_RETENTION_HOURS`` they are deleted here and stop being
-        served by ``all_jobs``. A stage row that is still running stays:
-        deleting a live row would lose the outcome its write is about to
-        record. The table's whole content is the UI's job trail (the DETAIL
+        ``STAGE_RETENTION_HOURS`` after they ended they are deleted here and
+        stop being served by ``all_jobs``. The table's whole content is the UI's job trail (the DETAIL
         expansions, retry affordances, run outcomes) — nothing outside the
         app reads it, and the library's own history lives in
         ``encodes``/``files``, not here.
@@ -660,7 +658,7 @@ class JobQueue:
                 DELETE FROM jobs
                  WHERE stage = 1
                    AND state IN ('done', 'failed', 'cancelled', 'interrupted')
-                   AND created_at < ?
+                   AND finished_at < ?
                 """,
                 (stage_cutoff(),),
             )
@@ -986,34 +984,37 @@ class JobQueue:
     def all_jobs(self, limit: int = 100) -> list[Job]:
         """Returns the recent jobs (history), newest first.
 
-        Real jobs and the per-file stage rows (#602) each get the limit for
-        themselves, so stage rows never push a real job out of the window
-        (issue #799). The stage rows are the newest ones inside the age
+        Every running and queued row is returned: live work is never history,
+        so it neither falls out of the window nor uses up its limit (issue
+        #799). Of the terminated rows, real jobs and the per-file stage rows
+        (#602) each get the limit for themselves, so stage rows never push a
+        real job out. The stage rows are the newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
-        large library would put thousands of rows into every snapshot. Every
-        running and queued row is returned whatever its age and however full
-        the window is: live work is never history, and a full window of newer
-        rows must not make the dashboard report idle mid-run.
+        large library would put thousands of rows into every snapshot.
 
         Args:
-            limit (int): Maximum number of real jobs, and of stage rows, to
-                return.
+            limit (int): Maximum number of terminated real jobs, and of
+                terminated stage rows, to return; below 1 none are.
 
         Returns:
             list[Job]: The recent jobs, live rows always included.
         """
+        limit = max(limit, 0)  # SQLite reads a negative LIMIT as none
         with self._conn_gate():
             rows = self._connection.execute(
                 """
                 SELECT * FROM jobs
                  WHERE state IN ('queued', 'running')
                     OR id IN (
-                        SELECT id FROM jobs WHERE stage = 0 ORDER BY id DESC LIMIT ?
+                        SELECT id FROM jobs
+                         WHERE stage = 0 AND state NOT IN ('queued', 'running')
+                         ORDER BY id DESC LIMIT ?
                     )
                     OR id IN (
                         SELECT id FROM jobs
-                         WHERE stage = 1 AND created_at >= ?
+                         WHERE stage = 1 AND state NOT IN ('queued', 'running')
+                           AND finished_at >= ?
                          ORDER BY id DESC LIMIT ?
                     )
                  ORDER BY id DESC

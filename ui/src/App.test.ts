@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, cleanup } from '@testing-library/svelte'
+import { jobsWindow } from '../fixtureMock.js'
 
 let mode: 'pending' | 'locked' | 'live' = 'pending'
 
@@ -100,6 +101,38 @@ describe('the shell data states (issue #629)', () => {
     expect(container.querySelectorAll('.rail-badge')).toHaveLength(0)
     expect(container.textContent).toContain('Locked')
   })
+  it('keeps reporting a run whose stage rows outnumber the window (issue #799)', async () => {
+    // what the server answers after about 100 stage rows: the stage rows are
+    // newer than the running folder job and fill the list above it
+    mode = 'live'
+    const stage = (id: number) => ({
+      id,
+      kind: 'decision',
+      payload: { paths: [`/media/${id}.mkv`], pipeline: 'encode' },
+      state: 'done',
+      result: null,
+      error: null,
+      finished_at: new Date().toISOString(),
+    })
+    const folder = {
+      id: 1,
+      kind: 'encode',
+      payload: { paths: ['/media'] },
+      state: 'running',
+      result: null,
+      error: null,
+    }
+    jobsPayload = jobsWindow([...Array.from({ length: 300 }, (_, i) => stage(i + 2)), folder], 100)
+    expect(jobsPayload).toHaveLength(101)
+    try {
+      const { container } = render(App)
+      await vi.waitFor(() => expect(container.textContent).toContain('● Working'))
+      expect(container.textContent).not.toContain('all caught up')
+    } finally {
+      jobsPayload = []
+    }
+  })
+
   it('marks the current page for assistive technology, not by colour alone (issue #636)', async () => {
     mode = 'live'
     const { container } = render(App)

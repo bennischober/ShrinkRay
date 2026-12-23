@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/svelte'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
 import JobsPage from './JobsPage.svelte'
 
 // the running row's stage comes from the live progress store: a mutable stub
@@ -51,6 +51,11 @@ function job(overrides: Partial<Job> = {}): Job {
 }
 
 describe('JobsPage render', () => {
+  afterEach(() => {
+    cleanup()
+    sessionStorage.clear() // the page remembers its filter for the session
+  })
+
   it('renders the audit-trail legend and every history row', () => {
     render(JobsPage, {
       history: [job(), job({ id: 2, kind: 'scan', state: 'running', result: null })],
@@ -78,8 +83,29 @@ describe('JobsPage render', () => {
     render(JobsPage, { history: [stage, ...rows], onopenMovie: () => {} })
     expect(screen.getByText(/4 of 4 entries/)).toBeTruthy()
     expect(screen.queryByText(/5 of 5 entries/)).toBeNull()
-    // the difference between the payload and the page is the stage rows
-    expect(screen.getByText(/stage rows are the running job's own work, not jobs/)).toBeTruthy()
+  })
+
+  it('says that nothing matches when a filter leaves only stage rows (issue #799)', async () => {
+    // the page used to say "nothing running" here, in the middle of a run
+    const stage = job({
+      id: 17,
+      kind: 'decision',
+      payload: { paths: ['/m/a.mkv'], pipeline: 'encode' },
+      result: null,
+    })
+    render(JobsPage, {
+      history: [stage, job({ state: 'running', result: null })],
+      onopenMovie: () => {},
+    })
+    // Svelte reads the choice through `:checked`, which happy-dom does not
+    // resolve for an option
+    const select = screen.getByLabelText('Filter by kind') as HTMLSelectElement
+    const choice = select.querySelector('option[value="decision"]')
+    vi.spyOn(select, 'querySelector').mockReturnValue(choice)
+    await fireEvent.change(select)
+    expect(screen.getByText('No entries match this filter')).toBeTruthy()
+    expect(screen.queryByText(/nothing running/)).toBeNull()
+    expect(screen.getByText(/0 of 1 entries/)).toBeTruthy()
   })
 
   it('marks a done job with failed outcomes as PARTIAL; the dashboard renders no RETRY', () => {

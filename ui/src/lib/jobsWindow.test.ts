@@ -97,10 +97,19 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(ids).toEqual([10, 9, 1])
   })
 
+  it('a deep queue does not use up the limit of the finished rows', () => {
+    const jobs: Job[] = [job(1, 'done', 'encode', 2)]
+    for (let i = 2; i <= 121; i += 1) jobs.push(job(i, 'queued', 'encode', 0))
+    const ids = jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id)
+    expect(ids).toHaveLength(121)
+    expect(ids).toContain(1)
+  })
+
   it('a non-positive limit empties the window but keeps the live rows', () => {
     const jobs: Job[] = [job(1, 'running', 'encode', 3), job(2, 'done', 'encode', 2)]
-    const ids = jobsWindow(jobs, 0, new Date(NOW)).map((j) => j.id)
-    expect(ids).toEqual([1])
+    for (const limit of [0, -1]) {
+      expect(jobsWindow(jobs, limit, new Date(NOW)).map((j) => j.id)).toEqual([1])
+    }
   })
 })
 

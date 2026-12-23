@@ -1719,13 +1719,52 @@ class TestJobs(unittest.TestCase):
         ]
         self.assertEqual([j.id for j in stage_rows], newest)
 
+    def test_a_deep_queue_does_not_push_finished_jobs_out_of_the_window(self):
+        """Issue #799: queued rows are returned on top of the window, so they
+        must not use up its limit - a finished run behind 120 queued jobs
+        would vanish with the failure it reports."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        self.queue.take_next()
+        for i in range(120):
+            self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": i}))
+        self.queue.finish(folder, {"outcomes": [{"movie": "a.mkv", "state": "failed"}]})
+        listed = {j.id: j for j in self.queue.all_jobs(limit=100)}
+        self.assertEqual(len(listed), 121)
+        self.assertEqual(listed[folder.id].result["outcomes"][0]["state"], "failed")
+
+    def test_a_limit_below_one_returns_live_rows_only(self):
+        """SQLite reads a negative LIMIT as none, so -1 returned the table."""
+        self._write_stage_rows(3)
+        done = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
+        self.queue.take_next()
+        self.queue.finish(done, {})
+        live = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 2}))
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                self.assertEqual([j.id for j in self.queue.all_jobs(limit=limit)], [live.id])
+
+    def test_a_stage_row_that_ran_past_the_age_window_keeps_its_outcome(self):
+        """The age counts from the end: a stage that ran for 25 hours must not
+        be deleted by the very write that records what it did."""
+        row = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute(
+            "UPDATE jobs SET created_at = ?, started_at = ? WHERE id = ?", (old, old, row.id)
+        )
+        self.connection.commit()
+        self.queue.finish_stage(row, {"encoded": True})
+        self.assertEqual([j.id for j in self.queue.all_jobs()], [row.id])
+        self.assertEqual(self.queue.get(row.id).result, {"encoded": True})
+
     def test_retention_cap_ignores_stage_rows_and_prunes_them_by_age(self):
         """Issue #799: the 100-row retention cap counts real jobs only — a
         finished folder job's row (the only place its per-file outcomes live)
         survives its own 300 stage rows — while the stage rows are pruned by
-        age instead: once older than 24 h they go, younger ones remain. The
-        clock is the rows' own created_at, seeded 25 h and 1 h back; nothing
-        sleeps."""
+        age instead: once finished more than 24 h ago they go, younger ones
+        remain. The clock is the rows' own finished_at, seeded 25 h back;
+        nothing sleeps."""
         for i in range(150):
             self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": i}))
             taken = self.queue.take_next()
@@ -1745,12 +1784,8 @@ class TestJobs(unittest.TestCase):
         # the newest 100 REAL terminated rows survive, the folder job among
         # them: its row is newer than every scan and older than its stages
         self.assertEqual(real_terminated(), 100)
-        self.assertEqual(
-            self.connection.execute("SELECT state FROM jobs WHERE id = ?", (folder.id,)).fetchone()[
-                "state"
-            ],
-            "done",
-        )
+        stored = self.queue.get(folder.id)
+        self.assertEqual((stored.state.value, stored.result), ("done", {"movies": 300}))
         # every stage row is younger than the age window and still there
         self.assertEqual(
             self.connection.execute("SELECT COUNT(*) FROM jobs WHERE stage = 1").fetchone()[0],
@@ -1761,7 +1796,7 @@ class TestJobs(unittest.TestCase):
         # write prunes them by age, the 1 h young ones stay
         old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
         self.connection.execute(
-            "UPDATE jobs SET created_at = ? WHERE stage = 1 AND id <= ?",
+            "UPDATE jobs SET finished_at = ? WHERE stage = 1 AND id <= ?",
             (old, folder.id + 50),
         )
         self.connection.commit()

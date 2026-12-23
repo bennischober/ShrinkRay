@@ -184,10 +184,9 @@
   const groups = $derived(groupJobs(filteredHistory.filter((j) => !isStageRow(j))))
   const activeRows = $derived([...groups.running, ...groups.queued])
   const pastRows = $derived(groups.history)
-  // the header counts what the page renders (issue #799): the non-stage,
-  // grouped set — the stage rows in the payload are the running job's own
-  // work, never entries of their own, so counting them read "55 of 55
-  // entries" above twelve visible rows
+  // the header and the empty states go by what the page renders (issue #799),
+  // never by the payload: it carries stage rows too, and counting those read
+  // "55 of 55 entries" above twelve visible rows
   const shownRows = $derived(activeRows.length + pastRows.length)
   const totalRows = $derived(history.filter((j) => !isStageRow(j)).length)
 </script>
@@ -195,9 +194,9 @@
 <div class="page page-in">
   <PageHeader
     title="Jobs"
-    description={`${shownRows} of ${totalRows} entries · the full audit trail${history.length !== totalRows ? ` · stage rows are the running job's own work, not jobs` : ''}`}
+    description={`${shownRows} of ${totalRows} entries · the full audit trail`}
   >
-    {#if history.length > 0}
+    {#if totalRows > 0}
       <div class="filters">
         <select class="mono" bind:value={kindFilter} aria-label="Filter by kind">
           <option value="all">all kinds</option>
@@ -222,9 +221,9 @@
     {/if}
   </PageHeader>
 
-  {#if history.length === 0}
+  {#if totalRows === 0}
     <EmptyState title="No jobs yet" hint="the resident app fills this page as it works" />
-  {:else if filteredHistory.length === 0}
+  {:else if shownRows === 0}
     <EmptyState title="No entries match this filter" hint="clear a filter to see the rest of the trail" />
   {:else}
     {#snippet jobRow(job: Job)}

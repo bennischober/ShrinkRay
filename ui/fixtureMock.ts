@@ -12,9 +12,9 @@ import { isStageRow } from './src/lib/format.js'
 const STAGE_RETENTION_HOURS = 24
 
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
- * fixtures: real (non-stage) jobs and the stage rows inside the age window
- * each get the limit for themselves, and every running or queued row rides
- * along whatever the limit holds — so the running folder job can never drop
+ * fixtures: finished real (non-stage) jobs and the finished stage rows
+ * inside the age window each get the limit for themselves, and every running
+ * or queued row comes on top — so the running folder job can never drop
  * out of a page the way it dropped out of the resident app's 100-row window.
  * A naive first-N slice would reproduce exactly that crowd-out inside the
  * fixture. The input is the fixture's jobs array in any order; the output is
@@ -24,13 +24,13 @@ export function jobsWindow<
     id: number | null
     state: string
     payload: Record<string, unknown>
-    created_at?: string | null
+    finished_at?: string | null
   },
 >(jobs: readonly T[], limit: number, now: Date = new Date()): T[] {
   /** The server writes UTC without a zone (`YYYY-MM-DD HH:MM:SS`); the
    * fixtures carry ISO. Both are the same instant once the T/Z form parses. */
-  const createdMs = (job: T): number | null => {
-    const raw = job.created_at
+  const finishedMs = (job: T): number | null => {
+    const raw = job.finished_at
     if (!raw) return null
     const iso = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`
     const parsed = Date.parse(iso)
@@ -39,17 +39,18 @@ export function jobsWindow<
   const cutoff = now.getTime() - STAGE_RETENTION_HOURS * 3600 * 1000
   const live = (job: T) => job.state === 'running' || job.state === 'queued'
   const youngStage = (job: T) => {
-    const created = createdMs(job)
-    return isStageRow(job) && created !== null && created >= cutoff
+    const finished = finishedMs(job)
+    return isStageRow(job) && finished !== null && finished >= cutoff
   }
   // the newest `limit` rows of a kind, ranked by id like the server's
   // ORDER BY id DESC; a non-positive limit is an empty window
   const newest = (rows: T[]) =>
     limit > 0 ? rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-limit) : []
   const windowIds = new Set(
-    [...newest(jobs.filter((job) => !isStageRow(job))), ...newest(jobs.filter(youngStage))].map(
-      (job) => job.id,
-    ),
+    [
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job))),
+      ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
+    ].map((job) => job.id),
   )
   const kept = new Map<number, T>()
   for (const job of jobs) {
