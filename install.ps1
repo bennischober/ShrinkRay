@@ -119,9 +119,19 @@ Write-Step "Checking the repository ($installDir)"
 if (Test-Path (Join-Path $installDir ".git")) {
     Write-Skip "repository exists"
     Push-Location $installDir
-    $pullOutput = & git pull --ff-only 2>&1
-    $pullExit = $LASTEXITCODE
-    Pop-Location
+    # Windows PowerShell 5.1 turns native stderr redirected with 2>&1 into a
+    # terminating ErrorRecord under EAP Stop; run git under Continue, capture
+    # its exit code immediately, normalize the records to text and restore EAP.
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawPull = & git pull --ff-only 2>&1
+        $pullExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+        Pop-Location
+    }
+    $pullOutput = @($rawPull | ForEach-Object { "$_" })
     if ($pullExit -ne 0) {
         Write-Host "    git pull --ff-only failed (exit $pullExit):" -ForegroundColor Yellow
         $pullOutput | ForEach-Object { Write-Host "      $_" }
@@ -131,8 +141,15 @@ if (Test-Path (Join-Path $installDir ".git")) {
     }
     Write-Ok "updated to latest main"
 } else {
-    $cloneOutput = & git clone $repoUrl $installDir 2>&1
-    $cloneExit = $LASTEXITCODE
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawClone = & git clone $repoUrl $installDir 2>&1
+        $cloneExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    $cloneOutput = @($rawClone | ForEach-Object { "$_" })
     if ($cloneExit -ne 0) {
         Write-Host "    git clone failed (exit $cloneExit):" -ForegroundColor Yellow
         $cloneOutput | ForEach-Object { Write-Host "      $_" }
