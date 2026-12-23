@@ -34,8 +34,8 @@ def banner(cmdline: Path = PID1_CMDLINE) -> str:
         if server
         else "ShrinkRay - this container runs a one-shot command, not the resident server.",
         "  Configure, pause, resume: shrinkray setup",
-        "  Encode one file now:      shrinkray encode /media/<path>",
-        f"  List retained originals:  shrinkray retained list --db {data / 'metadata.db'}",
+        "  Encode one file now:      shrinkray encode /media/<path> (stateless: records nothing)",
+        "  List retained originals:  shrinkray retained list",
     ]
     if server:
         reason = pause_reason(data)

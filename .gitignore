@@ -85,6 +85,9 @@ report.html
 # (ticket bodies live on GitHub; this file is a personal index, not source)
 ISSUES.md
 
+# workflow notes inside a worktree (PR body and comment drafts, review records)
+.tmp/
+
 .opencode
 .omo
 
