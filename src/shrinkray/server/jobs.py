@@ -77,8 +77,8 @@ def partial_output_path(target: Path) -> Path:
 JOB_RETENTION = 100
 
 # how much result data of one kind of run the job list carries. A run stores an
-# entry per file, about 200 bytes, so 100 kept runs over 5000 files are 55 MB:
-# too much for a list the dashboard loads again at every job change. Once the
+# entry per file: with 5000 files, a list of 100 kept runs was 62 MiB, too much
+# to load again at every job change. Once the
 # newer runs of its kind hold this much, a run is listed without its results;
 # `JobQueue.get` still returns them.
 SERVED_RESULT_BYTES = 512 * 1024

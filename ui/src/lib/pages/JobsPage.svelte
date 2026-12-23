@@ -50,23 +50,27 @@
     el?.scrollIntoView({ block: 'center' })
   })
 
-  // the per-file results of older runs, which the list leaves out: loaded when
-  // the row is opened, kept because a finished run never changes
+  // the per-file results of older runs, which the list leaves out: loaded while
+  // the row is open, kept because a finished run never changes
   let loadedResults = $state<Record<number, Job['result']>>({})
   let loadErrors = $state<Record<number, string>>({})
+  const loading = new Set<number>()
   const entries = $derived(
     history.map((j) =>
       j.id !== null && j.result_omitted && j.id in loadedResults
-        ? { ...j, result: loadedResults[j.id], result_omitted: false }
+        ? { ...j, result: loadedResults[j.id] }
         : j,
     ),
   )
+  const unloaded = (j: Job) => j.result_omitted === true && j.result === null
   async function loadResult(id: number) {
-    delete loadErrors[id]
+    loading.add(id)
     try {
       loadedResults[id] = (await api.job(id)).result
     } catch (e) {
       loadErrors[id] = e instanceof Error ? e.message : String(e)
+    } finally {
+      loading.delete(id)
     }
   }
 
@@ -130,7 +134,7 @@
    * lives in api.ts (shared with the detail trail). */
   function stateClass(job: Job): string {
     // failed work may be in the results that are not loaded yet
-    if (job.state === 'done' && job.result_omitted) return 'dim'
+    if (job.state === 'done' && unloaded(job)) return 'dim'
     if (job.state === 'done') {
       // a DONE with failed outcomes is a warning, not a confirmation —
       // teal would say "clean" while the row says PARTIAL
@@ -145,13 +149,19 @@
   function toggleExpand(id: number | null) {
     if (id === null) return
     const next = new Set(expanded)
-    if (next.has(id)) next.delete(id)
-    else {
-      next.add(id)
-      if (entries.find((j) => j.id === id)?.result_omitted) void loadResult(id)
-    }
+    if (next.has(id)) {
+      next.delete(id)
+      delete loadErrors[id] // opening the row again tries again
+    } else next.add(id)
     expanded = next
   }
+  // not in toggleExpand: a run can become an older one while its row is open
+  $effect(() => {
+    for (const j of entries) {
+      if (j.id === null || !unloaded(j) || !expanded.has(j.id)) continue
+      if (!loading.has(j.id) && !(j.id in loadErrors)) void loadResult(j.id)
+    }
+  })
   const expandedJobs = $derived(history.filter((j) => j.id !== null && expanded.has(j.id)))
 
   // kind/state filter: 19 entries and 6 failures made the scan manual
@@ -191,6 +201,9 @@
   const filteredHistory = $derived(
     entries.filter((j) => {
       if (kindFilter !== 'all' && j.kind !== kindFilter) return false
+      // a run listed without its results can be either, so both filters keep
+      // it, also once they are loaded: an opened row must not vanish
+      if (j.state === 'done' && j.result_omitted && ['partial', 'done'].includes(stateFilter)) return true
       if (stateFilter === 'partial') return isPartial(j)
       // "done" means clean-done: a DONE with failed outcomes is its own
       // partial state (round-6: the done filter hid the failures it held)
@@ -303,7 +316,7 @@
             <WorkProgress progress={p} {stale} detail {targetVmaf} sourceBytes={movies.find((m) => m.path === p?.path)?.size ?? null} />
           {:else if job.state === 'queued' && queuedNote(job)}
             <div class="mono dim note">{queuedNote(job)}</div>
-          {:else if job.result_omitted && !job.error}
+          {:else if unloaded(job) && !job.error}
             <div class="mono dim note">per-file results are not in this list; DETAIL loads them</div>
           {:else if job.state === 'done' && failedOutcomeNote(job)}
             {@const note = failedOutcomeNote(job)}
@@ -320,7 +333,7 @@
 
           {#if job.id !== null && expanded.has(job.id)}
             <div class="detail">
-              {#if job.result_omitted}
+              {#if unloaded(job)}
                 <div class="d-block">
                   <span class="legend">WHAT IT DID</span>
                   {#if loadErrors[job.id]}
@@ -382,7 +395,7 @@
                    a disclosure, for bug reports, not in the operator's way -->
               <details class="d-block">
                 <summary class="legend">TECHNICAL DETAILS</summary>
-                <pre class="mono">{JSON.stringify({ payload: job.payload, result: job.result_omitted ? 'not loaded' : job.result }, null, 2)}</pre>
+                <pre class="mono">{JSON.stringify({ payload: job.payload, result: unloaded(job) ? 'not loaded' : job.result }, null, 2)}</pre>
               </details>
             </div>
           {/if}

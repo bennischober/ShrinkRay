@@ -76,6 +76,33 @@ describe('JobsPage render', () => {
     load.mockRestore()
   })
 
+  it('an open DETAIL loads the results when its run becomes an older one', async () => {
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job())
+    const onopenMovie = vi.fn()
+    const { container, rerender } = render(JobsPage, { props: { history: [job()], onopenMovie } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(container.querySelectorAll('.d-row')).toHaveLength(1)
+    expect(load).not.toHaveBeenCalled()
+
+    await rerender({ history: [job(listed)], onopenMovie })
+    await vi.waitFor(() => expect(container.querySelectorAll('.d-row')).toHaveLength(1))
+    await rerender({ history: [job(listed)], onopenMovie })
+    expect(load).toHaveBeenCalledExactlyOnceWith(1)
+    load.mockRestore()
+  })
+
+  it.each(['partial', 'done'])('the %s filter keeps a run it cannot judge, also once loaded', async (state) => {
+    const failed = { result: { outcomes: [{ movie: 'broken.mkv', state: state === 'done' ? 'failed' : 'encoded' }] } }
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job(failed))
+    sessionStorage.setItem('ms.jobsState', state)
+    const { container } = render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    expect(container.querySelectorAll('.entry')).toHaveLength(1)
+    await fireEvent.click(screen.getByText('DETAIL'))
+    await vi.waitFor(() => expect(container.querySelectorAll('.d-row')).toHaveLength(1))
+    expect(container.querySelectorAll('.entry')).toHaveLength(1)
+    load.mockRestore()
+  })
+
   it('an older run that failed still says why', () => {
     const failed = { ...listed, state: 'failed', error: 'the disk is full' } as const
     render(JobsPage, { props: { history: [job(failed)], onopenMovie: vi.fn() } })
