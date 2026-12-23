@@ -920,9 +920,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     """Checks the library's health: db reality vs disk reality.
 
     Composes existing primitives into one report (B6): dead paths,
-    soft-missing counters, encode rows whose output vanished, swapped files
-    whose original was restored or whose cataloged encode changed before a scan
-    read them, sources that no longer probe cleanly, orphaned outputs (an encode row's output
+    soft-missing counters, encode rows whose output vanished, cataloged
+    encodes whose original was put back or that changed since that scan,
+    sources that no longer probe cleanly, orphaned outputs (an encode row's output
     file whose source row is gone), the interrupted-swap states (issue
     #774) - a missing source with its retained original AND staging copy,
     and a staging copy silent past the scratch floor beside a present
@@ -1111,7 +1111,9 @@ def _stale_catalog_findings(
     from then on the ledger row is history, which doctor leaves alone (the
     maintainer's decision on issue #706). An encode that was replaced or edited
     is reported while the row still holds the swap's encode. Once a scan has
-    recorded another version, further changes to it are ordinary ones.
+    recorded another version, further changes to it are ordinary ones. Before
+    the first scan after the swap nothing is reported: the row still holds the
+    original, which is what a restore puts back.
 
     Args:
         connection (sqlite3.Connection): The database connection.
