@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { humanizeError, failedOutcomeNote, type Job, type JobOutcome, type Movie } from '../api'
+  import { api, humanizeError, failedOutcomeNote, type Job, type JobOutcome, type Movie } from '../api'
   import { bytes, crf, duration, eta, groupJobs, isStageRow, kindWord, reasonText, relative, resultSummary, span, stateWord, timeColumns, vmaf } from '../format'
   import { fileProgressFor, progressEta } from '../progress.svelte'
   import EmptyState from '../components/EmptyState.svelte'
@@ -49,6 +49,26 @@
     const el = document.querySelector<HTMLElement>(`.entry[data-job-id="${id}"]`)
     el?.scrollIntoView({ block: 'center' })
   })
+
+  // the per-file results of older runs, which the list leaves out: loaded when
+  // the row is opened, kept because a finished run never changes
+  let loadedResults = $state<Record<number, Job['result']>>({})
+  let loadErrors = $state<Record<number, string>>({})
+  const entries = $derived(
+    history.map((j) =>
+      j.id !== null && j.result_omitted && j.id in loadedResults
+        ? { ...j, result: loadedResults[j.id], result_omitted: false }
+        : j,
+    ),
+  )
+  async function loadResult(id: number) {
+    delete loadErrors[id]
+    try {
+      loadedResults[id] = (await api.job(id)).result
+    } catch (e) {
+      loadErrors[id] = e instanceof Error ? e.message : String(e)
+    }
+  }
 
   const progress = (job: Job) => fileProgressFor(job.id)
 
@@ -109,6 +129,8 @@
    * control, so the dashboard renders no RETRY). The helper
    * lives in api.ts (shared with the detail trail). */
   function stateClass(job: Job): string {
+    // failed work may be in the results that are not loaded yet
+    if (job.state === 'done' && job.result_omitted) return 'dim'
     if (job.state === 'done') {
       // a DONE with failed outcomes is a warning, not a confirmation —
       // teal would say "clean" while the row says PARTIAL
@@ -124,7 +146,10 @@
     if (id === null) return
     const next = new Set(expanded)
     if (next.has(id)) next.delete(id)
-    else next.add(id)
+    else {
+      next.add(id)
+      if (entries.find((j) => j.id === id)?.result_omitted) void loadResult(id)
+    }
     expanded = next
   }
   const expandedJobs = $derived(history.filter((j) => j.id !== null && expanded.has(j.id)))
@@ -164,7 +189,7 @@
     ((j.result as { errors?: string[] } | null)?.errors ?? [])
 
   const filteredHistory = $derived(
-    history.filter((j) => {
+    entries.filter((j) => {
       if (kindFilter !== 'all' && j.kind !== kindFilter) return false
       if (stateFilter === 'partial') return isPartial(j)
       // "done" means clean-done: a DONE with failed outcomes is its own
@@ -278,6 +303,8 @@
             <WorkProgress progress={p} {stale} detail {targetVmaf} sourceBytes={movies.find((m) => m.path === p?.path)?.size ?? null} />
           {:else if job.state === 'queued' && queuedNote(job)}
             <div class="mono dim note">{queuedNote(job)}</div>
+          {:else if job.result_omitted && !job.error}
+            <div class="mono dim note">per-file results are not in this list; DETAIL loads them</div>
           {:else if job.state === 'done' && failedOutcomeNote(job)}
             {@const note = failedOutcomeNote(job)}
             <div class="mono error">
@@ -293,6 +320,16 @@
 
           {#if job.id !== null && expanded.has(job.id)}
             <div class="detail">
+              {#if job.result_omitted}
+                <div class="d-block">
+                  <span class="legend">WHAT IT DID</span>
+                  {#if loadErrors[job.id]}
+                    <div class="mono error">the per-file results could not be loaded: {loadErrors[job.id]}</div>
+                  {:else}
+                    <div class="mono dim">loading the per-file results…</div>
+                  {/if}
+                </div>
+              {/if}
               {#if outcomesOf(job).length > 0}
                 <div class="d-block">
                   <span class="legend">WHAT IT DID</span>
@@ -345,7 +382,7 @@
                    a disclosure, for bug reports, not in the operator's way -->
               <details class="d-block">
                 <summary class="legend">TECHNICAL DETAILS</summary>
-                <pre class="mono">{JSON.stringify({ payload: job.payload, result: job.result }, null, 2)}</pre>
+                <pre class="mono">{JSON.stringify({ payload: job.payload, result: job.result_omitted ? 'not loaded' : job.result }, null, 2)}</pre>
               </details>
             </div>
           {/if}

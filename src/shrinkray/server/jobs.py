@@ -20,6 +20,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
@@ -75,11 +76,12 @@ def partial_output_path(target: Path) -> Path:
 # counted on their own.
 JOB_RETENTION = 100
 
-# how much result data the history window serves. A run stores an entry per
-# file, about 200 bytes, so 100 kept runs over 5000 files are 55 MB: too much
-# for a list the dashboard loads again at every job change. The window ends
-# with the run that reaches this size; older ones stay readable by id.
-SERVED_RESULT_BYTES = 2 * 1024 * 1024
+# how much result data of one kind of run the job list carries. A run stores an
+# entry per file, about 200 bytes, so 100 kept runs over 5000 files are 55 MB:
+# too much for a list the dashboard loads again at every job change. Once the
+# newer runs of its kind hold this much, a run is listed without its results;
+# `JobQueue.get` still returns them.
+SERVED_RESULT_BYTES = 512 * 1024
 
 # the engine's live-progress callback: stage detail and counters, never persisted
 ProgressCallback = Callable[[dict], None]
@@ -191,6 +193,8 @@ class Job:
         state (JobState): The current lifecycle state.
         result (dict | None): The engine summary after completion.
         error (str | None): The failure message if the job failed.
+        result_omitted (bool): True when `result` was left out of the list the
+            job comes from (`JobQueue.all_jobs`); `JobQueue.get` has it.
     """
 
     kind: JobKind
@@ -202,6 +206,7 @@ class Job:
     created_at: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
+    result_omitted: bool = False
 
     def to_dict(self) -> dict:
         """Returns the job as a JSON-able dictionary (for the API/UI).
@@ -219,6 +224,7 @@ class Job:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "result_omitted": self.result_omitted,
         }
 
 
@@ -1005,9 +1011,9 @@ class JobQueue:
         newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
-        large library would put thousands of rows into every snapshot. Runs
-        are bounded by ``SERVED_RESULT_BYTES`` as well: a run is left out
-        once the newer ones hold that much result data.
+        large library would put thousands of rows into every snapshot. Every
+        run in the window is listed, an older one without its results
+        (``SERVED_RESULT_BYTES``, `Job.result_omitted`).
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
@@ -1021,23 +1027,20 @@ class JobQueue:
         with self._conn_gate():
             rows = self._connection.execute(
                 """
-                SELECT * FROM jobs
+                SELECT id, kind, payload, state, NULL AS result, error, created_at,
+                       started_at, finished_at, stage,
+                       LENGTH(COALESCE(result, '')) AS result_size
+                  FROM jobs
                  WHERE state IN ('queued', 'running')
                     OR id IN (
                         SELECT id FROM (
-                            SELECT id,
-                                   ROW_NUMBER() OVER newest_first AS position,
-                                   SUM(LENGTH(COALESCE(result, ''))) OVER (
-                                       newest_first
-                                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                                   ) AS newer_bytes
+                            SELECT id, ROW_NUMBER() OVER (
+                                       PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
+                                       ORDER BY id DESC
+                                   ) AS position
                               FROM jobs
                              WHERE stage = 0 AND state NOT IN ('queued', 'running')
-                            WINDOW newest_first AS (
-                                PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
-                                ORDER BY id DESC
-                            )
-                        ) WHERE position <= ? AND COALESCE(newer_bytes, 0) < ?
+                        ) WHERE position <= ?
                     )
                     OR id IN (
                         SELECT id FROM jobs
@@ -1047,9 +1050,27 @@ class JobQueue:
                     )
                  ORDER BY id DESC
                 """,
-                (limit, SERVED_RESULT_BYTES, stage_cutoff(), limit),
+                (limit, stage_cutoff(), limit),
             ).fetchall()
-        return [_row_to_job(row) for row in rows]
+            served = [_row_to_job(row) for row in rows]
+            newer_bytes: Counter[tuple[str, int, bool]] = Counter()
+            for job, row in zip(served, rows, strict=True):
+                like = (row["kind"], row["stage"], "watcher" in job.payload)
+                job.result_omitted = (
+                    row["result_size"] > 0 and newer_bytes[like] >= SERVED_RESULT_BYTES
+                )
+                newer_bytes[like] += row["result_size"]
+            results = dict(
+                self._connection.execute(
+                    "SELECT id, result FROM jobs "
+                    "WHERE result IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([job.id for job in served if not job.result_omitted]),),
+                ).fetchall()
+            )
+        for job in served:
+            if job.id in results:
+                job.result = json.loads(results[job.id])
+        return served
 
     def get(self, job_id: int) -> Job | None:
         """Returns one job by id.

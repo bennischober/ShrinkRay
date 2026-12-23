@@ -13,6 +13,9 @@ export interface Job {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
+  /** the job list left `result` out of an older run (issue #799): `api.job`
+   * has it. Until it is loaded, nothing says whether the run is clean */
+  result_omitted?: boolean
 }
 
 /** Extract the movie targets a job operated on (multi-directory aware).

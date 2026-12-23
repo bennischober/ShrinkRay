@@ -1761,23 +1761,39 @@ class TestJobs(unittest.TestCase):
         stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         self.assertEqual(stored, 101)
 
-    def test_large_results_are_kept_but_not_all_served(self):
+    def _finished(self, kind: jobs.JobKind, result: dict, **payload) -> int:
+        """Runs one job to its end and returns its id."""
+        run = self.queue.enqueue(jobs.Job(kind=kind, payload=payload))
+        self.queue.take_next()
+        self.queue.finish(run, result)
+        return run.id
+
+    def test_every_run_is_listed_and_only_the_newest_results_of_a_kind_are_sent(self):
         """Issue #799: a run over a large library stores an entry per file. A
         hundred kept runs would put tens of megabytes into every snapshot, so
-        the window ends once the newer runs hold enough result data."""
-        runs = []
-        for i in range(4):
-            run = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": i}))
-            self.queue.take_next()
-            self.queue.finish(run, {"outcomes": ["x" * 400]})
-            runs.append(run.id)
-        for budget, served in ((10_000, runs), (600, runs[2:]), (1, runs[3:])):
+        an older run comes without them and says so."""
+        big = ["x" * 400]
+        scan = self._finished(jobs.JobKind.SCAN, {"movies": 1}, n=0)
+        plans = [self._finished(jobs.JobKind.PLAN, {"plans": big}, n=n) for n in range(4)]
+        encodes = [self._finished(jobs.JobKind.ENCODE, {"outcomes": big}, n=n) for n in range(4)]
+        one_file = self._finished(jobs.JobKind.ENCODE, {"outcomes": []}, watcher=True)
+        failed = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": 9}))
+        self.queue.take_next()
+        self.queue.fail(failed, "the mount went away")
+        runs = [scan, *plans, *encodes, one_file, failed.id]
+        for budget, sent in ((10_000, 4), (600, 2), (1, 1)):
             with (
                 self.subTest(budget=budget),
                 mock.patch.object(jobs, "SERVED_RESULT_BYTES", budget),
             ):
-                self.assertEqual(sorted(job.id for job in self.queue.all_jobs()), served)
-        self.assertEqual(self.queue.get(runs[0]).result, {"outcomes": ["x" * 400]})
+                listed = {job.id: job for job in self.queue.all_jobs()}
+                self.assertEqual(sorted(listed), runs)
+                omitted = [i for i, job in listed.items() if job.to_dict()["result_omitted"]]
+                self.assertEqual(sorted(omitted), [*plans[: 4 - sent], *encodes[: 4 - sent]])
+                for run in runs:
+                    stored = self.queue.get(run)
+                    self.assertFalse(stored.result_omitted)
+                    self.assertEqual(listed[run].result, None if run in omitted else stored.result)
 
     def test_a_stage_row_past_the_age_window_is_not_served(self):
         """The window ends at the same age as the retention, also when no

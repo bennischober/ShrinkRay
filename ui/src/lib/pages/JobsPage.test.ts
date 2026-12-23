@@ -13,7 +13,7 @@ vi.mock('../progress.svelte', async (importOriginal) => {
     progressEta: (view: { etaSeconds?: number | null } | null) => view?.etaSeconds ?? null,
   }
 })
-import type { Job, Movie } from '../api'
+import { api, type Job, type Movie } from '../api'
 
 /** The jobs page is the audit trail — the render test pins the contract a
  * reader depends on: the legend count, the absence of steering controls, the
@@ -54,6 +54,43 @@ describe('JobsPage render', () => {
   afterEach(() => {
     cleanup()
     sessionStorage.clear() // the page remembers its filter for the session
+  })
+
+  // an older run of a large library comes without its per-file results
+  const listed = { result: null, result_omitted: true }
+
+  it('a run without its results is not shown as a clean done, and DETAIL loads them', async () => {
+    const full = { result: { outcomes: [{ movie: 'broken.mkv', state: 'failed', error: 'boom' }] } }
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job(full))
+    const { container } = render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    expect(screen.getByText('per-file results are not in this list; DETAIL loads them')).toBeTruthy()
+    expect(container.querySelector('.state .badge.ok')).toBeNull()
+
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledExactlyOnceWith(1)
+    await vi.waitFor(() => expect(container.querySelector('.entry.partial')).not.toBeNull())
+    expect(screen.getByText(/1 of 1 failed: broken.mkv/)).toBeTruthy()
+    await fireEvent.click(screen.getByText('HIDE'))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(1)
+    load.mockRestore()
+  })
+
+  it('an older run that failed still says why', () => {
+    const failed = { ...listed, state: 'failed', error: 'the disk is full' } as const
+    render(JobsPage, { props: { history: [job(failed)], onopenMovie: vi.fn() } })
+    expect(screen.getByText(/disk is full/)).toBeTruthy()
+  })
+
+  it('says when the results of an older run cannot be loaded, and tries again', async () => {
+    const load = vi.spyOn(api, 'job').mockRejectedValue(new Error('server is gone'))
+    render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(await screen.findByText(/could not be loaded: server is gone/)).toBeTruthy()
+    await fireEvent.click(screen.getByText('HIDE'))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(2)
+    load.mockRestore()
   })
 
   it('renders the audit-trail legend and every history row', () => {
