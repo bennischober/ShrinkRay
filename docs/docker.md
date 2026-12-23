@@ -190,7 +190,9 @@ the killed run's encode lock left to its heartbeat.
    encoded again only by the boot backlog (`app.auto_backlog`, which runs after the
    restored jobs) or by the watcher once the file changes.
    With the variable set the encodes write nothing under the library, not even an
-   encode lock file: they take the output folder's slot. The one exception is a swap
+   encode lock file: they take the slots of the output folder and of the subfolder the
+   output lands in, so a killed encode can leave a `.shrinkray_encode.lock` in either; an
+   encode into that folder takes it over once it has been silent for five minutes. The one exception is a swap
    an earlier in-place run left interrupted: putting that source back still happens
    in its own folder, under that folder's lock, whatever the variable says. A manual in-place
    `shrinkray encode` run on a writable library is therefore not coordinated with

@@ -1,9 +1,11 @@
 """CLI command tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
 import contextlib
+import errno
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -2108,12 +2110,228 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual((self.out / output).read_bytes(), encode, self.messages)
 
-    def _probed_as(self, codec: str | None):
-        """ffprobe's answer for the file at the output path (None: unreadable)."""
-        if codec is None:
-            return patch("shrinkray.service.run_ffprobe", side_effect=RuntimeError("bad file"))
+    def test_two_folder_a_link_never_leads_the_output_to_a_hidden_place(self) -> None:
+        """The scan ignores dot folders and other file types. A second link to
+        the same file there, or a file kept there, is not where the library
+        shows the film."""
+        hidden = self.library / ".trash"
+        hidden.mkdir()
+        disk = self.root / "disk2"
+        disk.mkdir()
+        for name in ("p.mkv", "q.mkv"):
+            (disk / name).write_bytes(name.encode() * 20)
+        (hidden / "kept.mkv").write_bytes(b"k" * 100)
+        try:
+            (hidden / "p.mkv").symlink_to(disk / "p.mkv")
+            (self.library / "A" / "p-film.mkv").symlink_to(disk / "p.mkv")
+            (self.library / "A" / "q.bak").symlink_to(disk / "q.mkv")
+            (self.library / "A" / "q-film.mkv").symlink_to(disk / "q.mkv")
+            (self.library / "A" / "stored.mkv").symlink_to(hidden / "kept.mkv")
+            # a second name of a film the library shows anyway
+            (self.library / "A" / "again.mkv").symlink_to(self.movie_b)
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        for argument in (self.library, self.library / "**" / "*.mkv"):
+            with self.subTest(argument=argument):
+                shutil.rmtree(self.out, ignore_errors=True)
+                result, _calls = self._encode("encode", str(argument), str(self.out), "--quality")
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(
+                    sorted(p.relative_to(self.out).as_posix() for p in self.out.rglob("*.*")),
+                    ["A/p-film.mkv", "A/q-film.mkv", "A/stored.mkv", "A/x.mkv", "B/x.mkv"],
+                )
+
+    def test_two_folder_one_unusable_output_folder_does_not_end_the_run(self) -> None:
+        """A folder the output filesystem refuses costs its own files: the
+        others are encoded, and the run still ends with an error."""
+        self.out.mkdir()
+        (self.out / "A").write_bytes(b"a file where the folder should be")
+        for extra in ([], ["--replace"]):
+            with self.subTest(extra=extra):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality", *extra
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(calls, [self.movie_b])
+                self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+                self.assertIn("could not use", "\n".join(self.messages))
+                self.assertEqual(self.movie_a.read_bytes(), b"a" * 100)
+                (self.out / "B" / "x.mkv").unlink(missing_ok=True)
+
+    def test_two_folder_one_busy_output_folder_does_not_end_the_run(self) -> None:
+        from shrinkray.engine.lock import guard_encodes
+
+        with guard_encodes(self.out / "A", holder="another"):
+            result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [self.movie_b])
+        self.assertIn("Encoded 1 file(s), skipped 1, failed 0", result.output)
+        self.assertIn("another encoder", "\n".join(self.messages))
+
+    def test_two_folder_a_busy_output_directory_ends_the_run(self) -> None:
+        """Every file needs the output directory itself: nothing to go on with,
+        whether the first file lands in it or in a folder below."""
+        from shrinkray.engine.lock import guard_encodes
+
+        for first in ("A/x.mkv", "0.mkv"):
+            (self.library / first).write_bytes(b"0" * 100)
+            with self.subTest(first=first), guard_encodes(self.out, holder="another"):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality"
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(calls, [])
+                self.assertNotIn("not encoded", "\n".join(self.messages))
+
+    def test_two_folder_leaves_no_empty_folders(self) -> None:
+        """A file that is not encoded, or swapped into the library, leaves
+        nothing below the output folder. A folder that was there stays."""
+        from shrinkray.engine.plan import QualityResult
+
+        deep = self.library / "C" / "D"
+        deep.mkdir(parents=True)
+        (deep / "y.mkv").write_bytes(b"y" * 100)
+        (self.out / "B").mkdir(parents=True)
+
+        def skipped(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                skipped_reason="resolution too low",
+                input_size=100,
+            )
+
+        for extra, fake in (([], skipped), (["--replace"], None)):
+            with self.subTest(extra=extra):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality", *extra, fake=fake
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(list(self.out.rglob("*")), [self.out / "B"])
+
+    def test_two_folder_an_encode_that_cannot_be_moved_is_a_failure(self) -> None:
+        """Hours of work are gone: the run must not report success."""
+        db_file = self.root / "metadata.db"
+        broken = OSError(errno.EIO, "input/output error")
+        for extra in ([], ["--overwrite"]):
+            with (
+                self.subTest(extra=extra),
+                patch("shrinkray.service.os.link", side_effect=broken),
+                patch("shrinkray.service.os.rename", side_effect=broken),
+                patch("shrinkray.service.os.replace", side_effect=broken),
+            ):
+                result, _calls = self._encode(
+                    "encode",
+                    str(self.movie_a),
+                    str(self.out),
+                    "--db",
+                    str(db_file),
+                    "--quality",
+                    *extra,
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("Encoded 0 file(s), skipped 0, failed 1", result.output)
+                self.assertIn("could not be moved", "\n".join(self.messages))
+                self.assertEqual([p.name for p in self.out.iterdir()], [])
+                with contextlib.closing(db.connect(db_file)) as connection:
+                    row = connection.execute(
+                        "SELECT output_file, outcome FROM encodes ORDER BY id DESC"
+                    ).fetchone()
+                self.assertEqual((row["output_file"], row["outcome"]), (None, "discarded"))
+
+    @contextlib.contextmanager
+    def _probed_as(self, codec: str | None, seconds: "dict[Path, float] | None" = None):
+        """ffprobe's answers: the codec of the file at the output path (None:
+        unreadable) and the running times (every other file: 100 s)."""
         streams = [{"codec_type": "video", "codec_name": codec}]
-        return patch("shrinkray.service.run_ffprobe", return_value={"streams": streams})
+        times = {path.resolve(): value for path, value in (seconds or {}).items()}
+
+        def duration(path):
+            return times.get(Path(path).resolve(), 100.0)
+
+        with (
+            patch("shrinkray.service.run_ffprobe", return_value={"streams": streams})
+            if codec is not None
+            else patch("shrinkray.service.run_ffprobe", side_effect=RuntimeError("bad file")),
+            patch("shrinkray.service.probe_duration", side_effect=duration),
+            patch("shrinkray.engine.pipeline.probe_duration_seconds", side_effect=duration),
+        ):
+            yield
+
+    def _record(self, db_file: Path, movie: Path, output: Path) -> None:
+        """Records `output` as the encode of `movie`."""
+        from shrinkray import service
+
+        with contextlib.closing(db.connect(db_file)) as connection:
+            db.add_encode(
+                connection,
+                service.ensure_file_row(connection, movie),
+                "VMAF>95",
+                "svt_av1",
+                100,
+                output.stat().st_size,
+                50.0,
+                output_file=str(output.resolve()),
+            )
+
+    def test_two_folder_overwrite_keeps_an_av1_file_of_another_film(self) -> None:
+        """AV1 alone does not prove an earlier output of this file: an in-place
+        encode is the library file itself, and may be the only copy."""
+        from shrinkray import service
+
+        other = self.root / "other"
+        other.mkdir()
+        target = other / "x.mkv"
+        cases = ("another running time", "cataloged", "encoded in place", "another file's output")
+        for case in cases:
+            with self.subTest(case=case):
+                target.write_bytes(b"another film")
+                db_file = self.root / f"{len(case)}.db"
+                extra = [] if case == "another running time" else ["--db", str(db_file)]
+                if case == "cataloged":
+                    with contextlib.closing(db.connect(db_file)) as connection:
+                        service.ensure_file_row(connection, target)
+                elif case == "encoded in place":
+                    self._record(db_file, target, target)
+                elif extra:
+                    self._record(db_file, self.movie_b, target)
+                seconds = {} if extra else {target: 200.0}
+                with self._probed_as("av1", seconds):
+                    result, calls = self._encode(
+                        "encode",
+                        str(self.movie_a),
+                        str(other),
+                        "--overwrite",
+                        "--quality",
+                        *extra,
+                    )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [])
+                self.assertEqual(target.read_bytes(), b"another film")
+                self.assertIn("kept, also with --overwrite", "\n".join(self.messages))
+
+    def test_two_folder_overwrite_replaces_the_recorded_output_of_a_changed_source(self) -> None:
+        """The database knows the file as this source's own encode, so another
+        release with another running time replaces it."""
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        target.write_bytes(b"an earlier output")
+        db_file = self.root / "metadata.db"
+        self._record(db_file, self.movie_a, target)
+        with self._probed_as("av1", {target: 200.0}):
+            result, _calls = self._encode(
+                "encode",
+                str(self.movie_a),
+                str(self.out),
+                "--overwrite",
+                "--quality",
+                "--db",
+                str(db_file),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv", self.messages)
 
     def test_two_folder_overwrite_never_replaces_a_source(self) -> None:
         """Issue #837: no output path may be another source file. ShrinkRay

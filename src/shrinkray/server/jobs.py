@@ -2045,9 +2045,16 @@ def _encode_measured(
                 declined_error: str | None = None
                 if partial_output is not None:
                     if outcome.encoded:
-                        reason = publish_output(
-                            partial_output, target, overwrite=bool(payload.get("overwrite"))
-                        )
+                        try:
+                            reason = publish_output(
+                                connection,
+                                movie,
+                                partial_output,
+                                target,
+                                overwrite=bool(payload.get("overwrite")),
+                            )
+                        except OSError as e:
+                            reason = str(e)
                         if reason is not None:
                             from shrinkray import db
 

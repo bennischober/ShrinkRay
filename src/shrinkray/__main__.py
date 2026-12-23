@@ -31,7 +31,13 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes, restore_interrupted_source, try_encode_slot
+from shrinkray.engine.lock import (
+    EncodeBusyError,
+    EncodeSlotUnavailableError,
+    guard_encodes,
+    restore_interrupted_source,
+    try_encode_slot,
+)
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
@@ -77,6 +83,7 @@ from shrinkray.service import (
     publish_output,
     record_plan,
     record_quality_results,
+    removing_empty_folders,
 )
 
 app = typer.Typer(
@@ -298,7 +305,10 @@ def encode(
         False, "--dry-run", help="Show what would be encoded without encoding."
     ),
     overwrite: bool = typer.Option(
-        False, "--overwrite", help="Re-encode files even if the output already exists."
+        False,
+        "--overwrite",
+        help="Re-encode files even if the output already exists. Only an earlier output "
+        "of the same file is replaced.",
     ),
     quality: bool = typer.Option(
         True,
@@ -481,7 +491,9 @@ def encode(
             layout = MirroredLayout.of(
                 output_dir,
                 [files[0] if named_file else root],
-                {} if named_file else linked_sources(path, root, files),
+                {}
+                if named_file
+                else linked_sources(path, root, files, config.extensions, exclude=output_dir),
             )
         _, movies, _ = scan_movies(
             root, config, connection=connection, exclude=output_dir, files=files, walked=walked
@@ -826,9 +838,31 @@ def _record_encodes(
                             )
                         else:
                             targets = output_slots(output_dir, target)
-                        with contextlib.ExitStack() as slots:
-                            for slot_dir in targets:
-                                slots.enter_context(guard_encodes(slot_dir, holder="encode-cli"))
+                        with (
+                            removing_empty_folders(output_dir, target),
+                            contextlib.ExitStack() as slots,
+                        ):
+                            try:
+                                for slot_dir in targets:
+                                    slots.enter_context(
+                                        guard_encodes(slot_dir, holder="encode-cli")
+                                    )
+                            except EncodeBusyError as e:
+                                landing = target.parent.resolve()
+                                if slot_dir != landing or landing == output_dir.resolve():
+                                    raise
+                                # only the files of this one folder need it: a
+                                # name the output filesystem refuses, or another
+                                # run in there, must not end the whole run
+                                log_error(f"'{movie.name}' not encoded: {e}")
+                                if isinstance(e, EncodeSlotUnavailableError):
+                                    failed_count += 1
+                                else:
+                                    skipped_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
                             if layout is not None:
                                 try:
                                     if replace:
@@ -906,8 +940,18 @@ def _record_encodes(
                                 else:
                                     outcome = None
                                 swapped = True
+                                unmoved = False
                                 if layout is not None and not replace:
-                                    reason = publish_output(written, target, overwrite=overwrite)
+                                    try:
+                                        reason = publish_output(
+                                            connection, movie, written, target, overwrite=overwrite
+                                        )
+                                    except OSError as e:
+                                        # hours of work are gone: a failure,
+                                        # where a file that is kept at the
+                                        # output path is a skip
+                                        reason = str(e)
+                                        unmoved = True
                                     if reason is not None:
                                         log_error(f"'{movie.name}': {reason}")
                                         swapped = False
@@ -951,6 +995,9 @@ def _record_encodes(
                                     # skip below, as the job classifies it
                                     failed_count += 1
                                     left_missing += 1
+                                    bytes_after += result.input_size
+                                elif unmoved:
+                                    failed_count += 1
                                     bytes_after += result.input_size
                                 else:
                                     # a DECLINED swap keeps the source, exactly

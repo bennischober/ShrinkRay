@@ -7,6 +7,7 @@ presentation logic — the CLI prints, this module decides and records.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -36,6 +37,8 @@ from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from shrinkray.config import Conf
     from shrinkray.engine.plan import QualityResult
 
@@ -823,18 +826,59 @@ def output_slots(output_dir: Path, target: Path) -> list[Path]:
     return sorted({output_dir.resolve(), target.parent.resolve()})
 
 
-def _overwrite_refusal(target: Path) -> str | None:
-    """Why `--overwrite` must not replace the file at `target`, or None.
+@contextlib.contextmanager
+def removing_empty_folders(output_dir: Path, target: Path) -> Iterator[None]:
+    """Removes the folders made for `target` meanwhile, unless they are in use.
 
-    `--overwrite` re-encodes an earlier output. Another source at that path
-    would be gone with no original kept (invariants 1 and 3). ShrinkRay writes
-    AV1 only and never takes AV1 as a source, so the codec tells them apart.
+    Taking the slot of the folder a file lands in creates it. A file that is
+    then skipped, or swapped into the library, leaves nothing there.
 
     Args:
+        output_dir (Path): The run's output folder, which always stays.
+        target (Path): The output path below it.
+
+    Yields:
+        None: The body takes and releases the slots.
+    """
+    missing = [
+        folder
+        for folder in target.parents
+        if folder != output_dir
+        and folder.is_relative_to(output_dir)
+        and not os.path.lexists(folder)
+    ]
+    try:
+        yield
+    finally:
+        for folder in missing:  # the deepest first
+            try:
+                folder.rmdir()
+            except OSError:
+                break  # it holds a file, or was never made
+
+
+def _overwrite_refusal(
+    connection: sqlite3.Connection | None, movie: Path, target: Path
+) -> str | None:
+    """Why `--overwrite` must not replace the file at `target`, or None.
+
+    `--overwrite` re-encodes this movie's earlier output. Any other file at
+    that path would be gone with no original kept (invariants 1 and 3). An
+    earlier output is AV1, since ShrinkRay writes nothing else. AV1 alone is no
+    proof: an in-place encode is the library file itself. So the database
+    decides where it knows the file, and the running time where it does not.
+    What stays open is a file of the same film and length, encoded in place,
+    that this run's database does not know (or without one): the README names it.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
         target (Path): The output path.
 
     Returns:
-        str | None: The reason, or None when the path is free or holds AV1.
+        str | None: The reason, or None when the path is free or holds this
+            movie's earlier output.
     """
     if not os.path.lexists(target):
         return None
@@ -844,13 +888,53 @@ def _overwrite_refusal(target: Path) -> str | None:
         found = f"a file that cannot be read ({e})"
     else:
         codec = video.get("codec_name") if video else None
-        if codec == "av1":
+        if codec != "av1":
+            found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
+        elif (other := _not_an_output_of(connection, movie, target)) is None:
             return None
-        found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
+        else:
+            found = other
     return (
         f"the output path '{target}' holds {found}; it is kept, also with "
         "--overwrite - move it away to have the file encoded there"
     )
+
+
+def _not_an_output_of(
+    connection: sqlite3.Connection | None, movie: Path, target: Path
+) -> str | None:
+    """Says what the AV1 file at `target` is, unless it is an encode of `movie`.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        target (Path): The output path; a file stands there.
+
+    Returns:
+        str | None: What the file is, or None for an encode of `movie`.
+    """
+    from shrinkray.engine.pipeline import durations_match
+
+    if connection is not None:
+        real = target.resolve()
+        try:
+            size = real.stat().st_size
+        except OSError as e:
+            return f"a file that cannot be read ({e})"
+        encode = db.latest_ancestry(connection, str(real), size)
+        source = db.get_file_by_path(connection, movie)
+        if encode is not None:
+            if source is not None and encode["file_id"] == source["id"]:
+                return None
+            return "the encode of another file"
+        if db.get_file_by_path(connection, real) is not None:
+            return "a file of the library in the database"
+    if probe_duration(target) is None or probe_duration(movie) is None:
+        return "a file whose running time could not be compared with the source's"
+    if not durations_match(movie, target):
+        return "a file with another running time than the source"
+    return None
 
 
 def claim_target(
@@ -879,7 +963,7 @@ def claim_target(
         TargetOccupied: `target` holds a file this job must not replace, or
             the stale partial cannot be removed.
     """
-    reason = _overwrite_refusal(target) if overwrite else occupied_reason(connection, movie, target)
+    reason = (_overwrite_refusal if overwrite else occupied_reason)(connection, movie, target)
     if reason is not None:
         raise TargetOccupied(reason)
     clear_stale_partial(target)
@@ -905,30 +989,43 @@ def clear_stale_partial(target: Path) -> None:
         log(f"Removed the interrupted partial output '{partial}'")
 
 
-def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | None:
+def publish_output(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    partial: Path,
+    target: Path,
+    *,
+    overwrite: bool,
+) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
     Runs under the encode slot, right after the record. With `overwrite` the
-    move replaces an earlier output, never another source (_overwrite_refusal,
-    asked again because the encode took hours). Without it the move never
+    move replaces this movie's earlier output, never another file
+    (_overwrite_refusal, asked again because the encode took hours). Without it the move never
     replaces a file: a hard link fails when `target` exists,
     and where the filesystem has no hard links, the name is checked and the
     file renamed (no other ShrinkRay encoder writes this name meanwhile; the
     slot holds the folder).
 
     Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path.
         overwrite (bool): The explicit opt-in to replace an earlier output.
 
     Returns:
-        str | None: None once the output stands at `target`; otherwise why it
-            does not (the partial is then removed, so nothing half-claimed
-            stays behind).
+        str | None: None once the output stands at `target`; otherwise which
+            file was kept there instead. The partial is then removed, so
+            nothing half-claimed stays behind.
+
+    Raises:
+        OSError: The move itself failed, and the partial is removed too.
     """
     try:
         if overwrite:
-            refusal = _overwrite_refusal(target)
+            refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
                 discard_partial(partial)
                 return refusal
@@ -944,12 +1041,14 @@ def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | Non
             os.rename(partial, target)
             return None
     except FileExistsError:
-        reason = (
+        discard_partial(partial)
+        return (
             f"a file appeared at the output path '{target}' during the encode; "
             "it is kept, never overwritten"
         )
     except OSError as e:
-        reason = f"the output could not be moved to '{target}': {e}"
+        discard_partial(partial)
+        raise OSError(f"the output could not be moved to '{target}': {e}") from e
     else:
         # the link IS the publish: the output stands at its name, so a
         # failure to drop the partial name never discards the encode
@@ -961,11 +1060,6 @@ def publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | Non
                 f"'{partial}' could not be removed ({e}); remove it by hand"
             )
         return None
-    try:
-        partial.unlink(missing_ok=True)
-    except OSError as e:
-        log_error(f"Could not remove the partial output '{partial}': {e}")
-    return reason
 
 
 def discard_partial(partial: Path) -> None:

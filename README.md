@@ -59,10 +59,13 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > Naming an output directory instead writes a second copy there, mirroring the library's
 > folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
 > never collide; a file already at an output path is kept, never overwritten — pass
-> `--overwrite` to re-encode it. Only an AV1 file is replaced then, because ShrinkRay writes
-> nothing else: a file in another codec could be a source. The output directory must lie
-> outside the folder you encode: inside it, every file is refused, because an output could
-> land on another source.
+> `--overwrite` to re-encode it. Only an earlier output of the same file is replaced then: an
+> AV1 file with the source's running time that the database, if you use one, does not know as
+> another file. Do not point `--overwrite` at a folder that holds library files: without a
+> database, a copy of the same film that was encoded in place looks like an earlier output.
+> The output directory must lie outside the folder you encode: inside it, every file is
+> refused, because an output could land on another source. When one folder below the output
+> directory cannot be used, its files are reported and the run goes on with the others.
 
 ## What does it do?
 
@@ -292,7 +295,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
-| `--overwrite` | re-encode even if the output already exists; a file at the output path that is not AV1 is still kept |
+| `--overwrite` | re-encode even if the output already exists; only an earlier output of the same file is replaced, any other file at the output path is kept |
 
 **Batch-safe, with a database:** with `--db` (or in the resident app) every
 finished encode is recorded, so an interrupted run skips its completed work on the
