@@ -445,10 +445,11 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   for more than an hour (an interrupted staging step); the finding names the recover
   command that removes it.
 
-Once a scan has read an encode, `doctor` also reports when you put its original back by
-hand, or replace or edit the encode. The next scan that can read the file corrects the
-catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one of
-its next passes (at its next start at the latest), which encodes the file again if it is
+For a swap recorded in the database, once a scan has read the encode, `doctor` also compares
+the file's size with the catalog. It reports when they differ because you put the original
+back by hand, or replaced or edited the encode. The next scan that can read the file corrects
+the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
+of its next passes (at its next start at the latest), which encodes the file again if it is
 still eligible. After that, further changes to a replaced or edited file are ordinary ones
 and are not reported.
 

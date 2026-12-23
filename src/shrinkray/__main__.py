@@ -1414,9 +1414,10 @@ def doctor(
     """Checks the library's health: db reality vs disk reality.
 
     Reports dead paths (files the db knows but the disk lost), encode
-    rows whose output vanished, stale probe-scratch workdirs (crash
-    debris on the scratch volume, report-only), and with --probe-all
-    corrupt/truncated files. Read-only: doctor never repairs anything
+    rows whose output vanished, swapped files that changed after a scan
+    (an original put back by hand, a replaced encode), stale probe-scratch
+    workdirs (crash debris on the scratch volume, report-only), and with
+    --probe-all corrupt/truncated files. Read-only: doctor never repairs anything
     (delete-flagging stays the scan's job with its grace period).
 
     With no database (a fresh install) the library check is skipped and

@@ -921,8 +921,8 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
 
     Composes existing primitives into one report (B6): dead paths,
     soft-missing counters, encode rows whose output vanished, cataloged
-    encodes whose original was put back or that changed since that scan,
-    sources that no longer probe cleanly, orphaned outputs (an encode row's output
+    encodes of recorded swaps whose size changed since that scan (the original
+    put back, the encode replaced or edited), sources that no longer probe cleanly, orphaned outputs (an encode row's output
     file whose source row is gone), the interrupted-swap states (issue
     #774) - a missing source with its retained original AND staging copy,
     and a staging copy silent past the scratch floor beside a present
