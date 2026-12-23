@@ -147,16 +147,17 @@ const SYNTHESIS_SCHEMA = {
 }
 
 const BRIEF_SECTIONS = [
-  ['Decision brief', /^#{1,6}\s+Decision brief\b/im],
-  ['Question', /^#{1,6}\s+Question\b/im],
-  ['Options', /^#{1,6}\s+Options\b/im],
-  ['Evidence', /^#{1,6}\s+Evidence\b/im],
-  ['Trade-offs', /^#{1,6}\s+Trade-offs\b/im],
-  ['Dissent', /^#{1,6}\s+Dissent\b/im],
-  ['Open questions', /^#{1,6}\s+Open questions\b/im],
-  ['Recommendation', /^#{1,6}\s+Recommendation\b/im],
-  ['What the maintainer must decide', /^#{1,6}\s+What the maintainer must decide\b/im],
+  '## Decision brief',
+  '### Question',
+  '### Options',
+  '### Evidence for and against each option',
+  '### Trade-offs',
+  '### Dissent',
+  '### Open questions and not measured',
+  '### Recommendation',
+  '### What the maintainer must decide',
 ]
+const EVIDENCE_SECTION = '### Evidence for and against each option'
 const EVIDENCE_LABELS = ['measured', 'read', 'assumed']
 
 const bullets = values => (Array.isArray(values) && values.length
@@ -322,11 +323,27 @@ if (typeof synth.comment_url !== 'string' || !synth.comment_url.trim()) {
 }
 const brief = typeof synth.brief_markdown === 'string' ? synth.brief_markdown : ''
 if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown')
-const missingSections = BRIEF_SECTIONS.filter(([, re]) => !re.test(brief)).map(([name]) => name)
-if (missingSections.length) {
-  return result('failed', `decision brief is missing required section(s): ${missingSections.join(', ')}`, { comment_url: synth.comment_url })
+const briefLines = brief.split(/\r?\n/)
+const headings = []
+let fenced = false
+for (let i = 0; i < briefLines.length; i++) {
+  if (/^\s*(?:```|~~~)/.test(briefLines[i])) { fenced = !fenced; continue }
+  if (!fenced && /^#{1,6}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
 }
-const missingLabels = EVIDENCE_LABELS.filter(label => !new RegExp(`\\b${label}\\b`, 'i').test(brief))
+const headingTexts = headings.map(h => h.text)
+const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
+if (missingSections.length) {
+  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, { comment_url: synth.comment_url })
+}
+if (headingTexts.length !== BRIEF_SECTIONS.length || headingTexts.some((heading, i) => heading !== BRIEF_SECTIONS[i])) {
+  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, { comment_url: synth.comment_url })
+}
+const evidenceHeadingIndex = headings.findIndex(h => h.text === EVIDENCE_SECTION)
+const evidence = briefLines.slice(headings[evidenceHeadingIndex].index + 1, headings[evidenceHeadingIndex + 1].index).join('\n')
+const hasLabel = label => new RegExp(
+  `(\`${label}\`|\\(\\s*${label}\\s*\\)|\\*\\*${label}:?\\*\\*|^\\s*(?:[-*]\\s+)?${label}\\s*[:—-])`, 'im'
+).test(evidence)
+const missingLabels = EVIDENCE_LABELS.filter(label => !hasLabel(label))
 if (missingLabels.length) {
   return result('failed', `decision brief is missing evidence classification label(s): ${missingLabels.join(', ')}`, { comment_url: synth.comment_url })
 }

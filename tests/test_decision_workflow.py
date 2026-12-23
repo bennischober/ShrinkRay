@@ -63,7 +63,7 @@ def prompt_for(calls: list[dict], label: str) -> str:
     return next(c["prompt"] for c in calls if c["opts"]["label"] == label)
 
 
-BRIEF_WITHOUT_ASSUMED = """## Decision brief
+VALID_BRIEF = """## Decision brief
 
 ### Question
 Which option?
@@ -75,6 +75,7 @@ Which option?
 ### Evidence for and against each option
 - (measured) Option A saves time.
 - (read) Option B is simpler.
+- (assumed) Both fit the constraint.
 
 ### Trade-offs
 A costs more.
@@ -91,6 +92,9 @@ Option A.
 ### What the maintainer must decide
 Choose.
 """
+
+BRIEF_WITHOUT_ASSUMED = VALID_BRIEF.replace("- (assumed) Both fit the constraint.\n", "")
+BRIEF_WITHOUT_MEASURED = VALID_BRIEF.replace("- (measured) Option A saves time.\n", "")
 
 
 class TestDecisionWorkflowText(unittest.TestCase):
@@ -369,6 +373,7 @@ class TestDecisionWorkflow(unittest.TestCase):
             ({"comment_url": ""}, "comment"),
             ({"brief_markdown": "## Decision brief\n\n### Question\nWhy?"}, "Options"),
             ({"brief_markdown": BRIEF_WITHOUT_ASSUMED}, "assumed"),
+            ({"brief_markdown": BRIEF_WITHOUT_MEASURED}, "measured"),
             ({"recommendation": ""}, "recommendation"),
             ({"confidence": ""}, "confidence"),
             ({"what_would_change_it": "  "}, "what would change"),
@@ -381,6 +386,33 @@ class TestDecisionWorkflow(unittest.TestCase):
         for override, needle in cases:
             with self.subTest(needle=needle):
                 result, _ = run(**{"synthesize #12": override})
+                self.assertEqual(result["outcome"], "failed")
+                self.assertIn(needle, result["note"])
+
+    def test_synthesis_validation_requires_exact_sections_in_order_and_label_forms(self) -> None:
+        reordered = VALID_BRIEF.replace(
+            "### Question\nWhich option?\n\n### Options\n- Option A\n- Option B\n",
+            "### Options\n- Option A\n- Option B\n\n### Question\nWhich option?\n",
+        )
+        abbreviated = VALID_BRIEF.replace(
+            "### Evidence for and against each option", "### Evidence"
+        )
+        wrong_level = VALID_BRIEF.replace("### Question", "## Question", 1)
+        extra = VALID_BRIEF.replace("### Recommendation", "### Notes\nExtra.\n\n### Recommendation")
+        label_outside_evidence = VALID_BRIEF.replace(
+            "- (measured) Option A saves time.\n", ""
+        ).replace("### Recommendation\nOption A.", "### Recommendation\nOption A was measured.")
+        cases = [
+            (reordered, "order"),
+            (abbreviated, "Evidence for and against each option"),
+            (wrong_level, "Question"),
+            (extra, "exactly"),
+            (label_outside_evidence, "measured"),
+        ]
+        for brief, needle in cases:
+            with self.subTest(needle=needle):
+                self.assertNotEqual(brief, VALID_BRIEF)
+                result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
                 self.assertEqual(result["outcome"], "failed")
                 self.assertIn(needle, result["note"])
 
