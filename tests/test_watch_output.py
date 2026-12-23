@@ -1125,7 +1125,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
 
         with (
             patch.object(Path, "unlink", failing_unlink),
-            patch("shrinkray.server.jobs.log_error") as logged,
+            patch("shrinkray.service.log_error") as logged,
         ):
             reason = service.publish_output(partial, target, overwrite=False)
         self.assertIsNone(reason)
@@ -1652,7 +1652,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         ):
             partial = service.partial_output_path(folder / name)
             self.assertLessEqual(len(partial.name), 40)
-            self.assertTrue(partial.name.startswith(jobs_module.PARTIAL_OUTPUT_PREFIX))
+            self.assertTrue(partial.name.startswith(service.PARTIAL_OUTPUT_PREFIX))
             self.assertEqual(partial.suffix, ".mkv")
             partial.write_bytes(b"ok")
         self.assertEqual(len(list(folder.iterdir())), 3)
@@ -1675,7 +1675,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         real_unlink = Path.unlink
 
         def failing_unlink(path, *args, **kwargs):
-            if path.name.startswith(jobs_module.PARTIAL_OUTPUT_PREFIX):
+            if path.name.startswith(service.PARTIAL_OUTPUT_PREFIX):
                 raise PermissionError("held by a scanner")
             return real_unlink(path, *args, **kwargs)
 
@@ -1700,7 +1700,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
     def test_a_source_in_the_partial_namespace_is_refused(self) -> None:
         """Round 20: a source whose output name lies in ShrinkRay's partial
         namespace could collide with another file's partial; it is refused."""
-        target = self.out / "A" / (jobs_module.PARTIAL_OUTPUT_PREFIX + "0123456789abcdef.mkv")
+        target = self.out / "A" / (service.PARTIAL_OUTPUT_PREFIX + "0123456789abcdef.mkv")
         reason = service.occupied_reason(self.state.connection, self.movies[0], target)
         self.assertIn("namespace", reason or "")
 
