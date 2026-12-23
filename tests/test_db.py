@@ -2743,109 +2743,85 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].issue, "dead path")
             self.assertIn("missing_scans=3", findings[0].detail or "")
 
-    def test_doctor_reports_a_restored_original_through_the_ledger(self):
-        """Issue #790: a restored original - the retained file is gone AND the
-        source path no longer holds the encode (its size differs from the
-        row's size_after, or equals size_before) - is a ledger finding. #706
-        silenced only the encode-claim path; the ledger was never read."""
+    def _swapped(self, movie: Path, catalog_size: int) -> None:
+        """Catalogues `movie` at a size and records its swap (1000 -> 400 bytes)."""
+        from shrinkray import replace
 
-        from shrinkray import replace, service
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(path=movie, mtime=1.0, size=catalog_size, name="m", category="M"),
+        )
+        db.add_retained(
+            self.connection,
+            movie,
+            replace.retained_path_for(movie),
+            encode_id=None,
+            size_before=1000,
+            size_after=400,
+        )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            movie = root / "movie.mkv"
-            movie.write_bytes(b"x" * 1000)  # the original is back at the path
-            db.add_retained(
-                self.connection,
-                movie,
-                replace.retained_path_for(movie),
-                encode_id=None,
-                size_before=1000,
-                size_after=400,
-            )
-            findings = service.doctor(self.connection)
-            self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0].movie, str(movie))
-            self.assertEqual(
-                findings[0].issue, "restored original: the source no longer holds the encode"
-            )
-            self.assertIn("stale history", findings[0].detail or "")
-            self.assertIn("by hand", findings[0].detail or "")
-            self.assertIsNone(findings[0].command)
-
-    def test_doctor_stays_silent_on_a_reclaimed_original(self):
-        """The documented reclaim: the operator deletes the retained file, the
-        encode stays in place. Nothing deletes a retained row, so the ledger
-        keeps it - but doctor stays silent (issue #706's outcome, unchanged);
-        `retained list`'s no-file line is where the row shows."""
-
-        from shrinkray import replace, service
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            movie = root / "movie.mkv"
-            movie.write_bytes(b"x" * 400)  # the encode, still in place
-            db.add_retained(
-                self.connection,
-                movie,
-                replace.retained_path_for(movie),
-                encode_id=None,
-                size_before=1000,
-                size_after=400,
-            )
-            self.assertEqual(service.doctor(self.connection), [])
-
-    def test_doctor_checks_only_the_newest_retained_row(self):
-        """A re-encode chain leaves several retained rows for one source; the
-        finding is decided against the NEWEST row only, so a stale older row
-        alone never reports."""
-
+    def test_doctor_reports_a_restored_original_until_the_catalog_is_corrected(self):
+        """Issue #790: the original is back at the path while the catalog row
+        still holds the encode's size. Once a scan has corrected the row, the
+        swap is history and doctor is silent (issue #706)."""
         from shrinkray import service
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            movie = root / "movie.mkv"
-            older = root / "older.mkv.shrinkray-original"
-            newer = root / "newer.mkv.shrinkray-original"
-            db.add_retained(
-                self.connection, movie, older, encode_id=None, size_before=1200, size_after=400
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 1000)
+            self._swapped(movie, catalog_size=400)
+            findings = service.doctor(self.connection)
+            self.assertEqual([f.movie for f in findings], [str(movie)])
+            self.assertIn("original restored", findings[0].issue)
+            self.assertIn("next scan", findings[0].detail or "")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=2.0, size=1000, name="m", category="M"),
             )
-            db.add_retained(
-                self.connection, movie, newer, encode_id=None, size_before=1000, size_after=900
-            )
-            # the newest row's size_after holds: silent despite the older row
-            movie.write_bytes(b"x" * 900)
             self.assertEqual(service.doctor(self.connection), [])
-            # the newest row no longer describes the file: one finding
-            movie.write_bytes(b"x" * 500)
+
+    def test_doctor_does_not_call_another_file_a_restored_original(self):
+        """A new release at the path is not the original: the finding says the
+        file was replaced, and ends with the scan like the restored one."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"n" * 777)
+            self._swapped(movie, catalog_size=400)
             findings = service.doctor(self.connection)
             self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0].movie, str(movie))
+            self.assertIn("file replaced", findings[0].issue)
 
-    def test_doctor_names_the_recover_command_when_a_staging_copy_remains(self):
-        """A restored original with a staging copy beside the source: the
-        finding carries the `retained recover --dir` command (it clears the
-        staging debris beside a present source); without one it names the
-        by-hand decision (no command removes a retained row)."""
+    def test_doctor_stays_silent_on_a_reclaimed_original(self):
+        """The documented reclaim: the operator deletes the retained file, the
+        encode stays in place and the catalog describes it."""
+        from shrinkray import service
 
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 400)
+            self._swapped(movie, catalog_size=400)
+            self.assertEqual(service.doctor(self.connection), [])
+
+    def test_doctor_judges_a_twice_encoded_file_by_its_newest_swap(self):
+        """A re-encode leaves an older ledger row behind; it must not report a
+        file that holds the newest encode."""
         from shrinkray import replace, service
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            movie = root / "movie.mkv"
-            movie.write_bytes(b"x" * 1000)
-            replace.staging_path_for(movie).write_bytes(b"NEW")
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 300)
+            self._swapped(movie, catalog_size=300)
             db.add_retained(
                 self.connection,
                 movie,
                 replace.retained_path_for(movie),
                 encode_id=None,
-                size_before=1000,
-                size_after=400,
+                size_before=900,
+                size_after=300,
             )
-            findings = service.doctor(self.connection)
-            self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0].command, service.retained_recover_command(movie.parent))
+            self.assertEqual(service.doctor(self.connection), [])
 
     def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
         """Issue #774: a source missing between the swap's two renames has

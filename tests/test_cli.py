@@ -204,18 +204,20 @@ class TestDoctorCli(unittest.TestCase):
             self.assertIn("healthy", result.output)
 
     def test_doctor_reports_a_restored_original_and_exits_one(self) -> None:
-        """Issue #790: the restored-original ledger finding reaches the CLI -
-        exit 1, the finding in the table. This REVERSES #706's outcome for
-        by-hand restores; the trade is the maintainer's call (the PR parks)."""
+        """Issue #790: a restored original whose catalog row still describes
+        the encode reaches the CLI: exit 1, the finding in the table."""
         from typer.testing import CliRunner
 
         from shrinkray import replace
         from shrinkray.__main__ import app
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            movie = root / "movie.mkv"
+            movie = Path(tmp).resolve() / "movie.mkv"
             movie.write_bytes(b"x" * 1000)
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=1.0, size=400, name="movie", category="M"),
+            )
             db.add_retained(
                 self.connection,
                 movie,
@@ -227,7 +229,7 @@ class TestDoctorCli(unittest.TestCase):
             with patch("shrinkray.service.all_problems", return_value=[]):
                 result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
             self.assertEqual(result.exit_code, 1, result.output)
-            self.assertIn("restored original", result.output)
+            self.assertIn("original restored", result.output)
 
     def test_doctor_prints_a_bracketed_folder_and_its_command_verbatim(self):
         """Issue #774 round 14: doctor's cells are plain text. A lowercase
@@ -2118,7 +2120,7 @@ class TestRetainedCommand(unittest.TestCase):
             connection = db.connect(db_file)
             try:
                 kept = root / "kept.mkv.shrinkray-original"
-                kept.write_bytes(b"K" * 1024**3)
+                kept.write_bytes(b"K")  # the ledger's size is what is totalled
                 db.add_retained(
                     connection,
                     root / "kept.mkv",
@@ -2151,6 +2153,76 @@ class TestRetainedCommand(unittest.TestCase):
             self.assertNotIn("2 retained original(s)", text)
             self.assertIn("(already removed)", text)
 
+    def _list(self, db_file: Path) -> str:
+        """Runs `retained list` and returns what it printed."""
+        import io
+
+        from rich.console import Console
+
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)):
+            result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        return out.getvalue()
+
+    def test_two_swaps_of_one_file_count_its_one_original_once(self) -> None:
+        """Issue #790: encoded, restored by hand, encoded again leaves two
+        ledger rows for one retained name; the disk holds one original."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            kept.write_bytes(b"K")
+            connection = db.connect(root / "meta.db")
+            try:
+                for size_before in (3 * 1024**3, 2 * 1024**3):
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        kept,
+                        encode_id=None,
+                        size_before=size_before,
+                        size_after=1024**3,
+                    )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("1 retained original(s), 2.00 GB reclaimable", text)
+        self.assertIn("1 of 2 ledger rows have no file on disk", text)
+
+    def test_an_original_that_cannot_be_checked_is_not_called_removed(self) -> None:
+        """Issue #790: a folder the system refuses to read says nothing about
+        the original, so the row is neither "already removed" nor totalled."""
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            connection = db.connect(root / "meta.db")
+            try:
+                db.add_retained(
+                    connection,
+                    root / "film.mkv",
+                    kept,
+                    encode_id=None,
+                    size_before=1024**3,
+                    size_after=512 * 1024**2,
+                )
+            finally:
+                connection.close()
+            real_stat = os.stat
+
+            def refuse(path, *args, **kwargs):
+                if str(path) == str(kept):
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_stat(path, *args, **kwargs)
+
+            with patch("shrinkray.service.os.stat", side_effect=refuse):
+                text = self._list(root / "meta.db")
+        self.assertIn("(could not be checked: Permission denied)", text)
+        self.assertNotIn("already removed", text)
+        self.assertNotIn("have no file on disk", text)
+        self.assertIn("1 of 1 ledger rows could not be checked and are not in the total", text)
+
     def test_sizes_use_a_unit_that_fits_the_value(self) -> None:
         """Issue #790: a sub-5 MB original prints in a fitting unit, not
         "0.00 GB"."""
@@ -2164,7 +2236,7 @@ class TestRetainedCommand(unittest.TestCase):
             connection = db.connect(db_file)
             try:
                 small = root / "small.mkv.shrinkray-original"
-                small.write_bytes(b"S" * 1024 * 1024)
+                small.write_bytes(b"S")
                 db.add_retained(
                     connection,
                     root / "small.mkv",
@@ -2302,7 +2374,7 @@ class TestInstanceDatabaseResolution(unittest.TestCase):
         source = self.data / "movies" / "film.mkv"
         original = self.data / "movies" / "film.mkv.shrinkray-original"
         original.parent.mkdir(parents=True, exist_ok=True)
-        original.write_bytes(b"O" * 1024**3)  # on disk: the row counts (issue #790)
+        original.write_bytes(b"O")  # on disk: the row counts (issue #790)
         connection = db.connect(self.data / "metadata.db")
         try:
             db.add_retained(

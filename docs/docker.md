@@ -484,6 +484,11 @@ holds both back (`shrinkray_worker_up`, `shrinkray_watcher_up`, `shrinkray_pause
 `shrinkray_starting` is 1, without a failure). Every value is a query over state that already
 exists - the route measures nothing new.
 
+The two retained gauges count the originals that are still on disk, like
+`shrinkray retained list`. When one of them cannot be checked (a folder the process may not
+read), both are left out of the scrape instead of reporting a number that is too low. An
+unmounted share looks like deleted files and reads as 0.
+
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
 a swap is declined or a restored original stops corroborating a record, because it
 counts only the applied rows the library's records still corroborate. The

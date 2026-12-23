@@ -11,10 +11,11 @@ exists (the jobs table, the encodes table, the retained ledger, the catalog), wh
 is what keeps this surface from changing what an encode does.
 """
 
-import os
 import shutil
 import sqlite3
 from pathlib import Path
+
+from shrinkray.service import retained_states
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -174,24 +175,23 @@ def render_metrics(
         [f"shrinkray_encodes_stalled_total {stalled}"],
     )
 
-    retained_rows = connection.execute("SELECT retained_path, size_before FROM retained").fetchall()
-    retained_on_disk, unreadable = _retained_on_disk(retained_rows)
-    if not unreadable:
+    retained = retained_states(connection)
+    # an original that could not be checked leaves both values unknown, so the
+    # gauges are omitted like the disk-free one: a low number would read as
+    # space the operator reclaimed (issue #790)
+    if not any(state.error for state in retained):
+        held = [int(state.row["size_before"]) for state in retained if state.on_disk]
         out += _family(
             "shrinkray_retained_originals",
             "gauge",
-            "Originals a verified swap kept that the disk still holds; the operator"
-            " reclaims them (issue #790: a row without its file no longer counts).",
-            [f"shrinkray_retained_originals {len(retained_on_disk)}"],
+            "Originals a verified swap kept that are still on disk; the operator reclaims them.",
+            [f"shrinkray_retained_originals {len(held)}"],
         )
         out += _family(
             "shrinkray_retained_bytes",
             "gauge",
             "Bytes held by those retained originals.",
-            [
-                "shrinkray_retained_bytes "
-                f"{sum(int(row['size_before']) for row in retained_on_disk)}"
-            ],
+            [f"shrinkray_retained_bytes {sum(held)}"],
         )
 
     files = connection.execute("SELECT COUNT(*) AS n FROM files").fetchone()["n"]
@@ -211,33 +211,6 @@ def render_metrics(
         )
 
     return "\n".join(out) + "\n"
-
-
-def _retained_on_disk(rows: list[sqlite3.Row]) -> tuple[list[sqlite3.Row], bool]:
-    """Splits the retained ledger rows into those whose file still exists and the rest.
-
-    Args:
-        rows (list[sqlite3.Row]): The ledger rows.
-
-    Returns:
-        tuple[list[sqlite3.Row], bool]: The rows whose retained_path still
-            exists, and whether a stat failed with an error other than a
-            missing file - an unreadable media mount. The caller omits the
-            gauges then: every row would read as missing and the gauges would
-            report a misleading zero (issue #790, the disk-free gauge's rule).
-    """
-    existing: list[sqlite3.Row] = []
-    unreadable = False
-    for row in rows:
-        try:
-            os.stat(row["retained_path"])
-        except FileNotFoundError:
-            continue
-        except OSError:
-            unreadable = True
-            continue
-        existing.append(row)
-    return existing, unreadable
 
 
 def _disk_free_sample(library_root: Path) -> list[str]:

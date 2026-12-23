@@ -68,6 +68,7 @@ from shrinkray.service import (
     finished_movies,
     record_plan,
     record_quality_results,
+    retained_states,
 )
 
 app = typer.Typer(
@@ -1348,21 +1349,17 @@ def retained(
         raise typer.Exit(1)
     connection = db.connect(db_file)
     try:
-        rows = db.list_retained(connection)
-        if not rows:
+        states = retained_states(connection)
+        if not states:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
-        total = 0
-        on_disk = 0
-        no_file = 0
-        for row in rows:
-            exists = Path(row["retained_path"]).exists()
-            missing = "" if exists else " (already removed)"
-            if exists:
-                on_disk += 1
-                total += int(row["size_before"])
-            else:
-                no_file += 1
+        for state in states:
+            row = state.row
+            note = ""
+            if state.error is not None:
+                note = f" (could not be checked: {state.error})"
+            elif not state.on_disk:
+                note = " (already removed)"
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
@@ -1370,24 +1367,26 @@ def retained(
                 f"{row['retained_path']}  "
                 f"{human_size(int(row['size_before']))} -> "
                 f"{human_size(int(row['size_after']))}  "
-                f"{row['created_at']}{missing}",
+                f"{row['created_at']}{note}",
                 markup=False,
                 emoji=False,
                 soft_wrap=True,
             )
-        if no_file:
-            # a separate statement, not part of the reclaimable total: the
-            # ledger is trusted history, the disk is what is still held
-            # (issue #790 - the total used to claim space that was gone)
+        # the ledger keeps every swap; the total covers only what the disk
+        # still holds, and what is left out of it is said (issue #790)
+        held = [int(state.row["size_before"]) for state in states if state.on_disk]
+        unchecked = sum(state.error is not None for state in states)
+        gone = len(states) - len(held) - unchecked
+        if gone:
+            console.print(f"{gone} of {len(states)} ledger rows have no file on disk.")
+        if unchecked:
             console.print(
-                f"{no_file} of {len(rows)} ledger rows have no file on disk.",
-                markup=False,
-                emoji=False,
-                soft_wrap=True,
+                f"{unchecked} of {len(states)} ledger rows could not be checked "
+                "and are not in the total."
             )
         console.print(
-            f"\n[green]{on_disk} retained original(s), "
-            f"{human_size(total)} reclaimable.[/green] "
+            f"\n[green]{len(held)} retained original(s), "
+            f"{human_size(sum(held))} reclaimable.[/green] "
             "ShrinkRay never deletes them: remove them yourself when satisfied."
         )
     finally:

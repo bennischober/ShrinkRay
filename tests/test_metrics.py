@@ -258,7 +258,7 @@ class TestMetrics(unittest.TestCase):
         import errno
 
         with patch(
-            "shrinkray.server.metrics.os.stat",
+            "shrinkray.service.os.stat",
             side_effect=OSError(errno.EACCES, "permission denied"),
         ):
             body = self._render()
