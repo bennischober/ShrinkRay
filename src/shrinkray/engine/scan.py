@@ -240,7 +240,8 @@ def linked_sources(argument: str, root: Path, movies: list[Path]) -> dict[Path, 
         found = sorted(Path(match) for match in glob.glob(argument, recursive=True))
     places: dict[Path, Path] = {}
     for path in found:
-        real = path.resolve()
+        # realpath: before Python 3.13 resolve() raises on a link to itself
+        real = Path(os.path.realpath(path))
         if real in outside:
             places.setdefault(real, path.relative_to(base))
     return places

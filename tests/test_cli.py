@@ -2093,6 +2093,8 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         try:
             (self.library / "A" / "linked.mkv").symlink_to(disk / "y.mkv")
             (self.library / "C").symlink_to(disk / "C", target_is_directory=True)
+            # a link to itself somewhere in the library is nobody's source
+            (self.library / "loop").symlink_to(self.library / "loop")
         except OSError:
             self.skipTest("this platform does not let the test create symbolic links")
         for argument, output, encode in (
