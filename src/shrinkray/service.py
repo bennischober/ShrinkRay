@@ -1103,7 +1103,7 @@ def _shell_quoted(path: Path, *, windows: bool) -> str:
 def _stale_catalog_findings(
     connection: sqlite3.Connection, files: dict[str, sqlite3.Row]
 ) -> list[DoctorFinding]:
-    """Reports catalog rows that still describe an encode the disk no longer holds.
+    """Reports swapped files that changed on disk after the catalog's last look.
 
     After a by-hand restore the file at the path is the original again while
     the `files` row keeps the encode's size and codec (issue #790). The next
@@ -1135,16 +1135,19 @@ def _stale_catalog_findings(
         # other file is only reported while the catalog claims the encode
         if size == cataloged or not (restored or cataloged == int(swap["size_after"])):
             continue
+        recorded, found = human_size(cataloged), human_size(size)
+        if recorded == found:  # a small edit disappears in the rounding
+            recorded, found = f"{cataloged} bytes", f"{size} bytes"
         findings.append(
             DoctorFinding(
                 movie=source,
                 issue=(
-                    "original restored, catalog still describes the encode"
+                    "original restored, catalog not updated yet"
                     if restored
-                    else "file replaced, catalog still describes the encode"
+                    else "file changed since its encode was cataloged"
                 ),
                 detail=(
-                    f"catalog: {human_size(cataloged)}, on disk: {human_size(size)}; "
+                    f"catalog: {recorded}, on disk: {found}; "
                     "the next scan that can read this file corrects the catalog: a plan run on it with "
                     "--db, or the resident app on one of its next passes (at its next start "
                     "at the latest), which encodes the file again if it is still eligible"

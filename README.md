@@ -445,9 +445,9 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   for more than an hour (an interrupted staging step); the finding names the recover
   command that removes it.
 
-It also reports a file whose catalog entry still describes an encode that is no longer
-there, because you put the original back by hand or replaced the file. The next scan that
-can read the file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
+It also reports an encoded file that changed after the catalog last looked at it: you put
+the original back by hand, or replaced or edited the encode. The next scan that can read the
+file corrects the entry and ends the finding: a `plan` run on it with `--db`, or the resident
 app on one of its next passes (at its next start at the latest), which encodes the file again
 if it is still eligible.
 
