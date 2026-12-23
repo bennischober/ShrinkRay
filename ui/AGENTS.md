@@ -1,7 +1,8 @@
 # ui/ — ShrinkRay Console (Svelte 5 + Vite)
 
 A second toolchain and design system beside the Python core, so it earns its own file. Repo-wide rules (gate,
-commit, issue workflow) live in the root `AGENTS.md`; the design record is the ROOT
+commit, how to work) live in the root `AGENTS.md`, and the issue-to-`main` process is
+`.claude/workflows/issue.js` (root `AGENTS.md` Part I points there); the design record is the ROOT
 `DESIGN.md` (there is no `ui/DESIGN.md`).
 
 ## OVERVIEW

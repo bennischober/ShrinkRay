@@ -15,7 +15,7 @@ This document covers how a version number is chosen, how a release is cut, and h
 
 Releases come from `main`, so a patch can only be cut while `main` is patch-class. In December 2026 a patch milestone was planned against a `main` that had carried new behaviour for two weeks, and it had to be folded into the next minor ([#842](https://github.com/bennischober/ShrinkRay/issues/842)).
 
-- **Release before you break.** Consider the first minor-class bullet since the last release. If `## [Unreleased]` already holds a `Fixed` bullet, or a patch milestone is open, that PR waits for the maintainer (`needs-human-review`, AGENTS.md process step 6).
+- **Release before you break.** Consider the first minor-class bullet since the last release. If `## [Unreleased]` already holds a `Fixed` bullet, or a patch milestone is open, that PR waits for the maintainer (`needs-human-review`; AGENTS.md Part II, "Merging and human review").
   - The maintainer either tags the patch first, or merges and folds the patch milestone into the minor.
   - If the patch is cut first, the parked PR then merges `main` and moves its bullet into the new `## [Unreleased]`.
 - **Milestones.** A version milestone is one planned release, titled `vX.Y.Z — <theme>`.
