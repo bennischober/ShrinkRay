@@ -119,11 +119,26 @@ Write-Step "Checking the repository ($installDir)"
 if (Test-Path (Join-Path $installDir ".git")) {
     Write-Skip "repository exists"
     Push-Location $installDir
-    git pull --ff-only 2>$null | Out-Null
+    $pullOutput = & git pull --ff-only 2>&1
+    $pullExit = $LASTEXITCODE
     Pop-Location
+    if ($pullExit -ne 0) {
+        Write-Host "    git pull --ff-only failed (exit $pullExit):" -ForegroundColor Yellow
+        $pullOutput | ForEach-Object { Write-Host "      $_" }
+        Write-Host "    Commit, stash or restore your local changes (for example config.json),"
+        Write-Host "    or run 'git -C `"$installDir`" pull --ff-only' manually, then re-run this script." -ForegroundColor Yellow
+        exit 1
+    }
     Write-Ok "updated to latest main"
 } else {
-    git clone $repoUrl $installDir
+    $cloneOutput = & git clone $repoUrl $installDir 2>&1
+    $cloneExit = $LASTEXITCODE
+    if ($cloneExit -ne 0) {
+        Write-Host "    git clone failed (exit $cloneExit):" -ForegroundColor Yellow
+        $cloneOutput | ForEach-Object { Write-Host "      $_" }
+        Write-Host "    Check network access and the install folder, then re-run this script." -ForegroundColor Yellow
+        exit 1
+    }
     Write-Ok "cloned"
 }
 

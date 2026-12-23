@@ -370,6 +370,32 @@ class TestInstallPs1(unittest.TestCase):
         self.assertTrue(named)
         self.assertLessEqual(named, commands, f"the installer names {named - commands}")
 
+    def test_a_failed_pull_is_reported_and_never_prints_success(self) -> None:
+        """Issue #830: the installer swallowed `git pull --ff-only`'s exit code
+        and always printed `updated to latest main`, so a dirty tracked file
+        (for example a saved `config.json`) left a user on an old checkout while
+        the installer reported success. The failure path must show git's output
+        and the remedy, exit non-zero, and never print the success line."""
+        import re
+
+        text = (REPO / "install.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("git pull --ff-only 2>$null | Out-Null", text)
+        matched = re.search(
+            r"\$pullExit = \$LASTEXITCODE\n(?P<block>.*?)(?P<ok>Write-Ok \"updated to latest main\")",
+            text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(matched, "install.ps1 has no checked pull before its success line")
+        assert matched is not None
+        block = matched.group("block")
+        self.assertIn("$pullExit -ne 0", block)
+        self.assertIn("$pullOutput", block)
+        self.assertIn("exit 1", block)
+        self.assertIn("stash", block.lower())
+        self.assertIn("pull --ff-only", block)
+        self.assertIn("$cloneExit = $LASTEXITCODE", text)
+        self.assertIn("$cloneExit -ne 0", text)
+
 
 class TestDockerDocsDatabaseGuidance(unittest.TestCase):
     """docs/docker.md (issue #789): the container docs must name the
