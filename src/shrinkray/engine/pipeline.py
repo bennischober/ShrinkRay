@@ -456,7 +456,9 @@ def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
     return counts
 
 
-def durations_match(input_file: Path, output_file: Path) -> bool:
+def durations_match(
+    input_file: Path, output_file: Path, input_seconds: float | None = None
+) -> bool:
     """Checks that the encoded output has (almost) the input duration.
 
     HandBrake may exit with 0 even for an interrupted encode that only wrote
@@ -466,11 +468,13 @@ def durations_match(input_file: Path, output_file: Path) -> bool:
     Args:
         input_file (Path): The source file.
         output_file (Path): The encoded file.
+        input_seconds (float | None): The source's duration as read before the
+            encode, for a source that cannot be read any more.
 
     Returns:
         bool: True if the durations match within a small tolerance.
     """
-    source = probe_duration_seconds(input_file)
+    source = probe_duration_seconds(input_file) or input_seconds
     encoded = probe_duration_seconds(output_file)
     if source is None and encoded is None:
         # cannot verify at all (e.g. ffprobe missing) => do not report failure
@@ -492,6 +496,7 @@ def _encode_with_command(
     progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
     db_file: Path | None = None,
+    input_seconds: float | None = None,
 ) -> EncodeResult:
     """Runs one HandBrake command and verifies its output.
 
@@ -524,6 +529,8 @@ def _encode_with_command(
         db_file (Path | None): The database file, used to locate logs/ for
             the stall failure bundle (None: caller without a DB skips
             telemetry — CLI one-shots already print the reason).
+        input_seconds (float | None): The source's duration as read before the
+            encode: the source can be gone when the output is verified.
 
     Returns:
         EncodeResult: The result of the encode.
@@ -861,7 +868,7 @@ def _encode_with_command(
             success=False,
             error=stderr or "no output file was written",
         )
-    if not durations_match(input_file, output_file):
+    if not durations_match(input_file, output_file, input_seconds):
         return EncodeResult(
             input=input_file,
             output=output_file,
@@ -871,11 +878,17 @@ def _encode_with_command(
 
     # encode succeeded => collect sizes + the source snapshot
     snapshot = _source_snapshot(input_file)
+    try:
+        input_size = input_file.stat().st_size
+    except OSError:
+        # a source removed meanwhile does not undo hours of work: the finished
+        # encode can be the last copy, and the caller decides about it
+        input_size = 0
     return EncodeResult(
         input=input_file,
         output=output_file,
         success=True,
-        input_size=input_file.stat().st_size,
+        input_size=input_size,
         output_size=output_file.stat().st_size,
         input_width=snapshot["width"],
         input_height=snapshot["height"],
@@ -1705,7 +1718,13 @@ def encode_with_quality(
     if progress is None:
         progress = lambda data: None  # noqa: E731
     encode_result = _encode_with_command(
-        input_file, output_file, command, progress=progress, cancel=cancel, db_file=db_file
+        input_file,
+        output_file,
+        command,
+        progress=progress,
+        cancel=cancel,
+        db_file=db_file,
+        input_seconds=(snapshot or {}).get("duration"),
     )
     if encode_result.cancelled:
         # _encode_with_command already removed the partial output; only the
@@ -1739,7 +1758,9 @@ def encode_with_quality(
                 detail="checking the encoded artifact",
             )
         )
-    final_input_size = input_file.stat().st_size
+    # the encoded bytes, which the check before the encode has verified; the
+    # source itself can be gone by now
+    final_input_size = identity.size
     final_output_size = output_file.stat().st_size
     if final_output_size >= final_input_size:
         output_file.unlink(missing_ok=True)

@@ -6,6 +6,7 @@ options and the console presentation.
 """
 
 import contextlib
+import os
 import signal
 import sys
 import tempfile
@@ -930,6 +931,10 @@ def _record_encodes(
                                 # refuses a grown output, issue #130), so this cannot
                                 # read as a gain; assert it rather than print a lie
                                 assert saved >= 0, f"success with saved={saved}%: {result.error}"
+                                # a source that is gone cannot be replaced, and
+                                # the encode can be its last copy: it goes to the
+                                # output folder, as without --replace
+                                swapping = replace and (layout is None or os.path.exists(movie))
                                 # NO per-file green line here (issue #471 round 1,
                                 # finding 1): the engine's outcome line says the same
                                 # thing on stderr; two lines per event in docker logs
@@ -946,13 +951,13 @@ def _record_encodes(
                                         # a DECLINED swap clears it, because the encode
                                         # is then discarded with its staging directory
                                         final_output=movie if replace else None,
-                                        unmoved=layout is not None and not replace,
+                                        unmoved=layout is not None and not swapping,
                                     )
                                 else:
                                     outcome = None
                                 swapped = True
                                 unmoved = False
-                                if layout is not None and not replace:
+                                if layout is not None and not swapping:
                                     try:
                                         reason = publish_output(
                                             connection,
@@ -974,7 +979,7 @@ def _record_encodes(
                                     if reason is not None:
                                         log_error(f"'{movie.name}': {reason}")
                                         swapped = False
-                                if replace:
+                                if swapping:
                                     # straight from the partial name: an encode
                                     # whose swap is declined or killed must not
                                     # stand at the output name, where the next
