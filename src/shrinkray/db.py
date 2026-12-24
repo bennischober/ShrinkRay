@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from shrinkray.logger import log_error
-from shrinkray.replace import swap_leftover
+from shrinkray.replace import is_gone, swap_leftover
 
 SCHEMA_VERSION = 23
 
@@ -1244,10 +1244,14 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
         planned (bool): Only a plan was made, which says nothing about an
             encode that failed.
     """
-    connection.execute(
-        "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
-        (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name), planned),
-    )
+    paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
+    try:
+        connection.execute(
+            "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
+            (*paths, planned),
+        )
+    except UnicodeEncodeError:
+        return  # nothing is recorded under such a name (record_failure)
     connection.commit()
 
 
@@ -1731,7 +1735,8 @@ def prune_missing(
     MISSING_GRACE consecutive scans still do not see them. Files that
     reappear while flagged are reset to normal. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
-    of wiping the whole scope). The open failure of a file goes with its row.
+    of wiping the whole scope). The open failure of a file
+    goes with its row, or as soon as the disk says that the file is gone.
 
     With a scope, only rows inside the given scope directory are
     considered: a scan of one folder must never touch the history of files
@@ -1776,21 +1781,17 @@ def prune_missing(
         {str(Path(p).resolve()) for p in except_paths} if except_paths is not None else None
     )
     result = PruneResult()
-
-    def looked_at(path: str) -> bool:
+    in_scope = 0
+    for row in rows:
+        path = row["path"]
         if only_normalized is not None:
             # an explicit scan reconciles exactly its enumerated files (issue
             # #453): rows it did not enumerate are out of its opinion
             if path not in only_normalized:
-                return False
+                continue
         elif scope_normalized is not None and not path.startswith(scope_normalized):
-            return False
-        return except_normalized is None or not any(_is_below(path, ex) for ex in except_normalized)
-
-    in_scope = 0
-    for row in rows:
-        path = row["path"]
-        if not looked_at(path):
+            continue
+        if except_normalized is not None and any(_is_below(path, ex) for ex in except_normalized):
             continue
         in_scope += 1
         if path in existing_paths:
@@ -1805,6 +1806,10 @@ def prune_missing(
         if scans >= MISSING_GRACE:
             connection.execute("DELETE FROM encodes WHERE file_id = ?", (row["id"],))
             connection.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+            # a swap that failed halfway leaves the path empty, and only the
+            # failure says so
+            if not swap_leftover(Path(path)):
+                connection.execute("DELETE FROM failures WHERE path = ?", (path,))
             result.pruned += 1
         else:
             connection.execute(
@@ -1817,14 +1822,11 @@ def prune_missing(
                 (scans, row["id"]),
             )
             result.flagged += 1
-    # a failure goes with its file: with the row above, or right away when the
-    # file never had one because it could not be read. But a swap that failed
-    # halfway leaves the path empty, and only the failure says so
-    for row in connection.execute(
-        "SELECT id, path FROM failures WHERE path NOT IN (SELECT path FROM files)"
-    ).fetchall():
-        path = row["path"]
-        if looked_at(path) and path not in existing_paths and not swap_leftover(Path(path)):
+    # a file that could not be read has no row that goes. The disk says whether
+    # it is gone; the scan's list cannot, a file can have arrived since
+    for row in connection.execute("SELECT id, path FROM failures").fetchall():
+        failed = Path(row["path"])
+        if is_gone(failed, [failed.parent if scope is None else Path(scope).resolve()]):
             connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]

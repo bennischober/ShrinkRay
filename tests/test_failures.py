@@ -24,7 +24,7 @@ from shrinkray.config import load_config
 from shrinkray.engine import watch
 from shrinkray.engine.lock import EncodeBusyError, EncodeSlotUnavailableError
 from shrinkray.engine.plan import QualityResult
-from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_path_for
+from shrinkray.replace import STAGING_DIR_PREFIX, is_gone, retained_path_for, staging_path_for
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs
 from shrinkray.tools.process import Cancelled
@@ -164,8 +164,8 @@ class TestTheRecord(FailuresCase):
         self.assertEqual(self._open(), [])
 
     def test_a_scan_drops_the_failure_with_the_file(self) -> None:
-        """A file the library lists keeps it through the grace period; one that
-        was never listed, because it could not be read, goes at once."""
+        """Once the file is gone, listed or not: one that could not be read
+        never was. Or with its row, when the library leaves the file out."""
         service.ensure_file_row(self.connection, self.movie)
         for movie in (self.movie, self.twin):
             db.record_failure(self.connection, movie, "bad")
@@ -177,13 +177,43 @@ class TestTheRecord(FailuresCase):
         db.prune_missing(self.connection, set(), scope=str(self.root / "C"))
         db.prune_missing(self.connection, set(), only={str(self.root / "C" / "x.mkv")})
         db.prune_missing(self.connection, set(), scope=root, except_paths=[root])
+        # nor one that did not list a file: it can have arrived since
+        db.prune_missing(self.connection, {str(self.movie)}, scope=root)
         self.assertEqual(self._open(), both)
-        for scan in range(1, db.MISSING_GRACE + 1):
+        self.twin.unlink()
+        # an empty folder can be one that is not mounted, and so can a scan's
+        with patch("shrinkray.replace.os.listdir", return_value=[]):
+            db.prune_missing(self.connection, set(), scope=root)
+        self.assertEqual(self._open(), both)
+        (self.twin.parent / "another.mkv").touch()
+        # the other one is there, but the library leaves it out (its suffix)
+        for scan in range(2, db.MISSING_GRACE + 1):
             db.prune_missing(self.connection, set(), scope=root)
             self.assertEqual(self._open(), both[1:] if scan < db.MISSING_GRACE else [])
+        # the scanned folder can be a link; the failures stand under real paths
+        linked = Path(self.tmp.name) / "linked"
+        linked.symlink_to(self.root)
+        for scan in ({"scope": str(linked)}, {"only": {str(self.twin)}}):
+            db.record_failure(self.connection, self.twin, "bad")
+            db.prune_missing(self.connection, set(), **scan)
+            self.assertEqual(self._open(), [])
+        # a scan of single files cannot tell a removed folder from an unmounted one
+        shutil.rmtree(self.twin.parent)
         db.record_failure(self.connection, self.twin, "bad")
         db.prune_missing(self.connection, set(), only={str(self.twin)})
-        self.assertEqual(self._open(), [])
+        self.assertEqual(self._open(), both[:1])
+
+    def test_a_scan_of_one_folder_says_nothing_about_its_neighbour(self) -> None:
+        """Also when the name of one starts like the other's."""
+        neighbour = self._file("A2/S01E01.mkv")
+        self._file("A2/S01E02.mkv")
+        db.record_failure(self.connection, neighbour, "bad")
+        for there in (True, False):
+            with self.subTest(there=there):
+                if not there:
+                    neighbour.unlink()
+                db.prune_missing(self.connection, set(), scope=str(self.root / "A"))
+                self.assertEqual(self._open(), [("A2/S01E01.mkv", "bad")])
 
 
 class TestAFileThatIsGone(FailuresCase):
@@ -256,7 +286,7 @@ class TestAFileThatIsGone(FailuresCase):
         self.movie.symlink_to(self.movie)
         self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
         with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
-            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+            self.assertFalse(is_gone(self.movie, [self.root]))
 
     def test_a_file_that_is_back_at_its_path_drops_only_the_failure_about_that(self) -> None:
         """An interrupted swap left the path empty, and a later start, another
@@ -286,19 +316,22 @@ class TestAFileThatIsGone(FailuresCase):
         db.record_failure(self.connection, self.movie, "bad")
         for leftover in (retained_path_for(self.movie), staging_path_for(self.movie)):
             with self.subTest(leftover.name):
+                service.ensure_file_row(self.connection, self.movie)
                 self.movie.rename(leftover)
                 self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
-                db.prune_missing(self.connection, set(), scope=str(self.root))
+                for _ in range(db.MISSING_GRACE):  # its row goes
+                    db.prune_missing(self.connection, set(), scope=str(self.root))
+                self.assertIsNone(db.get_file_by_path(self.connection, self.movie))
                 self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
                 leftover.rename(self.movie)
 
     def test_a_folder_that_cannot_be_read_keeps_its_failures(self) -> None:
         db.record_failure(self.connection, self.movie, "bad")
         with patch.object(Path, "lstat", side_effect=OSError(5, "Input/output error")):
-            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+            self.assertFalse(is_gone(self.movie, [self.root]))
         self.movie.unlink()
-        with patch.object(watch.os, "listdir", side_effect=OSError(5, "Input/output error")):
-            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+        with patch("shrinkray.replace.os.listdir", side_effect=OSError(5, "Input/output error")):
+            self.assertFalse(is_gone(self.movie, [self.root]))
 
     def test_a_database_that_cannot_be_read_does_not_end_the_watcher(self) -> None:
         locked = sqlite3.OperationalError("database is locked")
@@ -359,6 +392,17 @@ class TestTheWatcher(FailuresCase):
         self.assertEqual(len(self._open()), 2)
         self.assertEqual(self._pass(seconds=30.0), [])
         self.assertEqual(self._open(), [])
+
+    def test_a_short_file_whose_name_is_not_utf8_does_not_end_the_watcher(self) -> None:
+        """The database can hold no such name, and so no failure to drop."""
+        try:
+            self._file("A/caf\udce9.mkv")
+        except (OSError, UnicodeError):
+            self.skipTest("the filesystem takes no such name")
+        with patch.object(watch, "log") as logged:
+            self.assertEqual(self._pass(seconds=30.0), [])
+        said = "".join(call.args[0] for call in logged.call_args_list)
+        self.assertEqual(said.count("too short"), 3)
 
     def test_a_database_that_cannot_be_written_does_not_end_the_watcher(self) -> None:
         failing = sqlite3.OperationalError("database is locked")
