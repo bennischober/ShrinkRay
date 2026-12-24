@@ -162,6 +162,21 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(status(null)).toBe('failed')
   })
 
+  it('a resumed run does not call a file failed that it has encoded since', () => {
+    // it keeps the outcomes from before the stop until it ends
+    const outcomes = [{ movie: 'x.mkv', state: 'failed', error: 'HandBrake exited with 3' }]
+    for (const state of ['queued', 'running'] as const) {
+      const resumed: Job = {
+        ...job(1, state, 'encode', 5),
+        result: { outcomes } as unknown as Job['result'],
+      }
+      const failure = jobStatusContexts([resumed]).failures.get('x.mkv')
+      const encode = { preset: 'av1', outcome: 'applied', encoded_at: '2026-12-15 08:00:00' }
+      expect(libraryStatus({ name: 'x.mkv', encode } as Movie, failure).key).toBe('encoded')
+      expect(libraryStatus({ name: 'x.mkv', encode: null } as Movie, failure).key).toBe('failed')
+    }
+  })
+
   it('a deep queue does not use up the limit of the finished rows', () => {
     const jobs: Job[] = [job(1, 'done', 'encode', 2)]
     for (let i = 2; i <= 121; i += 1) jobs.push(job(i, 'queued', 'encode', 0))

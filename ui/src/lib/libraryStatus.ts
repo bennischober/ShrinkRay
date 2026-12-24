@@ -49,7 +49,8 @@ export interface LibraryStatusContext {
    * that outcome failed (the page resolves it with `isFailedOutcome`,
    * issue #665) — a newer success or skip supersedes an older failure. */
   failedReason?: string | null
-  /** When the run that reported `failedReason` ended. */
+  /** When the run that reported `failedReason` ended; null when a stopped
+   * run goes on: it still carries the outcomes from before the stop. */
   failedAt?: string | null
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
@@ -106,8 +107,10 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
       detail: encode.crf != null ? `CRF ${crf(encode.crf)}` : undefined,
     }
   }
+  // a run that is not over tries the file again, so its old outcome says
+  // less than any record
   const encodedSince =
-    encode?.encoded_at != null && ctx.failedAt != null && encode.encoded_at >= ctx.failedAt
+    encode?.encoded_at != null && (ctx.failedAt == null || encode.encoded_at >= ctx.failedAt)
   if (ctx.failedReason && !encodedSince) {
     return { key: 'failed', text: `Failed — ${reasonText(ctx.failedReason)}` }
   }
