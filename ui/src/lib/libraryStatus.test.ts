@@ -346,6 +346,39 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([ran(2, 10), ran(1, 12)], title('A', LATER))).toEqual(['run 1'])
   })
 
+  it('a newer run over the folder decides again about all that failed before', () => {
+    // the file is gone, or was decided without a failure this time
+    const again = (over: Record<string, unknown> = {}): Job =>
+      ran(9, 13, {
+        started_at: '2026-12-15 12:00:00',
+        result: { outcomes: [{ movie: 'other.mkv', state: 'skipped' }] },
+        ...over,
+      })
+    const whole = ran(1, 10, { state: 'failed', error: 'boom', result: null })
+    for (const failed of [ran(1, 10), stage(1, 10, 'A'), whole]) {
+      expect(open([again(), failed])).toEqual([])
+      expect(open([again({ payload: { path: '/m/' } }), failed])).toEqual([])
+      const kept = [
+        // it started before the failure: the run the stage row belongs to
+        again({ started_at: '2026-12-15 09:00:00' }),
+        again({ payload: { paths: ['/media'] } }),
+        again({ payload: { paths: ['/m/B'] } }),
+        again({ state: 'cancelled' }),
+        again({ kind: 'scan', result: {} }),
+        // its results are not in the list, so nothing says what it found
+        again({ result: null, result_omitted: true }),
+        // turned away as a whole, before it looked at a file
+        again({ result: { outcomes: [{ movie: '/m', state: 'skipped', error: 'stale' }] } }),
+        again({ result: { outcomes: [{ movie: '*', state: 'skipped', error: 'stale' }] } }),
+      ]
+      for (const run of kept) expect(open([run, failed])).toHaveLength(1)
+    }
+    // a plan decides and searches again, it does not encode
+    const plan = again({ kind: 'plan', result: { plans: [] } })
+    expect(open([plan, stage(1, 10, 'A')])).toEqual([])
+    expect(open([plan, ran(1, 10)])).toEqual(['run 1'])
+  })
+
   it('files that share a name stay apart as far as the rows tell them apart', () => {
     expect(open([ran(1, 10)], title('A', LATER), title('B', null))).toEqual(['run 1'])
     expect(open([ran(1, 10)], title('B', null), title('A', LATER))).toEqual(['run 1'])

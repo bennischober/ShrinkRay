@@ -89,7 +89,8 @@ ProgressCallback = Callable[[dict], None]
 # how long a terminated per-file stage row stays (issue #799): stage rows are
 # the folder job's own work, so they are kept by AGE, not by the retention
 # cap — this many hours after they ended the next terminal write deletes them,
-# and the history window stops serving them too.
+# and the history window stops serving them too. A failed one is kept by count
+# instead: the run calls its file skipped, so nothing else says that it failed.
 STAGE_RETENTION_HOURS = 24
 
 # how often the cancel-request poller looks at the data folder. It is its own
@@ -649,7 +650,8 @@ class JobQueue:
         the only place its per-file outcomes live, in the same step that ends
         it (issue #799). Stage rows instead age out:
         ``STAGE_RETENTION_HOURS`` after they ended they are deleted here and
-        stop being served by ``all_jobs``. The table's whole content is the
+        stop being served by ``all_jobs``; of the failed ones the newest
+        ``JOB_RETENTION`` stay whatever their age. The table's whole content is the
         UI's job trail (the DETAIL expansions, retry affordances, run
         outcomes) — nothing outside the app reads it, and the library's own
         history lives in ``encodes``/``files``, not here.
@@ -677,10 +679,15 @@ class JobQueue:
                 """
                 DELETE FROM jobs
                  WHERE stage = 1
-                   AND state IN ('done', 'failed', 'cancelled', 'interrupted')
-                   AND finished_at < ?
+                   AND (
+                       (state IN ('done', 'cancelled', 'interrupted') AND finished_at < ?)
+                       OR (state = 'failed' AND id NOT IN (
+                           SELECT id FROM jobs WHERE stage = 1 AND state = 'failed'
+                            ORDER BY id DESC LIMIT ?
+                       ))
+                   )
                 """,
-                (stage_cutoff(),),
+                (stage_cutoff(), JOB_RETENTION),
             )
 
     def fail(self, job: Job, error: str) -> None:
@@ -1015,10 +1022,10 @@ class JobQueue:
 
         Every running and queued row is returned: live work is never history,
         so it neither falls out of the window nor uses up its limit (issue
-        #799). Of the terminated rows, runs, the watcher's one-file jobs and
-        the per-file stage rows (#602) each get the limit for themselves, so
-        neither of the last two pushes a run out. The stage rows are the
-        newest ones inside the age
+        #799). Of the terminated rows, runs, the watcher's one-file jobs, the
+        per-file stage rows (#602) and the failed ones among these each get
+        the limit for themselves, so nothing pushes a run or a failure out.
+        The stage rows that did not fail are the newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
         large library would put thousands of rows into every snapshot. Every
@@ -1028,8 +1035,8 @@ class JobQueue:
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
-                terminated one-file jobs, and of terminated stage rows, to
-                return; below 1 none are.
+                terminated one-file jobs, of failed stage rows, and of the
+                other terminated stage rows, to return; below 1 none are.
 
         Returns:
             list[Job]: The recent jobs, live rows always included.
@@ -1055,13 +1062,17 @@ class JobQueue:
                     )
                     OR id IN (
                         SELECT id FROM jobs
-                         WHERE stage = 1 AND state NOT IN ('queued', 'running')
+                         WHERE stage = 1 AND state NOT IN ('queued', 'running', 'failed')
                            AND finished_at >= ?
+                         ORDER BY id DESC LIMIT ?
+                    )
+                    OR id IN (
+                        SELECT id FROM jobs WHERE stage = 1 AND state = 'failed'
                          ORDER BY id DESC LIMIT ?
                     )
                  ORDER BY id DESC
                 """,
-                (limit, stage_cutoff(), limit),
+                (limit, stage_cutoff(), limit, limit),
             ).fetchall()
             served = [_row_to_job(row) for row in rows]
             # per state: a stopped run holds an entry for every file it did not

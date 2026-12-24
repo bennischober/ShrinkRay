@@ -175,15 +175,32 @@ export interface OpenFailure {
   error: string
 }
 
+/** The finished runs whose results are listed, with what they went over. A run
+ * turned away as a whole looked at no file: its entries name its paths. */
+function decidingRuns(jobs: readonly Job[]): { kind: string; started: string; roots: string[] }[] {
+  const runs = []
+  for (const job of jobs) {
+    if (job.state !== 'done' || isStageRow(job) || !job.result || !job.started_at) continue
+    const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] }
+    if ((r.outcomes ?? r.plans ?? []).some((o) => o.movie === '*' || /[\\/]/.test(o.movie))) continue
+    const roots = jobPaths(job).map((path) => normPath(path).replace(/\/$/, ''))
+    runs.push({ kind: job.kind as string, started: job.started_at, roots })
+  }
+  return runs
+}
+
 /** The failures nothing has settled since, one row per file (issue #799: a run
  * stays listed until 100 newer ones have finished, long after the next run
  * encoded the file or failed on it again).
  *
- * An encode record from after the failure settles it; a discarded encode is
- * lost work itself and settles nothing. Of the open failures of one file only
- * the newest counts. A stage row names its file by path, an outcome by file
- * name: titles that share the name count as one there, settled when all are.
- * A run that failed as a whole always stays. */
+ * A newer run of the same kind over the same folder decides about every file
+ * in it again, so it settles all that failed before it started: a file that
+ * fails again has a newer row, one that is gone has none. For a decision or a
+ * search that failed, a plan or an encode run does. Without such a run, an
+ * encode record from after the failure settles it; a discarded encode is lost
+ * work itself and settles nothing. Of the open failures of one file only the
+ * newest counts. A stage row names its file by path, an outcome by file name:
+ * titles that share the name count as one there, settled when all are. */
 export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
   const titles = new Map<string, { id: string; settled: string }>()
   for (const m of movies) {
@@ -197,9 +214,22 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
       shared ? { id: name, settled: settled < shared.settled ? settled : shared.settled } : own,
     )
   }
+  const runs = decidingRuns(jobs)
+  const decidedAgain = (job: Job): boolean => {
+    const paths = jobPaths(job).map(normPath)
+    return runs.some(
+      (run) =>
+        (isStageRow(job) ? run.kind !== 'scan' : run.kind === job.kind) &&
+        job.finished_at != null &&
+        run.started > job.finished_at &&
+        paths.length > 0 &&
+        paths.every((path) => run.roots.some((root) => `${path}/`.startsWith(`${root}/`))),
+    )
+  }
   const reported = new Set<string>()
   const open: OpenFailure[] = []
   for (const job of jobs) {
+    if (decidedAgain(job)) continue
     if (job.state === 'failed' && !isStageRow(job)) {
       open.push({ job, error: job.error ?? '' })
       continue

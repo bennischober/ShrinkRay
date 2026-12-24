@@ -1915,6 +1915,28 @@ class TestJobs(unittest.TestCase):
         # the age prune never touches the real rows' cap
         self.assertEqual(real_terminated(), 100)
 
+    def test_a_failed_stage_row_outlives_the_age_window(self):
+        """Issue #799: the run calls a file whose decision or search raised
+        skipped, so only the stage row says that it failed. It must not go
+        with its age, nor with the rows of the files behind it."""
+        failed = []
+        for i in range(105):
+            row = self.queue.stage(
+                jobs.JobKind.DECISION, {"paths": [f"/m/bad-{i}.mkv"], "pipeline": "encode"}
+            )
+            self.queue.fail_stage(row, "ffprobe could not read the file")
+            failed.append(row.id)
+        self.connection.execute("UPDATE jobs SET finished_at = datetime('now', '-25 hours')")
+        self.connection.commit()
+        self._write_stage_rows(120)
+        # as many as the runs, so a library that cannot be read stays bounded
+        newest = failed[-jobs.JOB_RETENTION :]
+        stored = self.connection.execute("SELECT id FROM jobs WHERE state = 'failed' ORDER BY id")
+        self.assertEqual([row["id"] for row in stored], newest)
+        listed = self.queue.all_jobs(limit=100)
+        self.assertEqual([j.id for j in listed if j.state.value == "failed"], newest[::-1])
+        self.assertEqual(len(listed), 200)
+
     def test_cancel_queued_job(self):
         job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={}))
         self.assertTrue(self.queue.cancel(job.id))

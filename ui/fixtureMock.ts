@@ -47,7 +47,7 @@ export function jobsWindow<
   const live = (job: T) => job.state === 'running' || job.state === 'queued'
   const youngStage = (job: T) => {
     const finished = finishedMs(job)
-    return isStageRow(job) && finished !== null && finished >= cutoff
+    return isStageRow(job) && job.state !== 'failed' && finished !== null && finished >= cutoff
   }
   const fromWatcher = (job: T) => job.payload.watcher != null
   // the newest `limit` rows of a kind, ranked by id like the server's
@@ -59,6 +59,7 @@ export function jobsWindow<
       ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
       ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
       ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
+      ...newest(jobs.filter((job) => job.state === 'failed' && isStageRow(job))),
     ].map((job) => job.id),
   )
   const kept = new Map<number, T>()

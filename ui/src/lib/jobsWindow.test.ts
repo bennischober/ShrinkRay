@@ -74,6 +74,19 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     expect(ids).toEqual([3, 1])
   })
 
+  it('a failed stage row has a limit of its own and no age window', () => {
+    const jobs = [
+      ...Array.from({ length: 120 }, (_, i) => job(300 + i, 'done', 'crf-search', 1, true)),
+      ...Array.from({ length: 105 }, (_, i) => job(100 + i, 'failed', 'decision', 25, true)),
+      job(1, 'done', 'encode', 2),
+    ]
+    const window = jobsWindow(jobs, 100, new Date(NOW))
+    expect(window).toHaveLength(201)
+    expect(window.filter((j) => j.state === 'failed').map((j) => j.id)).toEqual(
+      Array.from({ length: 100 }, (_, i) => 204 - i),
+    )
+  })
+
   it('every running and queued row rides along whatever the window holds', () => {
     const jobs: Job[] = [
       job(1, 'running', 'encode', 3),
