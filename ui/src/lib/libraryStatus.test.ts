@@ -466,6 +466,17 @@ describe('openFailures — the failures that still need the operator (issue #799
       expect(open([later(['/m']), failed])).toHaveLength(1)
       expect(open([{ ...later(['/m']), kind: 'plan', result: { plans: [] } }, failed])).toHaveLength(1)
     }
+    // a scan names no files, only how many it found
+    const scan = (id: number, movies: number): Job => ({
+      ...later(['/m']),
+      id,
+      kind: 'scan',
+      result: { movies, categories: 1, errors: [], cancelled: false },
+    })
+    const full: Job = { ...whole, kind: 'scan', error: 'database or disk is full' }
+    expect(open([scan(9, 2), full])).toEqual([])
+    expect(open([scan(9, 0), full])).toEqual(['database or disk is full'])
+    expect(open([scan(9, 2), ran(1, 10)])).toEqual(['run 1'])
     // an entry has no folder: with a shared name there must be one for each title
     const both = [title('A', null), title('B', null)]
     expect(open([later(['/m'], 'S01E01.mkv'), stage(1, 10, 'A')], ...both)).toEqual(['search 1'])

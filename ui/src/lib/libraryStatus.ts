@@ -185,18 +185,23 @@ interface DecidingRun {
   found: Map<string, { count: number; undecided: boolean }>
 }
 
-/** The finished runs whose results are listed. A run without an entry found no
- * file, because the media folder may not have been mounted yet, and says
- * nothing about any. Nor does one turned away as a whole: its entries name its
- * own paths. A file that an encode run skipped was decided about only if a
+/** The finished runs whose results are listed. One that found no file says
+ * nothing about any: the media folder may not have been mounted yet. Nor does
+ * one turned away as a whole: its entries name its own paths. A scan's result
+ * has no entries, only the number of files. A file that an encode run skipped was decided about only if a
  * record says so (it may have been busy), a plan's entry says itself that it
  * left the file undecided, and an entry with an error is no decision. */
 function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
   const runs: DecidingRun[] = []
   for (const job of jobs) {
-    const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
+    const r = job.result as {
+      outcomes?: JobOutcome[]
+      plans?: JobOutcome[]
+      movies?: number
+    } | null
     const entries = r?.outcomes ?? r?.plans ?? []
-    if (job.state !== 'done' || !job.started_at || entries.length === 0) continue
+    const files = r?.movies ?? entries.length
+    if (job.state !== 'done' || !job.started_at || files === 0) continue
     const roots = jobPaths(job).map(pathKey)
     if (entries.some((o) => o.movie === '*' || roots.includes(pathKey(o.movie)))) continue
     const found: DecidingRun['found'] = new Map()
@@ -236,7 +241,8 @@ function endedBy(run: Job, row: Job): boolean {
  * fails again has a newer row. For a decision or a search that failed, a plan
  * or an encode run does. A file that run left undecided stays open, and so does
  * one it did not find while the library has it: the folder could not be read,
- * or the library still waits for the file to come back. Without such a run, an
+ * or the library still waits for the file to come back (three scans, which one
+ * start of the app can make). Without such a run, an
  * encode record from after the failure settles it; a discarded encode is lost
  * work itself and settles nothing. Of the open failures of one file only the
  * newest counts, and of the runs that failed as a whole the newest of its kind
