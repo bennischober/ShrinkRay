@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS failures (
     path TEXT NOT NULL UNIQUE,
     error TEXT NOT NULL,
     -- an encode of the file has failed, which a plan does not settle
-    encode_failed INTEGER NOT NULL
+    encode_failed INTEGER NOT NULL,
+    -- the failure is that the file's path stands empty, until it is filled again
+    path_empty INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS encodes (
@@ -518,7 +520,8 @@ MIGRATIONS = {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL UNIQUE,
             error TEXT NOT NULL,
-            encode_failed INTEGER NOT NULL
+            encode_failed INTEGER NOT NULL,
+            path_empty INTEGER NOT NULL
         )
         """,
     ],
@@ -1189,7 +1192,12 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
 
 
 def record_failure(
-    connection: sqlite3.Connection, path: Path, error: str, *, encode_failed: bool = False
+    connection: sqlite3.Connection,
+    path: Path,
+    error: str,
+    *,
+    encode_failed: bool = False,
+    path_empty: bool = False,
 ) -> None:
     """Records that a file failed, in place of its earlier failure (issue #799).
 
@@ -1204,13 +1212,15 @@ def record_failure(
         error (str): What went wrong.
         encode_failed (bool): An encode of the file failed, not a decision
             about it. That stays so when a decision fails afterwards.
+        path_empty (bool): An interrupted swap left the path empty. The failure
+            is over once something puts the file back.
     """
     resolved = str(path.resolve())
     try:
         connection.execute(
-            "INSERT OR REPLACE INTO failures (path, error, encode_failed) VALUES (?, ?, "
-            "? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed))",
-            (resolved, error, encode_failed, resolved),
+            "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
+            "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
+            (resolved, error, encode_failed, resolved, path_empty),
         )
     except UnicodeEncodeError:
         log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
@@ -1239,7 +1249,7 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
 
 
 def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
-    """Drops one open failure, because its file is gone.
+    """Drops one open failure, because its file is gone, or back.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -1261,11 +1271,11 @@ def open_failures(
 
     Returns:
         tuple[list[int], list[sqlite3.Row]]: The ids of all of them, and the
-        rows (id, path, error).
+        rows (id, path, error, path_empty).
     """
     ids = [row["id"] for row in connection.execute("SELECT id FROM failures ORDER BY id DESC")]
     rows = connection.execute(
-        "SELECT id, path, error FROM failures ORDER BY id DESC LIMIT ?", (limit,)
+        "SELECT id, path, error, path_empty FROM failures ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
     return ids, rows
 

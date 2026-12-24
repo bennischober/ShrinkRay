@@ -232,10 +232,12 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
 
 
 def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
-    """Drops the open failures of files that are gone (issue #799).
+    """Drops the open failures of files that are gone, or back (issue #799).
 
     A deleted or renamed file is never decided again, and a scan, which drops
     the failure with the file's row, only runs at a start with the backlog on.
+    Nor is a file that an interrupted swap had taken from its path: whoever put
+    it back, it is the file the library knows.
 
     Args:
         roots (list[Path]): The watched folders.
@@ -249,7 +251,10 @@ def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
         try:
             for row in db.open_failures(connection, limit=-1)[1]:
                 path = Path(row["path"])
-                if _is_gone(path, watched):
+                if row["path_empty"] and os.path.exists(path):
+                    log(f"'{path.name}' is back at its path: its failure is no longer open.")
+                    db.drop_failure(connection, row["id"])
+                elif _is_gone(path, watched):
                     log(f"'{path.name}' is gone: its failure is no longer open.")
                     db.drop_failure(connection, row["id"])
         finally:
@@ -280,7 +285,8 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
         return path.resolve() != path
     except (FileNotFoundError, NotADirectoryError):
         pass
-    except OSError:
+    except (OSError, RuntimeError):
+        # RuntimeError: a link that leads to itself, before Python 3.13
         return False
     if swap_leftover(path):
         return False

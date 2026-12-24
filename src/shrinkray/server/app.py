@@ -1202,7 +1202,7 @@ def _open_failures(connection: sqlite3.Connection) -> dict:
         were not dismissed, and the newest `LISTED_FAILURES` of them.
     """
     ids, newest = db.open_failures(connection, LISTED_FAILURES)
-    return {"ids": ids, "newest": [dict(row) for row in newest]}
+    return {"ids": ids, "newest": [{k: row[k] for k in ("id", "path", "error")} for row in newest]}
 
 
 # response_model=None: the handler returns either a dict payload or a 304

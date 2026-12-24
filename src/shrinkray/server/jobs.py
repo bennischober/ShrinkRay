@@ -1404,14 +1404,17 @@ class _AtWork:
         file (Path | None): The file, or None between two files.
         encoding (bool): Its encode has begun, so a good plan does not settle
             the error.
+        stage (Job | None): The row of the stage it is in, which ends with the
+            run.
     """
 
     file: Path | None = None
     encoding: bool = False
+    stage: Job | None = None
 
     def move_to(self, file: Path | None) -> None:
         """Goes to the next file, or to none."""
-        self.file, self.encoding = file, False
+        self.file, self.encoding, self.stage = file, False, None
 
 
 def execute_plan(
@@ -1513,7 +1516,7 @@ def execute_plan(
         # their runner; a direct executor call (the CLI, tests) has no queue
         # and keeps the single-call shape.
         if queue is not None:
-            decision_row = queue.stage(
+            decision_row = at_work.stage = queue.stage(
                 JobKind.DECISION, {"paths": [str(movie)], "pipeline": "plan"}
             )
             if progress:
@@ -1581,7 +1584,7 @@ def execute_plan(
                     }
                 )
                 continue
-            search_row = queue.stage(
+            search_row = at_work.stage = queue.stage(
                 JobKind.CRF_SEARCH, {"paths": [str(movie)], "pipeline": "plan"}
             )
             # the plan path's search row shows the same live progress as the
@@ -2150,7 +2153,7 @@ def _encode_measured(
         refused = restore_interrupted_source(path, "encode-job")
         if refused is not None:
             refused = f"interrupted swap not recovered: {refused}"
-            db.record_failure(connection, path, refused)
+            db.record_failure(connection, path, refused, path_empty=True)
             outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
@@ -2256,7 +2259,7 @@ def _encode_measured(
 
         sample_every, sample_count, sample_seconds = config.probe_settings()
         if queue is not None:
-            decision_row = queue.stage(
+            decision_row = at_work.stage = queue.stage(
                 JobKind.DECISION, {"paths": [str(movie)], "pipeline": "encode"}
             )
             active_row[0] = decision_row
@@ -2303,7 +2306,7 @@ def _encode_measured(
                 )
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": skipped.error})
                 continue
-            search_row = queue.stage(
+            search_row = at_work.stage = queue.stage(
                 JobKind.CRF_SEARCH, {"paths": [str(movie)], "pipeline": "encode"}
             )
             active_row[0] = search_row
@@ -2400,7 +2403,9 @@ def _encode_measured(
                         {"movie": movie.name, "state": "skipped", "error": skipped.error}
                     )
                     continue
-            encode_row = queue.stage(JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"})
+            encode_row = at_work.stage = queue.stage(
+                JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"}
+            )
             active_row[0] = encode_row
         if layout is not None:
             # the mirrored subfolder is made only for a file that passed the
@@ -2964,6 +2969,8 @@ class JobWorker:
         except Cancelled:
             # the engine raised between checkpoints (subprocess terminated);
             # partial probe/output artifacts are cleaned by the engine
+            if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                self.queue.mark_cancelled(at_work.stage)
             interrupted = record_cancel(None)
             cancelled = not interrupted
         except Exception as e:
@@ -2983,6 +2990,10 @@ class JobWorker:
                 db.record_failure(
                     self.connection, failed_file, failure, encode_failed=at_work.encoding
                 )
+            if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                # a stage closes its row only for the errors it expects, and a
+                # row left running would count as live work
+                self.queue.fail_stage(at_work.stage, failure)
             self.queue.fail(job, failure)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary

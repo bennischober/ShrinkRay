@@ -26,6 +26,7 @@ from shrinkray.engine.plan import QualityResult
 from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_path_for
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs
+from shrinkray.tools.process import Cancelled
 from tests.test_watch_output import _eligible_decision, _encoded, _prediction
 
 
@@ -231,6 +232,33 @@ class TestAFileThatIsGone(FailuresCase):
             watch._drop_failures_of_gone_files([self.root], Path(self.tmp.name) / "test.db")
         (row,) = db.open_failures(self.connection, 10)[1]
         self.assertEqual(row["path"], str(disk / "A" / "S01E01.mkv"))
+
+    def test_a_link_that_leads_to_itself_keeps_its_failure(self) -> None:
+        """Python before 3.13 cannot resolve it, which must not end the watcher."""
+        db.record_failure(self.connection, self.movie, "bad")
+        self.movie.unlink()
+        self.movie.symlink_to(self.movie)
+        self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
+        with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+
+    def test_a_file_that_is_back_at_its_path_drops_only_the_failure_about_that(self) -> None:
+        """An interrupted swap left the path empty, and a later start, another
+        encoder or the operator has put the file back: nothing decides about it
+        again, because the library knows it."""
+        db.record_failure(self.connection, self.twin, "bad")
+        staging = staging_path_for(self.movie)
+        self.movie.rename(staging)
+        db.record_failure(self.connection, self.movie, "not recovered", path_empty=True)
+        self.assertEqual(self._pass(), [("A/S01E01.mkv", "not recovered"), ("B/S01E01.mkv", "bad")])
+        staging.rename(self.movie)
+        with patch.object(watch.os.path, "exists", return_value=False):
+            self.assertEqual(len(self._pass()), 2)
+        self.assertEqual(self._pass(), [("B/S01E01.mkv", "bad")])
+        # a later failure of another kind is not about the empty path
+        db.record_failure(self.connection, self.movie, "not recovered", path_empty=True)
+        db.record_failure(self.connection, self.movie, "bad")
+        self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad"), ("B/S01E01.mkv", "bad")])
 
     def test_a_file_with_a_swap_leftover_keeps_its_failure(self) -> None:
         """A swap that failed halfway left its path empty: something must be put
@@ -452,8 +480,32 @@ class TestTheJobs(FailuresCase):
                         self.assertEqual(self._run(kind, paths, watcher=watcher, **seams), "failed")
                         error = "PermissionError: [Errno 13] Permission denied"
                         self.assertEqual(self._open(), [("A/S01E01.mkv", error)])
+                        # its stage has ended with it: a row left running would
+                        # count as live work
+                        states = [job.state.value for job in self.queue.all_jobs()]
+                        self.assertNotIn("running", states)
+                        self.assertIn(states[0], ("failed", "done"))
                         self._run(plan, [self.movie])
                         self.assertEqual(self._open(), [])
+
+    def test_the_stage_ends_with_its_run(self) -> None:
+        """As the run ends: with the same error, or cancelled."""
+        for stage in ("decide_quality", "search_quality", "encode_with_quality"):
+            for error, state in (
+                (ValueError("bad"), "failed"),
+                (Cancelled("stopped"), "cancelled"),
+            ):
+                with self.subTest(stage, state=state):
+                    self.connection.execute("DELETE FROM jobs")
+
+                    def stage_raises(*args, error=error, **kwargs):
+                        raise error
+
+                    ended = self._run(jobs.JobKind.ENCODE, [self.movie], **{stage: stage_raises})
+                    self.assertEqual(ended, state)
+                    row = self.queue.all_jobs()[0]
+                    self.assertEqual(row.payload.get("pipeline"), "encode")
+                    self.assertEqual(row.state.value, state)
 
     def test_an_error_between_two_files_is_no_files_failure(self) -> None:
         """The run fails, and its row says so."""
@@ -516,6 +568,8 @@ class TestTheJobs(FailuresCase):
         ((path, error),) = self._open()
         self.assertEqual(path, "A/S01E01.mkv")
         self.assertIn("interrupted swap not recovered", error)
+        (row,) = db.open_failures(self.connection, 1)[1]
+        self.assertTrue(row["path_empty"])
         staging.rename(self.movie)
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), [])
