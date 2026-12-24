@@ -174,10 +174,10 @@ the killed run's encode lock left to its heartbeat.
    `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
    only once recorded, never over a file that appeared there meanwhile: a failed
    encode removes its partial. A killed encode's partial (a crash or power loss) is
-   removed when that file next reaches its encode; a file turned away before its
-   encode, or whose source is gone, leaves it as a hidden `.shrinkray-partial-*` file
-   that may be deleted by hand. A file
-   matching that file's last recorded encode that the run does not accept as
+   removed when a run next comes to that file, also when it then skips the file. When
+   the source is gone, it stays as a hidden `.shrinkray-partial-*` file that may be
+   deleted by hand. A file
+   matching that file's recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at; when the source was replaced
    since its encode, the earlier output is kept too and the skip names the change and

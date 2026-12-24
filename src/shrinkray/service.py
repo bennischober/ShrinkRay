@@ -728,7 +728,7 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
     `publish_output` links the finished output to its name and then drops the
     partial name; a kill in between leaves both. The next encode of this
     output removes the partial name (clear_stale_partial), or the next run that
-    skips the file as already encoded (clear_finished_partial).
+    comes to the file (clear_interrupted).
 
     Args:
         target (Path): The mirrored output path.
@@ -744,12 +744,15 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
     return entry.st_nlink == 2 and os.path.samestat(partial, entry)
 
 
-def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: Path) -> Path | None:
-    """The movie's latest recorded output path when the file at `target` matches it.
+def _recorded_encode(
+    connection: sqlite3.Connection, movie: Path, target: Path
+) -> sqlite3.Row | None:
+    """The encode of `movie` that produced the file at `target`, if one did.
 
-    Matching is `has_output_for_latest_encode`'s identity rule (the applied
-    row's size); the recorded path may differ from `target` (a moved or
-    remounted output folder), so the caller names it.
+    The latest encode counts by its size alone (`has_output_for_latest_encode`),
+    because its recorded path differs after the output folder moved. A later
+    skip or discarded attempt does not make the file somebody else's, so an
+    earlier encode counts too, when it recorded this very path.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -757,49 +760,51 @@ def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: P
         target (Path): Its mirrored output path.
 
     Returns:
-        Path | None: The path the latest applied encode recorded (the target
-            itself for a row without one), or None when the file at `target`
-            is not that encode.
+        sqlite3.Row | None: The encode's row, or None when the file at
+            `target` is not an encode of `movie`.
     """
     file_row = db.get_file_by_path(connection, movie)
-    if file_row is None or not db.has_output_for_latest_encode(
-        connection, int(file_row["id"]), target
-    ):
+    if file_row is None:
         return None
-    return db.get_latest_encode_output(connection, int(file_row["id"])) or target
+    file_id = int(file_row["id"])
+    if db.has_output_for_latest_encode(connection, file_id, target):
+        return db.get_latest_encode(connection, file_id)
+    try:
+        encode = db.latest_ancestry(connection, str(target.resolve()), target.stat().st_size)
+    except OSError:
+        return None
+    return encode if encode is not None and int(encode["file_id"]) == file_id else None
 
 
 class TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
 
 
-def _source_change(connection: sqlite3.Connection, movie: Path) -> str | None:
-    """How the source differs from the one its latest encode was made from.
+def _source_change(encode: sqlite3.Row, movie: Path) -> str | None:
+    """How the source differs from the one an encode was made from.
 
     Args:
-        connection (sqlite3.Connection): The database connection.
+        encode (sqlite3.Row): The encode's row.
         movie (Path): The source file.
 
     Returns:
         str | None: "<now> bytes now, <then> when encoded", or None when the
             size is the encoded one or cannot be read.
     """
-    file_row = db.get_file_by_path(connection, movie)
-    latest = db.get_latest_encode(connection, int(file_row["id"])) if file_row else None
     try:
         now = movie.stat().st_size
     except OSError:
         return None
-    if latest is None or int(latest["input_size"]) == now:
+    if int(encode["input_size"]) == now:
         return None
-    return f"{now} bytes now, {int(latest['input_size'])} when encoded"
+    return f"{now} bytes now, {int(encode['input_size'])} when encoded"
 
 
 def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: Path) -> str | None:
     """Why an encode must not write `target`, or None (issues #775, #837).
 
     This movie's own finished output was filtered out before, so a file at
-    `target` is either one matching this movie's last recorded encode that
+    `target` is either one matching a recorded encode of this movie that
     the finished check did not accept, or one ShrinkRay never wrote (a
     user's copy, another source under a second mount, a two-folder CLI run).
     Both are kept: an encode never writes over or removes a file at its
@@ -827,9 +832,9 @@ def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: 
             f"the output path '{target}' already holds a file; it is kept, never "
             "overwritten - remove it to have the file re-encoded"
         )
-    recorded = _recorded_output_path(connection, movie, target)
-    if recorded is not None:
-        changed = _source_change(connection, movie)
+    encode = _recorded_encode(connection, movie, target)
+    if encode is not None:
+        changed = _source_change(encode, movie)
         if changed is not None:
             # the source was replaced since its encode (#775 round 26): the
             # earlier output is still never written over, and the skip says
@@ -840,8 +845,8 @@ def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: 
                 "file re-encoded"
             )
         return (
-            f"the output path '{target}' holds a file matching this file's "
-            f"last recorded encode (recorded at '{recorded}') that this run "
+            f"the output path '{target}' holds a file matching this file's recorded "
+            f"encode (recorded at '{encode['output_file'] or target}') that this run "
             "did not accept as finished; it is kept, never overwritten"
         )
     return (
@@ -1104,24 +1109,25 @@ def clear_stale_partial(target: Path) -> None:
         log(f"Removed the interrupted partial output '{partial}'")
 
 
-def clear_finished_partial(output_dir: Path, layout: MirroredLayout, movie: Path) -> None:
-    """Removes the partial an interrupted run left for a finished file.
+def clear_interrupted(output_dir: Path, layout: MirroredLayout, movie: Path) -> None:
+    """Removes what a killed run left beside the output of `movie`.
 
-    A kill after the encode is recorded can leave the partial name: a whole
-    copy of the encode once `--replace` has swapped it, else a second name of
-    the output. The file is skipped from then on, so no later encode removes
-    it. A partial that another run may be writing stays.
+    A kill can leave a whole encode under the partial name, or under the
+    staging name of `_replace_output`. A file that is skipped before its encode
+    never reaches `claim_target`, so every run asks here first, for each file.
+    Taking the folder's slot resolves the staging name (`replace.recover`). An
+    encode that another run may be writing stays.
 
     Args:
         output_dir (Path): The run's output folder.
         layout (MirroredLayout): Where the run's outputs land.
-        movie (Path): The file that is skipped as already encoded.
+        movie (Path): The source file.
     """
     try:
         target = layout.target(movie)
     except ValueError:
-        return  # no run writes there
-    if not os.path.lexists(partial_output_path(target)):
+        return  # no run writes there; the caller names the reason
+    if not any(map(os.path.lexists, (partial_output_path(target), staging_path_for(target)))):
         return
     try:
         with contextlib.ExitStack() as slots:
@@ -1129,7 +1135,7 @@ def clear_finished_partial(output_dir: Path, layout: MirroredLayout, movie: Path
                 slots.enter_context(guard_encodes(folder, holder="cleanup"))
             clear_stale_partial(target)
     except (EncodeBusyError, TargetOccupied) as e:
-        log_error(f"The interrupted partial output of '{movie.name}' stays: {e}")
+        log(f"The unfinished output of '{movie.name}' stays for now: {e}")
 
 
 def publish_output(

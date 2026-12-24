@@ -2295,36 +2295,75 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("is a hard link", "\n".join(self.messages))
 
-    def test_two_folder_a_finished_file_keeps_no_partial(self) -> None:
-        """A kill after the encode is recorded can leave the partial name: with
-        `--replace` a whole copy of the encode. The file is skipped from then
-        on, so no later encode would remove it."""
+    def test_two_folder_a_skipped_file_keeps_nothing_of_a_killed_run(self) -> None:
+        """A kill can leave a whole encode under ShrinkRay's own names. A file
+        that is skipped from then on never reaches the encode that would
+        remove it, so every run that comes to the file does."""
         from shrinkray import service
         from shrinkray.engine.lock import guard_encodes
+        from shrinkray.replace import staging_path_for
 
-        for extra in (["--replace"], []):
-            with self.subTest(extra=extra):
-                out = self.root / f"out{len(extra)}"
-                encode = ("encode", str(self.library), str(out), "--quality", *extra)
-                encode += ("--db", str(self.root / f"m{len(extra)}.db"))
-                target = out / "A" / "x.mkv"
-                with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
-                    result, calls = self._encode(*encode)
-                    self.assertEqual((result.exit_code, len(calls)), (0, 2), result.output)
-                    finished = self.movie_a if extra else target
-                    partial = service.partial_output_path(target)
-                    partial.parent.mkdir(exist_ok=True)
-                    partial.write_bytes(finished.read_bytes())
-                    # another run may be writing it: its folder is taken
-                    with guard_encodes(out / "A", holder="another"):
+        # why the next run skips the file: finished, swapped in, or, without a
+        # database, because a file stands at the output path
+        for case, (database, extra) in enumerate(((True, []), (True, ["--replace"]), (False, []))):
+            for name_left in (service.partial_output_path, staging_path_for):
+                with self.subTest(database=database, extra=extra, left=name_left.__name__):
+                    out = self.root / f"out-{case}-{name_left.__name__}"
+                    library = self.root / f"lib-{case}-{name_left.__name__}"
+                    source = library / "A" / "x.mkv"
+                    source.parent.mkdir(parents=True)
+                    source.write_bytes(b"a" * 100)
+                    encode = ["encode", str(library), str(out), "--quality", *extra]
+                    if database:
+                        encode += ["--db", str(library.with_suffix(".db"))]
+                    target = out / "A" / "x.mkv"
+                    with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+                        result, calls = self._encode(*encode)
+                        self.assertEqual((result.exit_code, len(calls)), (0, 1), result.output)
+                        finished = source if extra else target
+                        if extra and name_left is staging_path_for:
+                            continue  # --replace writes nothing at the output name
+                        left = name_left(target)
+                        left.parent.mkdir(exist_ok=True)
+                        # another run may be writing it: its folder is taken
+                        with guard_encodes(out, holder="another"):
+                            left.write_bytes(b"a killed run's encode")
+                            result, calls = self._encode(*encode)
+                        self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                        self.assertTrue(left.exists())
                         result, calls = self._encode(*encode)
                     self.assertEqual((result.exit_code, calls), (0, []), result.output)
-                    self.assertTrue(partial.exists())
-                    result, calls = self._encode(*encode)
-                self.assertEqual((result.exit_code, calls), (0, []), result.output)
-                self.assertIn("skipped 2, failed 0", result.output)
-                self.assertFalse(partial.exists())
-                self.assertEqual(finished.read_bytes(), b"enc:A/x.mkv")
+                    self.assertIn("skipped 1, failed 0", result.output)
+                    self.assertFalse(left.exists())
+                    self.assertEqual(finished.read_bytes(), b"enc:A/x.mkv")
+
+    def test_two_folder_a_later_skip_does_not_disown_the_recorded_output(self) -> None:
+        """An `--overwrite` that ends without a new output writes a newer row;
+        the file at the output path is still this file's encode."""
+        from shrinkray.engine.plan import QualityResult
+
+        def not_smaller(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                skipped_reason="output not smaller",
+                input_size=Path(movie).stat().st_size,
+            )
+
+        encode = ("encode", str(self.movie_a), str(self.out), "--db", str(self.root / "m.db"))
+        self._encode(*encode)
+        with self._probed_as("av1"):
+            _result, calls = self._encode(*encode, "--overwrite", fake=not_smaller)
+        self.assertEqual(len(calls), 1)
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("matching this file's recorded encode", "\n".join(self.messages))
+        # and a source replaced since that encode is still named as the reason
+        self.movie_a.write_bytes(b"another film" * 20)
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("240 bytes now, 100 when encoded", "\n".join(self.messages))
 
     def test_two_folder_an_output_path_that_cannot_be_read_is_a_failure(self) -> None:
         """A name too long there, or a folder nobody may enter: no policy

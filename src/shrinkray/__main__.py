@@ -76,7 +76,7 @@ from shrinkray.service import (
     TargetOccupied,
     TargetUnreadable,
     claim_target,
-    clear_finished_partial,
+    clear_interrupted,
     clear_stale_partial,
     discard_partial,
     finished_movies,
@@ -749,10 +749,10 @@ def _record_encodes(
                 quality_progress = _quality_progress_callback(progress, progress_task)
                 for i, movie in enumerate(movies, 1):
                     with file_scope(i, len(movies)):
+                        if layout is not None:
+                            clear_interrupted(output_dir, layout, movie)
                         if str(movie) in encoded_paths:
                             log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
-                            if layout is not None:
-                                clear_finished_partial(output_dir, layout, movie)
                             skipped_count += 1
                             size = counted_size(movie)
                             bytes_before += size
