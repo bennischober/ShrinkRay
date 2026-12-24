@@ -60,7 +60,7 @@ from shrinkray.server.jobs import (
     utc_timestamp,
 )
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
-from shrinkray.service import library_root_of
+from shrinkray.service import ENDED_BEFORE_OUTPUT, library_root_of, retained_states
 from shrinkray.tools.process import apply_config, apply_reloaded_config
 
 app = FastAPI(title="ShrinkRay", version=__version__)
@@ -969,7 +969,10 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
         "watcher": 1 if _watcher_running(s) else 0,
         "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
     }
-    body = s.with_lock(lambda c: render_metrics(c, root, liveness))
+    # one stat per retained original: on a slow share that must not hold the
+    # lock /api/status needs, or a scrape fails the container's healthcheck
+    retained = retained_states(s.with_lock(db.list_retained))
+    body = s.with_lock(lambda c: render_metrics(c, root, liveness, retained))
     return Response(content=body, media_type=CONTENT_TYPE)
 
 
@@ -1239,12 +1242,15 @@ def snapshot(
                    -- MAX(id) does not move, so the count of non-applied rows is
                    -- the change signal the library ETag needs
                    COALESCE((SELECT COUNT(*) FROM encodes WHERE outcome != 'applied'), 0),
+                   -- a refused move changes only the reason of its row (issue #837)
+                   (SELECT COUNT(*) FROM encodes WHERE outcome_reason = ?),
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
                    COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
             FROM files f
-            """
+            """,
+            (ENDED_BEFORE_OUTPUT,),
         ).fetchone()
         return {
             "jobs": jobs,
@@ -1477,7 +1483,8 @@ def library(
 
     Supports ETag-based conditional requests: the ETag is a fingerprint
     over the library contents (file count, max rowid, latest encode id,
-    max mtime, the missing-file count, the non-applied encode count, and
+    max mtime, the missing-file count, the non-applied encode count, the
+    count of encodes not yet moved to their output path, and
     the identity rule's mismatching-row id set - issue #647: a restore
     moves no encode row and may not move the max mtime), so an unchanged
     library answers 304 without a payload - the UI's 3-second poll becomes
@@ -1502,6 +1509,8 @@ def library(
                    COALESCE((SELECT MAX(mtime) FROM files), 0),
                    COALESCE((SELECT COUNT(*) FROM files WHERE missing_scans > 0), 0),
                    COALESCE((SELECT COUNT(*) FROM encodes WHERE outcome != 'applied'), 0),
+                   -- a refused move changes only the reason of its row (issue #837)
+                   (SELECT COUNT(*) FROM encodes WHERE outcome_reason = ?),
                    -- a stored plan is library state too (issue #634): the Status
                    -- column reads it, so a new plan must move the fingerprint
                    COALESCE((SELECT MAX(id) FROM plans), 0),
@@ -1510,7 +1519,8 @@ def library(
                    -- original's mtime is typically not the library maximum
                    COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
             FROM files f
-            """
+            """,
+            (ENDED_BEFORE_OUTPUT,),
         ).fetchone()
     )
     etag = '"lib-' + hashlib.md5(str(tuple(fingerprint)).encode()).hexdigest()[:16] + '"'

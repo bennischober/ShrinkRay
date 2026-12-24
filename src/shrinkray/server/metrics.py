@@ -6,14 +6,17 @@ format is hand-rolled because the metric set below is small and fixed - a commen
 plus `name value` lines per family - so `prometheus-client` would be a dependency
 bought for a handful of string concatenations.
 
-Nothing here measures anything new. Every value is a query over state that already
-exists (the jobs table, the encodes table, the retained ledger, the catalog), which
-is what keeps this surface from changing what an encode does.
+Nothing here measures a video. Every value is a query over state that already exists
+(the jobs table, the encodes table, the catalog), the library's free space, or whether
+a retained original is still on disk, which is what keeps this surface from changing
+what an encode does.
 """
 
 import shutil
 import sqlite3
 from pathlib import Path
+
+from shrinkray.service import ENDED_BEFORE_OUTPUT, RetainedState
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -28,6 +31,7 @@ def render_metrics(
     connection: sqlite3.Connection,
     library_root: Path | None = None,
     liveness: dict[str, int] | None = None,
+    retained: list[RetainedState] | None = None,
 ) -> str:
     """Renders the exposition body for `/metrics`.
 
@@ -45,6 +49,9 @@ def render_metrics(
             ("worker", "watcher", "paused", "starting"; issue #773), from the
             app state. None omits the
             families rather than reporting a misleading zero.
+        retained (list[RetainedState] | None): The retained ledger checked
+            against the disk (`service.retained_states`), which the caller
+            does outside the database lock. None omits the families.
 
     Returns:
         str: The exposition text, newline-terminated.
@@ -127,13 +134,16 @@ def render_metrics(
         [f"shrinkray_encodes_total {encodes}"],
     )
 
+    # without the encodes that wait for their move, or were killed before it:
+    # they can still be applied, and a counter must not fall
     discarded = connection.execute(
-        "SELECT COUNT(*) AS n FROM encodes WHERE outcome = 'discarded'"
+        "SELECT COUNT(*) AS n FROM encodes WHERE outcome = 'discarded' AND outcome_reason IS NOT ?",
+        (ENDED_BEFORE_OUTPUT,),
     ).fetchone()["n"]
     out += _family(
         "shrinkray_encodes_discarded_total",
         "counter",
-        "Measured encodes whose swap was declined (issue #625).",
+        "Measured encodes whose swap or move to the output path was declined (issue #625).",
         [f"shrinkray_encodes_discarded_total {discarded}"],
     )
 
@@ -173,21 +183,21 @@ def render_metrics(
         [f"shrinkray_encodes_stalled_total {stalled}"],
     )
 
-    retained = connection.execute(
-        "SELECT COUNT(*) AS n, COALESCE(SUM(size_before), 0) AS b FROM retained"
-    ).fetchone()
-    out += _family(
-        "shrinkray_retained_originals",
-        "gauge",
-        "Originals a verified swap kept; the operator reclaims them.",
-        [f"shrinkray_retained_originals {retained['n']}"],
-    )
-    out += _family(
-        "shrinkray_retained_bytes",
-        "gauge",
-        "Bytes held by those retained originals.",
-        [f"shrinkray_retained_bytes {int(retained['b'])}"],
-    )
+    if retained is not None:
+        held = [state.size for state in retained if state.status == "held"]
+        for name, help_text, value in (
+            (
+                "shrinkray_retained_originals",
+                "Originals a verified swap kept that are still on disk; the operator reclaims them.",
+                len(held),
+            ),
+            (
+                "shrinkray_retained_bytes",
+                "Bytes held by those retained originals.",
+                sum(held),
+            ),
+        ):
+            out += _family(name, "gauge", help_text, _retained_sample(name, value, retained))
 
     files = connection.execute("SELECT COUNT(*) AS n FROM files").fetchone()["n"]
     out += _family(
@@ -206,6 +216,30 @@ def render_metrics(
         )
 
     return "\n".join(out) + "\n"
+
+
+def _retained_sample(name: str, value: int, retained: list[RetainedState]) -> list[str]:
+    """Renders a retained gauge's sample, omitting it when an original is unchecked.
+
+    A folder that cannot be read must not lower the number: that reads as space
+    the operator reclaimed (issue #790). The family header stays, as for the
+    disk-free gauge.
+
+    Args:
+        name (str): The gauge.
+        value (int): Its value over the originals that are on disk.
+        retained (list[RetainedState]): Every ledger row's state.
+
+    Returns:
+        list[str]: One sample line, or a comment explaining the omission.
+    """
+    errors = [state.error for state in retained if state.status == "unchecked"]
+    if errors:
+        return [
+            f"# retained originals unavailable: {len(errors)} ledger row(s) could not be "
+            f"checked ({errors[0]})"
+        ]
+    return [f"{name} {value}"]
 
 
 def _disk_free_sample(library_root: Path) -> list[str]:

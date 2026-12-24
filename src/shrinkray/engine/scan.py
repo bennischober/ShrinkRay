@@ -169,14 +169,10 @@ def resolve_input_paths(
             # error is the honest one (issue #200: '[' is legal in a name)
             if "[" not in argument:
                 raise FileNotFoundError(f"'{argument}' does not exist")
-            bracketed = [
-                Path(match).resolve()
-                for match in glob.glob(argument, recursive=True)
-                if Path(match).is_file()
-            ]
+            bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
             if bracketed:
                 return (
-                    Path(argument).parent.resolve(),
+                    _literal_folder(argument).resolve(),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
@@ -184,25 +180,98 @@ def resolve_input_paths(
         return path.resolve(), find_movies(path, extensions, exclude=exclude), True
 
     # a glob: expand it here, because a quoted pattern arrives unexpanded
-    suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
-    matches = [
-        Path(match).resolve()
-        for match in glob.glob(argument, recursive=True)
-        if Path(match).is_file() and Path(match).suffix.lower() in suffixes
-    ]
-    if exclude is not None:
-        excluded = exclude.resolve()
-        matches = [match for match in matches if not _is_within(match, excluded)]
+    matches = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
     if not matches:
+        suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
         raise FileNotFoundError(
             f"'{argument}' matched no movie file (extensions: {', '.join(sorted(suffixes))})"
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    root = Path(argument).parent
-    while any(char in str(root) for char in "*?["):
-        root = root.parent
-    return root.resolve(), sorted(dict.fromkeys(matches)), False
+    return _literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+
+
+def _literal_folder(pattern: str) -> Path:
+    """The leading folder of a glob pattern that holds no wildcard, as written."""
+    folder = Path(pattern).parent
+    while any(char in str(folder) for char in "*?["):
+        folder = folder.parent
+    return folder
+
+
+def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) -> list[Path]:
+    """The movie files a glob pattern matches, as the library shows them.
+
+    A pattern whose only wildcard is a bracket names its files explicitly, so
+    neither the extensions nor `exclude` apply to it (issue #200).
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+        extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude (e.g. the output dir).
+
+    Returns:
+        list[Path]: The matching paths; links in them are not followed.
+    """
+    files = [Path(match) for match in glob.glob(pattern, recursive=True) if Path(match).is_file()]
+    if not any(char in pattern for char in "*?"):
+        return files
+    suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
+    excluded = exclude.resolve() if exclude is not None else None
+    return [
+        file
+        for file in files
+        if file.suffix.lower() in suffixes
+        and not (excluded is not None and _is_within(file.resolve(), excluded))
+    ]
+
+
+def linked_sources(
+    argument: str,
+    root: Path,
+    movies: list[Path],
+    extensions: list[str],
+    exclude: Path | None = None,
+) -> dict[Path, Path]:
+    """Finds where the library shows the movies it holds only as links.
+
+    The scan hands on real paths. A file reached through a symbolic link can
+    lie outside `root` then, or in a folder of it the scan ignores, so its
+    place in the library is only known from the path it was found at.
+
+    Args:
+        argument (str): The file, folder or glob pattern from the CLI.
+        root (Path): Its category root (see resolve_input_paths).
+        movies (list[Path]): The resolved movie files.
+        extensions (list[str]): The extensions the scan used.
+        exclude (Path | None): The directory the scan excluded.
+
+    Returns:
+        dict[Path, Path]: The real path of each such movie, mapped to its
+            path below `root` (the first in sorted order, when several links
+            lead to one file). A movie found at its real path is not listed.
+            When the link has another extension than its file, the file's is
+            appended, since the encode's container follows from it: `film.mkv`
+            becomes `film.mkv.mp4`, not the `film.mp4` another file may have.
+    """
+    named = None if any(char in argument for char in "*?") else Path(argument)
+    if named is not None and named.is_dir():
+        base = named
+        found = _walk_movies(base, extensions, exclude)
+    elif named is not None and named.is_file():
+        base, found = named.parent, [named]
+    else:
+        base = _literal_folder(argument)
+        found = _pattern_files(argument, extensions, exclude)
+    shown = sorted(path.relative_to(base) for path in found)
+    linked = set(movies) - {root / place for place in shown}
+    places: dict[Path, Path] = {}
+    for place in shown:
+        real = (base / place).resolve()
+        if real in linked:
+            same = place.suffix.lower() == real.suffix.lower()
+            places.setdefault(real, place if same else place.with_name(place.name + real.suffix))
+    return places
 
 
 def _is_within(path: Path, directory: Path) -> bool:
@@ -234,6 +303,27 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
     Returns:
         list[Path]: List of movie files.
     """
+    # absolute paths: the db cache is keyed by absolute path, so a relative scan
+    # root must not produce relative cache misses.
+    # on windows glob is case insensitive => the same file is found twice.
+    # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
+    # hash order on ext4) => sort for deterministic output on every platform
+    found = _walk_movies(root, extensions, exclude)
+    return sorted(dict.fromkeys(movie.resolve() for movie in found))
+
+
+def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> list[Path]:
+    """The movie files below a folder, as the library shows them.
+
+    Args:
+        root (Path): Root directory to search in.
+        extensions (list[str]): Extensions to search for.
+        exclude (Path | None): Directory to exclude from the search.
+
+    Returns:
+        list[Path]: Paths below `root` as given; links in them are not
+            followed, and a file may be listed twice.
+    """
     excluded = exclude.resolve() if exclude is not None else None
     movies: list[Path] = []
     for extension in extensions:
@@ -263,13 +353,8 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
                 # still a library file, and an explicit user ask (Mode A)
                 # is never second-guessed (this filter runs in the WALK only).
                 continue
-            # absolute paths: the db cache is keyed by absolute path, so a
-            # relative scan root must not produce relative cache misses
-            movies.append(candidate.resolve())
-    # on windows glob is case insensitive => the same file is found twice.
-    # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
-    # hash order on ext4) => sort for deterministic output on every platform
-    return sorted(dict.fromkeys(movies))
+            movies.append(candidate)
+    return movies
 
 
 def movie_record_from_data(filename: Path, data: dict) -> MovieRecord:
@@ -740,6 +825,27 @@ def convert_unit(size_in_bytes: int, unit: SIZE_UNIT) -> float:
         return round(size_in_bytes / (1024 * 1024 * 1024), 2)
     else:
         return size_in_bytes
+
+
+def human_size(size_in_bytes: int) -> str:
+    """Renders a byte count in the largest unit that keeps it readable.
+
+    convert_unit converts to a unit the caller passes; this wrapper chooses
+    it (issue #790: a sub-5 MB original read "0.00 GB").
+
+    Args:
+        size_in_bytes (int): The size in bytes.
+
+    Returns:
+        str: The size with its unit, e.g. "800 B", "2.00 MB", "3.00 GB".
+    """
+    if size_in_bytes < 1024:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.BYTES)} B"
+    if size_in_bytes < 1024**2:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.KB):.2f} KB"
+    if size_in_bytes < 1024**3:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.MB):.2f} MB"
+    return f"{convert_unit(size_in_bytes, SIZE_UNIT.GB):.2f} GB"
 
 
 def timestr_to_int(time: str | None) -> int:
