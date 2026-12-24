@@ -711,6 +711,10 @@ def _record_encodes(
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing = 0
+        # all sources that are not at their path after their encode: without a
+        # failed swap, something else removed them
+        gone = 0
+        replaced_count = 0
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -994,10 +998,18 @@ def _record_encodes(
                                         input_mtime=getattr(result, "input_mtime", None),
                                     ).replaced
                                 bytes_before += result.input_size
+                                missing = not movie.exists()
+                                gone += missing
                                 if swapped:
                                     encoded_count += 1
+                                    replaced_count += swapping
                                     bytes_after += result.output_size
-                                elif not movie.exists() and retained_path_for(movie).exists():
+                                    if replace and not swapping and connection is not None:
+                                        log(
+                                            f"'{movie.name}' counts as encoded: should its source "
+                                            "come back, only --overwrite replaces it."
+                                        )
+                                elif missing and retained_path_for(movie).exists():
                                     # a swap whose move into place AND restore
                                     # both failed left the source's path empty
                                     # (the original survives only under its
@@ -1063,6 +1075,12 @@ def _record_encodes(
                 f"{left_missing} source path(s) left empty by a failed swap; "
                 f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
             )
+        elif gone:
+            clause = f"{gone} source(s) disappeared during their encode (see the errors above)."
+            if replaced_count:
+                clause += f" Originals of replaced files are kept as '<name>{RETAINED_SUFFIX}'."
+            elif encoded_count:
+                clause += f" Outputs are in '{output_dir}'."
         elif encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:

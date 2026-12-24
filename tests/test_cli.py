@@ -2767,7 +2767,14 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                     left = [p for p in self.out.rglob("*") if p.is_file()]
                     self.assertEqual(left, [self.out / landing])
                     self.assertEqual(left[0].read_bytes(), b"encode")
-                    self.assertIn("is gone; its encode is kept at", "\n".join(self.messages))
+                    messages = "\n".join(self.messages)
+                    self.assertIn("is gone; its encode is kept at", messages)
+                    hint = "only --overwrite replaces it" in messages
+                    self.assertEqual(hint, "--db" in extra and "--replace" in extra)
+                    self.messages.clear()
+                    summary = "1 source(s) disappeared during their encode (see the errors above)."
+                    self.assertIn(f"{summary} Outputs are in '{self.out}'.", result.output)
+                    self.assertNotIn(".shrinkray-original", result.output)
                     if "--db" in extra:
                         with contextlib.closing(db.connect(db_file)) as connection:
                             (row,) = connection.execute("SELECT * FROM encodes").fetchall()
@@ -2797,15 +2804,68 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual([p for p in self.out.rglob("*") if p.is_file()], [])
 
     def test_two_folder_an_encode_without_its_source_replaces_nothing(self) -> None:
-        """An earlier output at its path is one of the last copies already."""
+        """An earlier output at its path is kept, and the run says what happened:
+        there is no source left that could be called untouched."""
+        from shrinkray import service
+
         target = self.out / "x.mkv"
+        source = self.movie_a.read_bytes()
         self.out.mkdir()
-        target.write_bytes(b"an earlier output")
-        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--overwrite"]
-        with self._probed_as("av1", {target: 100.9}):
-            result, _calls = self._encode(*command, fake=self._removing_engine())
-        self.assertIn("Encoded 0 file(s), skipped 1", result.output)
-        self.assertEqual(target.read_bytes(), b"an earlier output")
+        for arguments in ([str(self.out), "--overwrite"], [str(self.out), "--replace"], []):
+            with self.subTest(arguments[1:]), self._probed_as("av1", {target: 100.9}):
+                self.messages.clear()
+                self.movie_a.write_bytes(source)
+                target.write_bytes(b"an earlier output")
+                command = ["encode", str(self.movie_a), *arguments, "--quality"]
+                result, _calls = self._encode(*command, fake=self._removing_engine())
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
+                self.assertIn("1 source(s) disappeared during their encode", result.output)
+                self.assertNotIn("untouched", result.output)
+                self.assertNotIn("Outputs are in", result.output)
+                self.assertIn(service.SOURCE_GONE, "\n".join(self.messages))
+                self.assertEqual(target.read_bytes(), b"an earlier output")
+                self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+
+    def test_two_folder_a_source_that_comes_back_is_replaced_with_overwrite(self) -> None:
+        """The database knows the encode as finished, so the run says how."""
+        from shrinkray.replace import retained_path_for
+
+        source = self.movie_a.read_bytes()
+        db_file = self.root / "metadata.db"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--replace"]
+        command += ["--db", str(db_file)]
+        self._encode(*command, fake=self._removing_engine())
+        self.assertIn("only --overwrite replaces it", "\n".join(self.messages))
+        self.movie_a.write_bytes(source)
+        with self._probed_as("av1", {self.out / "x.mkv": 100.9}):
+            result, _calls = self._encode(*command)
+            self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+            self.assertEqual(self.movie_a.read_bytes(), source)
+            self.messages.clear()
+            result, _calls = self._encode(*command, "--overwrite")
+        self.assertIn("Encoded 1 file(s)", result.output)
+        self.assertNotIn("only --overwrite", "\n".join(self.messages))
+        self.assertNotEqual(self.movie_a.read_bytes(), source)
+        self.assertEqual(retained_path_for(self.movie_a).read_bytes(), source)
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"encode")
+
+    def test_two_folder_the_summary_names_both_kinds_of_encodes(self) -> None:
+        """One source was replaced, the other disappeared."""
+        removing = self._removing_engine()
+
+        def engine(movie, output, **kwargs):
+            fake = removing if movie == self.movie_b else self._default_fake
+            return fake(movie, output, **kwargs)
+
+        command = ["encode", str(self.library), str(self.out), "--quality", "--replace"]
+        result, _calls = self._encode(*command, fake=engine)
+        self.assertIn("Encoded 2 file(s), skipped 0, failed 0", result.output)
+        self.assertIn(
+            "1 source(s) disappeared during their encode (see the errors above). Originals of "
+            "replaced files are kept as '<name>.shrinkray-original'.",
+            result.output,
+        )
 
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
         """An AV1 file with a similar running time is most likely an earlier

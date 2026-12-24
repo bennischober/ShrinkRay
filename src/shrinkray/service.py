@@ -91,6 +91,9 @@ class SwapOutcome:
     size_after: int | None = None
 
 
+SOURCE_GONE = "the source was removed or renamed during the encode"
+
+
 def _why_unfit(
     source: Path, error: str | None, input_size: int | None, input_mtime: float | None
 ) -> str | None:
@@ -117,6 +120,8 @@ def _why_unfit(
         # boundary (#438's case).
         try:
             current = source.stat()
+        except FileNotFoundError:
+            return SOURCE_GONE
         except OSError:
             current = None
         if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
@@ -1316,6 +1321,9 @@ def publish_output(
             complete()
             return None
     except FileExistsError:
+        if not os.path.exists(movie):
+            # with --replace the file can have stood there before the encode
+            return give_up(f"{SOURCE_GONE}; the file at '{target}' is kept")
         return give_up(
             f"a file appeared at the output path '{target}' during the encode; "
             "it is kept, never overwritten"
