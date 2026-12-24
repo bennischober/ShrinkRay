@@ -117,9 +117,20 @@ class TestDecisionWorkflowText(unittest.TestCase):
         self.assertNotIn("--remove-label", script)
 
     @unittest.skipUnless(NODE, "needs Node")
-    def test_script_parses_with_node(self) -> None:
+    def test_script_parses_as_a_workflow_body(self) -> None:
+        """Workflow scripts are async function bodies (they have `export const
+        meta` and top-level `return`), so `node --check` is not a valid parser
+        for them; parse the body the same way the workflow runner does."""
+        wrapped = (
+            "const fs = require('node:fs');"
+            f"const path = {json.dumps(str(SCRIPT))};"
+            "const source = fs.readFileSync(path, 'utf8').replace(/^export const meta/m, 'const meta');"
+            "const AsyncFunction = (async () => {}).constructor;"
+            "new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', source);"
+            "console.log('parses');"
+        )
         done = subprocess.run(
-            [NODE, "--check", str(SCRIPT)], capture_output=True, encoding="utf-8", timeout=30
+            [NODE, "-e", wrapped], capture_output=True, encoding="utf-8", timeout=30
         )
         self.assertEqual(done.returncode, 0, done.stderr)
 
