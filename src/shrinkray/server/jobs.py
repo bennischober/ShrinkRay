@@ -1687,6 +1687,7 @@ def _encode_measured(
     from shrinkray.service import (
         TargetOccupied,
         claim_target,
+        clear_finished_partial,
         finished_movies,
         occupied_reason,
         output_slots,
@@ -1744,6 +1745,8 @@ def _encode_measured(
         config = refresh_config()
         apply_reloaded_config(config)
         if str(movie) in encoded_paths:
+            if layout is not None:
+                clear_finished_partial(output_dir, layout, movie)
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
             continue
         # the completeness witness (issues #437, #479, #586): the boot

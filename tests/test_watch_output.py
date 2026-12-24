@@ -1225,6 +1225,26 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(list((self.out / "A").iterdir()), [], "no partial left")
         self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
 
+    def test_a_finished_file_keeps_no_partial(self) -> None:
+        """A kill while the finished output is moved can leave its partial
+        name as a second name; the file is skipped from then on (issue #837)."""
+        from shrinkray import service as service_module
+
+        job_a = self._watcher_jobs()[0]
+        self.assertEqual(self._run(job_a)["outcomes"][0]["state"], "encoded")
+        target = self.out / "A" / self.movies[0].name
+        before = target.read_bytes()
+        partial = service_module.partial_output_path(target)
+        try:
+            os.link(target, partial)
+        except OSError:
+            self.skipTest("this platform does not let the test create hard links")
+        with patch("shrinkray.service.finished_movies", return_value={str(self.movies[0])}):
+            result = self._run(job_a)
+        self.assertEqual(result["outcomes"][0]["state"], "already_encoded")
+        self.assertFalse(partial.exists())
+        self.assertEqual(target.read_bytes(), before)
+
     def test_an_unverified_recorded_output_is_kept_with_an_honest_reason(self) -> None:
         """Rounds 13-14: this file's own recorded output that finished_movies
         rejects (its duration no longer verifies) is never deleted implicitly

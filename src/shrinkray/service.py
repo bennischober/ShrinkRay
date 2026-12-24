@@ -30,6 +30,7 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
+from shrinkray.engine.lock import EncodeBusyError, guard_encodes
 from shrinkray.engine.scan import human_size
 from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
@@ -726,7 +727,8 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
 
     `publish_output` links the finished output to its name and then drops the
     partial name; a kill in between leaves both. The next encode of this
-    output removes the partial name (clear_stale_partial).
+    output removes the partial name (clear_stale_partial), or the next run that
+    skips the file as already encoded (clear_finished_partial).
 
     Args:
         target (Path): The mirrored output path.
@@ -1100,6 +1102,34 @@ def clear_stale_partial(target: Path) -> None:
                 f"the interrupted partial output '{partial}' cannot be removed: {e}"
             ) from e
         log(f"Removed the interrupted partial output '{partial}'")
+
+
+def clear_finished_partial(output_dir: Path, layout: MirroredLayout, movie: Path) -> None:
+    """Removes the partial an interrupted run left for a finished file.
+
+    A kill after the encode is recorded can leave the partial name: a whole
+    copy of the encode once `--replace` has swapped it, else a second name of
+    the output. The file is skipped from then on, so no later encode removes
+    it. A partial that another run may be writing stays.
+
+    Args:
+        output_dir (Path): The run's output folder.
+        layout (MirroredLayout): Where the run's outputs land.
+        movie (Path): The file that is skipped as already encoded.
+    """
+    try:
+        target = layout.target(movie)
+    except ValueError:
+        return  # no run writes there
+    if not os.path.lexists(partial_output_path(target)):
+        return
+    try:
+        with contextlib.ExitStack() as slots:
+            for folder in output_slots(output_dir, target):
+                slots.enter_context(guard_encodes(folder, holder="cleanup"))
+            clear_stale_partial(target)
+    except (EncodeBusyError, TargetOccupied) as e:
+        log_error(f"The interrupted partial output of '{movie.name}' stays: {e}")
 
 
 def publish_output(

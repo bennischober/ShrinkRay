@@ -2295,6 +2295,37 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("is a hard link", "\n".join(self.messages))
 
+    def test_two_folder_a_finished_file_keeps_no_partial(self) -> None:
+        """A kill after the encode is recorded can leave the partial name: with
+        `--replace` a whole copy of the encode. The file is skipped from then
+        on, so no later encode would remove it."""
+        from shrinkray import service
+        from shrinkray.engine.lock import guard_encodes
+
+        for extra in (["--replace"], []):
+            with self.subTest(extra=extra):
+                out = self.root / f"out{len(extra)}"
+                encode = ("encode", str(self.library), str(out), "--quality", *extra)
+                encode += ("--db", str(self.root / f"m{len(extra)}.db"))
+                target = out / "A" / "x.mkv"
+                with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+                    result, calls = self._encode(*encode)
+                    self.assertEqual((result.exit_code, len(calls)), (0, 2), result.output)
+                    finished = self.movie_a if extra else target
+                    partial = service.partial_output_path(target)
+                    partial.parent.mkdir(exist_ok=True)
+                    partial.write_bytes(finished.read_bytes())
+                    # another run may be writing it: its folder is taken
+                    with guard_encodes(out / "A", holder="another"):
+                        result, calls = self._encode(*encode)
+                    self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                    self.assertTrue(partial.exists())
+                    result, calls = self._encode(*encode)
+                self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                self.assertIn("skipped 2, failed 0", result.output)
+                self.assertFalse(partial.exists())
+                self.assertEqual(finished.read_bytes(), b"enc:A/x.mkv")
+
     def test_two_folder_an_output_path_that_cannot_be_read_is_a_failure(self) -> None:
         """A name too long there, or a folder nobody may enter: no policy
         kept the file from being encoded, so the exit code says so."""
