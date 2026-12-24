@@ -464,7 +464,7 @@ def save_encode(
         # must reach the swap's own "source changed" decline, not crash here
         # (issue #647, round 5)
         generation = derive_generation(connection, movie, size=input_size)
-    encode_id = db.add_encode(
+    return db.add_encode(
         connection,
         file_id,
         preset,
@@ -494,8 +494,6 @@ def save_encode(
         crf_source=crf_source,
         plan_created_at=plan_created_at,
     )
-    db.clear_failure(connection, movie)
-    return encode_id
 
 
 def save_skip(

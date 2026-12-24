@@ -43,7 +43,7 @@ from shrinkray.engine.samples import ProgressCallback
 from shrinkray.engine.scan import process_movie
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path
+from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, retained_path_for
 from shrinkray.tools.ffprobe import probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.process import Cancelled
@@ -229,6 +229,69 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     finally:
         connection.close()
     return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+
+
+def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
+    """Drops the open failures of files that are gone (issue #799).
+
+    A deleted or renamed file is never decided again, and a scan, which drops
+    the failure with the file's row, only runs at a start with the backlog on.
+
+    Args:
+        roots (list[Path]): The watched folders.
+        db_file (Path): The sqlite database file.
+    """
+    from shrinkray import db
+
+    watched = [root.resolve() for root in roots]
+    try:
+        connection = db.connect(db_file)
+        try:
+            for row in db.open_failures(connection, limit=-1)[1]:
+                path = Path(row["path"])
+                if _is_gone(path, watched):
+                    log(f"'{path.name}' is gone: its failure is no longer open.")
+                    db.clear_failure(connection, path)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Looking for failed files that are gone failed: {e} => retried next pass.")
+
+
+def _is_gone(path: Path, roots: list[Path]) -> bool:
+    """Whether a file was removed, and not only the folder it is in unmounted.
+
+    The folder of a mount that is not there stands empty. So the closest folder
+    above the file that still exists must hold something, apart from the
+    watcher's own staging folder. A file whose original is kept aside is not
+    gone either: a swap that failed halfway leaves its path empty.
+
+    Args:
+        path (Path): The file.
+        roots (list[Path]): The watched folders; outside them nothing is gone.
+
+    Returns:
+        bool: True when the file is gone for certain.
+    """
+    try:
+        path.lstat()
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return False
+    if os.path.lexists(retained_path_for(path)):
+        return False
+    for folder in path.parents:
+        if not any(folder.is_relative_to(root) for root in roots):
+            return False
+        try:
+            return any(not name.startswith(STAGING_DIR_PREFIX) for name in os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+    return False
 
 
 def find_new_movies(inbox: Path, extensions: list[str], known: set[str]) -> list[Path]:
@@ -1045,6 +1108,8 @@ def watch(
                 # and reports it (issue #247)
                 if settings is not None:
                     current = settings()
+                if db_file is not None:
+                    _drop_failures_of_gone_files(roots, db_file)
                 # paused (by the operator, or for a manual encode, issue #250):
                 # nothing enters `known`, so every file stays eligible, and the
                 # base interval (not the idle backoff) notices a resume promptly

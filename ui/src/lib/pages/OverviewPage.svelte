@@ -168,6 +168,7 @@
   // reveals the rest inline — a "more →" that jumps to the library left
   // the chart literally cut off (round-6, user report)
   let showAllCats = $state(false)
+  let showAllFailures = $state(false)
   // issue #633: a category that holds one title is that title's own file
   // size, not a category — the panel only earns its place where a category
   // actually groups several titles
@@ -389,7 +390,7 @@
       {#if failureCount === 0}
         <div class="dim pad">no open failures</div>
       {:else}
-        {#each failures.slice(0, 4) as failure (failure.key)}
+        {#each showAllFailures ? failures : failures.slice(0, 4) as failure (failure.key)}
           {@const { run, file } = failure}
           {@const name = file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
           {@const errText = failure.error ? humanizeError(null, failure.error) : ''}
@@ -419,8 +420,14 @@
             <button class="link mono" onclick={() => ondismiss(failure)} aria-label="Dismiss the failure of {name} from the overview">DISMISS</button>
           </div>
         {/each}
-        {#if failureCount > Math.min(failures.length, 4)}
-          <button class="link legend more" onclick={() => ongoto('jobs')}>{failureCount - Math.min(failures.length, 4)} more →</button>
+        <!-- in the panel, not on the Jobs page: a failure outlives its job -->
+        {#if failures.length > 4}
+          <button class="link legend more" onclick={() => (showAllFailures = !showAllFailures)} aria-expanded={showAllFailures}>
+            {showAllFailures ? 'SHOW LESS' : `SHOW ${failures.length - 4} MORE`}
+          </button>
+        {/if}
+        {#if failureCount > failures.length}
+          <div class="dim pad">not named here: {failureCount - failures.length} older</div>
         {/if}
       {/if}
     </section>

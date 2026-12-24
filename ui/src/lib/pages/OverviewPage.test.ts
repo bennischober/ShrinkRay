@@ -515,22 +515,30 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     expect(errors[0].getAttribute('aria-expanded')).toBe('false')
   })
 
-  it('lists four failures, counts the rest and dismisses them all', async () => {
+  it('lists four failures, the others on demand, and dismisses them all', async () => {
     const error = "[Errno 2] No such file or directory: '/m/a.mkv'"
     const failed = (count: number) => Array.from({ length: count }, (_, i) => failedFile(i, error))
-    for (const [listed, unlisted, rows, more, all, jobs] of [
-      [5, 0, 4, '1 more →', 1, 1],
-      [4, 2, 4, '2 more →', 1, 1],
-      [2, 3, 2, '3 more →', 1, 1],
-      [0, 2, 0, '2 more →', 1, 1],
-      [4, 0, 4, null, 1, 1],
-      [1, 0, 1, null, 0, 1],
-      [0, 0, 0, null, 0, 0],
+    for (const [listed, unlisted, rows, more, older, all, jobs] of [
+      [6, 0, 4, 'SHOW 2 MORE', null, 1, 1],
+      [5, 2, 4, 'SHOW 1 MORE', 'not named here: 2 older', 1, 1],
+      [2, 3, 2, null, 'not named here: 3 older', 1, 1],
+      [0, 2, 0, null, 'not named here: 2 older', 1, 1],
+      [4, 0, 4, null, null, 1, 1],
+      [1, 0, 1, null, null, 0, 1],
+      [0, 0, 0, null, null, 0, 0],
     ] as const) {
       cleanup()
       const { container } = renderOverview([], [], [], 0, failed(listed), status, false, unlisted)
       expect(container.querySelectorAll('.fail-row')).toHaveLength(rows)
-      expect(screen.queryByText(/more →/)?.textContent ?? null).toBe(more)
+      expect(screen.queryByText(/not named here/)?.textContent ?? null).toBe(older)
+      expect(screen.queryByText(/SHOW \d+ MORE/)?.textContent?.trim() ?? null).toBe(more)
+      if (more !== null) {
+        // a failure outlives its job, so the panel itself names them all
+        await fireEvent.click(screen.getByText(more))
+        expect(container.querySelectorAll('.fail-row')).toHaveLength(listed)
+        await fireEvent.click(screen.getByText('SHOW LESS'))
+        expect(container.querySelectorAll('.fail-row')).toHaveLength(rows)
+      }
       expect(screen.queryAllByText('DISMISS ALL')).toHaveLength(all)
       expect(screen.queryAllByText('JOBS →')).toHaveLength(jobs)
       if (rows > 0) expect(container.querySelector('.fail-row .err')?.textContent).toContain('file not found: a.mkv')

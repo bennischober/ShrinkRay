@@ -7,6 +7,8 @@ it, whoever made it, and a scan drops it with the file.
 """
 
 import os
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,11 +18,21 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from shrinkray import db, service
+from shrinkray.__main__ import _record_encodes
 from shrinkray.config import load_config
+from shrinkray.engine import watch
 from shrinkray.engine.lock import EncodeBusyError
+from shrinkray.engine.plan import QualityResult
+from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs
 from tests.test_watch_output import _eligible_decision, _encoded, _prediction
+
+
+def _shrunk(movie, output, *args, **kwargs):
+    """A smaller encode, in the form the command line reads."""
+    output.write_bytes(b"x" * 8)
+    return QualityResult(input=movie, output=output, success=True, input_size=16, output_size=8)
 
 
 class FailuresCase(unittest.TestCase):
@@ -53,28 +65,26 @@ class FailuresCase(unittest.TestCase):
 class TestTheRecord(FailuresCase):
     def test_a_new_failure_replaces_the_files_earlier_one(self) -> None:
         for movie, error in ((self.movie, "one"), (self.twin, "two"), (self.movie, "three")):
-            db.record_failure(self.connection, movie, "encode", error)
+            db.record_failure(self.connection, movie, error)
         self.assertEqual(self._open(), [("A/S01E01.mkv", "three"), ("B/S01E01.mkv", "two")])
         # with an id of its own, so a dismissed one shows up again, also when
         # the newest one was cleared
         self.assertEqual([row["id"] for row in db.open_failures(self.connection, 9)[1]], [3, 2])
         db.clear_failure(self.connection, self.movie)
-        db.record_failure(self.connection, self.movie, "encode", "four")
+        db.record_failure(self.connection, self.movie, "four")
         self.assertEqual([row["id"] for row in db.open_failures(self.connection, 9)[1]], [4, 2])
 
     def test_the_limit_returns_the_newest_and_counts_all(self) -> None:
         for error in ("one", "two"):
-            db.record_failure(self.connection, self.movie, "encode", error)
-        db.record_failure(self.connection, self.twin, "encode", "three")
+            db.record_failure(self.connection, self.movie, error)
+        db.record_failure(self.connection, self.twin, "three")
         total, rows = db.open_failures(self.connection, 1)
         self.assertEqual((total, [row["error"] for row in rows]), (2, ["three"]))
 
-    def test_what_is_recorded_about_a_file_clears_its_failure(self) -> None:
+    def test_a_decision_about_a_file_clears_its_failure(self) -> None:
         """By the server or by a run on the command line: both record through
-        these functions. A plan says nothing about an encode that failed."""
-
-        def encode() -> None:
-            service.save_encode(self.connection, self.movie, "VMAF>96", "svt_av1", 16, 8)
+        these functions. A plan says nothing about an encode that failed, also
+        when a decision has failed since."""
 
         def skip() -> None:
             service.save_skip(self.connection, self.movie, "already efficient")
@@ -83,33 +93,72 @@ class TestTheRecord(FailuresCase):
             service.record_plan(self.connection, self.movie, _prediction(self.movie), load_config())
 
         for scanned in (False, True):
-            for stage, decide, cleared in (
-                ("encode", encode, True),
-                ("encode", skip, True),
-                ("encode", plan, False),
-                ("crf-search", encode, True),
-                ("crf-search", plan, True),
+            for encode_failed, decide, cleared in (
+                ((True,), skip, True),
+                ((True,), plan, False),
+                ((True, False), plan, False),
+                ((False,), skip, True),
+                ((False,), plan, True),
             ):
-                with self.subTest(scanned=scanned, stage=stage, decide=decide.__name__):
+                with self.subTest(scanned=scanned, failed=encode_failed, decide=decide.__name__):
                     self.connection.execute("DELETE FROM encodes")
                     self.connection.execute("DELETE FROM plans")
+                    self.connection.execute("DELETE FROM failures")
                     self.connection.execute("DELETE FROM files")
                     if scanned:
                         service.ensure_file_row(self.connection, self.movie)
-                    db.record_failure(self.connection, self.twin, stage, "the other file")
-                    db.record_failure(self.connection, self.movie, stage, "bad")
+                    db.record_failure(self.connection, self.twin, "the other file")
+                    for failed in encode_failed:
+                        db.record_failure(self.connection, self.movie, "bad", encode_failed=failed)
                     decide()
                     still_open = [] if cleared else [("A/S01E01.mkv", "bad")]
                     self.assertEqual(
                         self._open(), [*still_open, ("B/S01E01.mkv", "the other file")]
                     )
 
+    def test_an_encode_on_the_command_line_clears_the_failure_once_it_is_in_place(self) -> None:
+        """A swap that is declined discards the encode, and the file is as it
+        was: its failure stays."""
+        for declined, replace, still_open in (
+            (True, True, [("A/S01E01.mkv", "bad")]),
+            (False, True, []),
+            (False, False, []),
+        ):
+            with self.subTest(declined=declined, replace=replace):
+                self._file("A/S01E01.mkv")
+                retained = retained_path_for(self.movie)
+                retained.unlink(missing_ok=True)
+                if declined:
+                    retained.write_bytes(b"older")
+                db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+                recorded = SimpleNamespace(encode_id=None)
+                output = Path(self.tmp.name) / "out"
+                with (
+                    patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=_shrunk),
+                    patch("shrinkray.__main__.record_quality_results", return_value=recorded),
+                    patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+                ):
+                    _record_encodes(
+                        self.connection,
+                        [self.movie],
+                        output,
+                        load_config(),
+                        dry_run=False,
+                        overwrite=False,
+                        quality=True,
+                        target_vmaf=96.0,
+                        threads=None,
+                        db_file=Path(self.tmp.name) / "test.db",
+                        replace=replace,
+                    )
+                self.assertEqual(self._open(), still_open)
+
     def test_a_scan_drops_the_failure_with_the_file(self) -> None:
         """A file the library lists keeps it through the grace period; one that
         was never listed, because it could not be read, goes at once."""
         service.ensure_file_row(self.connection, self.movie)
         for movie in (self.movie, self.twin):
-            db.record_failure(self.connection, movie, "decision", "bad")
+            db.record_failure(self.connection, movie, "bad")
         both = [("B/S01E01.mkv", "bad"), ("A/S01E01.mkv", "bad")]
         there = {str(self.movie), str(self.twin)}
         root = str(self.root)
@@ -122,9 +171,72 @@ class TestTheRecord(FailuresCase):
         for scan in range(1, db.MISSING_GRACE + 1):
             db.prune_missing(self.connection, set(), scope=root)
             self.assertEqual(self._open(), both[1:] if scan < db.MISSING_GRACE else [])
-        db.record_failure(self.connection, self.twin, "decision", "bad")
+        db.record_failure(self.connection, self.twin, "bad")
         db.prune_missing(self.connection, set(), only={str(self.twin)})
         self.assertEqual(self._open(), [])
+
+
+class TestAFileThatIsGone(FailuresCase):
+    """Nothing decides about it any more, and with the backlog off no scan runs."""
+
+    def _pass(self, root: Path | None = None) -> list[tuple[str, str]]:
+        """What is still open after one pass of the watcher, paused or not."""
+        with (
+            patch.object(watch, "WATCH_LOCK_FILE", Path(self.tmp.name) / "watch.lock"),
+            patch.object(watch, "pause_reason", return_value="a manual encode"),
+        ):
+            db_file = Path(self.tmp.name) / "test.db"
+            watch.watch([root or self.root], None, once=True, db_file=db_file)
+        return self._open()
+
+    def test_a_pass_of_the_watcher_drops_its_failure(self) -> None:
+        third = self._file("C/S01E01.mkv")
+        for movie in (third, self.twin, self.movie):
+            db.record_failure(self.connection, movie, "bad")
+        a, b, c = ("A/S01E01.mkv", "bad"), ("B/S01E01.mkv", "bad"), ("C/S01E01.mkv", "bad")
+        self.assertEqual(self._pass(), [a, b, c])
+        # renamed
+        self.movie.rename(self.movie.with_name("S01E02.mkv"))
+        self.assertEqual(self._pass(), [b, c])
+        # removed with its folder, but outside the watched folder
+        self.twin.unlink()
+        self.twin.parent.rmdir()
+        self.assertEqual(self._pass(self.root / "A"), [b, c])
+        self.assertEqual(self._pass(), [c])
+        # an empty folder can be one that is not mounted
+        third.unlink()
+        self.assertEqual(self._pass(), [c])
+
+    def test_an_unmounted_library_keeps_its_failures(self) -> None:
+        """The watcher's own staging folder does not fill it."""
+        db.record_failure(self.connection, self.movie, "bad")
+        shutil.rmtree(self.root)
+        (self.root / f"{STAGING_DIR_PREFIX}abc").mkdir(parents=True)
+        self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
+
+    def test_a_file_whose_original_is_kept_aside_keeps_its_failure(self) -> None:
+        """A swap that failed halfway left its path empty: the original must be
+        put back, and only the failure says so."""
+        db.record_failure(self.connection, self.movie, "bad")
+        self.movie.rename(retained_path_for(self.movie))
+        self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
+
+    def test_a_folder_that_cannot_be_read_keeps_its_failures(self) -> None:
+        db.record_failure(self.connection, self.movie, "bad")
+        with patch.object(Path, "lstat", side_effect=OSError(5, "Input/output error")):
+            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+        self.movie.unlink()
+        with patch.object(watch.os, "listdir", side_effect=OSError(5, "Input/output error")):
+            self.assertFalse(watch._is_gone(self.movie, [self.root]))
+
+    def test_a_database_that_cannot_be_read_does_not_end_the_watcher(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        with (
+            patch.object(db, "open_failures", side_effect=locked),
+            patch.object(watch, "log_error") as logged,
+        ):
+            watch._drop_failures_of_gone_files([self.root], Path(self.tmp.name) / "test.db")
+        self.assertIn("database is locked", logged.call_args.args[0])
 
 
 class TestTheJobs(FailuresCase):
@@ -250,10 +362,8 @@ class TestTheJobs(FailuresCase):
                 self.assertEqual(self._open(), [])
 
     def test_a_declined_swap_is_a_failure(self) -> None:
-        """The encode's record clears the file, and the swap behind it fails."""
-        from shrinkray import replace
-
-        replace.retained_path_for(self.movie).write_bytes(b"older")
+        """Although the encode itself worked."""
+        retained_path_for(self.movie).write_bytes(b"older")
         self._run(jobs.JobKind.ENCODE, [self.movie])
         ((path, error),) = self._open()
         self.assertEqual(path, "A/S01E01.mkv")
@@ -261,7 +371,7 @@ class TestTheJobs(FailuresCase):
 
     def test_an_output_name_that_was_taken_is_no_failure(self) -> None:
         """The file at the output path is kept, and the encode discarded: no
-        original waits for anything."""
+        original waits for anything. An earlier failure is not settled by it."""
         out = Path(self.tmp.name) / "out"
 
         def taken(movie, output, *args, **kwargs):
@@ -272,12 +382,19 @@ class TestTheJobs(FailuresCase):
         (outcome,) = self.queue.all_jobs()[-1].result["outcomes"]
         self.assertIn("a file appeared at the output path", outcome["error"])
         self.assertEqual(self._open(), [])
+        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        (out / "A" / "S01E01.mkv").unlink()
+        self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out, encode_with_quality=taken)
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
+        (out / "A" / "S01E01.mkv").unlink()
+        self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+        self.assertEqual(self._open(), [])
 
     def test_a_file_already_encoded_has_no_open_failure(self) -> None:
         """The run leaves it out without a new record, so nothing else would
         settle a failure that is older than its encode."""
         for movie in (self.movie, self.twin):
-            db.record_failure(self.connection, movie, "encode", "bad")
+            db.record_failure(self.connection, movie, "bad")
         finished = {"shrinkray.service.finished_movies": lambda *a: {str(self.movie)}}
         self._run(jobs.JobKind.ENCODE, [self.movie], **finished)
         self.assertEqual(self._open(), [("B/S01E01.mkv", "bad")])
@@ -325,6 +442,24 @@ class TestTheJobs(FailuresCase):
         self.assertEqual(state, "failed")
         self.assertEqual(self._open(), [("A/S01E01.mkv", "FileNotFoundError: the file is gone")])
 
+    def test_a_kill_after_the_record_leaves_the_job_to_run_again(self) -> None:
+        """The other order would lose the failure of a one-file job."""
+
+        def killed(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("the file is gone")
+
+        gone = {"shrinkray.server.jobs.resolve_movies": missing}
+        with (
+            patch.object(self.queue, "fail", side_effect=killed),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True, **gone)
+        self.assertEqual(len(self._open()), 1)
+        self.assertEqual(self.queue.all_jobs()[-1].state, jobs.JobState.RUNNING)
+
     def test_a_cancelled_encode_is_no_failure(self) -> None:
         def cancelled(movie, output, *args, **kwargs):
             raise jobs.Cancelled()
@@ -356,7 +491,7 @@ class TestTheSnapshot(FailuresCase):
         self.assertEqual(body["failures"], {"total": 0, "newest": []})
         with patch.object(app_module, "LISTED_FAILURES", 1):
             for number, movie in enumerate((self.twin, self.movie, self.movie), start=1):
-                db.record_failure(self.connection, movie, "encode", f"bad {number}")
+                db.record_failure(self.connection, movie, f"bad {number}")
                 body = poll(body["jobs_etag"])
                 self.assertEqual(body["jobs"], [])
                 self.assertEqual(

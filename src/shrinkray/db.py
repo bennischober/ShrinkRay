@@ -55,8 +55,9 @@ CREATE TABLE IF NOT EXISTS failures (
     -- a new failure of the file replaces its row and gets a new id
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,
-    stage TEXT NOT NULL,
-    error TEXT NOT NULL
+    error TEXT NOT NULL,
+    -- an encode of the file has failed, which a plan does not settle
+    encode_failed INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS encodes (
@@ -495,8 +496,8 @@ MIGRATIONS = {
         CREATE TABLE IF NOT EXISTS failures (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL UNIQUE,
-            stage TEXT NOT NULL,
-            error TEXT NOT NULL
+            error TEXT NOT NULL,
+            encode_failed INTEGER NOT NULL
         )
         """,
     ],
@@ -1166,21 +1167,26 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
     return {row["path"]: row for row in rows}
 
 
-def record_failure(connection: sqlite3.Connection, path: Path, stage: str, error: str) -> None:
+def record_failure(
+    connection: sqlite3.Connection, path: Path, error: str, *, encode_failed: bool = False
+) -> None:
     """Records that a file failed, in place of its earlier failure (issue #799).
 
     It stays open until something is decided about the file (`clear_failure`)
-    or the file is gone (`prune_missing`).
+    or the file is gone (`prune_missing`, and the watcher's passes).
 
     Args:
         connection (sqlite3.Connection): The database connection.
         path (Path): The movie file.
-        stage (str): The stage that failed (the job kinds' names).
         error (str): What went wrong.
+        encode_failed (bool): An encode of the file failed, not a decision
+            about it. That stays so when a decision fails afterwards.
     """
+    resolved = str(path.resolve())
     connection.execute(
-        "INSERT OR REPLACE INTO failures (path, stage, error) VALUES (?, ?, ?)",
-        (str(path.resolve()), stage, error),
+        "INSERT OR REPLACE INTO failures (path, error, encode_failed) VALUES (?, ?, "
+        "? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed))",
+        (resolved, error, encode_failed, resolved),
     )
     connection.commit()
 
@@ -1195,7 +1201,7 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
             encode that failed.
     """
     connection.execute(
-        "DELETE FROM failures WHERE path = ? AND NOT (? AND stage = 'encode')",
+        "DELETE FROM failures WHERE path = ? AND NOT (? AND encode_failed)",
         (str(path.resolve()), planned),
     )
     connection.commit()
@@ -1206,7 +1212,7 @@ def open_failures(connection: sqlite3.Connection, limit: int) -> tuple[int, list
 
     Args:
         connection (sqlite3.Connection): The database connection.
-        limit (int): How many of them to return, the newest first.
+        limit (int): How many of them to return, the newest first; -1 for all.
 
     Returns:
         tuple[int, list[sqlite3.Row]]: The number of all of them, and the rows

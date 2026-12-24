@@ -1191,9 +1191,6 @@ def get_job(job_id: int, conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return job.to_dict()
 
 
-# response_model=None: the handler returns either a dict payload or a 304
-# Response, which is not a valid Pydantic field type. FastAPI would otherwise
-# try to infer a model from the annotation and refuse to start.
 def _open_failures(connection: sqlite3.Connection) -> dict:
     """Returns the files whose last failure nothing has settled.
 
@@ -1207,6 +1204,9 @@ def _open_failures(connection: sqlite3.Connection) -> dict:
     return {"total": total, "newest": [dict(row) for row in newest]}
 
 
+# response_model=None: the handler returns either a dict payload or a 304
+# Response, which is not a valid Pydantic field type. FastAPI would otherwise
+# try to infer a model from the annotation and refuse to start.
 @app.get("/api/snapshot", response_model=None)
 def snapshot(
     jobs_limit: int = 100,

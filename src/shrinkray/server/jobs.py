@@ -114,8 +114,7 @@ def utc_timestamp() -> str:
 
 
 def stage_cutoff() -> str:
-    """Returns the timestamp a stage row that did not fail must be younger than
-    to be kept.
+    """Returns the timestamp a finished stage row must be younger than to be kept.
 
     The age window's edge (issue #799): ``STAGE_RETENTION_HOURS`` back, in
     the jobs table's timestamp shape, so the retention prune and the history
@@ -1433,8 +1432,8 @@ def execute_plan(
 
     plans: list[dict] = []
 
-    def failed(movie: Path, stage: str, error: Exception) -> None:
-        db.record_failure(connection, movie, stage, str(error))
+    def failed(movie: Path, error: Exception) -> None:
+        db.record_failure(connection, movie, str(error))
         plans.append({"movie": movie.name, "state": "error", "error": str(error)})
 
     total = len(movies)
@@ -1458,7 +1457,7 @@ def execute_plan(
         try:
             stability = check_stability(movie)
         except OSError as e:
-            failed(movie, "plan", e)
+            failed(movie, e)
             continue
         if not stability.settled:
             # the reason comes from the witness itself (#587's review): the
@@ -1521,7 +1520,7 @@ def execute_plan(
                     )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
-                failed(movie, "decision", e)
+                failed(movie, e)
                 continue
             queue.finish_stage(
                 decision_row,
@@ -1545,7 +1544,7 @@ def execute_plan(
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
-                    failed(movie, "plan", e)
+                    failed(movie, e)
                     continue
                 plans.append(
                     {
@@ -1606,7 +1605,7 @@ def execute_plan(
                 raise
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(search_row, str(e))
-                failed(movie, "crf-search", e)
+                failed(movie, e)
                 continue
             stage_source, stage_measured_at = progress_provenance(
                 result.probes,
@@ -1661,7 +1660,7 @@ def execute_plan(
                         sample_seconds=sample_seconds,
                     )
             except (RuntimeError, FileNotFoundError) as e:
-                failed(movie, "plan", e)
+                failed(movie, e)
                 continue
         # persist the decision for later encodes ("quicksave"): chosen CRF
         # AND skip verdicts short-circuit a future encode's probing when
@@ -1676,7 +1675,7 @@ def execute_plan(
         try:
             record_plan(connection, movie, result, config)
         except (RuntimeError, FileNotFoundError) as e:
-            failed(movie, "plan", e)
+            failed(movie, e)
             continue
         entry = {
             "movie": movie.name,
@@ -2238,7 +2237,7 @@ def _encode_measured(
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
-                db.record_failure(connection, movie, "decision", str(e))
+                db.record_failure(connection, movie, str(e))
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             queue.finish_stage(
@@ -2314,7 +2313,7 @@ def _encode_measured(
                     raise
                 except (RuntimeError, FileNotFoundError) as e:
                     queue.fail_stage(search_row, str(e))
-                    db.record_failure(connection, movie, "crf-search", str(e))
+                    db.record_failure(connection, movie, str(e))
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                     continue
                 stage_source, stage_measured_at = progress_provenance(
@@ -2523,7 +2522,7 @@ def _encode_measured(
             # folder job fails too, and the row carries the same reason
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
-            db.record_failure(connection, movie, "encode", str(e))
+            db.record_failure(connection, movie, str(e), encode_failed=True)
             raise
         if queue is not None and encode_row is not None:
             queue.finish_stage(
@@ -2555,7 +2554,10 @@ def _encode_measured(
         # lost work, by the dashboard's definition (`isFailedOutcome`)
         if entry["state"] == "failed" or (in_place and declined):
             reason = declined_error or result.error or "the encode failed"
-            db.record_failure(connection, movie, "encode", reason)
+            db.record_failure(connection, movie, reason, encode_failed=True)
+        elif outcome.encoded and not declined:
+            # only now: the encode is where it belongs
+            db.clear_failure(connection, movie)
         if progress:
             progress(
                 progress_event(
@@ -2904,13 +2906,14 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = f"{type(e).__name__}: {e}"
-            self.queue.fail(job, failure)
             if job.payload.get("watcher"):
                 # a one-file job that fails is that file's failure, also when
-                # it never got to the file's first stage
+                # it never got to the file's first stage. Before the job's own
+                # end: the next start runs a job again that has not ended
                 db.record_failure(
-                    self.connection, Path(job.payload["paths"][0]), job.kind.value, failure
+                    self.connection, Path(job.payload["paths"][0]), failure, encode_failed=True
                 )
+            self.queue.fail(job, failure)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary
             # (issue #681): a failed commit restores the job and re-raises, so

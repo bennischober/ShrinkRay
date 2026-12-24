@@ -138,7 +138,7 @@ describe('the shell data states (issue #629)', () => {
       await answer({ total: 5, newest: files(9, 7) })
       expect(rows()).toEqual(['#4 Library scan', 'File 9.mkv', 'File 7.mkv'])
       expect(container.textContent).toContain('6 need you')
-      expect(container.textContent).toContain('3 more →')
+      expect(container.textContent).toContain('not named here: 3 older')
       expect(badge()).toBe('6')
       for (const [row, left] of [['File 9.mkv', '5'], ['#4 Library scan', '4']]) {
         container.querySelector<HTMLButtonElement>(`button[aria-label="Dismiss the failure of ${row} from the overview"]`)!.click()
