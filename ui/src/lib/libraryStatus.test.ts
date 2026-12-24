@@ -356,16 +356,59 @@ describe('openFailures — the failures that still need the operator (issue #799
   })
 
   it('an encode that raised is one failure, although its run fails with it', () => {
-    const file = { paths: ['/m/A/S01E01.mkv'] }
-    const run = ran(1, 10, { state: 'failed', payload: file, error: 'changed', result: null })
-    const row = stage(2, 10, 'A')
-    const encodeStage = { ...row, kind: 'encode', error: 'changed' } as Job
-    expect(open([encodeStage, run], title('A', null))).toEqual(['changed'])
-    // and the file's own record settles it, as it would the stage row's
-    expect(open([encodeStage, run], title('A', LATER))).toEqual([])
-    // a folder run stopped there, so the file's record does not settle it
-    const folder = { ...run, payload: { paths: ['/m'] } } as Job
-    expect(open([encodeStage, folder], title('A', LATER))).toEqual(['changed'])
+    const raised = (id: number, hour: number, paths: string[]): Job[] => [
+      { ...stage(id + 1, hour, 'A'), kind: 'encode', error: 'disk full' } as Job,
+      ran(id, hour, {
+        state: 'failed',
+        payload: { paths },
+        error: 'OSError: disk full',
+        result: null,
+        started_at: `2026-12-15 ${hour - 1}:30:00`,
+      }),
+    ]
+    const A = title('A', null)
+    // the stage row names the file, so it is the one that stays
+    for (const paths of [['/m'], ['/m/A/S01E01.mkv']]) {
+      expect(open(raised(1, 11, paths), A)).toEqual(['disk full'])
+      expect(open([...raised(5, 13, paths), ...raised(1, 11, paths)], A)).toEqual(['disk full'])
+    }
+    // each of the two alone is still a failure: an older version deleted the run's row
+    const [row, run] = raised(1, 11, ['/m'])
+    expect(open([row], A)).toEqual(['disk full'])
+    expect(open([run], A)).toEqual(['OSError: disk full'])
+    // the run stopped there: the file's own record does not settle the folder's
+    expect(open([row, run], title('A', { encoded_at: '2026-12-15 11:30:00' }))).toEqual(['OSError: disk full'])
+    expect(open(raised(1, 11, ['/m/A/S01E01.mkv']), title('A', { encoded_at: '2026-12-15 11:30:00' }))).toEqual([])
+    // a run that failed for another reason is another failure
+    expect(open([row, { ...run, error: 'boom' }], A)).toEqual(['disk full', 'boom'])
+    // a plan does not encode again
+    const plan = ran(9, 14, { kind: 'plan', started_at: '2026-12-15 12:00:00', result: { plans: [] } })
+    expect(open([plan, row], A)).toEqual(['disk full'])
+  })
+
+  it('a newer run that left the file undecided settles nothing', () => {
+    // the file was busy: skipped, and no record says that it was decided
+    const later = (paths: string[], entries: Record<string, string>[]) =>
+      ran(9, 13, { started_at: '2026-12-15 12:00:00', payload: { paths }, result: { outcomes: entries } })
+    const busy = { movie: 'S01E01.mkv', state: 'skipped', error: 'another encoder is using it' }
+    for (const paths of [['/m'], ['/m/A/S01E01.mkv']]) {
+      for (const failed of [ran(1, 10, { payload: { paths } }), stage(1, 10, 'A')]) {
+        expect(open([later(paths, [busy]), failed], title('A', null))).toHaveLength(1)
+        expect(open([later(paths, []), failed], title('A', null))).toEqual([])
+      }
+    }
+    // a plan that could not read the file, or read it without a failure
+    const plan = (state: string) =>
+      ran(9, 13, {
+        kind: 'plan',
+        started_at: '2026-12-15 12:00:00',
+        result: { plans: [{ movie: 'S01E01.mkv', state, error: 'gone' }] },
+      })
+    expect(open([plan('error'), stage(1, 10, 'A')], title('A', null))).toEqual(['search 1'])
+    expect(open([plan('skip'), stage(1, 10, 'A')], title('A', null))).toEqual([])
+    // a file name with a backslash is a file, not a path of the run
+    const odd = { movie: 'Show\\S01E02.mkv', state: 'skipped' }
+    expect(open([later(['/m'], [odd]), ran(1, 10)], title('A', null))).toEqual([])
   })
 
   it('a settled failure does not hide one that ended after the record', () => {

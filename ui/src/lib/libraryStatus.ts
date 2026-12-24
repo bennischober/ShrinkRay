@@ -175,18 +175,52 @@ export interface OpenFailure {
   error: string
 }
 
-/** The finished runs whose results are listed, with what they went over. A run
- * turned away as a whole looked at no file: its entries name its paths. */
-function decidingRuns(jobs: readonly Job[]): { kind: string; started: string; roots: string[] }[] {
-  const runs = []
+interface DecidingRun {
+  kind: string
+  started: string
+  /** what the run went over */
+  roots: string[]
+  /** the files, by name, that it left without a decision */
+  undecided: Set<string>
+}
+
+/** The finished runs whose results are listed. A run turned away as a whole
+ * looked at no file: its entries name its own paths. A skipped file was decided
+ * about only if a record says so (it may have been busy), and an entry with an
+ * error has a failed row of its own if there was anything to decide. */
+function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
+  const runs: DecidingRun[] = []
   for (const job of jobs) {
     if (job.state !== 'done' || isStageRow(job) || !job.result || !job.started_at) continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] }
-    if ((r.outcomes ?? r.plans ?? []).some((o) => o.movie === '*' || /[\\/]/.test(o.movie))) continue
+    const entries = r.outcomes ?? r.plans ?? []
     const roots = jobPaths(job).map((path) => normPath(path).replace(/\/$/, ''))
-    runs.push({ kind: job.kind as string, started: job.started_at, roots })
+    if (entries.some((o) => o.movie === '*' || roots.includes(normPath(o.movie)))) continue
+    const undecided = entries.filter((o) => o.state === 'skipped' || o.state === 'error')
+    runs.push({
+      kind: job.kind as string,
+      started: job.started_at,
+      roots,
+      undecided: new Set(undecided.map((o) => fileKey(o.movie))),
+    })
   }
   return runs
+}
+
+/** Whether `run` is the encode run that ended because `row`, the encode of one
+ * of its files, raised. The worker runs one job at a time. */
+function endedBy(run: Job, row: Job): boolean {
+  return (
+    run.state === 'failed' &&
+    run.kind === 'encode' &&
+    !isStageRow(run) &&
+    run.started_at != null &&
+    run.finished_at != null &&
+    row.finished_at != null &&
+    run.started_at <= row.finished_at &&
+    row.finished_at <= run.finished_at &&
+    (run.error ?? '').endsWith(row.error ?? '')
+  )
 }
 
 /** The failures nothing has settled since, one row per file (issue #799: a run
@@ -196,12 +230,14 @@ function decidingRuns(jobs: readonly Job[]): { kind: string; started: string; ro
  * A newer run of the same kind over the same folder decides about every file
  * in it again, so it settles all that failed before it started: a file that
  * fails again has a newer row, one that is gone has none. For a decision or a
- * search that failed, a plan or an encode run does. Without such a run, an
- * encode record from after the failure settles it; a discarded encode is lost
- * work itself and settles nothing. Of the open failures of one file only the
- * newest counts, and of the runs that failed as a whole the newest of its kind
- * over a folder. A stage row names its file by path, an outcome by file name:
- * titles that share the name count as one there, settled when all are. */
+ * search that failed, a plan or an encode run does. A file that run left
+ * undecided stays open. Without such a run, an encode record from after the
+ * failure settles it; a discarded encode is lost work itself and settles
+ * nothing. Of the open failures of one file only the newest counts, and of the
+ * runs that failed as a whole the newest of its kind over a folder. An encode
+ * that raised ends its run: its own row, which names the file, stands for both.
+ * A stage row names its file by path, an outcome by file name: titles that
+ * share the name count as one there, settled when all are. */
 export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
   const titles = new Map<string, { id: string; settled: string }>()
   for (const m of movies) {
@@ -216,11 +252,12 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     )
   }
   const runs = decidingRuns(jobs)
-  const decidedAgain = (job: Job): boolean => {
+  const newerRunsOver = (job: Job): DecidingRun[] => {
     const paths = jobPaths(job).map(normPath)
-    return runs.some(
+    const kinds = isStageRow(job) && job.kind !== 'encode' ? ['plan', 'encode'] : [job.kind]
+    return runs.filter(
       (run) =>
-        (isStageRow(job) ? run.kind !== 'scan' : run.kind === job.kind) &&
+        kinds.includes(run.kind) &&
         job.finished_at != null &&
         run.started > job.finished_at &&
         paths.length > 0 &&
@@ -228,13 +265,13 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     )
   }
   const reported = new Set<string>()
+  const namedByRow = new Set<Job>()
   const open: OpenFailure[] = []
   for (const job of jobs) {
-    if (decidedAgain(job)) continue
+    if (namedByRow.has(job)) continue
+    const newer = newerRunsOver(job)
     let failed: { file: string; error: string }[] = []
     if (job.state === 'failed') {
-      // an encode that raised ends its run, whose row carries the same error
-      if (isStageRow(job) && job.kind === 'encode') continue
       const paths = jobPaths(job)
       failed = (paths.length > 0 ? paths : ['']).map((path) => ({
         file: normPath(path),
@@ -248,12 +285,17 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     }
     let error: string | null = null
     for (const f of failed) {
+      if (newer.some((run) => !run.undecided.has(fileKey(f.file)))) continue
       // a run over a folder is one failure per kind of run
       const title = titles.get(f.file) ?? {
         id: job.state === 'failed' && !isStageRow(job) ? `${job.kind} ${f.file}` : f.file,
         settled: '',
       }
       if (job.finished_at != null && title.settled >= job.finished_at) continue
+      if (isStageRow(job) && job.kind === 'encode') {
+        const run = jobs.find((other) => endedBy(other, job))
+        if (run) namedByRow.add(run)
+      }
       if (reported.has(title.id)) continue
       reported.add(title.id)
       error ??= f.error
