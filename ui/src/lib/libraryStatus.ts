@@ -8,7 +8,7 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
+import { jobPaths, pathKey, type Job, type JobOutcome, type Movie } from './api'
 import { absolute, bytes, crf, isFailedOutcome, isStageRow, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -169,13 +169,6 @@ export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toL
 
 const normPath = (path: string): string => path.replace(/[\\/]+/g, '/').toLowerCase()
 
-/** One spelling per path of a library: two on Linux may differ in case only, a
- * drive's or a share's do not, and the root of either ends in a slash. */
-const pathKey = (path: string): string => {
-  const key = path.replace(/[\\/]+/g, '/').replace(/\/$/, '')
-  return /^([a-z]:|[\\/]{2})/i.test(path) ? key.toLowerCase() : key
-}
-
 /** A row of the job list whose failure still needs the operator, and why. */
 export interface OpenFailure {
   job: Job
@@ -187,30 +180,35 @@ interface DecidingRun {
   started: string
   /** what the run went over */
   roots: string[]
-  /** the files, by name, that it left without a decision */
-  undecided: Set<string>
+  /** the files it found, by name: how many have the name, and whether it left
+   * one of them without a decision */
+  found: Map<string, { count: number; undecided: boolean }>
 }
 
-/** The finished runs whose results are listed. A run turned away as a whole
- * looked at no file: its entries name its own paths. A file that an encode run
- * skipped was decided about only if a record says so (it may have been busy),
- * a plan's entry says itself that it left the file undecided, and an entry with
- * an error is no decision. */
+/** The finished runs whose results are listed. A run without an entry found no
+ * file, because the media folder may not have been mounted yet, and says
+ * nothing about any. Nor does one turned away as a whole: its entries name its
+ * own paths. A file that an encode run skipped was decided about only if a
+ * record says so (it may have been busy), a plan's entry says itself that it
+ * left the file undecided, and an entry with an error is no decision. */
 function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
   const runs: DecidingRun[] = []
   for (const job of jobs) {
-    if (job.state !== 'done' || isStageRow(job) || !job.result || !job.started_at) continue
-    const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] }
-    const entries = r.outcomes ?? r.plans ?? []
+    const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
+    const entries = r?.outcomes ?? r?.plans ?? []
+    if (job.state !== 'done' || !job.started_at || entries.length === 0) continue
     const roots = jobPaths(job).map(pathKey)
     if (entries.some((o) => o.movie === '*' || roots.includes(pathKey(o.movie)))) continue
-    const undecided = entries.filter((o) => o.undecided || o.state === 'skipped' || o.state === 'error')
-    runs.push({
-      kind: job.kind as string,
-      started: job.started_at,
-      roots,
-      undecided: new Set(undecided.map((o) => fileKey(o.movie))),
-    })
+    const found: DecidingRun['found'] = new Map()
+    for (const o of entries) {
+      const undecided = o.undecided || o.state === 'skipped' || o.state === 'error'
+      const same = found.get(fileKey(o.movie))
+      found.set(fileKey(o.movie), {
+        count: (same?.count ?? 0) + 1,
+        undecided: undecided || same?.undecided === true,
+      })
+    }
+    runs.push({ kind: job.kind as string, started: job.started_at, roots, found })
   }
   return runs
 }
@@ -233,24 +231,30 @@ function endedBy(run: Job, row: Job): boolean {
  * stays listed until 100 newer ones have finished, long after the next run
  * encoded the file or failed on it again).
  *
- * A newer run of the same kind over the same folder decides about every file
- * in it again, so it settles all that failed before it started: a file that
- * fails again has a newer row, one that is gone has none. For a decision or a
- * search that failed, a plan or an encode run does. A file that run left
- * undecided stays open. Without such a run, an encode record from after the
- * failure settles it; a discarded encode is lost work itself and settles
- * nothing. Of the open failures of one file only the newest counts, and of the
- * runs that failed as a whole the newest of its kind over a folder. An encode
- * that raised ends its run: its own row, which names the file, stands for both.
- * A stage row names its file by path, an outcome by file name: titles that
- * share the name count as one there, settled when all are. */
+ * A newer run of the same kind over the same folder decides again about every
+ * file it finds there, so it settles what failed before it started: a file that
+ * fails again has a newer row. For a decision or a search that failed, a plan
+ * or an encode run does. A file that run left undecided stays open, and so does
+ * one it did not find while the library has it: the folder could not be read,
+ * or the library still waits for the file to come back. Without such a run, an
+ * encode record from after the failure settles it; a discarded encode is lost
+ * work itself and settles nothing. Of the open failures of one file only the
+ * newest counts, and of the runs that failed as a whole the newest of its kind
+ * over a folder. An encode that raised ends its run: its own row, which names
+ * the file, stands for both. A stage row names its file by path, an outcome by
+ * file name: titles that share the name count as one there, settled when all
+ * are. */
 export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
   const titles = new Map<string, { id: string; settled: string }>()
+  const pathsByName = new Map<string, string[]>()
   for (const m of movies) {
     const settled = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
     const own = { id: pathKey(m.path), settled }
     titles.set(own.id, own)
     const name = fileKey(m.path)
+    const paths = pathsByName.get(name) ?? []
+    paths.push(own.id)
+    pathsByName.set(name, paths)
     const shared = titles.get(name)
     titles.set(
       name,
@@ -258,6 +262,13 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     )
   }
   const runs = decidingRuns(jobs)
+  const wentOver = (run: DecidingRun, path: string): boolean =>
+    run.roots.some((root) => `${path}/`.startsWith(`${root}/`))
+  const settles = (run: DecidingRun, name: string): boolean => {
+    const { count, undecided } = run.found.get(name) ?? { count: 0, undecided: false }
+    const known = (pathsByName.get(name) ?? []).filter((path) => wentOver(run, path))
+    return !undecided && count >= known.length
+  }
   const newerRunsOver = (job: Job): DecidingRun[] => {
     const paths = jobPaths(job).map(pathKey)
     const kinds = isStageRow(job) && job.kind !== 'encode' ? ['plan', 'encode'] : [job.kind]
@@ -267,7 +278,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
         job.finished_at != null &&
         run.started > job.finished_at &&
         paths.length > 0 &&
-        paths.every((path) => run.roots.some((root) => `${path}/`.startsWith(`${root}/`))),
+        paths.every((path) => wentOver(run, path)),
     )
   }
   const reported = new Set<string>()
@@ -291,7 +302,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     }
     let error: string | null = null
     for (const f of failed) {
-      if (newer.some((run) => !run.undecided.has(fileKey(f.file)))) continue
+      if (newer.some((run) => settles(run, fileKey(f.file)))) continue
       // a run over a folder is one failure per kind of run
       const title = titles.get(f.file) ?? {
         id: job.state === 'failed' && !isStageRow(job) ? `${job.kind} ${f.file}` : f.file,

@@ -56,6 +56,7 @@ const status: Status = {
 }
 
 const dismissed = vi.fn()
+const opened = vi.fn()
 
 function renderOverview(
   runningJobs: Job[] = [],
@@ -81,7 +82,7 @@ function renderOverview(
     stale,
     ondismiss: dismissed,
     ongoto: () => {},
-    onopenmovie: () => {},
+    onopenmovie: opened,
   })
 }
 
@@ -489,6 +490,17 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     const left = screen.getByTitle(/Plan-predicted savings/)
     expect(left.querySelector('.stat-v')?.textContent).toBe('4.00 GiB')
     expect(left.querySelector('.stat-sub')?.textContent).toMatch(/^1 planned · plan/)
+  })
+
+  it('DETAILS opens the file that failed, also when another differs in case only', async () => {
+    const titles = ['/m/Show/x.mkv', '/m/show/x.mkv', 'D:\\m\\x.mkv'].map((path) => movie({ path }))
+    const failures = ['/m/Show/x.mkv', '/m/show/x.mkv', 'd:/m/x.mkv'].map((path, i) => ({
+      job: job({ id: i + 1, state: 'failed', payload: { paths: [path] } }),
+      error: 'boom',
+    }))
+    renderOverview([], titles, [], 0, failures)
+    for (const button of screen.getAllByText('DETAILS')) await fireEvent.click(button)
+    expect(opened.mock.calls.flat()).toEqual(titles)
   })
 
   it('lists four failures, counts the rest and dismisses them all', async () => {

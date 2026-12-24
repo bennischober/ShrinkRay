@@ -18,6 +18,13 @@ export interface Job {
   result_omitted?: boolean
 }
 
+/** One spelling per path of a library: two on Linux may differ in case only, a
+ * drive's or a share's do not, and the root of either ends in a slash. */
+export function pathKey(path: string): string {
+  const key = path.replace(/[\\/]+/g, '/').replace(/\/$/, '')
+  return /^([a-z]:|[\\/]{2})/i.test(path) ? key.toLowerCase() : key
+}
+
 /** Extract the movie targets a job operated on (multi-directory aware).
  * The payload form the UI submits is `path` = first target plus `paths`
  * = the remaining targets, so both keys union — preferring `paths` dropped
@@ -29,7 +36,7 @@ export function jobPaths(job: Job): string[] {
   const seen = new Set<string>()
   for (const value of [payload.path, ...(payload.paths ?? [])]) {
     if (!value) continue
-    const key = value.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+    const key = pathKey(value)
     if (seen.has(key)) continue
     seen.add(key)
     resolved.push(value)

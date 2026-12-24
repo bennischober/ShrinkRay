@@ -55,6 +55,7 @@ vi.mock('./lib/api', () => ({
   isAuthFailure: (e: unknown) => (e as { status?: number })?.status === 401,
   isFailedOutcome: () => false,
   jobPaths: () => [],
+  pathKey: (path: string) => path,
   movieOutcome: () => null,
   humanizeError: (_s: number | null, raw: string) => raw,
   failedOutcomeNote: () => '',

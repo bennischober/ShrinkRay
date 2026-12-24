@@ -304,8 +304,8 @@ describe('openFailures — the failures that still need the operator (issue #799
       result: null,
     })
   const LATER = { encoded_at: '2026-12-15 11:00:00' }
-  const title = (folder: string, over: Partial<EncodeInfo> | null): Movie =>
-    movie({ path: `/m/${folder}/S01E01.mkv`, encode: over && encode(over) })
+  const title = (folder: string, over: Partial<EncodeInfo> | null, name = 'S01E01.mkv'): Movie =>
+    movie({ path: `/m/${folder}/${name}`, encode: over && encode(over) })
   const open = (jobs: Job[], ...movies: Movie[]) => openFailures(jobs, movies).map((f) => f.error)
 
   it('a later encode or skip settles a failure, an earlier one does not', () => {
@@ -398,7 +398,11 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([row, { ...run, error: 'boom' }], A)).toEqual(['disk full', 'boom'])
     expect(open([{ ...row, error: '' }, { ...run, error: 'boom' }], A)).toEqual(['', 'boom'])
     // a plan does not encode again
-    const plan = ran(9, 14, { kind: 'plan', started_at: '2026-12-15 12:00:00', result: { plans: [] } })
+    const plan = ran(9, 14, {
+      kind: 'plan',
+      started_at: '2026-12-15 12:00:00',
+      result: { plans: [{ movie: 'S01E01.mkv', state: 'encode' }] },
+    })
     expect(open([plan, row], A)).toEqual(['disk full'])
   })
 
@@ -407,10 +411,11 @@ describe('openFailures — the failures that still need the operator (issue #799
     const later = (paths: string[], entries: Record<string, string>[]) =>
       ran(9, 13, { started_at: '2026-12-15 12:00:00', payload: { paths }, result: { outcomes: entries } })
     const busy = { movie: 'S01E01.mkv', state: 'skipped', error: 'another encoder is using it' }
+    const found = { movie: 'S01E01.mkv', state: 'encoded' }
     for (const paths of [['/m'], ['/m/A/S01E01.mkv']]) {
       for (const failed of [ran(1, 10, { payload: { paths } }), stage(1, 10, 'A')]) {
         expect(open([later(paths, [busy]), failed], title('A', null))).toHaveLength(1)
-        expect(open([later(paths, []), failed], title('A', null))).toEqual([])
+        expect(open([later(paths, [found]), failed], title('A', null))).toEqual([])
       }
     }
     // a plan that could not read the file, or found it still being copied
@@ -436,7 +441,39 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([row, later(['/m'], [busy]), raised], title('A', null))).toEqual(['search 1'])
     // a file name with a backslash is a file, not a path of the run
     const odd = { movie: 'Show\\S01E02.mkv', state: 'skipped' }
-    expect(open([later(['/m'], [odd]), ran(1, 10)], title('A', null))).toEqual([])
+    expect(open([later(['/m'], [odd, found]), ran(1, 10)], title('A', null))).toEqual([])
+  })
+
+  it('a newer run that did not find the file settles nothing while the library has it', () => {
+    const later = (paths: string[], ...names: string[]) =>
+      ran(9, 13, {
+        started_at: '2026-12-15 12:00:00',
+        payload: { paths },
+        result: { outcomes: names.map((name) => ({ movie: name, state: 'encoded' })) },
+      })
+    const missing = { ...title('A', null), missing: true }
+    const whole = ran(1, 10, { state: 'failed', error: 'boom', result: null })
+    for (const failed of [ran(1, 10), stage(1, 10, 'A')]) {
+      // its folder could not be read, or the library still waits for it to come back
+      for (const known of [title('A', null), missing]) {
+        expect(open([later(['/m'], 'other.mkv'), failed], known)).toHaveLength(1)
+      }
+      // the library has given it up
+      expect(open([later(['/m'], 'other.mkv'), failed], title('A', null, 'other.mkv'))).toEqual([])
+    }
+    // the media folder was not mounted yet: a run without a file says nothing
+    for (const failed of [ran(1, 10), stage(1, 10, 'A'), whole]) {
+      expect(open([later(['/m']), failed])).toHaveLength(1)
+      expect(open([{ ...later(['/m']), kind: 'plan', result: { plans: [] } }, failed])).toHaveLength(1)
+    }
+    // an entry has no folder: with a shared name there must be one for each title
+    const both = [title('A', null), title('B', null)]
+    expect(open([later(['/m'], 'S01E01.mkv'), stage(1, 10, 'A')], ...both)).toEqual(['search 1'])
+    expect(open([later(['/m'], 'S01E01.mkv', 'S01E01.mkv'), stage(1, 10, 'A')], ...both)).toEqual([])
+    expect(open([later(['/m/A'], 'S01E01.mkv'), stage(1, 10, 'A')], ...both)).toEqual([])
+    const busy = later(['/m'])
+    busy.result = { outcomes: ['skipped', 'encoded'].map((state) => ({ movie: 'S01E01.mkv', state })) }
+    expect(open([busy, stage(1, 10, 'A')], ...both)).toEqual(['search 1'])
   })
 
   it('a settled failure does not hide one that ended after the record', () => {
@@ -498,7 +535,7 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([again(), both])).toEqual(['boom'])
     expect(open([again({ payload: { paths: ['/n', '/m'] } }), both])).toEqual([])
     // a plan decides and searches again, it does not encode
-    const plan = again({ kind: 'plan', result: { plans: [] } })
+    const plan = again({ kind: 'plan', result: { plans: [{ movie: 'other.mkv', state: 'skip' }] } })
     expect(open([plan, stage(1, 10, 'A')])).toEqual([])
     expect(open([plan, ran(1, 10)])).toEqual(['run 1'])
   })

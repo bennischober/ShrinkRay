@@ -40,9 +40,11 @@ describe('jobPaths (issue #100 regression)', () => {
     expect(jobPaths(j)).toEqual(['/m/a'])
   })
 
-  it('deduplicates case- and separator-insensitively', () => {
+  it('deduplicates by separator, and by case where it does not matter', () => {
     const j = job({ payload: { path: 'D:\\Movies\\A', paths: ['d:/movies/a/'] } })
     expect(jobPaths(j)).toEqual(['D:\\Movies\\A'])
+    const linux = job({ payload: { paths: ['/m/TV', '/m/TV/', '/m/tv'] } })
+    expect(jobPaths(linux)).toEqual(['/m/TV', '/m/tv'])
   })
 
   it('returns empty for a payload without targets', () => {

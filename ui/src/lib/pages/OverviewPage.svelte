@@ -1,16 +1,11 @@
 <script lang="ts">
-  import { humanizeError, isFailedOutcome, jobPaths, type Movie, type Status, type Job, type RetainedFile } from '../api'
+  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
   import { fileKey, type OpenFailure } from '../libraryStatus'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
   import WorkProgress from '../components/WorkProgress.svelte'
   import { progressEta, type FileProgressView } from '../progress.svelte'
-
-  /** Path equality that survives separator and case differences. */
-  function pathEq(a: string, b: string): boolean {
-    return a.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase() === b.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
-  }
 
   let {
     movies,
@@ -384,7 +379,7 @@
       {:else}
         {#each failures.slice(0, 4) as { job, error }, i (job.id)}
           {@const errText = error ? humanizeError(null, error) : ''}
-          {@const target = movies.find((m) => jobPaths(job).some((jp) => pathEq(m.path, jp)))}
+          {@const target = movies.find((m) => jobPaths(job).some((path) => pathKey(path) === pathKey(m.path)))}
           <div class="fail-row">
             <span class="mono bad">#{job.id} {kindWord(job.kind)}</span>
             <!-- the error is the diagnosis: a long one becomes a button that
