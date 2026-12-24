@@ -860,7 +860,7 @@ def removing_empty_folders(output_dir: Path, target: Path) -> Iterator[None]:
 
 
 def _is_recorded_output(
-    connection: sqlite3.Connection | None, movie: Path, target: Path
+    connection: sqlite3.Connection | None, movie: Path, target: Path, encode_id: int | None
 ) -> bool | None:
     """Asks the database whether the file at `target` is an encode of `movie`.
 
@@ -869,6 +869,8 @@ def _is_recorded_output(
             None for a stateless run.
         movie (Path): The source file.
         target (Path): The output path; a file stands there.
+        encode_id (int | None): The row of the encode that is about to move to
+            `target`, once it has one; it is no proof about the file there.
 
     Returns:
         bool | None: True for a recorded encode of `movie`, False for a file
@@ -881,7 +883,7 @@ def _is_recorded_output(
     if connection is None:
         return None
     real = target.resolve()
-    encode = db.latest_ancestry(connection, str(real), real.stat().st_size)
+    encode = db.latest_ancestry(connection, str(real), real.stat().st_size, ignore_encode=encode_id)
     if encode is not None:
         source = db.get_file_by_path(connection, movie)
         return source is not None and encode["file_id"] == source["id"]
@@ -889,7 +891,10 @@ def _is_recorded_output(
 
 
 def _overwrite_refusal(
-    connection: sqlite3.Connection | None, movie: Path, target: Path
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    target: Path,
+    encode_id: int | None = None,
 ) -> str | None:
     """Why `--overwrite` must keep the file at `target` where it is, or None.
 
@@ -904,6 +909,7 @@ def _overwrite_refusal(
             None for a stateless run.
         movie (Path): The source file.
         target (Path): The output path.
+        encode_id (int | None): See _is_recorded_output.
 
     Returns:
         str | None: The reason, or None when the path is free or holds what
@@ -915,7 +921,7 @@ def _overwrite_refusal(
         return None
     try:
         video = get_video_stream(run_ffprobe(target).get("streams", []))
-        recorded = _is_recorded_output(connection, movie, target)
+        recorded = _is_recorded_output(connection, movie, target, encode_id)
     except (RuntimeError, OSError) as e:
         found = f"a file that cannot be read ({e})"
     else:
@@ -930,15 +936,23 @@ def _overwrite_refusal(
             found = "a file whose running time could not be compared with the source's"
         elif not durations_match(movie, target):
             found = "a file with another running time than the source"
-        elif os.path.lexists(retained_path_for(target)):
-            return (
-                f"the output path '{target}' holds a file that is not recorded as this file's "
-                "encode, and the one an earlier run set aside, "
-                f"'{retained_path_for(target).name}', is still there - move or delete that one "
-                "to have the file encoded again"
-            )
         else:
-            return None
+            aside = retained_path_for(target)
+            try:
+                aside.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as e:  # the longer name does not fit, for one
+                found = (
+                    "a file that is not recorded as this file's encode and cannot be set "
+                    f"aside as '{aside.name}' ({e.strerror})"
+                )
+            else:
+                return (
+                    f"the output path '{target}' holds a file that is not recorded as this "
+                    f"file's encode, and the one an earlier run set aside, '{aside.name}', is "
+                    "still there - move or delete that one to have the file encoded again"
+                )
     return (
         f"the output path '{target}' holds {found}; it is kept, also with "
         "--overwrite - move it away to have the file encoded there"
@@ -946,12 +960,19 @@ def _overwrite_refusal(
 
 
 def _replace_output(
-    connection: sqlite3.Connection | None, movie: Path, partial: Path, target: Path
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    partial: Path,
+    target: Path,
+    encode_id: int | None,
 ) -> None:
     """Puts an encode in the place of the earlier output at `target`.
 
     A recorded encode of `movie` is replaced. Any other file is renamed aside
     as `<name>.shrinkray-original`, as the in-place swap does with a source.
+    The encode takes the swap's staging name first: when a kill or a refused
+    rename leaves `target` empty, the next run that takes the folder puts the
+    file back (`replace.recover`).
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -959,16 +980,25 @@ def _replace_output(
         movie (Path): The source file.
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path; a file stands there.
+        encode_id (int | None): See _is_recorded_output.
 
     Raises:
         OSError: A move failed; the file at `target` is where it was.
-        SwapError: The same, from the move aside.
+        SwapError: The same from the move aside, or the file could not be put
+            back either; the message then says where it is.
     """
-    if _is_recorded_output(connection, movie, target):
+    if _is_recorded_output(connection, movie, target, encode_id):
         os.replace(partial, target)
         return
     size_before, size_after = target.stat().st_size, partial.stat().st_size
-    retained = swap_into_library(target, partial)
+    staged = staging_path_for(target)
+    os.replace(partial, staged)
+    try:
+        retained = swap_into_library(target, staged)
+    except SwapError:
+        if os.path.lexists(target):
+            discard_partial(staged)
+        raise
     log(
         f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
         f"it was an encode of '{movie.name}'; delete it once you do not need it"
@@ -1036,16 +1066,17 @@ def publish_output(
     target: Path,
     *,
     overwrite: bool,
+    encode_id: int | None,
 ) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
     Runs under the encode slot, right after the record. With `overwrite` the
     move takes the place of an earlier output (_replace_output), if it still
-    may (_overwrite_refusal, asked again because the encode took hours). Without it the move never
-    replaces a file: a hard link fails when `target` exists,
-    and where the filesystem has no hard links, the name is checked and the
-    file renamed (no other ShrinkRay encoder writes this name meanwhile; the
-    slot holds the folder).
+    may (_overwrite_refusal, asked again because the encode took hours).
+    Without it the move never replaces a file: a hard link fails when `target`
+    exists, and where the filesystem has no hard links, the name is checked
+    and the file renamed (no other ShrinkRay encoder writes this name
+    meanwhile; the slot holds the folder).
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -1054,6 +1085,7 @@ def publish_output(
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path.
         overwrite (bool): The explicit opt-in to replace an earlier output.
+        encode_id (int | None): The encode's own row (None: stateless).
 
     Returns:
         str | None: None once the output stands at `target`; otherwise which
@@ -1061,15 +1093,16 @@ def publish_output(
             nothing half-claimed stays behind.
 
     Raises:
-        OSError: The move itself failed, and the partial is removed too.
+        OSError: The move itself failed, and the partial is removed too
+            (_replace_output says when the encode stays for the recovery).
     """
     try:
         if overwrite and os.path.lexists(target):
-            refusal = _overwrite_refusal(connection, movie, target)
+            refusal = _overwrite_refusal(connection, movie, target, encode_id)
             if refusal is not None:
                 discard_partial(partial)
                 return refusal
-            _replace_output(connection, movie, partial, target)
+            _replace_output(connection, movie, partial, target, encode_id)
             return None
         try:
             os.link(partial, target)

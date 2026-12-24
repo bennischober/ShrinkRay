@@ -1369,7 +1369,11 @@ def get_latest_encode_output(connection: sqlite3.Connection, file_id: int) -> Pa
 
 
 def latest_ancestry(
-    connection: sqlite3.Connection, output_file: str, size: int
+    connection: sqlite3.Connection,
+    output_file: str,
+    size: int,
+    *,
+    ignore_encode: int | None = None,
 ) -> sqlite3.Row | None:
     """Returns the latest encode row whose output the file at `output_file`
     carries (the identity rule, issue #647).
@@ -1389,6 +1393,8 @@ def latest_ancestry(
         size (int): The file's size (the identity half) - the actual stat
             when the caller holds the file, the scan's record when it holds
             a file row.
+        ignore_encode (int | None): An encode that is recorded for the path
+            but not moved there yet: its row says nothing about the file.
 
     Returns:
         sqlite3.Row | None: The latest ancestry row, or None.
@@ -1397,9 +1403,10 @@ def latest_ancestry(
         """
         SELECT * FROM encodes
         WHERE output_file = ? AND output_size = ? AND outcome = 'applied'
+            AND id IS NOT ?
         ORDER BY id DESC LIMIT 1
         """,
-        (output_file, size),
+        (output_file, size, ignore_encode),
     ).fetchone()
     return cast("sqlite3.Row | None", row)
 

@@ -2144,14 +2144,18 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
 
     def test_two_folder_a_link_keeps_the_container_of_its_file(self) -> None:
         """The engine picks the container by the source's own extension, and
-        `--replace` puts the result at the source's own path."""
+        `--replace` puts the result at the source's own path. The added
+        extension never takes the place of another file."""
         disk = self.root / "disk2"
         disk.mkdir()
         (disk / "real.mp4").write_bytes(b"r" * 100)
+        (self.library / "A" / "film.mp4").write_bytes(b"f" * 100)
         try:
             (self.library / "A" / "film.mkv").symlink_to(disk / "real.mp4")
         except OSError:
             self.skipTest("this platform does not let the test create symbolic links")
+        config = self.root / "both.json"
+        config.write_text('{"file": {"extensions": [".mkv", ".mp4"]}}', encoding="utf-8")
         written: list[str] = []
 
         def fake(movie, output, **kwargs):
@@ -2162,13 +2166,24 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             with self.subTest(extra=extra):
                 written.clear()
                 result, calls = self._encode(
-                    "encode", str(self.library / "A"), str(self.out), "--quality", *extra, fake=fake
+                    "encode",
+                    str(self.library / "A"),
+                    str(self.out),
+                    "--quality",
+                    "--config",
+                    str(config),
+                    *extra,
+                    fake=fake,
                 )
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual([movie.suffix for movie in calls], written)
                 self.assertIn(".mp4", written)
                 if not extra:
-                    self.assertEqual((self.out / "film.mp4").read_bytes(), b"enc:disk2/real.mp4")
+                    for output, encode in (
+                        ("film.mkv.mp4", b"enc:disk2/real.mp4"),
+                        ("film.mp4", b"enc:A/film.mp4"),
+                    ):
+                        self.assertEqual((self.out / output).read_bytes(), encode)
 
     def test_two_folder_an_unusable_subfolder_leaves_no_parent_behind(self) -> None:
         deep = self.library / "C" / "bad"
@@ -2447,25 +2462,89 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             kept = [Path(row["retained_path"]).name for row in db.list_retained(connection)]
         self.assertEqual(kept, [aside.name], "`retained list` does not know the kept file")
 
-    def test_two_folder_overwrite_restores_the_output_when_the_move_fails(self) -> None:
-        self.out.mkdir()
-        target = self.out / "x.mkv"
-        target.write_bytes(b"an earlier output")
+    def _overwrite_with_broken_renames(self, broken: "dict[str, BaseException]"):
+        """Runs --overwrite over an unrecorded output; a rename of a file with
+        one of the suffixes raises."""
+        self.out.mkdir(exist_ok=True)
+        (self.out / "x.mkv").write_bytes(b"an earlier output")
         real_rename = os.rename
 
-        def failing(source, destination):
-            if Path(source).name.startswith(".shrinkray-partial-"):
-                raise OSError(errno.EIO, "input/output error")
+        def rename(source, destination):
+            for suffix, error in broken.items():
+                if str(source).endswith(suffix):
+                    raise error
             return real_rename(source, destination)
 
-        with self._probed_as("av1"), patch("shrinkray.replace.os.rename", side_effect=failing):
+        with self._probed_as("av1"), patch("shrinkray.replace.os.rename", side_effect=rename):
             result, _calls = self._encode(
                 "encode", str(self.movie_a), str(self.out), "--overwrite", "--quality"
             )
+        return result, sorted(p.name for p in self.out.iterdir() if p.suffix != ".lock")
+
+    def test_two_folder_overwrite_restores_the_output_when_the_move_fails(self) -> None:
+        refused = OSError(errno.EIO, "input/output error")
+        result, left = self._overwrite_with_broken_renames({".shrinkray-staging": refused})
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("failed 1", result.output)
-        self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
-        self.assertEqual(target.read_bytes(), b"an earlier output")
+        self.assertEqual(left, ["x.mkv"])
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"an earlier output")
+
+    def test_two_folder_overwrite_interrupted_between_its_renames_is_recovered(self) -> None:
+        """What a kill there leaves, or a restore that is refused as well, is
+        the in-place swap's own state: the next run in the folder resolves it."""
+        refused = OSError(errno.EIO, "input/output error")
+        cases = {
+            "killed": {".shrinkray-staging": KeyboardInterrupt()},
+            "restore refused": {".shrinkray-staging": refused, ".shrinkray-original": refused},
+        }
+        for case, broken in cases.items():
+            with self.subTest(case=case):
+                _result, left = self._overwrite_with_broken_renames(broken)
+                self.assertEqual(left, ["x.mkv.shrinkray-original", "x.mkv.shrinkray-staging"])
+                result, calls = self._encode(
+                    "encode", str(self.movie_a), str(self.out), "--quality"
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [])
+                self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+                self.assertEqual((self.out / "x.mkv").read_bytes(), b"an earlier output")
+
+    def test_two_folder_overwrite_never_takes_its_own_row_as_proof(self) -> None:
+        """The encode is recorded before it is moved: a file of the same size
+        at the output path would match the new row."""
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        target.write_bytes(b"other bytes")
+        self.assertEqual(target.stat().st_size, len(b"enc:A/x.mkv"))
+        with self._probed_as("av1"):
+            result, _calls = self._encode(
+                "encode",
+                str(self.movie_a),
+                str(self.out),
+                "--overwrite",
+                "--quality",
+                "--db",
+                str(self.root / "metadata.db"),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual((self.out / "x.mkv.shrinkray-original").read_bytes(), b"other bytes")
+
+    def test_two_folder_overwrite_refuses_a_name_that_cannot_be_set_aside(self) -> None:
+        """The longer name does not fit: say so before hours of encoding."""
+        name = "n" * 240 + ".mkv"
+        movie = self.library / "A" / name
+        movie.write_bytes(b"n" * 100)
+        self.out.mkdir()
+        (self.out / name).write_bytes(b"an earlier output")
+        with self._probed_as("av1"):
+            result, calls = self._encode(
+                "encode", str(movie), str(self.out), "--overwrite", "--quality"
+            )
+        self.assertEqual(calls, [])
+        self.assertIn("cannot be set aside", "\n".join(self.messages))
+        self.assertEqual((self.out / name).read_bytes(), b"an earlier output")
+        self.assertEqual(result.exit_code, 0, result.output)
 
     def test_two_folder_a_refused_target_is_skipped_and_the_run_continues(self) -> None:
         """A per-file ValueError refusal (a symlink at the mirrored target)

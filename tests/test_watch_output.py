@@ -854,7 +854,9 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
             patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_encode),
             patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: SimpleNamespace(encoded=True, skipped=False, error=None),
+                lambda *a, **k: SimpleNamespace(
+                    encoded=True, skipped=False, error=None, encode_id=None
+                ),
             ),
             patch("shrinkray.server.jobs.cap_threads", return_value=1),
         ):
@@ -1148,7 +1150,9 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             patch.object(Path, "unlink", failing_unlink),
             patch("shrinkray.service.log_error") as logged,
         ):
-            reason = service.publish_output(None, target, partial, target, overwrite=False)
+            reason = service.publish_output(
+                None, target, partial, target, overwrite=False, encode_id=None
+            )
         self.assertIsNone(reason)
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertIn("remove it by hand", logged.call_args[0][0])
@@ -1165,11 +1169,21 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         with patch("shrinkray.server.jobs.os.link", side_effect=PermissionError("no links")):
             self.assertIsNone(
                 service.publish_output(
-                    None, free, service.partial_output_path(free), free, overwrite=False
+                    None,
+                    free,
+                    service.partial_output_path(free),
+                    free,
+                    overwrite=False,
+                    encode_id=None,
                 )
             )
             reason = service.publish_output(
-                None, taken, service.partial_output_path(taken), taken, overwrite=False
+                None,
+                taken,
+                service.partial_output_path(taken),
+                taken,
+                overwrite=False,
+                encode_id=None,
             )
         self.assertEqual(free.read_bytes(), b"OURS")
         self.assertIn("appeared", reason or "")

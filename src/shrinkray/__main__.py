@@ -945,7 +945,12 @@ def _record_encodes(
                                 if layout is not None and not replace:
                                     try:
                                         reason = publish_output(
-                                            connection, movie, written, target, overwrite=overwrite
+                                            connection,
+                                            movie,
+                                            written,
+                                            target,
+                                            overwrite=overwrite,
+                                            encode_id=outcome.encode_id if outcome else None,
                                         )
                                     except OSError as e:
                                         # hours of work are gone: a failure,

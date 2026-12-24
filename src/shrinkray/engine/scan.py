@@ -249,9 +249,10 @@ def linked_sources(
     Returns:
         dict[Path, Path]: The real path of each such movie, mapped to its
             path below `root` (the first in sorted order, when several links
-            lead to one file), with the file's own extension: the encode's
-            container follows from it. A movie found at its real path is not
-            listed.
+            lead to one file). A movie found at its real path is not listed.
+            When the link has another extension than its file, the file's is
+            appended, since the encode's container follows from it: `film.mkv`
+            becomes `film.mkv.mp4`, not the `film.mp4` another file may have.
     """
     if not any(char in argument for char in "*?") and Path(argument).is_dir():
         base = Path(argument)
@@ -265,7 +266,8 @@ def linked_sources(
     for place in shown:
         real = (base / place).resolve()
         if real in linked:
-            places.setdefault(real, place.with_suffix(real.suffix))
+            same = place.suffix.lower() == real.suffix.lower()
+            places.setdefault(real, place if same else place.with_name(place.name + real.suffix))
     return places
 
 
