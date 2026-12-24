@@ -5,11 +5,13 @@ import {
   libraryStatus,
   libraryTotals,
   libraryViewHash,
+  openFailures,
   parseLibraryView,
   savingBytes,
+  settledAt,
   type LibraryStatusContext,
 } from './libraryStatus'
-import type { EncodeInfo, Movie, MoviePlan } from './api'
+import type { EncodeInfo, Job, Movie, MoviePlan } from './api'
 
 const NOW = new Date('2026-11-28T12:00:00Z')
 const GIB = 1024 ** 3
@@ -277,5 +279,41 @@ describe('the library view hash (issue #634 requirement 3)', () => {
 
   it('pagination is 100 per page', () => {
     expect(LIBRARY_PAGE_SIZE).toBe(100)
+  })
+})
+
+describe('openFailures — the failures nothing has settled since (issue #799)', () => {
+  const FAILED_RUN = {
+    id: 1,
+    kind: 'encode',
+    state: 'done',
+    payload: {},
+    error: null,
+    finished_at: '2026-12-15 10:00:00',
+    result: { outcomes: [{ movie: 'S01E01.mkv', state: 'failed', error: 'HandBrake exited with 3' }] },
+  } as unknown as Job
+  const LATER = { encoded_at: '2026-12-15 11:00:00' }
+  const title = (folder: string, over: Partial<EncodeInfo> | null): Movie =>
+    movie({ path: `/m/${folder}/S01E01.mkv`, encode: over && encode(over) })
+  const open = (...movies: Movie[]) => openFailures(FAILED_RUN, settledAt(movies)).length
+
+  it('a later encode or skip settles a failure, an earlier one does not', () => {
+    expect(open(title('A', LATER))).toBe(0)
+    expect(open(title('A', { ...LATER, outcome: 'skipped' }))).toBe(0)
+    expect(open(title('A', { encoded_at: '2026-12-15 09:00:00' }))).toBe(1)
+  })
+
+  it('nothing else does', () => {
+    expect(open()).toBe(1)
+    expect(open(title('A', null))).toBe(1)
+    expect(open(title('A', { encoded_at: null }))).toBe(1)
+    // a declined swap is lost work itself
+    expect(open(title('A', { ...LATER, outcome: 'discarded' }))).toBe(1)
+  })
+
+  it('a file of the same name in another folder settles nothing', () => {
+    expect(open(title('A', LATER), title('B', null))).toBe(1)
+    expect(open(title('B', null), title('A', LATER))).toBe(1)
+    expect(open(title('A', LATER), title('B', LATER))).toBe(0)
   })
 })

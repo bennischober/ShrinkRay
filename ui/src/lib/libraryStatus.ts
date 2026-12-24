@@ -164,6 +164,33 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
   untouched: 'Not yet decided',
 }
 
+/** A path's file name, which is all a per-file entry of a job carries. */
+export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
+
+/** Per file name, the time since which every title of that name has an encode
+ * record; empty when one has none. A discarded encode is lost work itself. */
+export function settledAt(movies: readonly Movie[]): Map<string, string> {
+  const settled = new Map<string, string>()
+  for (const m of movies) {
+    const recorded = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
+    const known = settled.get(fileKey(m.path))
+    if (known === undefined || recorded < known) settled.set(fileKey(m.path), recorded)
+  }
+  return settled
+}
+
+/** The failures of a finished encode run that no later record has settled
+ * (issue #799: a run stays listed until 100 newer ones have finished, long
+ * after the next run encoded the file). */
+export function openFailures(job: Job, settled: ReadonlyMap<string, string>): JobOutcome[] {
+  if (job.state !== 'done' || job.kind !== 'encode') return []
+  const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
+  const ended = job.finished_at
+  return outcomes.filter(
+    (o) => isFailedOutcome(o) && (ended == null || (settled.get(fileKey(o.movie)) ?? '') < ended),
+  )
+}
+
 /** The job-trail context the status derivation reads, resolved once for
  * a whole job list (the library page builds it per poll; the title page
  * reads the single entry it needs from the same maps — one derivation,
@@ -172,7 +199,8 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** movie name → the newest outcome, when it FAILED (a newer success or
+  /** movie name (the server's outcomes and titles do not agree on it yet,
+   * issue #801) → the newest outcome, when it FAILED (a newer success or
    * skip supersedes an older failure, issue #665): its raw reason and the
    * end of its run, as `libraryStatus` takes them */
   failures: Map<string, Pick<LibraryStatusContext, 'failedReason' | 'failedAt'>>

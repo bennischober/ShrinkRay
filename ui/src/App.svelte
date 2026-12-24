@@ -4,7 +4,6 @@
   import {
     api,
     isAuthFailure,
-    isFailedOutcome,
     jobPaths,
     storeToken,
     storedToken,
@@ -12,7 +11,6 @@
     type RetainedFile,
     type Status,
     type Job,
-    type JobOutcome,
   } from './lib/api'
   import OverviewPage from './lib/pages/OverviewPage.svelte'
   import LibraryPage from './lib/pages/LibraryPage.svelte'
@@ -22,6 +20,7 @@
   import TitlePage from './lib/pages/TitlePage.svelte'
   import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from './lib/progress.svelte'
   import { isStageRow } from './lib/format'
+  import { openFailures, settledAt } from './lib/libraryStatus'
   import { deriveConnection, freshnessText, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from './lib/connection'
 
   type Page = 'overview' | 'library' | 'jobs' | 'retained' | 'config'
@@ -471,16 +470,13 @@
   )
   // failed work: jobs that FAILED, and DONE jobs whose per-movie outcomes
   // failed (the engine completed but the work did not — a green DONE must
-  // not hide them)
+  // not hide them), until a later run has settled the file
+  const settled = $derived(settledAt(movies))
   const failedJobs = $derived(
     history.filter((j) => {
       if (j.id === null || dismissed.has(j.id)) return false
       if (j.state === 'failed') return true
-      if (j.state === 'done' && j.kind === 'encode') {
-        const outcomes = (j.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
-        return outcomes.some(isFailedOutcome)
-      }
-      return false
+      return openFailures(j, settled).length > 0
     })
   )
   function dismissFailed(id: number | null) {

@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/svelte'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/svelte'
 import OverviewPage from './OverviewPage.svelte'
 
 // the running card's stage comes from the live progress store: a mutable stub
@@ -81,6 +81,9 @@ function renderOverview(
     onopenmovie: () => {},
   })
 }
+
+// without it a query also finds what an earlier test rendered
+afterEach(cleanup)
 
 describe('OverviewPage render (issue #239)', () => {
   it('a running job shows progress but no cancel affordance', () => {
@@ -407,7 +410,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
 
   it('does not count a skip record as an encoded title (issue #630, case 6)', () => {
     // a skip record means nothing was written, so the plan entry is still
-    // open: the summary must say "to encode", never "encoded since"
+    // open: the summary must say "to encode", never "encoded"
     const planJob = job({
       kind: 'plan',
       state: 'done',
@@ -417,8 +420,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       },
     })
     renderOverview([], [movie({ encode: { preset: 'skipped (no size gain)' } as never })], [planJob])
-    expect(screen.queryByText(/encoded since/)).toBeNull()
-    expect(screen.getAllByText(/to encode/).length).toBeGreaterThan(0)
+    expect(screen.getByText('1 to encode')).toBeTruthy()
   })
 
   // a plan over the whole library: since #799 a large one reaches this page
@@ -431,6 +433,36 @@ describe('OverviewPage VMAF display (issue #599)', () => {
         plans: files.map((file) => ({ movie: file, state: 'encode', crf: 30, vmaf: 96.1, saved_percent: 50 })),
       },
     })
+
+  it('says "encoded" of a plan entry only when the encode is what became of it', () => {
+    // every start plans the library again: an in-place encode from before the
+    // plan is why the plan skips the file, not something that came after it
+    const plan = {
+      ...planOver([]),
+      finished_at: '2026-10-25 11:00:00',
+      result: {
+        plans: [
+          { movie: 'old.mkv', state: 'skip', reason: 'already AV1 (the output format)' },
+          { movie: 'new.mkv', state: 'skip', reason: 'no size gain' },
+          // an encode in an output folder leaves its source for the next plan
+          { movie: 'copied.mkv', state: 'encode', crf: 30, vmaf: 96.1, saved_percent: 50 },
+        ],
+      },
+    }
+    const encoded = (path: string, at: string) =>
+      movie({ path, encode: { preset: 'av1', outcome: 'applied', encoded_at: at } as never })
+    renderOverview(
+      [],
+      [
+        encoded('/m/old.mkv', '2026-10-24 11:00:00'),
+        encoded('/m/new.mkv', '2026-10-25 12:00:00'),
+        encoded('/m/copied.mkv', '2026-10-24 11:00:00'),
+      ],
+      [plan],
+    )
+    expect(screen.getByText('2 encoded · 1 skipped')).toBeTruthy()
+    expect(screen.getAllByText('planned skip — encoded anyway')).toHaveLength(1)
+  })
 
   it('shows a plan in which two files share a name', () => {
     const paths = ['/m/Show 1/S01E01.mkv', '/m/Show 2/S01E01.mkv']

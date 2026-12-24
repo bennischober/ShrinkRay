@@ -1,6 +1,7 @@
 <script lang="ts">
   import { humanizeError, isFailedOutcome, jobPaths, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
+  import { fileKey, openFailures, settledAt } from '../libraryStatus'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
   import WorkProgress from '../components/WorkProgress.svelte'
@@ -188,6 +189,7 @@
   const planTargetVmaf = $derived(
     typeof lastPlan?.payload?.target_vmaf === 'number' ? lastPlan.payload.target_vmaf : targetVmaf
   )
+  const settled = $derived(settledAt(movies))
   /** A discarded attempt is not an encode (issue #625): the title is still
    * open, the prediction was never realised; neither is a skip record, whose
    * preset says skipped (…) because nothing was written (issue #630, case 6). */
@@ -195,7 +197,6 @@
     m.encode != null &&
     m.encode.outcome !== 'discarded' &&
     !(m.encode.preset ?? '').startsWith('skipped')
-  const fileKey = (path: string) => path.split(/[\\/]/).at(-1)!.toLowerCase()
   /** The library by file name, all a plan entry stores: titles that share one
    * count as one here. Built once per library, because a search per entry
    * blocks the tab for seconds on thousands of titles (issue #799). */
@@ -204,27 +205,37 @@
     for (const m of movies) {
       const key = fileKey(m.path)
       const known = files.get(key) ?? { first: m }
-      if (known.encoded === undefined && isEncoded(m)) known.encoded = m
+      // the newest encode, when titles share the name
+      if (isEncoded(m) && (m.encode?.encoded_at ?? '') >= (known.encoded?.encode?.encoded_at ?? '')) {
+        known.encoded = m
+      }
       files.set(key, known)
     }
     return files
   })
   /** The encoded title of a plan entry. The entry is history then, not a
    * queue: the prediction was overtaken by a measurement (the console must not
-   * present "1 to encode" for titles that already encoded). */
-  const encodedFor = (movie: string) => byFile.get(fileKey(movie))?.encoded
+   * present "1 to encode" for titles that already encoded). A planned skip is
+   * overtaken only by an encode that came after the plan: an earlier one in
+   * place is the reason for the skip. */
+  const encodedFor = (entry: PlanEntry) => {
+    const title = byFile.get(fileKey(entry.movie))?.encoded
+    const planned = lastPlan?.finished_at ?? ''
+    if (entry.state === 'skip' && (title?.encode?.encoded_at ?? planned) < planned) return undefined
+    return title
+  }
   /** Plan age in honest units — a stale plan must say so. */
   const planAge = $derived.by(() => {
     if (!lastPlan?.finished_at) return ''
     return `finished ${relative(lastPlan.finished_at)}`
   })
-  /** Head summary in real terms: what happened SINCE the plan ran. */
+  /** Head summary in real terms: what has become of the plan. */
   const planSummary = $derived.by(() => {
-    const encoded = planEntries.filter((p) => encodedFor(p.movie)).length
-    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p.movie)).length
-    const skipped = planEntries.filter((p) => p.state === 'skip' && !encodedFor(p.movie)).length
+    const encoded = planEntries.filter((p) => encodedFor(p)).length
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p)).length
+    const skipped = planEntries.filter((p) => p.state === 'skip' && !encodedFor(p)).length
     const parts: string[] = []
-    if (encoded > 0) parts.push(`${encoded} encoded since`)
+    if (encoded > 0) parts.push(`${encoded} encoded`)
     if (open > 0) parts.push(`${open} to encode`)
     if (skipped > 0) parts.push(`${skipped} skipped`)
     return parts.join(' · ')
@@ -242,7 +253,7 @@
   const reclaimable = $derived.by(() => {
     if (planEntries.length === 0) return null
     // open titles = plan said "encode" and reality has not overtaken it
-    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p.movie))
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p))
     if (open.length === 0) return null
     // predicted savings per open title: saved_percent × its library size.
     // When the library join fails (suffix collisions) or size is unknown,
@@ -370,10 +381,10 @@
         </span>
       </div>
       {#if failedJobs.length === 0}
-        <div class="dim pad">nothing failed — the last runs are clean</div>
+        <div class="dim pad">no open failures</div>
       {:else}
         {#each failedJobs.slice(0, 4) as job, i (job.id)}
-          {@const failedOutcome = (job.result as { outcomes?: { state: string; error?: string }[] } | null)?.outcomes?.find((o) => o.state === 'failed')}
+          {@const failedOutcome = openFailures(job, settled)[0]}
           {@const rawErr = job.error ?? failedOutcome?.error ?? ''}
           {@const errText = rawErr ? humanizeError(null, rawErr) : ''}
           {@const target = movies.find((m) => jobPaths(job).some((jp) => pathEq(m.path, jp)))}
@@ -554,7 +565,7 @@
         </div>
         <!-- no key: files in different folders can share a name -->
         {#each planEntries.slice(0, 8) as entry}
-          {@const rec = encodedFor(entry.movie)?.encode}
+          {@const rec = encodedFor(entry)?.encode}
           {@const done = rec != null}
           {@const plannedCrf = entry.crf ?? null}
           {@const crfDelta = rec?.crf != null && plannedCrf != null ? rec.crf - plannedCrf : null}

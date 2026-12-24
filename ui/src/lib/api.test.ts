@@ -115,6 +115,13 @@ describe('failedOutcomeNote', () => {
     expect(failedOutcomeNote(j)).toContain('/m/b')
   })
 
+  it('names the first files only, so a run with many failures stays one line', () => {
+    const outcomes = Array.from({ length: 5000 }, (_, i) => ({ movie: `File ${i}.mkv`, state: 'failed' }))
+    const note = failedOutcomeNote(job({ kind: 'encode', result: { outcomes } }))
+    expect(note).toContain('5000 of 5000 failed: File 0.mkv, File 1.mkv, File 2.mkv and 4997 more')
+    expect(note.length).toBeLessThan(120)
+  })
+
   it('names the failed movies of a partially-done encode', () => {
     const j = job({
       kind: 'encode',

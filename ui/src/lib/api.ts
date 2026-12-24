@@ -75,7 +75,9 @@ export { isFailedOutcome }
 /** A DONE job whose per-movie outcomes failed is not a clean done: the
  * lifecycle completed, but the work did not. An encode writes `outcomes`, a
  * plan `plans` (`jobs.py`); both are read by kind. Shared by the jobs page
- * and the detail trail — two audit trails must speak one language. */
+ * and the detail trail — two audit trails must speak one language. It names
+ * the first files only: DETAIL lists them all, and with thousands of failures
+ * the closed row would fill the page. */
 export function failedOutcomeNote(job: Job): string {
   if (job.state !== 'done' || (job.kind !== 'encode' && job.kind !== 'plan')) return ''
   const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
@@ -83,9 +85,9 @@ export function failedOutcomeNote(job: Job): string {
   if (!list) return ''
   const failed = list.filter(isFailedOutcome)
   if (failed.length === 0) return ''
-  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${failed
-    .map((o) => o.movie)
-    .join(', ')}`
+  const named = failed.slice(0, 3).map((o) => o.movie).join(', ')
+  const more = failed.length > 3 ? ` and ${failed.length - 3} more` : ''
+  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${named}${more}`
 }
 
 /** The stage enum of the structured progress event (issue #631): kept in

@@ -19,6 +19,8 @@ const LIBRARY = [
 /** The jobs payload the live-mode snapshot serves; the SC 4.1.3 test flips
  * a job's state between polls to drive a milestone transition. */
 let jobsPayload: unknown[] = []
+/** The library the live-mode snapshot serves. */
+let libraryPayload: unknown[] = LIBRARY
 /** The live-mode snapshot's call count: the silence phase's proof that a
  * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
 let snapshotCalls = 0
@@ -40,7 +42,7 @@ vi.mock('./lib/api', () => ({
               error: null,
             },
           ],
-          library: LIBRARY,
+          library: libraryPayload,
         })
       }
       if (mode === 'locked') return Promise.reject(Object.assign(new Error('401'), { status: 401 }))
@@ -86,7 +88,7 @@ describe('the shell data states (issue #629)', () => {
     mode = 'pending'
     const { container } = render(App)
     expect(container.textContent).toContain('Loading library…')
-    expect(container.textContent).not.toContain('nothing failed')
+    expect(container.textContent).not.toContain('no open failures')
     expect(container.textContent).not.toContain('accounted for')
     expect(container.textContent).not.toContain('TITLES')
   })
@@ -95,12 +97,44 @@ describe('the shell data states (issue #629)', () => {
     mode = 'locked'
     const { container } = render(App)
     await screen.findByText('ShrinkRay needs a token')
-    expect(container.textContent).not.toContain('nothing failed')
+    expect(container.textContent).not.toContain('no open failures')
     expect(container.textContent).not.toContain('accounted for')
     expect(container.textContent).not.toContain('TITLES')
     expect(container.querySelectorAll('.rail-badge')).toHaveLength(0)
     expect(container.textContent).toContain('Locked')
   })
+  it('stops asking for attention once a later run has encoded the file (issue #799)', async () => {
+    mode = 'live'
+    jobsPayload = [
+      {
+        id: 1,
+        kind: 'encode',
+        payload: { paths: ['/media'] },
+        state: 'done',
+        result: { outcomes: [{ movie: 'Legend.mkv', state: 'failed', error: 'HandBrakeCLI exited with 3' }] },
+        error: null,
+        finished_at: '2026-12-15 10:00:00',
+      },
+    ]
+    const encoded = (at: string) => [
+      { ...LIBRARY[0], name: 'Legend', encode: { preset: 'av1', outcome: 'applied', encoded_at: at } },
+    ]
+    try {
+      libraryPayload = encoded('2026-12-15 09:00:00')
+      const failing = render(App).container
+      await vi.waitFor(() => expect(failing.textContent).toContain('1 need you'))
+      expect(failing.textContent).toContain('HandBrakeCLI exited with 3')
+      cleanup()
+      libraryPayload = encoded('2026-12-15 11:00:00')
+      const settled = render(App).container
+      await vi.waitFor(() => expect(settled.textContent).toContain('no open failures'))
+      expect(settled.textContent).not.toContain('need you')
+    } finally {
+      jobsPayload = []
+      libraryPayload = LIBRARY
+    }
+  })
+
   it('keeps reporting a run whose stage rows outnumber the window (issue #799)', async () => {
     // what the server answers after about 100 stage rows: the stage rows are
     // newer than the running folder job and fill the list above it
