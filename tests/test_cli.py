@@ -2769,6 +2769,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             with self.subTest(case=case), self._probed_as("av1"):
                 self.out.mkdir()
                 target.write_bytes(b"other bytes")
+                os.utime(target, (time.time() - 3600,) * 2)
                 self.assertEqual(target.stat().st_size, len(b"enc:A/x.mkv"))
                 with kill:
                     self._encode(*command)
@@ -2787,17 +2788,12 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
     def _killed_around_the_move(self, point: str, target: Path, *, links: bool):
         """The patches that end a run at one point of its move, without cleanup."""
 
-        def set_output(connection, encode_id, output_file, reason=None):
-            if output_file == str(target.resolve()):
-                raise KeyboardInterrupt
-            return real_set(connection, encode_id, output_file, reason)
-
         def rename(source, destination):
             if str(source).endswith(".shrinkray-staging"):
                 raise KeyboardInterrupt
             return real_rename(source, destination)
 
-        real_set, real_rename = db.set_encode_output, os.rename
+        real_rename = os.rename
         stack = contextlib.ExitStack()
         stack.enter_context(patch("shrinkray.__main__.discard_partial"))
         if not links:
@@ -2808,12 +2804,12 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         elif point == "between":
             kill = patch("shrinkray.replace.os.rename", side_effect=rename)
         else:
-            kill = patch("shrinkray.db.set_encode_output", side_effect=set_output)
+            kill = patch("shrinkray.db.complete_encode", side_effect=KeyboardInterrupt)
         stack.enter_context(kill)
         return stack
 
     def test_two_folder_a_run_killed_around_the_move_is_resumed(self) -> None:
-        """The row names the encode's place until it is at the output path. The
+        """The row counts as discarded until the encode is at the output path. The
         next run finds out whether it got there, so nothing is claimed that is
         not there, a finished encode counts as one, and `doctor` is content."""
         target = self.out / "x.mkv"
@@ -2843,6 +2839,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 elif standing == "unrecorded":
                     self.out.mkdir()
                     target.write_bytes(b"other bytes")
+                if standing != "nothing":
                     os.utime(target, (time.time() - 3600,) * 2)
                 earlier = target.read_bytes() if standing != "nothing" else None
                 with self._killed_around_the_move(point, target, links=links):
@@ -2865,11 +2862,28 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 # and only what is proven is replaced from here on
                 again, _calls = self._encode(*command, "--overwrite", fake=encode)
                 self.assertEqual(again.exit_code, 0, again.output)
+                with contextlib.closing(sqlite3.connect(database[1])) as connection:
+                    latest = connection.execute(
+                        "SELECT output_file, outcome, outcome_reason FROM encodes ORDER BY id DESC"
+                    ).fetchone()
+                self.assertEqual(latest, (str(target.resolve()), "applied", None))
                 self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
                 self.assertEqual(aside.exists(), standing == "unrecorded")
                 if standing == "unrecorded":
                     self.assertEqual(aside.read_bytes(), b"other bytes")
             shutil.rmtree(self.out, ignore_errors=True)
+
+    def test_two_folder_overwrite_right_after_a_kill_knows_the_output(self) -> None:
+        """The killed run finished its encode, so nothing is set aside for it."""
+        target = self.out / "x.mkv"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        command += ["--db", str(self.root / "metadata.db")]
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=True):
+                self._encode(*command)
+            result, calls = self._encode(*command, "--overwrite")
+        self.assertEqual((result.exit_code, calls), (0, [self.movie_a]), result.output)
+        self.assertEqual({p.name for p in self.out.glob("x.mkv*")}, {target.name})
 
     def test_two_folder_a_row_never_claims_what_a_run_without_it_left(self) -> None:
         """A run that does not know this database cleans up after the killed
@@ -2910,6 +2924,62 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
                     self.assertEqual(aside.read_bytes(), b"other bytes")
                 shutil.rmtree(self.out)
+
+    def test_two_folder_a_killed_encode_is_made_again_wherever_the_next_run_writes(self) -> None:
+        """Its only copy is a hidden file in the first run's output folder."""
+        target = self.out / "x.mkv"
+        elsewhere = str(self.root / "elsewhere")
+        for number, following in enumerate(
+            (
+                [str(self.movie_a), elsewhere],
+                [str(self.movie_a), elsewhere, "--replace"],
+                [str(self.library), str(self.out)],
+                [str(self.movie_a)],
+            )
+        ):
+            options = ["--quality", "--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(following=following[1:]), self._probed_as("av1"):
+                with self._killed_around_the_move("before", target, links=True):
+                    self._encode("encode", str(self.movie_a), str(self.out), *options)
+                report, _calls = self._encode("doctor", *options[1:])
+                self.assertEqual(report.exit_code, 0, report.output)
+                result, calls = self._encode("encode", *following, *options)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn(self.movie_a, calls, self.messages)
+            shutil.rmtree(self.out)
+            shutil.rmtree(elsewhere, ignore_errors=True)
+
+    def test_two_folder_a_killed_runs_row_says_nothing_about_the_hidden_name(self) -> None:
+        """Another run can have been killed since, with its own file there."""
+        from shrinkray import service
+
+        target = self.out / "x.mkv"
+        hidden = service.partial_output_path(target)
+        aside = self.out / "x.mkv.shrinkray-original"
+        for number, point in enumerate(("before", "after")):
+            command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+            command += ["--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(point=point), self._probed_as("av1"):
+                with self._killed_around_the_move(point, target, links=True):
+                    self._encode(*command)
+                encode = b"enc:A/x.mkv"
+                hidden.unlink()
+                if point == "before":
+                    # a run without the database encoded the file again, later
+                    # and with the same size, and was killed after its link
+                    target.write_bytes(b"other bytes")
+                    os.utime(target, (time.time() + 3600,) * 2)
+                    os.link(target, hidden)
+                    self._encode(*command, "--overwrite")
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+                else:
+                    hidden.write_bytes(b"the start of another encode")
+                    result, calls = self._encode(*command)
+                    self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                    self.assertIn("already encoded", "\n".join(self.messages))
+                self.assertEqual(target.read_bytes(), encode)
+                self.assertFalse(hidden.exists())
+            shutil.rmtree(self.out)
 
     def test_two_folder_a_killed_swap_counts_without_the_file_it_kept(self) -> None:
         """The README says to delete the kept file once it is not needed."""

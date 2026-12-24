@@ -18,7 +18,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import uvicorn
 
@@ -1098,34 +1098,118 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertFalse(partial.exists(), "the encode moved onto the output name")
 
-    def test_the_row_names_the_output_path_only_once_the_encode_is_there(self) -> None:
+    def _run_recorded(self, job, publish=None, encode_seconds=60.0):
+        """Runs a job with the real record of its encode."""
+        from shrinkray.engine.plan import QualityResult
+
+        def encode(movie, output, *args, **kwargs):
+            _encoded(movie, output)
+            return QualityResult(
+                input=movie,
+                output=output,
+                success=True,
+                chosen_crf=21,
+                achieved_vmaf=95.4,
+                input_size=movie.stat().st_size,
+                output_size=output.stat().st_size,
+                encode_seconds=encode_seconds,
+            )
+
+        real = service.record_quality_results
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(encode):
+                stack.enter_context(seam)
+            stack.enter_context(patch("shrinkray.service.record_quality_results", real))
+            stack.enter_context(
+                patch("shrinkray.engine.pipeline.durations_match", return_value=True)
+            )
+            if publish is not None:
+                stack.enter_context(patch("shrinkray.service.publish_output", publish))
+            return jobs_module.execute_encode(job, self.state.connection, threading.Event())
+
+    def _rows(self):
+        rows = self.state.connection.execute(
+            "SELECT output_file, outcome, outcome_reason FROM encodes ORDER BY id"
+        )
+        return [tuple(row) for row in rows]
+
+    def test_the_row_counts_as_discarded_until_the_encode_is_at_its_output_path(self) -> None:
         """A run killed in between must not leave a claim to a file that its
         encode never replaced (issue #837)."""
-        from shrinkray import db
-
-        movie_a = self.movies[0]
-        target = self.out / "A" / movie_a.name
-        file_id = service.ensure_file_row(self.state.connection, movie_a)
+        target = self.out / "A" / self.movies[0].name
         before_the_move = []
+        real = service.publish_output
 
-        def record(connection, movie, result, config, final_output=None):
-            encode_id = db.add_encode(
-                *(connection, file_id, "VMAF>95", "svt_av1", 16, 2, 50.0),
-                output_file=str(final_output),
-            )
-            before_the_move.append((final_output, target.exists()))
-            return SimpleNamespace(encoded=True, skipped=False, error=None, encode_id=encode_id)
+        def publish(*args, **kwargs):
+            before_the_move.extend(self._rows())
+            self.assertFalse(target.exists())
+            return real(*args, **kwargs)
 
-        with contextlib.ExitStack() as stack:
-            for seam in _encode_seams(_encoded):
-                stack.enter_context(seam)
-            stack.enter_context(patch("shrinkray.service.record_quality_results", record))
-            jobs_module.execute_encode(
-                self._watcher_jobs()[0], self.state.connection, threading.Event()
-            )
-        self.assertEqual(before_the_move, [(service.partial_output_path(target), False)])
+        self._run_recorded(self._watcher_jobs()[0], publish)
+        ended = "the run ended before the encode was recorded at its output path"
+        self.assertEqual(before_the_move, [(None, "discarded", ended)])
         self.assertEqual(target.read_bytes(), b"AA")
-        self.assertEqual(db.get_latest_encode_output(self.state.connection, file_id), target)
+        self.assertEqual(self._rows(), [(str(target.resolve()), "applied", None)])
+
+    def _finished(self, layout) -> set[str]:
+        with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            return service.finished_movies(
+                self.state.connection, self.movies, layout.output_dir, layout
+            )
+
+    def test_an_encode_killed_after_its_move_is_finished(self) -> None:
+        """The database had no time to say so. The row names the real path,
+        also when the output folder is reached through a link."""
+        link = self.base / "link"
+        _symlink_or_skip(self, link, self.out, target_is_directory=True)
+        layout = service.MirroredLayout.of(link, [self.library])
+        jobs = self._watcher_jobs()
+        for movie, job, seconds in zip(self.movies, jobs, (60.0, None), strict=True):
+            target = self.out / movie.parent.name / movie.name
+            with self.subTest(seconds=seconds):
+                with (
+                    patch("shrinkray.db.complete_encode", side_effect=KeyboardInterrupt),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self._run_recorded(job, encode_seconds=seconds)
+                self.assertEqual(self._rows()[-1][:2], (None, "discarded"))
+                # written in the same second as the row
+                recorded = self.state.connection.execute(
+                    "SELECT strftime('%s', encoded_at) FROM encodes ORDER BY id DESC"
+                ).fetchone()[0]
+                os.utime(target, (int(recorded),) * 2)
+                self.assertIn(str(movie.resolve()), self._finished(layout))
+                self.assertEqual(self._rows()[-1], (str(target.resolve()), "applied", None))
+
+    def test_the_row_names_the_real_path_of_a_linked_output_folder(self) -> None:
+        link = self.base / "link"
+        _symlink_or_skip(self, link, self.out, target_is_directory=True)
+        job = self._watcher_jobs()[0]
+        linked = jobs_module.Job(kind=job.kind, payload={**job.payload, "output_dir": str(link)})
+        self._run_recorded(linked)
+        target = self.out / "A" / self.movies[0].name
+        self.assertEqual(self._rows(), [(str(target.resolve()), "applied", None)])
+
+    def test_a_killed_runs_row_is_left_alone_outside_the_library(self) -> None:
+        """The library folder changed since: no output path belongs to the file."""
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_recorded(self._watcher_jobs()[0], MagicMock(side_effect=KeyboardInterrupt))
+        before = self._rows()
+        layout = service.MirroredLayout.of(self.out, [self.library / "B"])
+        self.assertEqual(self._finished(layout), set())
+        self.assertEqual(self._rows(), before)
+
+    def test_a_killed_runs_encode_is_made_again_for_another_output_folder(self) -> None:
+        """The operator changed $SHRINKRAY_WATCH_OUTPUT after the crash. The
+        only copy of that encode is a hidden file in the old folder."""
+        job = self._watcher_jobs()[0]
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_recorded(job, MagicMock(side_effect=KeyboardInterrupt))
+        other = self.out.parent / "other"
+        moved = jobs_module.Job(kind=job.kind, payload={**job.payload, "output_dir": str(other)})
+        result = self._run_recorded(moved)
+        self.assertEqual([o["state"] for o in result["outcomes"]], ["encoded"])
+        self.assertEqual((other / "A" / self.movies[0].name).read_bytes(), b"AA")
 
     def test_the_mirrored_folder_is_held_during_the_encode(self) -> None:
         """Issue #837: a CLI run into a subfolder of the output folder writes

@@ -1300,6 +1300,24 @@ def set_encode_output(
     connection.commit()
 
 
+def complete_encode(connection: sqlite3.Connection, encode_id: int, output_file: str) -> None:
+    """Records that an encode's artifact stands at its output path.
+
+    For an encode whose row was written as discarded until then (issue #837).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        encode_id (int): The encode row to update.
+        output_file (str): The path that now holds the artifact.
+    """
+    connection.execute(
+        "UPDATE encodes SET output_file = ?, outcome = 'applied', outcome_reason = NULL "
+        "WHERE id = ?",
+        (output_file, encode_id),
+    )
+    connection.commit()
+
+
 def add_skip(
     connection: sqlite3.Connection,
     file_id: int,
@@ -1403,22 +1421,6 @@ def latest_ancestry(
         (output_file, size),
     ).fetchone()
     return cast("sqlite3.Row | None", row)
-
-
-def encodes_recorded_at(connection: sqlite3.Connection, output_file: str) -> list[sqlite3.Row]:
-    """Returns the applied encodes whose row names one path.
-
-    Args:
-        connection (sqlite3.Connection): The database connection.
-        output_file (str): The path.
-
-    Returns:
-        list[sqlite3.Row]: The rows, oldest first.
-    """
-    return connection.execute(
-        "SELECT * FROM encodes WHERE output_file = ? AND outcome = 'applied' ORDER BY id",
-        (output_file,),
-    ).fetchall()
 
 
 def has_output_for_latest_encode(

@@ -876,7 +876,7 @@ def _record_encodes(
                             if layout is not None:
                                 try:
                                     if replace:
-                                        clear_stale_partial(connection, target)
+                                        clear_stale_partial(target)
                                     else:
                                         claim_target(connection, movie, target, overwrite=overwrite)
                                 except TargetOccupied as e:
@@ -889,7 +889,7 @@ def _record_encodes(
                                 # before the slot is released, however the
                                 # encode ends; a published output is gone from
                                 # this name already
-                                slots.callback(discard_partial, connection, target)
+                                slots.callback(discard_partial, written)
                             result = encode_with_quality(
                                 movie,
                                 written,
@@ -944,9 +944,9 @@ def _record_encodes(
                                         # source's own path once the swap succeeds
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
-                                        # is then discarded with its staging directory;
-                                        # publish_output records the move onto the target
-                                        final_output=movie if replace else written,
+                                        # is then discarded with its staging directory
+                                        final_output=movie if replace else None,
+                                        unmoved=layout is not None and not replace,
                                     )
                                 else:
                                     outcome = None
