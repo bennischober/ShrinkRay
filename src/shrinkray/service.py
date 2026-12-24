@@ -744,6 +744,69 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
     return entry.st_nlink == 2 and os.path.samestat(partial, entry)
 
 
+def _reached_output(target: Path, recorded: Path, size: int) -> bool:
+    """Whether the encode of a run killed around its move stands at `target`.
+
+    Its row names the partial until then, or the staging name while
+    `_replace_output` sets another file aside. A partial goes away only by the
+    move, or after its row was corrected (_correct_rows); the swap leaves the
+    file it set aside, and undoing the swap (`replace.recover`) takes it back.
+
+    Args:
+        target (Path): The mirrored output path.
+        recorded (Path): The path the row names.
+        size (int): The size the row records.
+
+    Returns:
+        bool: True when the encode was moved to `target`.
+    """
+    try:
+        found = os.lstat(target)
+        if recorded.name == staging_path_for(target).name:
+            os.lstat(retained_path_for(target))
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                return os.path.samestat(os.lstat(partial_output_path(target)), found)
+    except OSError:
+        return False
+    return found.st_size == size
+
+
+def _correct_rows(connection: sqlite3.Connection | None, target: Path) -> None:
+    """Corrects the row of a run that was killed around its move to `target`.
+
+    The caller holds the encode slot, so no running encode owns such a row.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        target (Path): The mirrored output path.
+    """
+    if connection is None:
+        return
+    for place in _unmoved_places(target):
+        for row in db.encodes_recorded_at(connection, str(place)):
+            if _reached_output(target, place, int(row["output_size"])):
+                db.set_encode_output(connection, int(row["id"]), str(target.resolve()))
+            else:
+                reason = "the run ended before the encode was moved to its output path"
+                db.set_encode_output(connection, int(row["id"]), None, reason)
+
+
+def _unmoved_places(target: Path) -> tuple[Path, Path]:
+    """The paths a row can name before its encode is at `target`.
+
+    Args:
+        target (Path): The mirrored output path.
+
+    Returns:
+        tuple[Path, Path]: The partial and the staging name, in the spelling
+            the rows use.
+    """
+    folder = target.parent.resolve()
+    return folder / partial_output_path(target).name, folder / staging_path_for(target).name
+
+
 def _recorded_encode(
     connection: sqlite3.Connection, movie: Path, target: Path
 ) -> sqlite3.Row | None:
@@ -1007,6 +1070,7 @@ def _replace_output(
     movie: Path,
     partial: Path,
     target: Path,
+    encode_id: int | None,
 ) -> None:
     """Puts an encode in the place of the earlier output at `target`.
 
@@ -1022,6 +1086,7 @@ def _replace_output(
         movie (Path): The source file.
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path; a file stands there.
+        encode_id (int | None): The encode's own row (None: stateless).
 
     Raises:
         OSError: A move failed; the file at `target` is where it was.
@@ -1033,12 +1098,14 @@ def _replace_output(
         return
     size_before, size_after = target.stat().st_size, partial.stat().st_size
     staged = staging_path_for(target)
+    if connection is not None and encode_id is not None:
+        db.set_encode_output(connection, encode_id, str(_unmoved_places(target)[1]))
     os.replace(partial, staged)
     try:
         retained = swap_into_library(target, staged)
     except SwapError:
         if os.path.lexists(target):
-            discard_partial(staged)
+            _remove_partial(staged)
         raise
     log(
         f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
@@ -1080,18 +1147,21 @@ def claim_target(
     reason = (_overwrite_refusal if overwrite else occupied_reason)(connection, movie, target)
     if reason is not None:
         raise TargetOccupied(reason)
-    clear_stale_partial(target)
+    clear_stale_partial(connection, target)
 
 
-def clear_stale_partial(target: Path) -> None:
+def clear_stale_partial(connection: sqlite3.Connection | None, target: Path) -> None:
     """Removes the partial an interrupted run left for `target`, under the slot.
 
     Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
         target (Path): The mirrored output path.
 
     Raises:
         TargetOccupied: The stale partial cannot be removed.
     """
+    _correct_rows(connection, target)
     partial = partial_output_path(target)
     if os.path.lexists(partial):
         try:
@@ -1103,16 +1173,21 @@ def clear_stale_partial(target: Path) -> None:
         log(f"Removed the interrupted partial output '{partial}'")
 
 
-def clear_interrupted(output_dir: Path, layout: MirroredLayout, movie: Path) -> None:
+def clear_interrupted(
+    connection: sqlite3.Connection | None, output_dir: Path, layout: MirroredLayout, movie: Path
+) -> None:
     """Removes what a killed run left beside the output of `movie`.
 
     A kill can leave a whole encode under the partial name, or under the
-    staging name of `_replace_output`. A file that is skipped before its encode
-    never reaches `claim_target`, so every run asks here first, for each file.
-    Taking the folder's slot resolves the staging name (`replace.recover`). An
-    encode that another run may be writing stays.
+    staging name of `_replace_output`, and a row that names one of them. A file
+    that is skipped before its encode never reaches `claim_target`, so every
+    run asks here first, for each file. Taking the folder's slot resolves the
+    staging name (`replace.recover`). An encode that another run may be writing
+    stays.
 
     Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
         output_dir (Path): The run's output folder.
         layout (MirroredLayout): Where the run's outputs land.
         movie (Path): The source file.
@@ -1121,13 +1196,17 @@ def clear_interrupted(output_dir: Path, layout: MirroredLayout, movie: Path) -> 
         target = layout.target(movie)
     except ValueError:
         return  # no run writes there; the caller names the reason
-    if not any(map(os.path.lexists, (partial_output_path(target), staging_path_for(target)))):
+    places = _unmoved_places(target)
+    if not any(map(os.path.lexists, places)) and (
+        connection is None
+        or not any(db.encodes_recorded_at(connection, str(place)) for place in places)
+    ):
         return
     try:
         with contextlib.ExitStack() as slots:
             for folder in output_slots(output_dir, target):
                 slots.enter_context(guard_encodes(folder, holder="cleanup"))
-            clear_stale_partial(target)
+            clear_stale_partial(connection, target)
     except (EncodeBusyError, TargetOccupied) as e:
         log(f"The unfinished output of '{movie.name}' stays for now: {e}")
 
@@ -1151,9 +1230,10 @@ def publish_output(
     and the file renamed (no other ShrinkRay encoder writes this name
     meanwhile; the slot holds the folder).
 
-    The row names the partial until the encode stands at `target`: a killed
-    run must not leave a claim to a path its encode never reached, because
-    --overwrite replaces a file that a row claims.
+    The row names the encode's place until it stands at `target`: a killed run
+    must not leave a claim to a path its encode never reached, because
+    --overwrite replaces a file that a row claims. The next run that comes to
+    the file finds out whether it got there (_correct_rows).
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -1166,26 +1246,31 @@ def publish_output(
 
     Returns:
         str | None: None once the output stands at `target`; otherwise which
-            file was kept there instead. The partial is then removed, so
-            nothing half-claimed stays behind.
+            file was kept there instead. The row is then discarded and the
+            partial removed, so nothing half-claimed stays behind.
 
     Raises:
-        OSError: The move itself failed, and the partial is removed too
+        OSError: The move itself failed; the row and the partial go too
             (_replace_output says when the encode stays for the recovery).
     """
 
-    def record_place() -> None:
+    def record(output_file: str | None, reason: str | None = None) -> None:
         if connection is not None and encode_id is not None:
-            db.set_encode_output(connection, encode_id, str(target.resolve()))
+            db.set_encode_output(connection, encode_id, output_file, reason)
+
+    def give_up(reason: str) -> str:
+        # the row first: a partial that is gone says that the encode was moved
+        record(None, reason)
+        _remove_partial(partial)
+        return reason
 
     try:
         if overwrite and os.path.lexists(target):
             refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
-                discard_partial(partial)
-                return refusal
-            _replace_output(connection, movie, partial, target)
-            record_place()
+                return give_up(refusal)
+            _replace_output(connection, movie, partial, target, encode_id)
+            record(str(target.resolve()))
             return None
         try:
             os.link(partial, target)
@@ -1195,21 +1280,19 @@ def publish_output(
             if os.path.lexists(target):
                 raise FileExistsError(target) from None
             os.rename(partial, target)
-            record_place()
+            record(str(target.resolve()))
             return None
     except FileExistsError:
-        discard_partial(partial)
-        return (
+        return give_up(
             f"a file appeared at the output path '{target}' during the encode; "
             "it is kept, never overwritten"
         )
     except (OSError, SwapError) as e:
-        discard_partial(partial)
-        raise OSError(f"the output could not be moved to '{target}': {e}") from e
+        raise OSError(give_up(f"the output could not be moved to '{target}': {e}")) from e
     else:
         # the link IS the publish: the output stands at its name, so a
         # failure to drop the partial name never discards the encode
-        record_place()
+        record(str(target.resolve()))
         try:
             partial.unlink()
         except OSError as e:
@@ -1220,15 +1303,29 @@ def publish_output(
         return None
 
 
-def discard_partial(partial: Path) -> None:
+def discard_partial(connection: sqlite3.Connection | None, target: Path) -> None:
     """Removes what an encode left under its partial name, if anything.
 
     The engine unlinks its file only on a cancel, a stall or a not-smaller
-    result; a failed or truncated encode leaves it. An error is reported, not
-    raised: the next encode of the file clears the name again (claim_target).
+    result; a failed or truncated encode leaves it. The caller holds the slot.
 
     Args:
-        partial (Path): The partial name (see partial_output_path).
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        target (Path): The mirrored output path.
+    """
+    _correct_rows(connection, target)
+    _remove_partial(partial_output_path(target))
+
+
+def _remove_partial(partial: Path) -> None:
+    """Removes a partial whose row is settled, if it is there.
+
+    An error is reported, not raised: the next encode of the file clears the
+    name again (claim_target).
+
+    Args:
+        partial (Path): The partial, or its staging name.
     """
     try:
         partial.unlink(missing_ok=True)
@@ -1283,9 +1380,17 @@ def finished_movies(
         # the movie's path - not against a per-run staging directory, which
         # never matched anything and made every in-place batch re-encode.
         recorded = db.get_latest_encode_output(connection, int(file_row["id"]))
-        # a partial name says that the run was killed around its move: the
-        # encode is finished only if it stands where this run writes
-        if recorded is not None and not recorded.name.startswith(PARTIAL_OUTPUT_PREFIX):
+        if recorded is not None and layout is not None:
+            # a run killed around its move left a row that names the encode's
+            # earlier place; clear_interrupted corrects it later in this run
+            with contextlib.suppress(ValueError):
+                target = layout.target(movie)
+                if recorded in _unmoved_places(target):
+                    row = db.encodes_recorded_at(connection, str(recorded))[-1]
+                    if not _reached_output(target, recorded, int(row["output_size"])):
+                        continue
+                    recorded = target
+        if recorded is not None:
             output_file = recorded
         elif layout is None:
             output_file = output_dir / movie.name

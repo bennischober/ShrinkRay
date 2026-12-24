@@ -325,7 +325,11 @@ earlier output is kept, and while that output stands at the output path the sour
 is skipped with the reason; it is encoded again once the path is free, or with
 `--overwrite` or `--replace` (#775 for the resident jobs, #837 for the CLI). A legacy row with no path claim (`output_file`
 IS NULL) falls back to the run's output directory, where the duration check does
-compare two different files (issue #647). The
+compare two different files (issue #647). A run
+killed around the move of its encode onto the output path leaves a row that names the
+encode's earlier place, a hidden name beside the output: such a file counts as encoded
+when the encode did reach the output path, and the next run that comes to the file
+corrects the row, or marks the encode as discarded (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
 the source path: without it, a restored original — the documented recovery path,
 delete the AV1 output and rename the retained `<name>.shrinkray-original` back —

@@ -2783,45 +2783,108 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertEqual(aside.read_bytes(), b"other bytes")
                 shutil.rmtree(self.out)
 
-    def test_two_folder_a_run_killed_around_the_move_is_resumed(self) -> None:
-        """Before the move there is no output yet, whatever the partial name
-        holds; after it the output is finished, although the row does not say
-        yet where it stands."""
-        from shrinkray.service import partial_output_path
+    def _killed_around_the_move(self, point: str, target: Path, *, links: bool):
+        """The patches that end a run at one point of its move, without cleanup."""
 
+        def set_output(connection, encode_id, output_file, reason=None):
+            if output_file == str(target.resolve()):
+                raise KeyboardInterrupt
+            return real_set(connection, encode_id, output_file, reason)
+
+        def rename(source, destination):
+            if str(source).endswith(".shrinkray-staging"):
+                raise KeyboardInterrupt
+            return real_rename(source, destination)
+
+        real_set, real_rename = db.set_encode_output, os.rename
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("shrinkray.__main__.discard_partial"))
+        if not links:
+            refused = PermissionError("no links")
+            stack.enter_context(patch("shrinkray.service.os.link", side_effect=refused))
+        if point == "before":
+            kill = patch("shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt)
+        elif point == "between":
+            kill = patch("shrinkray.replace.os.rename", side_effect=rename)
+        else:
+            kill = patch("shrinkray.db.set_encode_output", side_effect=set_output)
+        stack.enter_context(kill)
+        return stack
+
+    def test_two_folder_a_run_killed_around_the_move_is_resumed(self) -> None:
+        """The row names the encode's place until it is at the output path. The
+        next run finds out whether it got there, so nothing is claimed that is
+        not there, a finished encode counts as one, and `doctor` is content."""
         target = self.out / "x.mkv"
-        no_links = patch("shrinkray.service.os.link", side_effect=PermissionError("no links"))
-        after = patch("shrinkray.db.set_encode_output", side_effect=KeyboardInterrupt)
-        cases = {
-            "before": (
-                [patch("shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt)],
-                1,
-            ),
-            "after": ([after], 0),
-            "after, without hard links": ([no_links, after], 0),
-        }
-        for number, (case, patches) in enumerate(cases.items()):
-            seams, encodes = patches
-            command = ["encode", str(self.movie_a), str(self.out), "--quality"]
-            command += ["--db", str(self.root / f"metadata{number}.db")]
-            with self.subTest(case=case), self._probed_as("av1"):
-                with contextlib.ExitStack() as stack:
-                    for seam in seams:
-                        stack.enter_context(seam)
+        aside = self.out / "x.mkv.shrinkray-original"
+        cases = [
+            (standing, point, links)
+            for standing in ("nothing", "recorded", "unrecorded")
+            for point in ("before", "between", "after")
+            for links in (True, False)
+            if point != "between" or standing == "unrecorded"
+        ]
+
+        def encode(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            Path(output).write_bytes(b"ENCODE BYTE")
+            return result
+
+        for number, (standing, point, links) in enumerate(cases):
+            database = ["--db", str(self.root / f"metadata{number}.db")]
+            command = ["encode", str(self.movie_a), str(self.out), "--quality", *database]
+            with (
+                self.subTest(standing=standing, point=point, links=links),
+                self._probed_as("av1"),
+            ):
+                if standing == "recorded":
                     self._encode(*command)
-                self.assertEqual(target.exists(), encodes == 0)
-                if encodes:
-                    # the exception still cleaned up; a real kill does not
-                    partial_output_path(target).write_bytes(b"enc:A/x.mkv")
-                result, calls = self._encode(*command)
+                elif standing == "unrecorded":
+                    self.out.mkdir()
+                    target.write_bytes(b"other bytes")
+                earlier = target.read_bytes() if standing != "nothing" else None
+                with self._killed_around_the_move(point, target, links=links):
+                    self._encode(*command, "--overwrite", fake=encode)
+
+                result, calls = self._encode(*command, fake=encode)
                 self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(calls, [self.movie_a] * encodes, self.messages)
+                moved = point == "after"
+                self.assertEqual(calls, [] if moved or earlier else [self.movie_a])
+                expected = earlier if earlier and not moved else b"ENCODE BYTE"
+                self.assertEqual(target.read_bytes(), expected)
                 finished = [m for m in self.messages if "already encoded" in m]
-                self.assertEqual(len(finished), 1 - encodes, self.messages)
-                self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
-                left = [p.name for p in self.out.iterdir() if p.suffix != ".lock"]
-                self.assertEqual(left, ["x.mkv"])
-                shutil.rmtree(self.out)
+                self.assertEqual(len(finished), int(moved), self.messages)
+                names = {p.name for p in self.out.iterdir() if p.suffix != ".lock"}
+                kept = {aside.name} if moved and standing == "unrecorded" else set()
+                self.assertEqual(names, {target.name} | kept)
+                report, _calls = self._encode("doctor", *database)
+                self.assertEqual(report.exit_code, 0, report.output)
+
+                # and only what is proven is replaced from here on
+                again, _calls = self._encode(*command, "--overwrite", fake=encode)
+                self.assertEqual(again.exit_code, 0, again.output)
+                self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
+                self.assertEqual(aside.exists(), standing == "unrecorded")
+                if standing == "unrecorded":
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+            shutil.rmtree(self.out, ignore_errors=True)
+
+    def test_two_folder_a_killed_runs_row_never_claims_another_file(self) -> None:
+        """Somebody put another file at the output path before the next run."""
+        target = self.out / "x.mkv"
+        db_file = self.root / "metadata.db"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--db", str(db_file)]
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=False):
+                self._encode(*command)
+            target.write_bytes(b"a longer file of somebody else")
+            result, calls = self._encode(*command)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [])
+        self.assertEqual(target.read_bytes(), b"a longer file of somebody else")
+        with contextlib.closing(sqlite3.connect(db_file)) as connection:
+            rows = connection.execute("SELECT output_file, outcome FROM encodes").fetchall()
+        self.assertEqual(rows, [(None, "discarded")])
 
     def test_two_folder_overwrite_records_the_kept_file_by_its_full_path(self) -> None:
         """The ledger is read from any folder."""

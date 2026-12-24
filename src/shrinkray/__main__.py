@@ -750,7 +750,7 @@ def _record_encodes(
                 for i, movie in enumerate(movies, 1):
                     with file_scope(i, len(movies)):
                         if layout is not None:
-                            clear_interrupted(output_dir, layout, movie)
+                            clear_interrupted(connection, output_dir, layout, movie)
                         if str(movie) in encoded_paths:
                             log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
                             skipped_count += 1
@@ -876,7 +876,7 @@ def _record_encodes(
                             if layout is not None:
                                 try:
                                     if replace:
-                                        clear_stale_partial(target)
+                                        clear_stale_partial(connection, target)
                                     else:
                                         claim_target(connection, movie, target, overwrite=overwrite)
                                 except TargetOccupied as e:
@@ -889,7 +889,7 @@ def _record_encodes(
                                 # before the slot is released, however the
                                 # encode ends; a published output is gone from
                                 # this name already
-                                slots.callback(discard_partial, written)
+                                slots.callback(discard_partial, connection, target)
                             result = encode_with_quality(
                                 movie,
                                 written,
@@ -971,17 +971,6 @@ def _record_encodes(
                                     if reason is not None:
                                         log_error(f"'{movie.name}': {reason}")
                                         swapped = False
-                                        if (
-                                            connection is not None
-                                            and outcome is not None
-                                            and outcome.encode_id is not None
-                                        ):
-                                            # clearing the path is the discard:
-                                            # the row must not claim the file
-                                            # that stands there
-                                            db.set_encode_output(
-                                                connection, outcome.encode_id, None, reason
-                                            )
                                 if replace:
                                     # straight from the partial name: an encode
                                     # whose swap is declined or killed must not

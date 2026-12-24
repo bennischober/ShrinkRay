@@ -1745,7 +1745,7 @@ def _encode_measured(
         config = refresh_config()
         apply_reloaded_config(config)
         if layout is not None:
-            clear_interrupted(output_dir, layout, movie)
+            clear_interrupted(connection, output_dir, layout, movie)
         if str(movie) in encoded_paths:
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
             continue
@@ -2060,12 +2060,6 @@ def _encode_measured(
                         except OSError as e:
                             reason = str(e)
                         if reason is not None:
-                            from shrinkray import db
-
-                            # the row must not claim an output that is not
-                            # there; clearing the path is the discard
-                            if outcome.encode_id is not None:
-                                db.set_encode_output(connection, outcome.encode_id, None, reason)
                             log_error(f"'{movie.name}': {reason}")
                             declined_error = f"{reason} (the encode is discarded)"
                     else:
