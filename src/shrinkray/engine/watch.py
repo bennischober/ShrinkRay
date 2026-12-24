@@ -43,7 +43,7 @@ from shrinkray.engine.samples import ProgressCallback
 from shrinkray.engine.scan import process_movie
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, retained_path_for
+from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, swap_leftover
 from shrinkray.tools.ffprobe import probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.process import Cancelled
@@ -263,8 +263,9 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
 
     The folder of a mount that is not there stands empty. So the closest folder
     above the file that still exists must hold something, apart from the
-    watcher's own staging folder. A file whose original is kept aside is not
-    gone either: a swap that failed halfway leaves its path empty.
+    watcher's own staging folder. A file with its original or a staging copy
+    beside it is not gone either: a swap that failed halfway leaves its path
+    empty.
 
     Args:
         path (Path): The file.
@@ -280,7 +281,7 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
         pass
     except OSError:
         return False
-    if os.path.lexists(retained_path_for(path)):
+    if swap_leftover(path):
         return False
     for folder in path.parents:
         if not any(folder.is_relative_to(root) for root in roots):

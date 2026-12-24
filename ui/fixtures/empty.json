@@ -11,7 +11,7 @@
   },
   "library": [],
   "jobs": [],
-  "failures": { "total": 0, "newest": [] },
+  "failures": { "ids": [], "newest": [] },
   "retained": [],
   "config": { "quality": { "target_vmaf": 96 } },
   "movie": null,

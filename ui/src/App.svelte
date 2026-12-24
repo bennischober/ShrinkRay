@@ -30,7 +30,7 @@
   let movies: Movie[] = $state([])
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
-  let fileFailures: FileFailures = $state({ total: 0, newest: [] })
+  let fileFailures: FileFailures = $state.raw({ ids: [], newest: [] })
   // SC 4.1.3 (issue #636): job milestones announce through ONE polite live
   // region — a file finished, a job failed, a job cancelled; per-second
   // progress ticks never reach it (only a state transition writes text)
@@ -476,28 +476,25 @@
   // failure nothing has settled (the server's list: a run that ends DONE does
   // not say that a file in it failed)
   let dismissedFiles = $state<Set<number>>(new Set())
-  /** DISMISS ALL also hides the older failures, which the server only counts:
-   * every id up to here. */
-  let dismissedUpTo = $state(0)
   const failures = $derived<OpenFailure[]>([
     ...failedRuns(history)
       .filter((job) => job.id !== null && !dismissed.has(job.id))
       .map((run) => ({ key: `run ${run.id}`, run, error: run.error ?? '' })),
     ...fileFailures.newest
-      .filter((file) => file.id > dismissedUpTo && !dismissedFiles.has(file.id))
+      .filter((file) => !dismissedFiles.has(file.id))
       .map((file) => ({ key: `file ${file.id}`, file, error: file.error })),
   ])
-  const failureCount = $derived.by(() => {
-    const unlisted = fileFailures.total - fileFailures.newest.length
-    const oldest = fileFailures.newest.at(-1)?.id ?? 0
-    return failures.length + Math.max(0, Math.min(unlisted, oldest - 1 - dismissedUpTo))
-  })
+  /** Also the files the server does not name: only the newest have a row. */
+  const failureCount = $derived(
+    failures.filter((failure) => failure.run).length +
+      fileFailures.ids.filter((id) => !dismissedFiles.has(id)).length
+  )
   /** Hides one failure, or all of them, until it fails again. */
   function dismissFailure(failure: OpenFailure | 'all') {
     const gone = failure === 'all' ? failures : [failure]
+    const files = failure === 'all' ? fileFailures.ids : gone.flatMap((f) => f.file?.id ?? [])
     dismissed = new Set([...dismissed, ...gone.flatMap((f) => f.run?.id ?? [])])
-    dismissedFiles = new Set([...dismissedFiles, ...gone.flatMap((f) => f.file?.id ?? [])])
-    if (failure === 'all') dismissedUpTo = fileFailures.newest[0]?.id ?? 0
+    dismissedFiles = new Set([...dismissedFiles, ...files])
   }
   const runningJob = $derived(runningJobs.find((j) => j.state === 'running') ?? null)
   const runningProgress = $derived(runningJob !== null ? fileProgressFor(runningJob.id) : null)

@@ -1198,10 +1198,11 @@ def _open_failures(connection: sqlite3.Connection) -> dict:
         connection (sqlite3.Connection): The database connection.
 
     Returns:
-        dict: How many there are, and the newest `LISTED_FAILURES` of them.
+        dict: The ids of all of them, because the dashboard counts those that
+        were not dismissed, and the newest `LISTED_FAILURES` of them.
     """
-    total, newest = db.open_failures(connection, LISTED_FAILURES)
-    return {"total": total, "newest": [dict(row) for row in newest]}
+    ids, newest = db.open_failures(connection, LISTED_FAILURES)
+    return {"ids": ids, "newest": [dict(row) for row in newest]}
 
 
 # response_model=None: the handler returns either a dict payload or a 304
@@ -1237,7 +1238,7 @@ def snapshot(
     Returns:
         dict: {"status": ..., "jobs": [...] | None, "failures": {...} | None,
         "jobs_etag": str, "library": [...] | None, "library_etag": str}; the
-        open failures come with the jobs: {"total": int, "newest": [{"id",
+        open failures come with the jobs: {"ids": [int], "newest": [{"id",
         "path", "error"}]}
     """
     import hashlib

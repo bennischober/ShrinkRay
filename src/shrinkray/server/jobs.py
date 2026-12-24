@@ -2108,13 +2108,9 @@ def _encode_measured(
     for path in payload_paths(payload):
         refused = restore_interrupted_source(path, "encode-job")
         if refused is not None:
-            outcomes.append(
-                {
-                    "movie": path.name,
-                    "state": "skipped",
-                    "error": f"interrupted swap not recovered: {refused}",
-                }
-            )
+            refused = f"interrupted swap not recovered: {refused}"
+            db.record_failure(connection, path, refused)
+            outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
     )
@@ -2150,6 +2146,7 @@ def _encode_measured(
         try:
             stability = check_stability(movie)
         except OSError as e:
+            db.record_failure(connection, movie, str(e))
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         if not stability.settled:
@@ -2367,6 +2364,7 @@ def _encode_measured(
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+                db.record_failure(connection, movie, str(e), encode_failed=True)
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
         try:

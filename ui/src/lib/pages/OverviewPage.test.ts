@@ -599,6 +599,25 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     expect(reads).toBeLessThan(20 * count)
   })
 
+  it('reads the library a few times for the unfolded failures, not once per failure', async () => {
+    const count = 300
+    let reads = 0
+    const titles = Array.from({ length: count }, (_, i) =>
+      Object.defineProperty(movie(), 'path', {
+        enumerable: true,
+        get: () => {
+          reads += 1
+          return `/m/${i}/S01E01.mkv`
+        },
+      }),
+    )
+    const failures = Array.from({ length: 100 }, (_, i) => failedFile(count - 1 - i))
+    renderOverview([], titles, [], 0, failures)
+    await fireEvent.click(screen.getByText('SHOW 96 MORE'))
+    expect(screen.getAllByText('DETAILS')).toHaveLength(100)
+    expect(reads).toBeLessThan(20 * count)
+  })
+
   it('reads a plan score against the target its job was run with', () => {
     // 95.04 rounds onto 95.0 under the job's 95 target: the display must
     // step up to 95.1, which only the payload target can produce (the live

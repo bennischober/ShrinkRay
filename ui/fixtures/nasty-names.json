@@ -304,7 +304,7 @@
       "error": null
     }
   ],
-  "failures": { "total": 1, "newest": [
+  "failures": { "ids": [1], "newest": [
       {"id": 1, "path": "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv", "error": "HandBrakeCLI exited with code 1"}
     ] },
   "retained": [],

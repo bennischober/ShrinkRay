@@ -26,8 +26,8 @@ let libraryPayload: unknown[] = LIBRARY
 let snapshotCalls = 0
 
 /** The open failures the live-mode snapshot serves. */
-let failuresPayload: { total: number; newest: { id: number; path: string; error: string }[] } | null = {
-  total: 0,
+let failuresPayload: { ids: number[]; newest: { id: number; path: string; error: string }[] } | null = {
+  ids: [],
   newest: [],
 }
 
@@ -135,7 +135,7 @@ describe('the shell data states (issue #629)', () => {
       await vi.waitFor(() => expect(container.textContent).toContain('1 need you'))
       expect(rows()).toEqual(['#4 Library scan'])
       // the server names the newest files and counts the others
-      await answer({ total: 5, newest: files(9, 7) })
+      await answer({ ids: [9, 7, 6, 4, 1], newest: files(9, 7) })
       expect(rows()).toEqual(['#4 Library scan', 'File 9.mkv', 'File 7.mkv'])
       expect(container.textContent).toContain('6 need you')
       expect(container.textContent).toContain('not named here: 3 older')
@@ -148,21 +148,26 @@ describe('the shell data states (issue #629)', () => {
       // unchanged since the last poll: the list stays
       await answer(null)
       expect(badge()).toBe('4')
+      // newer failures push the dismissed file 9 out of the names: it stays dismissed
+      await answer({ ids: [11, 10, 9, 7, 6, 4, 1], newest: files(11, 10) })
+      expect(badge()).toBe('6')
+      expect(container.textContent).toContain('not named here: 4 older')
       button('DISMISS ALL').click()
       await vi.waitFor(() => expect(container.textContent).toContain('no open failures'))
       expect(badge()).toBeUndefined()
       // a file that fails again has a new id, and one more is only counted now
-      await answer({ total: 5, newest: files(12, 10) })
-      expect(rows()).toEqual(['File 12.mkv', 'File 10.mkv'])
+      await answer({ ids: [14, 12, 6, 4, 1], newest: files(14, 12) })
+      expect(rows()).toEqual(['File 14.mkv', 'File 12.mkv'])
       expect(badge()).toBe('2')
-      await answer({ total: 5, newest: files(13, 12) })
+      // the ids have gaps, so they are counted, not estimated
+      await answer({ ids: [19, 16, 14, 12, 6, 1], newest: files(19, 16) })
       expect(badge()).toBe('4')
-      await answer({ total: 0, newest: [] })
+      await answer({ ids: [], newest: [] })
       expect(container.textContent).toContain('no open failures')
     } finally {
       vi.useRealTimers()
       jobsPayload = []
-      failuresPayload = { total: 0, newest: [] }
+      failuresPayload = { ids: [], newest: [] }
     }
   })
 

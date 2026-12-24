@@ -23,7 +23,7 @@ from shrinkray.config import load_config
 from shrinkray.engine import watch
 from shrinkray.engine.lock import EncodeBusyError
 from shrinkray.engine.plan import QualityResult
-from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for
+from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_path_for
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs
 from tests.test_watch_output import _eligible_decision, _encoded, _prediction
@@ -57,8 +57,8 @@ class FailuresCase(unittest.TestCase):
 
     def _open(self) -> list[tuple[str, str]]:
         """The open failures as (path below the library, error), newest first."""
-        total, rows = db.open_failures(self.connection, 100)
-        self.assertEqual(total, len(rows))
+        ids, rows = db.open_failures(self.connection, 100)
+        self.assertEqual(ids, [row["id"] for row in rows])
         return [(Path(row["path"]).relative_to(self.root).as_posix(), row["error"]) for row in rows]
 
 
@@ -74,12 +74,12 @@ class TestTheRecord(FailuresCase):
         db.record_failure(self.connection, self.movie, "four")
         self.assertEqual([row["id"] for row in db.open_failures(self.connection, 9)[1]], [4, 2])
 
-    def test_the_limit_returns_the_newest_and_counts_all(self) -> None:
+    def test_the_limit_returns_the_newest_and_the_ids_of_all(self) -> None:
         for error in ("one", "two"):
             db.record_failure(self.connection, self.movie, error)
         db.record_failure(self.connection, self.twin, "three")
-        total, rows = db.open_failures(self.connection, 1)
-        self.assertEqual((total, [row["error"] for row in rows]), (2, ["three"]))
+        ids, rows = db.open_failures(self.connection, 1)
+        self.assertEqual((ids, [row["error"] for row in rows]), ([3, 2], ["three"]))
 
     def test_a_decision_about_a_file_clears_its_failure(self) -> None:
         """By the server or by a run on the command line: both record through
@@ -214,12 +214,17 @@ class TestAFileThatIsGone(FailuresCase):
         (self.root / f"{STAGING_DIR_PREFIX}abc").mkdir(parents=True)
         self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
 
-    def test_a_file_whose_original_is_kept_aside_keeps_its_failure(self) -> None:
-        """A swap that failed halfway left its path empty: the original must be
-        put back, and only the failure says so."""
+    def test_a_file_with_a_swap_leftover_keeps_its_failure(self) -> None:
+        """A swap that failed halfway left its path empty: something must be put
+        back, and only the failure says so."""
         db.record_failure(self.connection, self.movie, "bad")
-        self.movie.rename(retained_path_for(self.movie))
-        self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
+        for leftover in (retained_path_for(self.movie), staging_path_for(self.movie)):
+            with self.subTest(leftover.name):
+                self.movie.rename(leftover)
+                self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
+                db.prune_missing(self.connection, set(), scope=str(self.root))
+                self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
+                leftover.rename(self.movie)
 
     def test_a_folder_that_cannot_be_read_keeps_its_failures(self) -> None:
         db.record_failure(self.connection, self.movie, "bad")
@@ -361,6 +366,43 @@ class TestTheJobs(FailuresCase):
                 self._run(jobs.JobKind.ENCODE, [self.movie])
                 self.assertEqual(self._open(), [])
 
+    def test_a_file_that_cannot_be_read_or_written_is_a_failure(self) -> None:
+        """Although the run goes on and calls the file skipped."""
+        out = Path(self.tmp.name) / "out"
+
+        def unreadable(movie):
+            raise PermissionError(13, "Permission denied")
+
+        def full(path, *args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        self._run(
+            jobs.JobKind.ENCODE,
+            [self.movie],
+            **{"shrinkray.engine.watch.check_stability": unreadable},
+        )
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "[Errno 13] Permission denied")])
+        with patch.object(Path, "mkdir", full):
+            self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+        disk_full = [("A/S01E01.mkv", "[Errno 28] No space left on device")]
+        self.assertEqual(self._open(), disk_full)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), disk_full)
+        self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+        self.assertEqual(self._open(), [])
+
+    def test_a_swap_that_cannot_be_recovered_is_a_failure(self) -> None:
+        """Only the operator can put the file back, until a run finds it again."""
+        staging = staging_path_for(self.movie)
+        self.movie.rename(staging)
+        self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+        ((path, error),) = self._open()
+        self.assertEqual(path, "A/S01E01.mkv")
+        self.assertIn("interrupted swap not recovered", error)
+        staging.rename(self.movie)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), [])
+
     def test_a_declined_swap_is_a_failure(self) -> None:
         """Although the encode itself worked."""
         retained_path_for(self.movie).write_bytes(b"older")
@@ -488,7 +530,7 @@ class TestTheSnapshot(FailuresCase):
             return self.client.get("/api/snapshot", headers={"If-None-Match": etag}).json()
 
         body = poll()
-        self.assertEqual(body["failures"], {"total": 0, "newest": []})
+        self.assertEqual(body["failures"], {"ids": [], "newest": []})
         with patch.object(app_module, "LISTED_FAILURES", 1):
             for number, movie in enumerate((self.twin, self.movie, self.movie), start=1):
                 db.record_failure(self.connection, movie, f"bad {number}")
@@ -497,12 +539,12 @@ class TestTheSnapshot(FailuresCase):
                 self.assertEqual(
                     body["failures"],
                     {
-                        "total": min(number, 2),
+                        "ids": [[1], [2, 1], [3, 1]][number - 1],
                         "newest": [{"id": number, "path": str(movie), "error": f"bad {number}"}],
                     },
                 )
             db.clear_failure(self.connection, self.twin)
             body = poll(body["jobs_etag"])
-            self.assertEqual(body["failures"]["total"], 1)
+            self.assertEqual(body["failures"]["ids"], [3])
         body = poll(body["jobs_etag"])
         self.assertEqual((body["jobs"], body["failures"]), (None, None))

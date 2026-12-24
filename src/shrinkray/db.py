@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from shrinkray.replace import swap_leftover
+
 SCHEMA_VERSION = 23
 
 if TYPE_CHECKING:
@@ -485,10 +487,24 @@ MIGRATIONS = {
         # column is appended at the end, exactly where ALTER TABLE puts it.
         "ALTER TABLE jobs ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
         "UPDATE jobs SET stage = 1 WHERE json_extract(payload, '$.pipeline') IS NOT NULL",
-        # the watcher marks its one-file jobs from now on. An older one names a
-        # file of the library, where every other job names folders
-        "UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true')) "
-        "WHERE stage = 0 AND json_extract(payload, '$.paths[0]') IN (SELECT path FROM files)",
+        # the watcher marks its one-file jobs from now on. The older ones are the
+        # encode jobs that name no folder: a folder of the library has files
+        # below it, and the startup backlog scans and plans the same folder
+        """
+        UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true')) WHERE id IN (
+            WITH named AS MATERIALIZED (
+                SELECT id, kind, json_extract(payload, '$.paths[0]') AS path FROM jobs
+                WHERE stage = 0 AND json_array_length(payload, '$.paths') = 1
+            )
+            SELECT id FROM named AS job WHERE kind = 'encode'
+            AND path NOT IN (SELECT path FROM named WHERE kind IN ('scan', 'plan'))
+            AND NOT EXISTS (
+                SELECT 1 FROM files
+                WHERE instr(files.path, job.path || '/') = 1
+                   OR instr(files.path, job.path || '\\') = 1
+            )
+        )
+        """,
         # the dashboard's open failures: the job history cannot say them,
         # because it is pruned and names files without their folder. For the
         # same reason the table starts empty
@@ -1207,7 +1223,9 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
     connection.commit()
 
 
-def open_failures(connection: sqlite3.Connection, limit: int) -> tuple[int, list[sqlite3.Row]]:
+def open_failures(
+    connection: sqlite3.Connection, limit: int
+) -> tuple[list[int], list[sqlite3.Row]]:
     """Returns the files whose last failure nothing has settled.
 
     Args:
@@ -1215,14 +1233,14 @@ def open_failures(connection: sqlite3.Connection, limit: int) -> tuple[int, list
         limit (int): How many of them to return, the newest first; -1 for all.
 
     Returns:
-        tuple[int, list[sqlite3.Row]]: The number of all of them, and the rows
-        (id, path, error).
+        tuple[list[int], list[sqlite3.Row]]: The ids of all of them, and the
+        rows (id, path, error).
     """
-    total = connection.execute("SELECT COUNT(*) FROM failures").fetchone()[0]
+    ids = [row["id"] for row in connection.execute("SELECT id FROM failures ORDER BY id DESC")]
     rows = connection.execute(
         "SELECT id, path, error FROM failures ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
-    return int(total), rows
+    return ids, rows
 
 
 def add_encode(
@@ -1759,11 +1777,13 @@ def prune_missing(
             )
             result.flagged += 1
     # a failure goes with its file: with the row above, or right away when the
-    # file never had one because it could not be read
+    # file never had one because it could not be read. But a swap that failed
+    # halfway leaves the path empty, and only the failure says so
     for row in connection.execute(
         "SELECT id, path FROM failures WHERE path NOT IN (SELECT path FROM files)"
     ).fetchall():
-        if looked_at(row["path"]) and row["path"] not in existing_paths:
+        path = row["path"]
+        if looked_at(path) and path not in existing_paths and not swap_leftover(Path(path)):
             connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]

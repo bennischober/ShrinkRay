@@ -205,6 +205,8 @@
     m.encode.outcome !== 'discarded' &&
     !(m.encode.preset ?? '').startsWith('skipped')
   const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
+  /** One pass over the library, not one for every failure. */
+  const byPath = $derived(new Map(movies.map((m) => [pathKey(m.path), m])))
   /** The library by file name, all a plan entry stores: titles that share one
    * count as one here. Built once per library, because a search per entry
    * blocks the tab for seconds on thousands of titles (issue #799). */
@@ -394,7 +396,7 @@
           {@const { run, file } = failure}
           {@const name = file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
           {@const errText = failure.error ? humanizeError(null, failure.error) : ''}
-          {@const target = file && movies.find((m) => pathKey(m.path) === pathKey(file.path))}
+          {@const target = file && byPath.get(pathKey(file.path))}
           <div class="fail-row">
             <div class="fail-text">
               <!-- files in different folders can share a name -->

@@ -565,9 +565,10 @@ export interface FileFailure {
   error: string
 }
 
-/** How many files have an open failure, and the newest of them. */
+/** The files with an open failure: the ids of all of them, the newest first,
+ * and the newest ones by name. */
 export interface FileFailures {
-  total: number
+  ids: number[]
   newest: FileFailure[]
 }
 

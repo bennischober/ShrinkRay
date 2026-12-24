@@ -108,7 +108,8 @@ function fileFailures(jobs: Job[]): FileFailures {
     const error = job.error ?? outcomes.find(isFailedOutcome)?.error
     return error ? [{ id: job.id ?? 0, path: (job.payload.paths as string[])[0], error }] : []
   })
-  return { total: failed.length, newest: failed.sort((a, b) => b.id - a.id).slice(0, 100) }
+  failed.sort((a, b) => b.id - a.id)
+  return { ids: failed.map((file) => file.id), newest: failed.slice(0, 100) }
 }
 
 /** `busy`: one file mid-CRF-search, the next queued, 40 queued files, 300

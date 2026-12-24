@@ -200,7 +200,7 @@ describe('fixtureMock honours the jobs limit (issue #799)', () => {
     // slice would have answered 1000 first and never 341
     expect(busy().jobs.slice(0, 5).map((j) => j.id)).toEqual([1000, 1, 2, 3, 4])
     // the open failures do not come from the window
-    expect(body.failures.total).toBeGreaterThan(5)
+    expect(body.failures.ids.length).toBeGreaterThan(5)
   })
 
   it('the jobs route answers through the same window rule', () => {

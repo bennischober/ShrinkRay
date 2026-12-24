@@ -115,7 +115,7 @@
       "error": "HandBrakeCLI exited with code 1"
     }
   ],
-  "failures": { "total": 1, "newest": [
+  "failures": { "ids": [1], "newest": [
       {"id": 1, "path": "/media/Filme/Anderer Probe Titel (2021).mkv", "error": "HandBrakeCLI exited with code 1"}
     ] },
   "retained": [],

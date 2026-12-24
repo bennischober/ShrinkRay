@@ -539,24 +539,31 @@ class TestDb(unittest.TestCase):
             self.assertEqual(rows[1]["stage"], 1)
             self.assertEqual(rows[2]["stage"], 1)
             # the job history is no source for the open failures
-            self.assertEqual(db.open_failures(migrated, 1), (0, []))
+            self.assertEqual(db.open_failures(migrated, 1), ([], []))
             migrated.close()
 
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""
-        file_id = db.upsert_file(self.connection, self._record("/m/a.mkv"))
-        self.assertIsNotNone(file_id)
-        stored = str(Path("/m/a.mkv"))
-        payloads = (
-            {"paths": [stored], "quality": True},
-            {"paths": ["/m"], "quality": True},
-            {"paths": [stored], "pipeline": "encode"},
-            {},
+        db.upsert_file(self.connection, self._record("/m/a.mkv"))
+        jobs = (
+            ("encode", {"paths": [str(Path("/m/a.mkv"))], "quality": True}, True),
+            # the library has lost the file since
+            ("encode", {"paths": [str(Path("/m/gone.mkv"))], "quality": True}, True),
+            # a folder of the library, whose scan and plan are pruned
+            ("encode", {"paths": [str(Path("/m"))], "quality": True}, False),
+            # a folder without a file in the library
+            ("encode", {"paths": ["/empty"], "quality": True}, False),
+            ("scan", {"paths": ["/empty"]}, False),
+            ("encode", {"paths": ["/link"], "quality": True}, False),
+            ("plan", {"paths": ["/link"], "quality": True}, False),
+            ("encode", {"paths": ["/m2", "/m3"], "quality": True}, False),
+            ("encode", {"paths": [str(Path("/m/a.mkv"))], "pipeline": "encode"}, False),
+            ("encode", {}, False),
         )
         self.connection.executemany(
-            "INSERT INTO jobs (kind, payload, state) VALUES ('encode', ?, 'failed')",
-            [(json.dumps(payload),) for payload in payloads],
+            "INSERT INTO jobs (kind, payload, state) VALUES (?, ?, 'failed')",
+            [(kind, json.dumps(payload)) for kind, payload, _ in jobs],
         )
         self.connection.execute("UPDATE schema_version SET version = 22")
         self.connection.commit()
@@ -564,7 +571,7 @@ class TestDb(unittest.TestCase):
             rows = migrated.execute("SELECT payload FROM jobs ORDER BY id").fetchall()
         self.assertEqual(
             [json.loads(row["payload"]) for row in rows],
-            [{**payloads[0], "watcher": True}, *payloads[1:]],
+            [{**payload, "watcher": True} if marked else payload for _, payload, marked in jobs],
         )
 
     def test_migration_to_v23_completes_after_a_kill_behind_the_new_column(self):

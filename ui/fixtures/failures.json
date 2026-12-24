@@ -81,7 +81,7 @@
       "error": null
     }
   ],
-  "failures": { "total": 2, "newest": [
+  "failures": { "ids": [2, 1], "newest": [
       {"id": 2, "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv", "error": "the source vanished mid-encode: [Errno 2] No such file or directory"},
       {"id": 1, "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv", "error": "the swap was declined: video verification failed (the encode is discarded)"}
     ] },
