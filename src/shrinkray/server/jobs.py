@@ -2116,6 +2116,7 @@ def _encode_measured(
     from shrinkray.config import refresh_config
     from shrinkray.engine.lock import (
         EncodeBusyError,
+        EncodeSlotUnavailableError,
         guard_encodes,
         restore_interrupted_source,
     )
@@ -2128,6 +2129,7 @@ def _encode_measured(
     )
     from shrinkray.engine.watch import check_stability
     from shrinkray.service import (
+        TargetUnreadable,
         finished_movies,
         record_plan,
         record_quality_results,
@@ -2220,6 +2222,8 @@ def _encode_measured(
             try:
                 target = layout.target(movie)
             except ValueError as e:
+                if isinstance(e, TargetUnreadable):
+                    db.record_failure(connection, movie, str(e), encode_failed=True)
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             partial_output = partial_output_path(target)
@@ -2553,6 +2557,12 @@ def _encode_measured(
                     )
                 else:
                     declined = declined_error is not None
+                if outcome.encoded and not declined:
+                    # the encode is where it belongs: an error from here on is
+                    # no longer this file's
+                    at_work.file, at_work.encoding = None, False
+                    db.clear_failure(connection, source)
+                    db.clear_failure(connection, movie)
         except _TargetOccupied as e:
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
@@ -2562,7 +2572,10 @@ def _encode_measured(
             continue
         except EncodeBusyError as e:
             # a busy slot is routine contention, not a failure (issue #602):
-            # the row reads done with the skip, like the folder outcome
+            # the row reads done with the skip, like the folder outcome. A
+            # folder without a slot to take (no permission, a full disk) is one
+            if isinstance(e, EncodeSlotUnavailableError):
+                db.record_failure(connection, source, str(e), encode_failed=True)
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
@@ -2610,10 +2623,6 @@ def _encode_measured(
         if entry["state"] == "failed" or (in_place and declined) or move_failed:
             reason = declined_error or result.error or "the encode failed"
             db.record_failure(connection, source, reason, encode_failed=True)
-        elif outcome.encoded and not declined:
-            # only now: the encode is where it belongs
-            db.clear_failure(connection, source)
-            db.clear_failure(connection, movie)
         at_work.move_to(None)
         if progress:
             progress(
@@ -2940,6 +2949,18 @@ class JobWorker:
         unknown_kind = job.kind not in (JobKind.SCAN, JobKind.PLAN, JobKind.ENCODE)
         one_file: Path | None = None
         at_work = _AtWork()
+
+        def record_end(error: str) -> None:
+            """Records the error that ends the run for the file it is about.
+
+            A one-file job's error is that file's, also when it never got to
+            the file. Before the job's own end: the next start runs a job
+            again that has not ended.
+            """
+            file = at_work.file or one_file
+            if file is not None:
+                db.record_failure(self.connection, file, error, encode_failed=at_work.encoding)
+
         try:
             if job.payload.get("watcher"):
                 # the target of a link, whose place the job's encode takes
@@ -2966,9 +2987,12 @@ class JobWorker:
                     queue=self.queue,
                     at_work=at_work,
                 )
-        except Cancelled:
+        except Cancelled as e:
             # the engine raised between checkpoints (subprocess terminated);
             # partial probe/output artifacts are cleaned by the engine
+            if not cancel.is_set():
+                # nobody asked for it: the disk is full
+                record_end(str(e))
             if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
                 self.queue.mark_cancelled(at_work.stage)
             interrupted = record_cancel(None)
@@ -2982,14 +3006,7 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = f"{type(e).__name__}: {e}"
-            # a one-file job that fails is that file's failure, also when it
-            # never got to the file. Before the job's own end: the next start
-            # runs a job again that has not ended
-            failed_file = at_work.file or one_file
-            if failed_file is not None:
-                db.record_failure(
-                    self.connection, failed_file, failure, encode_failed=at_work.encoding
-                )
+            record_end(failure)
             if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
                 # a stage closes its row only for the errors it expects, and a
                 # row left running would count as live work

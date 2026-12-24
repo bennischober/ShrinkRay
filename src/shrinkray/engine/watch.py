@@ -103,6 +103,8 @@ def _duration_env(var: str, default: float) -> float:
     return value
 
 
+# `decide`'s verdict for a file below MIN_ENCODE_SECONDS
+TOO_SHORT = "too short"
 STABLE_CHECK_INTERVAL = _duration_env("SHRINKRAY_STABLE_CHECK_INTERVAL", 30.0)
 STABLE_MIN_AGE = _duration_env("SHRINKRAY_STABLE_MIN_AGE", 60.0)
 # below this share of its size allocated on disk, a file is sparse: a download
@@ -179,10 +181,10 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
         # the scan's own filesystem reads (getsize/stat) raise on a file
         # that vanished or a mount that dropped (issue #427): a per-file
         # failure, retried when the file changes - never a thread kill
-        log_error(f"Scanning '{movie.name}' failed: {e} => retried when the file changes.")
-        return False
+        data, error = None, str(e)
     if data is None:
         log_error(f"Scanning '{movie.name}' failed: {error} => retried when the file changes.")
+        _set_failure(movie, error or "the file cannot be read", db_file)
         return False
     # record the scan's result (issue #574): the row is the catalog's memory
     # of the watchdog's scan. It also preempts the encode path's minimal row
@@ -203,6 +205,31 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
             f"Recording '{movie.name}'s scan failed ({e}); the encode path's own recording writes the row."
         )
     return True
+
+
+def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
+    """Records what the watcher decides about a file without a job (issue #799).
+
+    Args:
+        movie (Path): The file.
+        error (str | None): Why it failed; None drops its open failure.
+        db_file (Path | None): The database file; None records nothing.
+    """
+    if db_file is None:
+        return
+    from shrinkray import db
+
+    try:
+        connection = db.connect(db_file)
+        try:
+            if error is None:
+                db.clear_failure(connection, movie)
+            else:
+                db.record_failure(connection, movie, error)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Recording the state of '{movie.name}' failed: {e}")
 
 
 def _known_identities_from_db(db_file: Path) -> set[str]:
@@ -251,7 +278,8 @@ def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
         try:
             for row in db.open_failures(connection, limit=-1)[1]:
                 path = Path(row["path"])
-                if row["path_empty"] and os.path.exists(path):
+                back = row["path_empty"] and not row["encode_failed"] and os.path.exists(path)
+                if back:
                     log(f"'{path.name}' is back at its path: its failure is no longer open.")
                     db.drop_failure(connection, row["id"])
                 elif _is_gone(path, watched):
@@ -569,7 +597,7 @@ def decide(movie: Path, target_vmaf: float, encoder: str) -> str:
         # decide => it reports the error properly instead of looping forever
         return "encode"
     if duration < MIN_ENCODE_SECONDS:
-        return "too short"
+        return TOO_SHORT
 
     handbrake = find_handbrake()
     if handbrake is None:
@@ -1225,6 +1253,8 @@ def watch(
                     decision = decide(movie, current.target_vmaf, encoder)
                     if decision != "encode":
                         log(f"Skipping '{movie.name}': {decision}.")
+                        if decision == TOO_SHORT:
+                            _set_failure(movie, None, db_file)
                         continue
                     if submit is not None:
                         # the queue owns the work (issue #231): the watcher is a

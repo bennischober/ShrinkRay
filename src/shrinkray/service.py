@@ -544,6 +544,10 @@ def library_root_of(roots: list[Path]) -> Path:
     return Path(os.path.commonpath(folders))
 
 
+class TargetUnreadable(ValueError):
+    """The system refuses to look at an output path: a failure, not a rule."""
+
+
 @dataclass(frozen=True)
 class MirroredLayout:
     """Where the resident jobs write encodes in an output folder (issue #775).
@@ -623,7 +627,9 @@ class MirroredLayout:
         except (FileNotFoundError, NotADirectoryError):
             entry = None
         except OSError as error:
-            raise ValueError(f"the output path '{target}' cannot be inspected: {error}") from error
+            raise TargetUnreadable(
+                f"the output path '{target}' cannot be inspected: {error}"
+            ) from error
         if entry is not None and stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"the output path '{target}' is a symbolic link")
         if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:

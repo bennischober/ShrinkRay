@@ -1213,7 +1213,8 @@ def record_failure(
         encode_failed (bool): An encode of the file failed, not a decision
             about it. That stays so when a decision fails afterwards.
         path_empty (bool): An interrupted swap left the path empty. The failure
-            is over once something puts the file back.
+            is over once something puts the file back, unless an encode of the
+            file had failed before.
     """
     resolved = str(path.resolve())
     try:
@@ -1271,11 +1272,12 @@ def open_failures(
 
     Returns:
         tuple[list[int], list[sqlite3.Row]]: The ids of all of them, and the
-        rows (id, path, error, path_empty).
+        rows (id, path, error, encode_failed, path_empty).
     """
     ids = [row["id"] for row in connection.execute("SELECT id FROM failures ORDER BY id DESC")]
     rows = connection.execute(
-        "SELECT id, path, error, path_empty FROM failures ORDER BY id DESC LIMIT ?", (limit,)
+        "SELECT id, path, error, encode_failed, path_empty FROM failures ORDER BY id DESC LIMIT ?",
+        (limit,),
     ).fetchall()
     return ids, rows
 

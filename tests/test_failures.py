@@ -9,6 +9,7 @@ it, whoever made it, and a scan drops it with the file.
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ from shrinkray import db, service
 from shrinkray.__main__ import _record_encodes
 from shrinkray.config import load_config
 from shrinkray.engine import watch
-from shrinkray.engine.lock import EncodeBusyError
+from shrinkray.engine.lock import EncodeBusyError, EncodeSlotUnavailableError
 from shrinkray.engine.plan import QualityResult
 from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_path_for
 from shrinkray.server import app as app_module
@@ -259,6 +260,10 @@ class TestAFileThatIsGone(FailuresCase):
         db.record_failure(self.connection, self.movie, "not recovered", path_empty=True)
         db.record_failure(self.connection, self.movie, "bad")
         self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad"), ("B/S01E01.mkv", "bad")])
+        # nor is one of an encode that had failed before the interrupted one
+        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        db.record_failure(self.connection, self.movie, "not recovered", path_empty=True)
+        self.assertEqual(len(self._pass()), 2)
 
     def test_a_file_with_a_swap_leftover_keeps_its_failure(self) -> None:
         """A swap that failed halfway left its path empty: something must be put
@@ -288,6 +293,66 @@ class TestAFileThatIsGone(FailuresCase):
         ):
             watch._drop_failures_of_gone_files([self.root], Path(self.tmp.name) / "test.db")
         self.assertIn("database is locked", logged.call_args.args[0])
+
+
+class TestTheWatcher(FailuresCase):
+    """What it decides about a new file by itself, without a job."""
+
+    def _pass(self, *, seconds: float | None, scan=None) -> list[Path]:
+        """One pass over the library; returns the files it queued."""
+        queued: list[Path] = []
+
+        def submit(movie: Path) -> bool:
+            queued.append(movie)
+            return True
+
+        with (
+            patch.object(watch, "WATCH_LOCK_FILE", Path(self.tmp.name) / "watch.lock"),
+            patch.object(watch, "disk_free_bytes", return_value=1 << 40),
+            patch.object(watch, "find_handbrake", return_value="hb"),
+            patch.object(watch, "probe_duration_seconds", return_value=seconds),
+            patch.object(watch, "process_movie", side_effect=scan),
+        ):
+            db_file = Path(self.tmp.name) / "test.db"
+            watch.watch([self.root], None, once=True, db_file=db_file, submit=submit)
+        return queued
+
+    def test_a_new_file_that_cannot_be_read_is_a_failure(self) -> None:
+        """No job is queued for it, so no job can record it."""
+
+        def refused(movie, *args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        for scan, error in (
+            (lambda *a, **k: (None, "moov atom not found"), "moov atom not found"),
+            (lambda *a, **k: (None, None), "the file cannot be read"),
+            (refused, "[Errno 13] Permission denied"),
+        ):
+            with self.subTest(error):
+                self.connection.execute("DELETE FROM failures")
+                self.connection.commit()
+                self.assertEqual(self._pass(seconds=None, scan=scan), [])
+                files = ("A/S01E01.mkv", "B/S01E01.mkv")
+                self.assertCountEqual(self._open(), [(file, error) for file in files])
+
+    def test_a_file_that_is_too_short_now_has_no_open_failure(self) -> None:
+        """It was replaced, and nothing else decides about the new one."""
+        for movie in (self.movie, self.twin):
+            db.record_failure(self.connection, movie, "bad", encode_failed=True)
+        with patch.object(watch, "decide", return_value="'HandBrakeCLI' not found"):
+            self._pass(seconds=30.0)
+        self.assertEqual(len(self._open()), 2)
+        self.assertEqual(self._pass(seconds=30.0), [])
+        self.assertEqual(self._open(), [])
+
+    def test_a_database_that_cannot_be_written_does_not_end_the_watcher(self) -> None:
+        failing = sqlite3.OperationalError("database is locked")
+        with (
+            patch("shrinkray.db.clear_failure", side_effect=failing),
+            patch.object(watch, "log_error") as log_error,
+        ):
+            self._pass(seconds=30.0)
+        self.assertIn("database is locked", str(log_error.call_args_list))
 
 
 class TestTheJobs(FailuresCase):
@@ -545,6 +610,55 @@ class TestTheJobs(FailuresCase):
         self.assertEqual(state, "failed")
         self.assertEqual(self._open(), [])
 
+    def test_a_database_error_after_the_encode_is_no_files_failure(self) -> None:
+        """The encode is in its place, which also settles what failed before."""
+        finish = jobs.JobQueue.finish_stage
+
+        def locked(queue, job, result):
+            if result.get("encoded"):
+                raise sqlite3.OperationalError("database is locked")
+            finish(queue, job, result)
+
+        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        with patch.object(jobs.JobQueue, "finish_stage", locked):
+            self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.root / "A"]), "failed")
+        self.assertEqual(self._open(), [])
+        self.assertEqual(self.queue.all_jobs()[0].state.value, "failed")
+        self.assertTrue(retained_path_for(self.movie).exists())
+
+    def test_a_folder_that_can_never_be_encoded_in_is_a_failure(self) -> None:
+        """Another encoder in the folder goes away again; a folder without
+        write permission stays."""
+
+        def no_slot(movie, output, *args, **kwargs):
+            raise EncodeSlotUnavailableError("could not create the encode lock")
+
+        state = self._run(jobs.JobKind.ENCODE, [self.root / "A"], encode_with_quality=no_slot)
+        self.assertEqual(state, "done")
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "could not create the encode lock")])
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(len(self._open()), 1)
+
+    @unittest.skipIf(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "needs POSIX permission bits",
+    )
+    def test_an_output_folder_that_cannot_be_searched_is_a_failure(self) -> None:
+        """An output path that a rule refuses is none: that is a decision."""
+        out = Path(self.tmp.name) / "out"
+        (out / "A").mkdir(parents=True)
+        (out / "B").symlink_to(self.root)
+        (out / "A").chmod(0)
+        try:
+            self._run(jobs.JobKind.ENCODE, [self.root], output_dir=out)
+        finally:
+            (out / "A").chmod(0o755)
+        ((path, error),) = self._open()
+        self.assertEqual(path, "A/S01E01.mkv")
+        self.assertIn("cannot be inspected", error)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), [(path, error)])
+
     def test_a_leftover_that_cannot_be_removed_is_a_failure(self) -> None:
         """Not a file that is kept: nothing was there to keep."""
         out = Path(self.tmp.name) / "out"
@@ -742,11 +856,29 @@ class TestTheJobs(FailuresCase):
         self.assertEqual(self.queue.all_jobs()[-1].state, jobs.JobState.RUNNING)
 
     def test_a_cancelled_encode_is_no_failure(self) -> None:
-        def cancelled(movie, output, *args, **kwargs):
-            raise jobs.Cancelled()
+        def cancelled(movie, output, *args, cancel, **kwargs):
+            cancel.set()
+            raise jobs.Cancelled("cancelled")
 
-        self._run(jobs.JobKind.ENCODE, [self.movie], encode_with_quality=cancelled)
-        self.assertEqual(self._open(), [])
+        for watcher in (False, True):
+            state = self._run(
+                jobs.JobKind.ENCODE, [self.movie], watcher=watcher, encode_with_quality=cancelled
+            )
+            self.assertEqual(state, "cancelled")
+            self.assertEqual(self._open(), [])
+
+    def test_an_encode_that_a_full_disk_stops_is_a_failure(self) -> None:
+        """The engine ends it like a cancel, but nobody asked for one."""
+
+        def full(movie, output, *args, **kwargs):
+            raise jobs.Cancelled("cancelled: disk space exhausted")
+
+        state = self._run(jobs.JobKind.ENCODE, [self.root], encode_with_quality=full)
+        self.assertEqual(state, "cancelled")
+        disk_full = [("A/S01E01.mkv", "cancelled: disk space exhausted")]
+        self.assertEqual(self._open(), disk_full)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), disk_full)
 
 
 class TestTheSnapshot(FailuresCase):
