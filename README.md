@@ -56,7 +56,22 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > **Both shapes run today.** `encode` takes a file, a folder or a glob, and omitting the
 > output directory re-encodes **in place**: the verified output takes the source's own path
 > and the original is renamed aside and kept. No database is created unless you pass `--db`.
-> Naming an output directory instead writes a second copy there.
+> Naming an output directory instead writes a second copy there, mirroring the library's
+> folder structure below it (`lib/A/x.mkv` lands at `out/A/x.mkv`), so same-named files
+> never collide; a file already at an output path is kept, never overwritten — pass
+> `--overwrite` to re-encode it. Only an output that the database (`--db`) records for the same
+> file is replaced then. An AV1 file with the source's running time is most likely an earlier
+> output too, but could be a library file: it is renamed aside and kept as
+> `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
+> source is skipped. An encode that lost a track never takes the place of a file that is
+> there, and one whose source changed while it ran is discarded. If something removed the
+> source meanwhile, the encode can be the last copy: it is kept in the output directory as
+> `<name>.shrinkray-kept`, for you to rename or delete.
+> The output directory must lie outside the folder you encode: inside it, every file is
+> refused, because an output could land on another source. For a pattern, that folder is the
+> part before the first wildcard: `lib` for `lib/*/x.mkv`, and `/mnt` for `/mnt/Mov*/*.mkv`.
+> When one folder below the output directory cannot be used, its files are reported and the
+> run goes on with the others.
 
 ## What does it do?
 
@@ -257,7 +272,8 @@ other services keep their cores.
 # quality-measured, in place (the default: original renamed aside, kept)
 uv run shrinkray encode 'D:\Movies'
 
-# write a second copy into an output directory instead
+# write a second copy into an output directory instead (mirrored:
+# 'D:\Movies\A\x.mkv' lands at 'D:\Encoded\A\x.mkv')
 uv run shrinkray encode 'D:\Movies' 'D:\Encoded'
 
 # with options
@@ -276,7 +292,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--target-vmaf N` | quality floor, at most one decimal (default: `96`) |
 | `--probe-encoder-preset N` | the PROBES' encoder speed preset (default: the `handbrake.probe_encoder_preset` config value, shipped as `5`; SVT-AV1 speed -1 to 10, higher = faster (a lower preset is slower and compresses better); a measurement setting — changing it invalidates stored plans) |
 | `--encoder-preset N` | the FINAL encode's speed preset (default: the `handbrake.encoder_preset` config value, shipped as `5`; an output setting — the probes run `--probe-encoder-preset`) |
-| `--replace` | with an output directory: also swap the verified output into the source's path, renaming the original aside (never deleted). Implied when no output directory is given |
+| `--replace` | with an output directory: encode there, then swap the verified output into the path of the source, renaming the original aside (never deleted); no copy stays in the output directory, unless something else removed the source meanwhile: then the complete encode is kept there as `<name>.shrinkray-kept`. Implied when no output directory is given |
 | `--crop-samples N` | cropdetect windows for the sampled fallback detector (more samples can only shrink the crop) |
 | `--sample-count N` | the number of probe windows (default: unset — density from `quality.sample_every` applies; set `quality.sample_count` to pin a fixed number; plans stored under the old encode-mode fingerprint re-probe once) |
 | `--sample-every S` | seconds of runtime per probe window — the default (`quality.sample_every`, 240 s, i.e. one per 4 minutes); a configured `quality.sample_count` overrides it ([#526](https://github.com/bennischober/ShrinkRay/issues/526)) |
@@ -285,13 +301,14 @@ removed it: an unmeasured encode can take a library file's path).
 | `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
-| `--overwrite` | re-encode even if the output already exists |
+| `--overwrite` | re-encode even if the output already exists; an output the database records for the file is replaced, one that only looks like an earlier output is kept as `<name>.shrinkray-original`, any other file stays and the source is skipped |
 
 **Batch-safe, with a database:** with `--db` (or in the resident app) every
 finished encode is recorded, so an interrupted run skips its completed work on the
 next start, and movies whose quality target is unreachable (e.g. already-efficient
 HEVC) or that would not shrink are remembered — future runs do not re-probe them.
-A stateless run (no `--db`) records nothing and decides every file afresh.
+A stateless run (no `--db`) records nothing and decides every file afresh; with an output
+directory it skips the files whose output is already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
 when at least one file failed or the run was cancelled or aborted. A run that

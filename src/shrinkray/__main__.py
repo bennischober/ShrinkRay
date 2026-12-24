@@ -31,13 +31,20 @@ from shrinkray.config import (
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
-from shrinkray.engine.lock import guard_encodes, restore_interrupted_source, try_encode_slot
+from shrinkray.engine.lock import (
+    EncodeBusyError,
+    EncodeSlotUnavailableError,
+    guard_encodes,
+    restore_interrupted_source,
+    try_encode_slot,
+)
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.scan import (
     find_movies,
     get_category,
     get_name,
     human_size,
+    linked_sources,
     resolve_input_paths,
     scan_movies,
 )
@@ -65,10 +72,22 @@ if TYPE_CHECKING:
     from shrinkray.config import Conf
 
 from shrinkray.service import (
+    MirroredLayout,
+    TargetOccupied,
+    TargetUnreadable,
+    claim_target,
+    clear_interrupted,
+    clear_stale_partial,
     finished_movies,
+    occupied_reason,
+    output_slots,
+    partial_output_path,
+    publish_output,
     record_plan,
     record_quality_results,
+    removing_empty_folders,
     retained_states,
+    settle_partial,
 )
 
 app = typer.Typer(
@@ -290,7 +309,11 @@ def encode(
         False, "--dry-run", help="Show what would be encoded without encoding."
     ),
     overwrite: bool = typer.Option(
-        False, "--overwrite", help="Re-encode files even if the output already exists."
+        False,
+        "--overwrite",
+        help="Re-encode files even if the output already exists. Only an output the "
+        "database records for the same file is replaced; one that merely looks like an "
+        "earlier output is kept beside it as '<name>.shrinkray-original'.",
     ),
     quality: bool = typer.Option(
         True,
@@ -459,6 +482,22 @@ def encode(
         except FileNotFoundError as e:
             log_error(str(e))
             raise typer.Exit(1) from e
+        # where the encodes land below the output directory (issue #837), in
+        # two-folder mode only. A folder or glob mirrors under the resolved
+        # root (a glob's leading literal directory), and a linked file lands
+        # where the library shows it; a single FILE argument stands for itself:
+        # resolve_input_paths returns its parent as the root, and the parent
+        # would make the layout's inside-library guard refuse an output folder
+        # beside the source. library_root_of treats an existing file as its
+        # own folder, so the single-file target stays `output_dir / name`.
+        named_file = not any(char in path for char in "*?") and Path(path).is_file()
+        layout: MirroredLayout | None = None
+        if output_dir is not None:
+            layout = MirroredLayout.of(
+                output_dir,
+                [files[0] if named_file else root],
+                linked_sources(path, root, files, config.extensions, exclude=output_dir),
+            )
         _, movies, _ = scan_movies(
             root, config, connection=connection, exclude=output_dir, files=files, walked=walked
         )
@@ -495,6 +534,7 @@ def encode(
                 output_dir is None or replace,
                 in_place=output_dir is None,
                 cancel=cancel,
+                layout=layout,
             )
     finally:
         if connection is not None:
@@ -616,13 +656,15 @@ def _record_encodes(
     replace: bool = False,
     in_place: bool = False,
     cancel: "threading.Event | None" = None,
+    layout: MirroredLayout | None = None,
 ) -> None:
     """Runs the encoding and records the results in the database.
 
     Args:
         connection: The database connection.
         movies (list[Path]): The movie files to encode.
-        output_dir (Path): Directory for the encoded files.
+        output_dir (Path): Directory for the encoded files (each file at its
+            library-relative path below it in two-folder mode, issue #837).
         config (Conf): The config settings.
         dry_run (bool): Only show what would be encoded.
         overwrite (bool): Whether existing output files may be replaced.
@@ -639,6 +681,10 @@ def _record_encodes(
         in_place (bool): True when no output directory was given, so the
             directory the run writes into is its own private staging directory:
             nothing else ever locks it, and only each movie's folder is contended.
+        layout (MirroredLayout | None): Where each file lands below the output
+            directory (issue #837). None for an in-place run: its staging
+            directory sits inside the library, where the layout's guards would
+            refuse every file.
     """
     # one precedence for every entry point (issue #526): an explicit flag,
     # then quality.sample_count when set, then quality.sample_every (density,
@@ -648,12 +694,13 @@ def _record_encodes(
         sample_every, sample_count, None
     )
     from shrinkray.engine.pipeline import encode_with_quality
+    from shrinkray.tools.ffprobe import probe_duration_seconds
 
     # already encoded AND output still present? (unless --overwrite)
     # => batch resume: an interrupted run skips everything it finished before
     encoded_paths: set[str] = set()
     if not overwrite and not dry_run and connection is not None:
-        encoded_paths = finished_movies(connection, movies, output_dir)
+        encoded_paths = finished_movies(connection, movies, output_dir, layout)
 
     if not dry_run:
         encoded_count = 0
@@ -703,6 +750,8 @@ def _record_encodes(
                 quality_progress = _quality_progress_callback(progress, progress_task)
                 for i, movie in enumerate(movies, 1):
                     with file_scope(i, len(movies)):
+                        if layout is not None:
+                            clear_interrupted(connection, output_dir, layout, movie)
                         if str(movie) in encoded_paths:
                             log(f"Skipping '{movie.name}': already encoded (use --overwrite).")
                             skipped_count += 1
@@ -729,16 +778,62 @@ def _record_encodes(
                             bytes_before += size
                             bytes_after += size
                             continue
+                        # the mirrored target (issue #837): formed before any
+                        # probing, so a refused path costs no CRF search, and
+                        # the occupied rule is decided before a slot is held.
+                        # The flat name stays for in-place runs, where the
+                        # layout does not apply.
+                        target = output_dir / movie.name
+                        written = target
+                        if layout is not None:
+                            try:
+                                target = layout.target(movie)
+                            except ValueError as e:
+                                # a per-file refusal (a target inside the
+                                # library, a symlink or hardlink target): the
+                                # file is skipped, the run continues. A path
+                                # that cannot be read is a failure instead
+                                if isinstance(e, TargetUnreadable):
+                                    log_error(f"'{movie.name}' not encoded: {e}")
+                                    failed_count += 1
+                                else:
+                                    log_error(f"'{movie.name}' skipped: {e}")
+                                    skipped_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
+                            # the engine writes a partial name that is moved
+                            # onto the target once the encode is complete: a
+                            # failed or killed encode never stands at a name
+                            # the next run keeps as a finished output
+                            written = partial_output_path(target)
+                            if not overwrite and not replace:
+                                # the resident job's rule (issue #775): a file
+                                # at the target is kept, never written over.
+                                # Asked before any probing, and again under
+                                # the slot (claim_target). --replace writes
+                                # nothing at the target: it swaps from the
+                                # partial name
+                                reason = occupied_reason(connection, movie, target)
+                                if reason is not None:
+                                    log(f"Skipping '{movie.name}': {reason}")
+                                    skipped_count += 1
+                                    size = counted_size(movie)
+                                    bytes_before += size
+                                    bytes_after += size
+                                    continue
                         progress.update(
                             progress_task, description=f"Probing '{movie.name}'...", completed=0
                         )
                         # the slot is keyed on the MOVIE'S OWN DIRECTORY in place:
                         # the staging copy and the swap's two renames happen there,
                         # so it is the key the job and the watcher can agree on
-                        # (#379); two-directory mode keys on the output directory.
-                        # `--output-dir X --replace` writes into X and swaps into the
-                        # movie's folder, so BOTH are contended and both are taken
-                        # (in sorted path order, never nested per directory).
+                        # (#379); two-directory mode keys on the output directory
+                        # and the folder the file lands in (output_slots).
+                        # `--output-dir X --replace` also swaps into the movie's
+                        # folder, so that is contended and taken too (in sorted
+                        # path order, never nested per directory).
                         # one lock order, so two CLI runs cannot deadlock; the
                         # paths are RESOLVED before deduping, or two spellings of one
                         # directory (relative, a symlink) would take the same lock
@@ -749,15 +844,62 @@ def _record_encodes(
                             # excludes no one - only the movie's folder is contended
                             targets = [movie.parent.resolve()]
                         elif replace:
-                            targets = sorted({movie.parent.resolve(), output_dir.resolve()})
+                            targets = sorted(
+                                {movie.parent.resolve(), *output_slots(output_dir, target)}
+                            )
                         else:
-                            targets = [output_dir]
-                        with contextlib.ExitStack() as slots:
-                            for target in targets:
-                                slots.enter_context(guard_encodes(target, holder="encode-cli"))
+                            targets = output_slots(output_dir, target)
+                        with (
+                            removing_empty_folders(output_dir, target),
+                            contextlib.ExitStack() as slots,
+                        ):
+                            try:
+                                for slot_dir in targets:
+                                    slots.enter_context(
+                                        guard_encodes(slot_dir, holder="encode-cli")
+                                    )
+                            except EncodeBusyError as e:
+                                landing = target.parent.resolve()
+                                if slot_dir != landing or landing == output_dir.resolve():
+                                    raise
+                                # only the files of this one folder need it: a
+                                # name the output filesystem refuses, or another
+                                # run in there, must not end the whole run
+                                log_error(f"'{movie.name}' not encoded: {e}")
+                                if isinstance(e, EncodeSlotUnavailableError):
+                                    failed_count += 1
+                                else:
+                                    skipped_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
+                            if layout is not None:
+                                try:
+                                    if replace:
+                                        clear_stale_partial(movie, target)
+                                    else:
+                                        claim_target(connection, movie, target, overwrite=overwrite)
+                                except TargetOccupied as e:
+                                    log(f"Skipping '{movie.name}': {e}")
+                                    skipped_count += 1
+                                    size = counted_size(movie)
+                                    bytes_before += size
+                                    bytes_after += size
+                                    continue
+                                # before the slot is released, however the
+                                # encode ends; a published output is gone from
+                                # this name already
+                                slots.callback(
+                                    settle_partial,
+                                    movie,
+                                    written,
+                                    target,
+                                    probe_duration_seconds(movie),
+                                )
                             result = encode_with_quality(
                                 movie,
-                                output_dir / movie.name,
+                                written,
                                 target_vmaf=target_vmaf,
                                 min_saving_percent=config.min_saving_percent,
                                 db_file=db_file,
@@ -811,15 +953,43 @@ def _record_encodes(
                                         # a DECLINED swap clears it, because the encode
                                         # is then discarded with its staging directory
                                         final_output=movie if replace else None,
+                                        unmoved=layout is not None and not replace,
                                     )
                                 else:
                                     outcome = None
                                 swapped = True
+                                unmoved = False
+                                if layout is not None and not replace:
+                                    try:
+                                        reason = publish_output(
+                                            connection,
+                                            movie,
+                                            written,
+                                            target,
+                                            overwrite=overwrite,
+                                            encode_id=outcome.encode_id if outcome else None,
+                                            error=result.error,
+                                            input_size=result.input_size,
+                                            input_mtime=getattr(result, "input_mtime", None),
+                                        )
+                                    except OSError as e:
+                                        # hours of work are gone: a failure,
+                                        # where a file that is kept at the
+                                        # output path is a skip
+                                        reason = str(e)
+                                        unmoved = True
+                                    if reason is not None:
+                                        log_error(f"'{movie.name}': {reason}")
+                                        swapped = False
                                 if replace:
+                                    # straight from the partial name: an encode
+                                    # whose swap is declined or killed must not
+                                    # stand at the output name, where the next
+                                    # run would keep it and skip the source
                                     swapped = _swap_into_place(
                                         connection,
                                         movie,
-                                        output_dir / movie.name,
+                                        written,
                                         outcome.encode_id if outcome else None,
                                         error=result.error,
                                         input_size=result.input_size,
@@ -829,7 +999,11 @@ def _record_encodes(
                                 if swapped:
                                     encoded_count += 1
                                     bytes_after += result.output_size
-                                elif not movie.exists() and retained_path_for(movie).exists():
+                                elif (
+                                    replace
+                                    and not movie.exists()
+                                    and retained_path_for(movie).exists()
+                                ):
                                     # a swap whose move into place AND restore
                                     # both failed left the source's path empty
                                     # (the original survives only under its
@@ -840,6 +1014,9 @@ def _record_encodes(
                                     # skip below, as the job classifies it
                                     failed_count += 1
                                     left_missing += 1
+                                    bytes_after += result.input_size
+                                elif unmoved:
+                                    failed_count += 1
                                     bytes_after += result.input_size
                                 else:
                                     # a DECLINED swap keeps the source, exactly

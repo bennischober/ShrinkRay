@@ -173,11 +173,21 @@ the killed run's encode lock left to its heartbeat.
    file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
    `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
    only once recorded, never over a file that appeared there meanwhile: a failed
-   encode removes its partial. A killed encode's partial (a crash or power loss) is
-   removed when that file next reaches its encode; a file turned away before its
-   encode, or whose source is gone, leaves it as a hidden `.shrinkray-partial-*` file
+   encode removes its partial. If the source is gone by then, the encode can be
+   its last copy. Unless its length shows that it is cut off, it is renamed to
+   `<name>.shrinkray-kept` beside the output name (`<16 hex digits>.shrinkray-kept` if
+   that name is too long for the disk), and the log says so, also when the length could
+   not be read. ShrinkRay never deletes that file or takes it for an output: a file
+   that comes back at the source's path is encoded like any other. Rename it to use it, or
+   delete it. (If the disk refuses the rename, it keeps the partial name, the log says so,
+   and the next run that comes to that output name deletes it, also when it then skips the
+   file.) A killed encode's partial (a crash or power loss) is
+   removed when a run next comes to that file, also when it then skips the file, once
+   the dead run's encode lock has been silent for five minutes; until then the file
+   counts as busy. When the source is gone, or the output path itself is refused
+   (it is a link now, for example), it stays as a hidden `.shrinkray-partial-*` file
    that may be deleted by hand. A file
-   matching that file's last recorded encode that the run does not accept as
+   matching that file's recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at; when the source was replaced
    since its encode, the earlier output is kept too and the skip names the change and
@@ -190,7 +200,9 @@ the killed run's encode lock left to its heartbeat.
    encoded again only by the boot backlog (`app.auto_backlog`, which runs after the
    restored jobs) or by the watcher once the file changes.
    With the variable set the encodes write nothing under the library, not even an
-   encode lock file: they take the output folder's slot. The one exception is a swap
+   encode lock file: they take the slots of the output folder and of the subfolder the
+   output lands in, so a killed encode can leave a `.shrinkray_encode.lock` in either; an
+   encode into that folder takes it over once it has been silent for five minutes. The one exception is a swap
    an earlier in-place run left interrupted: putting that source back still happens
    in its own folder, under that folder's lock, whatever the variable says. A manual in-place
    `shrinkray encode` run on a writable library is therefore not coordinated with

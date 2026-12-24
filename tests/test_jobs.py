@@ -666,7 +666,7 @@ class TestJobs(unittest.TestCase):
             ) as engine,
             _patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: _NS(encoded=True, skipped=False, error=None),
+                lambda *a, **k: _NS(encoded=True, skipped=False, error=None, encode_id=None),
             ),
             _patch("shrinkray.server.jobs.cap_threads", return_value=1),
         ):
@@ -917,7 +917,7 @@ class TestJobs(unittest.TestCase):
             _patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=fake_encode),
             _patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: _NS(encoded=True, skipped=False, error=None),
+                lambda *a, **k: _NS(encoded=True, skipped=False, error=None, encode_id=None),
             ),
             _patch("shrinkray.server.jobs.cap_threads", return_value=1),
         ):
@@ -1071,7 +1071,7 @@ class TestJobs(unittest.TestCase):
             ),
             _patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: _NS(encoded=True, skipped=False, error=None),
+                lambda *a, **k: _NS(encoded=True, skipped=False, error=None, encode_id=None),
             ),
             _patch("shrinkray.server.jobs.cap_threads", return_value=1),
         ):
@@ -1186,7 +1186,7 @@ class TestJobs(unittest.TestCase):
             _patch("shrinkray.service.record_plan", lambda *a, **k: None),
             _patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: _NS(encoded=True, skipped=False, error=None),
+                lambda *a, **k: _NS(encoded=True, skipped=False, error=None, encode_id=None),
             ),
             _patch("shrinkray.server.jobs.cap_threads", return_value=1),
         ):
@@ -1334,7 +1334,7 @@ class TestJobs(unittest.TestCase):
             patch("shrinkray.engine.pipeline.encode_with_quality", fake_encode_with_quality),
             patch(
                 "shrinkray.service.record_quality_results",
-                lambda *a, **k: SimpleNamespace(encoded=True, skipped=False),
+                lambda *a, **k: SimpleNamespace(encoded=True, skipped=False, encode_id=None),
             ),
         ):
             result = jobs.execute_encode(job, self.connection, threading.Event())
@@ -1399,7 +1399,7 @@ class TestJobs(unittest.TestCase):
                 _patch("shrinkray.engine.pipeline.encode_with_quality", fake_encode),
                 _patch(
                     "shrinkray.service.record_quality_results",
-                    lambda *a, **k: _NS(encoded=True, skipped=False),
+                    lambda *a, **k: _NS(encoded=True, skipped=False, encode_id=None),
                 ),
                 _patch("shrinkray.config.load_config", return_value=config),
                 _patch("shrinkray.config.refresh_config", return_value=config),
