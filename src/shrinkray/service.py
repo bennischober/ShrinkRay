@@ -16,9 +16,10 @@ import shutil
 import sqlite3
 import stat
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from shrinkray import db
 from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET
@@ -29,6 +30,7 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
+from shrinkray.engine.scan import human_size
 from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
@@ -1415,8 +1417,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     """Checks the library's health: db reality vs disk reality.
 
     Composes existing primitives into one report (B6): dead paths,
-    soft-missing counters, encode rows whose output vanished, sources that
-    no longer probe cleanly, orphaned outputs (an encode row's output
+    soft-missing counters, encode rows whose output vanished, cataloged
+    encodes of recorded swaps whose size changed since that scan (the original
+    put back, the encode replaced or edited), sources that no longer probe cleanly, orphaned outputs (an encode row's output
     file whose source row is gone), the interrupted-swap states (issue
     #774) - a missing source with its retained original AND staging copy,
     and a staging copy silent past the scratch floor beside a present
@@ -1545,6 +1548,7 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
         # a present path whose claim is stale: a restored original (or an
         # out-of-place claim no file row can verify) is history, not a
         # vanished output - silence-only per the maintainer's decision.
+    findings.extend(_stale_catalog_findings(connection, rows))
     findings.extend(stale_scratch_findings())
     return findings
 
@@ -1591,6 +1595,132 @@ def _shell_quoted(path: Path, *, windows: bool) -> str:
     for quote in _POWERSHELL_SINGLE_QUOTES:
         text = text.replace(quote, quote * 2)
     return f"'{text}'"
+
+
+def _stale_catalog_findings(
+    connection: sqlite3.Connection, files: dict[str, sqlite3.Row]
+) -> list[DoctorFinding]:
+    """Reports restored originals and changed encodes no scan has read yet.
+
+    After a by-hand restore the file at the path is the original again while
+    the `files` row keeps the encode's size and codec (issue #790). The next
+    scan that reads the file corrects the row, and the finding ends with it:
+    from then on the ledger row is history, which doctor leaves alone (the
+    maintainer's decision on issue #706). An encode that was replaced or edited
+    is reported while the row still holds the swap's encode. Once a scan has
+    recorded another version, further changes to it are ordinary ones. Before
+    the first scan after the swap nothing is reported: the row still holds the
+    original, which is what a restore puts back.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        files (dict[str, sqlite3.Row]): The catalog rows by path.
+
+    Returns:
+        list[DoctorFinding]: At most one finding per swapped source.
+    """
+    findings: list[DoctorFinding] = []
+    newest: dict[str, sqlite3.Row] = {}
+    for swap in db.list_retained(connection):  # newest first
+        newest.setdefault(swap["source_path"], swap)
+    for source, swap in newest.items():
+        if source not in files:
+            continue
+        cataloged = int(files[source]["size"])
+        try:
+            size = os.stat(source).st_size
+        except OSError:
+            continue  # a missing source is the dead-path finding
+        restored = size == int(swap["size_before"])
+        # the original's size says "restored" whatever the catalog holds; any
+        # other file is only reported while the catalog claims the encode
+        if size == cataloged or not (restored or cataloged == int(swap["size_after"])):
+            continue
+        recorded, found = human_size(cataloged), human_size(size)
+        if recorded == found:  # a small edit disappears in the rounding
+            recorded, found = f"{cataloged} bytes", f"{size} bytes"
+        findings.append(
+            DoctorFinding(
+                movie=source,
+                issue=(
+                    "original restored, catalog not updated yet"
+                    if restored
+                    else "file changed since its encode was cataloged"
+                ),
+                detail=(
+                    f"catalog: {recorded}, on disk: {found}; "
+                    "the next scan that can read this file corrects the catalog: a plan run on it with "
+                    "--db, or the resident app on one of its next passes (at its next start "
+                    "at the latest), which encodes the file again if it is still eligible"
+                ),
+            )
+        )
+    return findings
+
+
+@dataclass(frozen=True)
+class RetainedState:
+    """One retained-ledger row and what the disk says about its original.
+
+    Attributes:
+        row (sqlite3.Row): The ledger row.
+        status (str): "held" (the original this row describes is on disk),
+            "gone" (nothing is at its path), "superseded" (the original there
+            belongs to a newer swap of the same file) or "unchecked" (the path
+            cannot be read).
+        size (int): The bytes the row's original holds on disk; 0 unless held.
+        error (str | None): Why the path could not be read, or None.
+    """
+
+    row: sqlite3.Row
+    status: Literal["held", "gone", "superseded", "unchecked"]
+    size: int = 0
+    error: str | None = None
+
+
+def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
+    """Checks retained-ledger rows against the disk (issue #790).
+
+    The ledger only grows, so it says what was kept, not what is still held.
+    The retained name derives from the source's name: a file that was encoded,
+    restored and encoded again has several rows for one path, and the file
+    there belongs to the newest. An unmounted share reads like deleted files
+    (the path does not exist); only a path the system refuses to read is
+    "unchecked". One stat per path, which a slow share can hold up: a caller
+    that shares its database connection reads the rows first and calls this
+    after releasing it.
+
+    Args:
+        rows (Iterable[sqlite3.Row]): The ledger rows, newest first
+            (`db.list_retained`).
+
+    Returns:
+        list[RetainedState]: One entry per row, in the same order.
+    """
+    states: list[RetainedState] = []
+    newest: dict[str, RetainedState] = {}
+    for row in rows:
+        path = row["retained_path"]
+        current = newest.get(path)
+        if current is not None:
+            # only a file that is there can belong to the newer swap; with
+            # nothing (or nothing readable) at the path, both rows lack it
+            status = "superseded" if current.status == "held" else current.status
+            states.append(RetainedState(row, status, error=current.error))
+            continue
+        try:
+            size = os.stat(path).st_size
+        except (FileNotFoundError, NotADirectoryError):
+            state = RetainedState(row, "gone")
+        except OSError as e:
+            state = RetainedState(row, "unchecked", error=e.strerror or str(e))
+        else:
+            # the size there, not the recorded one: a run without a database
+            # leaves an original at this name that no row describes
+            state = RetainedState(row, "held", size=size)
+        newest[path] = state
+        states.append(state)
+    return states
 
 
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:

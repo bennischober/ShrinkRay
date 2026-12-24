@@ -824,6 +824,27 @@ def convert_unit(size_in_bytes: int, unit: SIZE_UNIT) -> float:
         return size_in_bytes
 
 
+def human_size(size_in_bytes: int) -> str:
+    """Renders a byte count in the largest unit that keeps it readable.
+
+    convert_unit converts to a unit the caller passes; this wrapper chooses
+    it (issue #790: a sub-5 MB original read "0.00 GB").
+
+    Args:
+        size_in_bytes (int): The size in bytes.
+
+    Returns:
+        str: The size with its unit, e.g. "800 B", "2.00 MB", "3.00 GB".
+    """
+    if size_in_bytes < 1024:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.BYTES)} B"
+    if size_in_bytes < 1024**2:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.KB):.2f} KB"
+    if size_in_bytes < 1024**3:
+        return f"{convert_unit(size_in_bytes, SIZE_UNIT.MB):.2f} MB"
+    return f"{convert_unit(size_in_bytes, SIZE_UNIT.GB):.2f} GB"
+
+
 def timestr_to_int(time: str | None) -> int:
     """Converts a 'HH:MM:SS' string into seconds.
 

@@ -21,6 +21,17 @@ class TestScanTimeAndUnitHelpers(unittest.TestCase):
         self.assertEqual(convert_unit(1073741824, SIZE_UNIT.GB), 1)
         self.assertEqual(convert_unit(123, SIZE_UNIT.BYTES), 123)
 
+    def test_human_size_chooses_a_fitting_unit(self):
+        """Issue #790: sizes print in a unit that fits the value - a sub-5 MB
+        original must not read "0.00 GB". The wrapper chooses the unit and
+        convert_unit converts to it."""
+        from shrinkray.engine.scan import human_size
+
+        self.assertEqual(human_size(123), "123 B")
+        self.assertEqual(human_size(1024), "1.00 KB")
+        self.assertEqual(human_size(2 * 1024 * 1024), "2.00 MB")
+        self.assertEqual(human_size(3 * 1024**3), "3.00 GB")
+
     def test_timestr_to_int(self):
         from shrinkray.engine.scan import timestr_to_int
 
