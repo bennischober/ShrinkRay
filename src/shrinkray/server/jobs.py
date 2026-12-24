@@ -27,6 +27,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from shrinkray import db
 from shrinkray.config import Conf, encode_window_open, refresh_config
 from shrinkray.engine.pause import read_pending_cancel_requests, remove_cancel_request
 from shrinkray.engine.pipeline import cap_threads
@@ -73,7 +74,7 @@ def partial_output_path(target: Path) -> Path:
 # Stage rows (#602) never count against this cap — a folder job writes up to
 # three per file, so a long run would push its own row out with them — they
 # are pruned by age instead (issue #799). The watcher's one-file jobs are
-# counted on their own, and those whose file failed on their own again.
+# counted on their own.
 JOB_RETENTION = 100
 
 # how much result data the job list carries of one kind and state of run. A run
@@ -89,8 +90,8 @@ ProgressCallback = Callable[[dict], None]
 # how long a terminated per-file stage row stays (issue #799): stage rows are
 # the folder job's own work, so they are kept by AGE, not by the retention
 # cap — this many hours after they ended the next terminal write deletes them,
-# and the history window stops serving them too. A failed one is kept by count
-# instead: the run calls its file skipped, so nothing else says that it failed.
+# and the history window stops serving them too. What failed in them stays known
+# without them (db.record_failure).
 STAGE_RETENTION_HOURS = 24
 
 # how often the cancel-request poller looks at the data folder. It is its own
@@ -640,11 +641,9 @@ class JobQueue:
     def _newest_finished(self, limit: int) -> list[int]:
         """Returns the finished jobs the history keeps, stage rows aside.
 
-        The runs, the watcher's one-file jobs, and those of them whose file
-        failed (`isFailedOutcome` in the dashboard) each have the limit for
-        themselves. A first start queues hundreds of one-file jobs behind the
-        boot backlog's folder run (#780), and a failed encode ends its job as
-        done, with nothing else that says so.
+        The runs and the watcher's one-file jobs each have the limit for
+        themselves, because a first start queues hundreds of the latter behind
+        the boot backlog's folder run (#780).
 
         Args:
             limit (int): How many of each to return, the newest ones.
@@ -657,15 +656,7 @@ class JobQueue:
                 """
                 SELECT id FROM (
                     SELECT id, ROW_NUMBER() OVER (
-                               PARTITION BY CASE
-                                   WHEN json_extract(payload, '$.watcher') IS NULL THEN 'run'
-                                   WHEN state = 'failed'
-                                     OR json_extract(result, '$.outcomes[0].state') = 'failed'
-                                     OR instr(json_extract(result, '$.outcomes[0].error'),
-                                              'declined')
-                                   THEN 'failed file'
-                                   ELSE 'file'
-                               END
+                               PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
                                ORDER BY id DESC
                            ) AS position
                       FROM jobs
@@ -688,8 +679,7 @@ class JobQueue:
         the only place its per-file outcomes live, in the same step that ends
         it (issue #799). Stage rows instead age out:
         ``STAGE_RETENTION_HOURS`` after they ended they are deleted here and
-        stop being served by ``all_jobs``; of the failed ones the newest
-        ``JOB_RETENTION`` stay whatever their age. The table's whole content is the
+        stop being served by ``all_jobs``. The table's whole content is the
         UI's job trail (the DETAIL expansions, retry affordances, run
         outcomes) — nothing outside the app reads it, and the library's own
         history lives in ``encodes``/``files``, not here.
@@ -708,15 +698,10 @@ class JobQueue:
                 """
                 DELETE FROM jobs
                  WHERE stage = 1
-                   AND (
-                       (state IN ('done', 'cancelled', 'interrupted') AND finished_at < ?)
-                       OR (state = 'failed' AND id NOT IN (
-                           SELECT id FROM jobs WHERE stage = 1 AND state = 'failed'
-                            ORDER BY id DESC LIMIT ?
-                       ))
-                   )
+                   AND state IN ('done', 'failed', 'cancelled', 'interrupted')
+                   AND finished_at < ?
                 """,
-                (stage_cutoff(), JOB_RETENTION),
+                (stage_cutoff(),),
             )
 
     def fail(self, job: Job, error: str) -> None:
@@ -1051,22 +1036,20 @@ class JobQueue:
 
         Every running and queued row is returned: live work is never history,
         so it neither falls out of the window nor uses up its limit (issue
-        #799). Of the terminated rows, runs, the watcher's one-file jobs, the
-        per-file stage rows (#602) and the failed ones among these two each
-        get the limit for themselves, so only newer runs push a run out, and
-        only newer failures one of these.
-        The stage rows that did not fail are the newest ones inside the age
-        window the retention prune deletes them at; they are bounded too,
-        because a folder run writes them per file: unbounded, one pass over a
-        large library would put thousands of rows into every snapshot.
+        #799). Of the terminated rows, runs, the watcher's one-file jobs and
+        the per-file stage rows (#602) each get the limit for themselves, so
+        only newer runs push a run out. The stage rows are the newest ones
+        inside the age window the retention prune deletes them at; they are
+        bounded too, because a folder run writes them per file: unbounded, one
+        pass over a large library would put thousands of rows into every
+        snapshot.
 
         It reads no run's results: the dashboard's poll asks here first, and
         those of the kept runs are many megabytes on a large library.
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
-                one-file jobs that failed, of its other terminated ones, of
-                failed stage rows, and of the other terminated stage rows, to
+                terminated one-file jobs, and of terminated stage rows, to
                 return; below 1 none are.
 
         Returns:
@@ -1083,17 +1066,13 @@ class JobQueue:
                     OR id IN (SELECT value FROM json_each(?))
                     OR id IN (
                         SELECT id FROM jobs
-                         WHERE stage = 1 AND state NOT IN ('queued', 'running', 'failed')
+                         WHERE stage = 1 AND state NOT IN ('queued', 'running')
                            AND finished_at >= ?
-                         ORDER BY id DESC LIMIT ?
-                    )
-                    OR id IN (
-                        SELECT id FROM jobs WHERE stage = 1 AND state = 'failed'
                          ORDER BY id DESC LIMIT ?
                     )
                  ORDER BY id DESC
                 """,
-                (json.dumps(self._newest_finished(limit)), stage_cutoff(), limit, limit),
+                (json.dumps(self._newest_finished(limit)), stage_cutoff(), limit),
             ).fetchall()
         return [(int(row["id"]), str(row["state"])) for row in rows]
 
@@ -1453,6 +1432,11 @@ def execute_plan(
     movies = resolve_movies(payload, config, connection=connection, db_file=_db_file_of(connection))
 
     plans: list[dict] = []
+
+    def failed(movie: Path, stage: str, error: Exception) -> None:
+        db.record_failure(connection, movie, stage, str(error))
+        plans.append({"movie": movie.name, "state": "error", "error": str(error)})
+
     total = len(movies)
     for index, movie in enumerate(movies):
         if cancel.is_set():
@@ -1474,7 +1458,7 @@ def execute_plan(
         try:
             stability = check_stability(movie)
         except OSError as e:
-            plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+            failed(movie, "plan", e)
             continue
         if not stability.settled:
             # the reason comes from the witness itself (#587's review): the
@@ -1483,8 +1467,7 @@ def execute_plan(
             # reports a decided skip as "skip" with a reason, and the
             # dashboard matches only "skip" for plans (a "skipped" entry
             # renders as the red failed chip and reads as planned on the
-            # detail page), so the witness's skip is a "skip" too; "undecided"
-            # tells it from a decided one (issue #799)
+            # detail page), so the witness's skip is a "skip" too
             log(f"Plan for '{movie.name}': skip ({stability.not_settled_reason})")
             plans.append(
                 {
@@ -1495,7 +1478,6 @@ def execute_plan(
                     "estimated_size": 0,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
-                    "undecided": True,
                 }
             )
             continue
@@ -1539,7 +1521,7 @@ def execute_plan(
                     )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, "decision", e)
                 continue
             queue.finish_stage(
                 decision_row,
@@ -1563,7 +1545,7 @@ def execute_plan(
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
-                    plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                    failed(movie, "plan", e)
                     continue
                 plans.append(
                     {
@@ -1624,7 +1606,7 @@ def execute_plan(
                 raise
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(search_row, str(e))
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, "crf-search", e)
                 continue
             stage_source, stage_measured_at = progress_provenance(
                 result.probes,
@@ -1679,7 +1661,7 @@ def execute_plan(
                         sample_seconds=sample_seconds,
                     )
             except (RuntimeError, FileNotFoundError) as e:
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, "plan", e)
                 continue
         # persist the decision for later encodes ("quicksave"): chosen CRF
         # AND skip verdicts short-circuit a future encode's probing when
@@ -1694,7 +1676,7 @@ def execute_plan(
         try:
             record_plan(connection, movie, result, config)
         except (RuntimeError, FileNotFoundError) as e:
-            plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+            failed(movie, "plan", e)
             continue
         entry = {
             "movie": movie.name,
@@ -1873,8 +1855,6 @@ def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: P
             itself for a row without one), or None when the file at `target`
             is not that encode.
     """
-    from shrinkray import db
-
     file_row = db.get_file_by_path(connection, movie)
     if file_row is None or not db.has_output_for_latest_encode(
         connection, int(file_row["id"]), target
@@ -1898,8 +1878,6 @@ def _source_change(connection: sqlite3.Connection, movie: Path) -> str | None:
         str | None: "<now> bytes now, <then> when encoded", or None when the
             size is the encoded one or cannot be read.
     """
-    from shrinkray import db
-
     file_row = db.get_file_by_path(connection, movie)
     latest = db.get_latest_encode(connection, int(file_row["id"])) if file_row else None
     try:
@@ -2161,6 +2139,7 @@ def _encode_measured(
         config = refresh_config()
         apply_reloaded_config(config)
         if str(movie) in encoded_paths:
+            db.clear_failure(connection, movie)
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
             continue
         # the completeness witness (issues #437, #479, #586): the boot
@@ -2259,6 +2238,7 @@ def _encode_measured(
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
+                db.record_failure(connection, movie, "decision", str(e))
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             queue.finish_stage(
@@ -2334,6 +2314,7 @@ def _encode_measured(
                     raise
                 except (RuntimeError, FileNotFoundError) as e:
                     queue.fail_stage(search_row, str(e))
+                    db.record_failure(connection, movie, "crf-search", str(e))
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                     continue
                 stage_source, stage_measured_at = progress_provenance(
@@ -2463,8 +2444,6 @@ def _encode_measured(
                             partial_output, target, overwrite=bool(payload.get("overwrite"))
                         )
                         if reason is not None:
-                            from shrinkray import db
-
                             # the row must not claim an output that is not
                             # there; clearing the path is the discard
                             if outcome.encode_id is not None:
@@ -2544,6 +2523,7 @@ def _encode_measured(
             # folder job fails too, and the row carries the same reason
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
+            db.record_failure(connection, movie, "encode", str(e))
             raise
         if queue is not None and encode_row is not None:
             queue.finish_stage(
@@ -2572,6 +2552,10 @@ def _encode_measured(
             "error": (declined_error if declined else result.error),
         }
         outcomes.append(entry)
+        # lost work, by the dashboard's definition (`isFailedOutcome`)
+        if entry["state"] == "failed" or (in_place and declined):
+            reason = declined_error or result.error or "the encode failed"
+            db.record_failure(connection, movie, "encode", reason)
         if progress:
             progress(
                 progress_event(
@@ -2921,6 +2905,12 @@ class JobWorker:
             )
             failure = f"{type(e).__name__}: {e}"
             self.queue.fail(job, failure)
+            if job.payload.get("watcher"):
+                # a one-file job that fails is that file's failure, also when
+                # it never got to the file's first stage
+                db.record_failure(
+                    self.connection, Path(job.payload["paths"][0]), job.kind.value, failure
+                )
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary
             # (issue #681): a failed commit restores the job and re-raises, so

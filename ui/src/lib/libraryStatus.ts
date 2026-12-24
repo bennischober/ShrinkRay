@@ -8,8 +8,8 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, pathKey, type Job, type JobOutcome, type Movie } from './api'
-import { absolute, bytes, crf, isFailedOutcome, isStageRow, reasonText, vmaf } from './format'
+import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
+import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
 /** The one status a library row can carry. The keys are the Status
@@ -49,9 +49,6 @@ export interface LibraryStatusContext {
    * that outcome failed (the page resolves it with `isFailedOutcome`,
    * issue #665) — a newer success or skip supersedes an older failure. */
   failedReason?: string | null
-  /** When the run that reported `failedReason` ended; null when a stopped
-   * run goes on: it still carries the outcomes from before the stop. */
-  failedAt?: string | null
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
 }
@@ -68,13 +65,10 @@ export interface LibraryStatusContext {
  *    lost work (issue #625), not as a failure or a measurement, and this
  *    check runs before the job trail's failed outcome so the one event
  *    never reads twice;
- * 5. the job trail's newest outcome for this title, when it failed and
- *    no encode record is newer — the trail is newest-first, so a newer
- *    success or skip supersedes an older failure (a failed-then-encoded
- *    title reads its real state, issue #752 round 1). The record is asked
- *    too because the trail has gaps: the watcher's jobs have a cap of
- *    their own, so the job that encoded the file can be gone while the
- *    older run that failed is still listed (issue #799);
+ * 5. the job trail's newest outcome for this title, when it failed —
+ *    the trail is newest-first, so a newer success or skip supersedes
+ *    an older failure (a failed-then-encoded title reads its real
+ *    state, issue #752 round 1);
  * 6. a stored plan that is not stale — a stale plan's prediction no longer
  *    holds (the file's mtime moved), so it reads as undecided;
  * 7. the encode record itself (a skip, or an applied encode);
@@ -107,11 +101,7 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
       detail: encode.crf != null ? `CRF ${crf(encode.crf)}` : undefined,
     }
   }
-  // a run that is not over tries the file again, so its old outcome says
-  // less than any record
-  const encodedSince =
-    encode?.encoded_at != null && (ctx.failedAt == null || encode.encoded_at >= ctx.failedAt)
-  if (ctx.failedReason && !encodedSince) {
+  if (ctx.failedReason) {
     return { key: 'failed', text: `Failed — ${reasonText(ctx.failedReason)}` }
   }
   const plan = movie.plan
@@ -164,170 +154,6 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
   untouched: 'Not yet decided',
 }
 
-/** A path's file name, which is all a per-file entry of a job carries. */
-export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
-
-const normPath = (path: string): string => path.replace(/[\\/]+/g, '/').toLowerCase()
-
-/** A row of the job list whose failure still needs the operator, and why. */
-export interface OpenFailure {
-  job: Job
-  error: string
-}
-
-interface DecidingRun {
-  kind: string
-  started: string
-  /** what the run went over */
-  roots: string[]
-  /** the files it found, by name: how many have the name, and whether it left
-   * one of them without a decision */
-  found: Map<string, { count: number; undecided: boolean }>
-}
-
-/** The finished runs whose results are listed. One that found no file says
- * nothing about any: the media folder may not have been mounted yet. Nor does
- * one turned away as a whole: its entries name its own paths. A scan's result
- * has no entries, only the number of files. A file that an encode run skipped was decided about only if a
- * record says so (it may have been busy), a plan's entry says itself that it
- * left the file undecided, and an entry with an error is no decision. */
-function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
-  const runs: DecidingRun[] = []
-  for (const job of jobs) {
-    const r = job.result as {
-      outcomes?: JobOutcome[]
-      plans?: JobOutcome[]
-      movies?: number
-    } | null
-    const entries = r?.outcomes ?? r?.plans ?? []
-    const files = r?.movies ?? entries.length
-    if (job.state !== 'done' || !job.started_at || files === 0) continue
-    const roots = jobPaths(job).map(pathKey)
-    if (entries.some((o) => o.movie === '*' || roots.includes(pathKey(o.movie)))) continue
-    const found: DecidingRun['found'] = new Map()
-    for (const o of entries) {
-      const undecided = o.undecided || o.state === 'skipped' || o.state === 'error'
-      const same = found.get(fileKey(o.movie))
-      found.set(fileKey(o.movie), {
-        count: (same?.count ?? 0) + 1,
-        undecided: undecided || same?.undecided === true,
-      })
-    }
-    runs.push({ kind: job.kind as string, started: job.started_at, roots, found })
-  }
-  return runs
-}
-
-/** Whether `run` failed because `row`, a stage of one of its files, raised: the
- * row ended while it ran, and its own error is the row's with the exception's
- * type in front. The worker runs one job at a time. */
-function endedBy(run: Job, row: Job): boolean {
-  return (
-    run.started_at != null &&
-    run.finished_at != null &&
-    row.finished_at != null &&
-    run.started_at <= row.finished_at &&
-    row.finished_at <= run.finished_at &&
-    (run.error ?? '').endsWith(`: ${row.error ?? ''}`)
-  )
-}
-
-/** The failures nothing has settled since, one row per file (issue #799: a run
- * stays listed until 100 newer ones have finished, long after the next run
- * encoded the file or failed on it again).
- *
- * A newer run of the same kind over the same folder decides again about every
- * file it finds there, so it settles what failed before it started: a file that
- * fails again has a newer row. For a decision or a search that failed, a plan
- * or an encode run does. A file that run left undecided stays open, and so does
- * one it did not find while the library has it: the folder could not be read,
- * or the library still waits for the file to come back (three scans, which one
- * start of the app can make). Without such a run, an
- * encode record from after the failure settles it; a discarded encode is lost
- * work itself and settles nothing. Of the open failures of one file only the
- * newest counts, and of the runs that failed as a whole the newest of its kind
- * over a folder. An encode that raised ends its run: its own row, which names
- * the file, stands for both. A stage row names its file by path, an outcome by
- * file name: titles that share the name count as one there, settled when all
- * are. */
-export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
-  const titles = new Map<string, { id: string; settled: string }>()
-  const pathsByName = new Map<string, string[]>()
-  for (const m of movies) {
-    const settled = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
-    const own = { id: pathKey(m.path), settled }
-    titles.set(own.id, own)
-    const name = fileKey(m.path)
-    const paths = pathsByName.get(name) ?? []
-    paths.push(own.id)
-    pathsByName.set(name, paths)
-    const shared = titles.get(name)
-    titles.set(
-      name,
-      shared ? { id: name, settled: settled < shared.settled ? settled : shared.settled } : own,
-    )
-  }
-  const runs = decidingRuns(jobs)
-  const wentOver = (run: DecidingRun, path: string): boolean =>
-    run.roots.some((root) => `${path}/`.startsWith(`${root}/`))
-  const settles = (run: DecidingRun, name: string): boolean => {
-    const { count, undecided } = run.found.get(name) ?? { count: 0, undecided: false }
-    const known = (pathsByName.get(name) ?? []).filter((path) => wentOver(run, path))
-    return !undecided && count >= known.length
-  }
-  const newerRunsOver = (job: Job): DecidingRun[] => {
-    const paths = jobPaths(job).map(pathKey)
-    const kinds = isStageRow(job) && job.kind !== 'encode' ? ['plan', 'encode'] : [job.kind]
-    return runs.filter(
-      (run) =>
-        kinds.includes(run.kind) &&
-        job.finished_at != null &&
-        run.started > job.finished_at &&
-        paths.length > 0 &&
-        paths.every((path) => wentOver(run, path)),
-    )
-  }
-  const reported = new Set<string>()
-  const namedByRow = new Set<Job>()
-  const open: OpenFailure[] = []
-  for (const job of jobs) {
-    if (namedByRow.has(job)) continue
-    const newer = newerRunsOver(job)
-    let failed: { file: string; error: string }[] = []
-    if (job.state === 'failed') {
-      const paths = jobPaths(job)
-      failed = (paths.length > 0 ? paths : ['']).map((path) => ({
-        file: pathKey(path),
-        error: job.error ?? '',
-      }))
-    } else if (job.state === 'done') {
-      const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
-      failed = outcomes
-        .filter(isFailedOutcome)
-        .map((o) => ({ file: fileKey(o.movie), error: o.error ?? '' }))
-    }
-    let error: string | null = null
-    for (const f of failed) {
-      if (newer.some((run) => settles(run, fileKey(f.file)))) continue
-      // a run over a folder is one failure per kind of run
-      const title = titles.get(f.file) ?? {
-        id: job.state === 'failed' && !isStageRow(job) ? `${job.kind} ${f.file}` : f.file,
-        settled: '',
-      }
-      if (job.finished_at != null && title.settled >= job.finished_at) continue
-      if (isStageRow(job)) {
-        const run = jobs.find((other) => endedBy(other, job))
-        if (run) namedByRow.add(run)
-      }
-      if (reported.has(title.id)) continue
-      reported.add(title.id)
-      error ??= f.error
-    }
-    if (error !== null) open.push({ job, error })
-  }
-  return open
-}
-
 /** The job-trail context the status derivation reads, resolved once for
  * a whole job list (the library page builds it per poll; the title page
  * reads the single entry it needs from the same maps — one derivation,
@@ -336,14 +162,13 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** movie name (the server's outcomes and titles do not agree on it yet,
-   * issue #801) → the newest outcome, when it FAILED (a newer success or
-   * skip supersedes an older failure, issue #665): its raw reason and the
-   * end of its run, as `libraryStatus` takes them */
-  failures: Map<string, Pick<LibraryStatusContext, 'failedReason' | 'failedAt'>>
+  /** movie name → the newest FAILED outcome's raw reason (a newer
+   * success or skip supersedes an older failure, issue #665) */
+  failedReasons: Map<string, string>
 }
 
 export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
+  const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
   // the queue's line order is creation order (the job id): a queued job's
   // position is 1 + the queued jobs created before it — the trail's
   // newest-first order cannot carry it
@@ -353,7 +178,7 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
     .sort((a, b) => (a.id as number) - (b.id as number))
     .forEach((j, i) => {
       for (const p of jobPaths(j)) {
-        const key = normPath(p)
+        const key = norm(p)
         if (!queuedPositions.has(key)) queuedPositions.set(key, i + 1)
       }
     })
@@ -361,7 +186,7 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
   // reads: the trail is newest-first, so the first hit per name is the
   // newest (issue #665) — a title that failed once and was later encoded
   // or skipped shows its real state, not the superseded failure
-  const newest = new Map<string, { failed: boolean; reason: string; at: string | null }>()
+  const newest = new Map<string, { failed: boolean; reason: string }>()
   for (const job of jobs) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
@@ -372,15 +197,12 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
       newest.set(o.movie, {
         failed: isFailedOutcome(o),
         reason: o.error ?? o.reason ?? 'the encode failed',
-        at: job.finished_at ?? null,
       })
     }
   }
-  const failures: JobStatusContexts['failures'] = new Map()
-  for (const [name, o] of newest) {
-    if (o.failed) failures.set(name, { failedReason: o.reason, failedAt: o.at })
-  }
-  return { queuedPositions, failures }
+  const failedReasons = new Map<string, string>()
+  for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
+  return { queuedPositions, failedReasons }
 }
 
 /** The density chip class (tokens.css) each status renders as. `discarded`

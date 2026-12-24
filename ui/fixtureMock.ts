@@ -3,8 +3,7 @@ import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { busy, busyCached, busyHistory, huge } from './fixtures/generated.js'
 import { FIXTURES, type Fixture } from './src/lib/fixtures.js'
-import type { JobOutcome } from './src/lib/api.js'
-import { isFailedOutcome, isStageRow } from './src/lib/format.js'
+import { isStageRow } from './src/lib/format.js'
 
 /** The server's stage-row age window (issue #799): a terminated per-file
  * stage row is served for this many hours, then it is gone — the same
@@ -16,11 +15,11 @@ const STAGE_RETENTION_HOURS = 24
 const SERVED_RESULT_BYTES = 512 * 1024
 
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
- * fixtures: finished runs, the watcher's one-file jobs that failed, its other
- * finished ones, failed stage rows and the other finished stage rows inside the
- * age window each get the limit for themselves, and every running or queued row comes on top — so the running
- * folder job can never drop out of a page the way it dropped out of the
- * resident app's 100-row window. A naive first-N slice would reproduce
+ * fixtures: finished runs, the watcher's finished one-file jobs and the
+ * finished stage rows inside the age window each get the limit for themselves,
+ * and every running or queued row comes on top — so the running folder job can
+ * never drop out of a page the way it dropped out of the resident app's 100-row
+ * window. A naive first-N slice would reproduce
  * exactly that crowd-out inside the fixture. An older run comes without its
  * results once the newer ones of its kind and state hold enough of them. The input is
  * the fixture's jobs array in any order; the output is newest-id first, every
@@ -48,14 +47,9 @@ export function jobsWindow<
   const live = (job: T) => job.state === 'running' || job.state === 'queued'
   const youngStage = (job: T) => {
     const finished = finishedMs(job)
-    return isStageRow(job) && job.state !== 'failed' && finished !== null && finished >= cutoff
+    return isStageRow(job) && finished !== null && finished >= cutoff
   }
   const fromWatcher = (job: T) => job.payload.watcher != null
-  const fileFailed = (job: T) => {
-    const outcomes = (job.result as { outcomes?: JobOutcome[] } | null | undefined)?.outcomes ?? []
-    return job.state === 'failed' || outcomes.some(isFailedOutcome)
-  }
-  const oneFile = jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))
   // the newest `limit` rows of a kind, ranked by id like the server's
   // ORDER BY id DESC; a non-positive limit is an empty window
   const newest = (rows: T[]) =>
@@ -63,10 +57,8 @@ export function jobsWindow<
   const windowIds = new Set(
     [
       ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
-      ...newest(oneFile.filter(fileFailed)),
-      ...newest(oneFile.filter((job) => !fileFailed(job))),
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
       ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
-      ...newest(jobs.filter((job) => job.state === 'failed' && isStageRow(job))),
     ].map((job) => job.id),
   )
   const kept = new Map<number, T>()
@@ -300,6 +292,7 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
               jobs: sent.has(jobsTag)
                 ? null
                 : jobsWindow(fixture.jobs, Number(url.searchParams.get('jobs_limit') ?? 100)),
+              failures: sent.has(jobsTag) ? null : fixture.failures,
               jobs_etag: jobsTag,
               library: sent.has(libraryTag) ? null : library,
               library_etag: libraryTag,

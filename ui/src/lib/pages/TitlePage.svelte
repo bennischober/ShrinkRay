@@ -103,7 +103,7 @@
       runningStage: runningProgress?.stage ?? null,
       queuedHere: jobCtx.queuedPositions.has(normPath(movie.path)),
       queuedPosition: jobCtx.queuedPositions.get(normPath(movie.path)) ?? null,
-      ...jobCtx.failures.get(movie.name),
+      failedReason: jobCtx.failedReasons.get(movie.name) ?? null,
     }),
   )
   const statusWord = $derived(STATUS_WORDS[status.key])

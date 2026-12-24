@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   failedOutcomeNote,
+  failedRuns,
   isFailedOutcome,
   humanizeError,
   isAuthFailure,
@@ -49,6 +50,32 @@ describe('jobPaths (issue #100 regression)', () => {
 
   it('returns empty for a payload without targets', () => {
     expect(jobPaths(job({ payload: {} }))).toEqual([])
+  })
+})
+
+describe('failedRuns (issue #799)', () => {
+  const ids = (...jobs: Partial<Job>[]) =>
+    failedRuns(
+      jobs.map((j, i) => job({ id: 9 - i, state: 'failed', payload: { paths: ['/m', '/n'] }, ...j })),
+    ).map((j) => j.id)
+
+  it('the newest run of a kind over the same folders decides', () => {
+    expect(ids({}, {})).toEqual([9])
+    expect(ids({ state: 'done' }, {})).toEqual([])
+    expect(ids({ payload: { paths: ['/n/', '/m'] }, state: 'done' }, {})).toEqual([])
+    // a run that has not ended says nothing yet, and a stopped one never will
+    for (const state of ['queued', 'running', 'cancelled', 'interrupted'] as const) {
+      expect(ids({ state }, {})).toEqual([8])
+    }
+    // another kind, and another set of folders
+    expect(ids({ state: 'done', kind: 'scan' }, {})).toEqual([8])
+    expect(ids({ state: 'done', payload: { paths: ['/m'] } }, {})).toEqual([8])
+    expect(ids({ kind: 'scan' }, {})).toEqual([9, 8])
+  })
+
+  it('leaves out the jobs whose file has a failure of its own', () => {
+    expect(ids({ payload: { paths: ['/m/a.mkv'], watcher: true } })).toEqual([])
+    expect(ids({ kind: 'decision', payload: { paths: ['/m/a.mkv'], pipeline: 'encode' } })).toEqual([])
   })
 })
 

@@ -1,7 +1,16 @@
+<script module lang="ts">
+  /** A row of the failures panel: a run that failed as a whole, or a file. */
+  export interface OpenFailure {
+    key: string
+    run?: Job
+    file?: FileFailure
+    error: string
+  }
+</script>
+
 <script lang="ts">
-  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type Movie, type Status, type Job, type RetainedFile } from '../api'
+  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type FileFailure, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
-  import { fileKey, type OpenFailure } from '../libraryStatus'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
   import WorkProgress from '../components/WorkProgress.svelte'
@@ -18,6 +27,7 @@
     runningJobs,
     runningProgress = null,
     failures,
+    failureCount,
     scanPaths,
     outputDir,
     retainedFiles = [],
@@ -37,6 +47,8 @@
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
     failures: OpenFailure[]
+    /** how many there are: the server names the newest files only */
+    failureCount: number
     scanPaths: string[]
     outputDir: string
     /** the retention ledger's rows (App.svelte) — the panel totals the
@@ -45,7 +57,7 @@
     /** The shell's data is no longer current, so no time is derived from the
      * clock and nothing that moves keeps moving (issue #629). */
     stale?: boolean
-    ondismiss: (id: number | null) => void
+    ondismiss: (failure: OpenFailure | 'all') => void
     ongoto: (page: 'overview' | 'library' | 'jobs' | 'config' | 'retained') => void
     onopenmovie: (movie: Movie) => void
   } = $props()
@@ -191,6 +203,7 @@
     m.encode != null &&
     m.encode.outcome !== 'discarded' &&
     !(m.encode.preset ?? '').startsWith('skipped')
+  const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
   /** The library by file name, all a plan entry stores: titles that share one
    * count as one here. Built once per library, because a search per entry
    * blocks the tab for seconds on thousands of titles (issue #799). */
@@ -277,7 +290,7 @@
   // ── resident-memory sparkline: the app watching itself ──
 
   /** The fail-row error currently expanded (one at a time). */
-  let expandedErr = $state<number | null>(null)</script>
+  let expandedErr = $state<string | null>(null)</script>
 
 <div class="page page-in">
   <PageHeader title="Overview" description={`The library at a glance · VMAF target ${targetVmaf}`} />
@@ -289,8 +302,7 @@
       running: runningJob ? { movie: runningProgress?.movie ?? null } : null,
       etaSeconds: progressEta(runningProgress),
       queued: status?.queue?.filter((j) => j.state === 'queued').length ?? 0,
-      needYou: failures.length,
-      failed: failures.filter((f) => f.job.state === 'failed').length,
+      needYou: failureCount,
       watching: status?.watcher === 'running',
       // stale data is not a snapshot of the queue's current state (issue #633)
       snapshotPresent: status != null && !stale,
@@ -370,40 +382,45 @@
       <div class="panel-head">
         <span class="legend">ATTENTION — FAILURES</span>
         <span class="head-tools">
-          {#if failures.length > 1}<button class="link legend" onclick={() => failures.forEach((f) => ondismiss(f.job.id))} aria-label="Dismiss all {failures.length} failed jobs from the overview">DISMISS ALL</button>{/if}
-          {#if failures.length > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
+          {#if failureCount > 1}<button class="link legend" onclick={() => ondismiss('all')} aria-label="Dismiss all {failureCount} failures from the overview">DISMISS ALL</button>{/if}
+          {#if failureCount > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
         </span>
       </div>
-      {#if failures.length === 0}
+      {#if failureCount === 0}
         <div class="dim pad">no open failures</div>
       {:else}
-        {#each failures.slice(0, 4) as { job, error }, i (job.id)}
-          {@const errText = error ? humanizeError(null, error) : ''}
-          {@const target = movies.find((m) => jobPaths(job).some((path) => pathKey(path) === pathKey(m.path)))}
+        {#each failures.slice(0, 4) as failure (failure.key)}
+          {@const { run, file } = failure}
+          {@const name = file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
+          {@const errText = failure.error ? humanizeError(null, failure.error) : ''}
+          {@const target = file && movies.find((m) => pathKey(m.path) === pathKey(file.path))}
           <div class="fail-row">
-            <span class="mono bad">#{job.id} {kindWord(job.kind)}</span>
-            <!-- the error is the diagnosis: a long one becomes a button that
-                 expands inline, so keyboard users can actually read it -->
-            {#if errText.length > 60}
-              <button
-                class="mono dim err err-expandable"
-                onclick={() => (expandedErr = expandedErr === job.id ? null : job.id)}
-                aria-expanded={expandedErr === job.id}
-                title={errText}
-              >
-                {errText}
-              </button>
-            {:else}
-              <span class="mono dim err">{errText}</span>
-            {/if}
+            <div class="fail-text">
+              <!-- files in different folders can share a name -->
+              <span class="mono bad" title={file?.path}>{name}</span>
+              <!-- the error is the diagnosis: a long one becomes a button that
+                   expands inline, so keyboard users can actually read it -->
+              {#if errText.length > 60}
+                <button
+                  class="mono dim err err-expandable"
+                  onclick={() => (expandedErr = expandedErr === failure.key ? null : failure.key)}
+                  aria-expanded={expandedErr === failure.key}
+                  title={errText}
+                >
+                  {errText}
+                </button>
+              {:else}
+                <span class="mono dim err">{errText}</span>
+              {/if}
+            </div>
             {#if target}
               <button class="link mono" onclick={() => onopenmovie(target)} aria-label="Open details for {target.name}">DETAILS</button>
             {/if}
-            <button class="link mono" onclick={() => ondismiss(job.id)} aria-label="Dismiss failed job #{job.id} from the overview">DISMISS</button>
+            <button class="link mono" onclick={() => ondismiss(failure)} aria-label="Dismiss the failure of {name} from the overview">DISMISS</button>
           </div>
         {/each}
-        {#if failures.length > 4}
-          <button class="link legend more" onclick={() => ongoto('jobs')}>{failures.length - 4} more →</button>
+        {#if failureCount > Math.min(failures.length, 4)}
+          <button class="link legend more" onclick={() => ongoto('jobs')}>{failureCount - Math.min(failures.length, 4)} more →</button>
         {/if}
       {/if}
     </section>
@@ -843,6 +860,11 @@
     font-size: var(--fs-data);
   }
   .fail-row:last-of-type { border-bottom: none; }
+  /* the error below the name: a file name is long enough to leave it no room
+     beside it */
+  .fail-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .fail-text .bad { overflow-wrap: anywhere; }
+  .fail-text .err { flex: none; }
   .err { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   /* long diagnoses must wrap when the grid collapses to one column — the
      nowrap ellipsis only works above the 640px breakpoint (round-6 P1) */

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
-import OverviewPage from './OverviewPage.svelte'
+import OverviewPage, { type OpenFailure } from './OverviewPage.svelte'
 
 // the running card's stage comes from the live progress store: a mutable stub
 // lets one test seed it without a stream (issue #630)
@@ -11,7 +11,6 @@ vi.mock('../progress.svelte', async (importOriginal) => {
 })
 import type { Job, Movie, Status } from '../api'
 import { reclaimedTotalBytes } from '../format'
-import { openFailures, type OpenFailure } from '../libraryStatus'
 
 /** The overview is the status window's front page. Issue #239: it rendered
  * a CANCEL button wired to nothing (oncancel was a prop App.svelte never
@@ -55,6 +54,11 @@ const status: Status = {
   reveal_available: false,
 }
 
+/** An open failure of a file; all have the same name, each in its folder. */
+function failedFile(id: number, error = 'boom'): OpenFailure {
+  return { key: `file ${id}`, file: { id, path: `/m/${id}/S01E01.mkv`, error }, error }
+}
+
 const dismissed = vi.fn()
 const opened = vi.fn()
 
@@ -66,6 +70,7 @@ function renderOverview(
   failures: OpenFailure[] = [],
   statusOverride: Status | null = status,
   stale = false,
+  unlisted = 0,
 ) {
   return render(OverviewPage, {
     movies,
@@ -77,6 +82,7 @@ function renderOverview(
     missingMovies: [],
     runningJobs,
     failures,
+    failureCount: failures.length + unlisted,
     scanPaths: ['/m'],
     outputDir: '/out',
     stale,
@@ -144,21 +150,8 @@ describe('OverviewPage VMAF display (issue #599)', () => {
   })
 
   it('says what needs the operator when a failure exists and nothing runs (issue #679)', () => {
-    // two lost-work jobs: one failed outright, one a done encode whose swap
-    // was declined (#665) — the line must name both, never all caught up
-    const failed = job({ id: 7, state: 'failed', error: 'the source vanished mid-encode', result: null })
-    const declined = job({
-      id: 8,
-      kind: 'encode',
-      state: 'done',
-      result: {
-        outcomes: [{ movie: 'b.mkv', state: 'skipped', error: 'the swap was declined: verification failed' }],
-      },
-    })
-    const { container } = renderOverview([], [movie()], [failed, declined], 0.5, openFailures([failed, declined], [movie()]))
-    expect(container.querySelector('.status-line')?.textContent).toContain(
-      '● 2 need you — 1 failed · the watcher is watching',
-    )
+    const { container } = renderOverview([], [movie()], [], 0.5, [failedFile(1), failedFile(2)])
+    expect(container.querySelector('.status-line')?.textContent).toContain('● 2 need you · the watcher is watching')
     expect(container.textContent).not.toContain('all caught up')
   })
 
@@ -492,33 +485,58 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     expect(left.querySelector('.stat-sub')?.textContent).toMatch(/^1 planned · plan/)
   })
 
-  it('DETAILS opens the file that failed, also when another differs in case only', async () => {
+  it('names a file that failed by its name and a run by its number', async () => {
     const titles = ['/m/Show/x.mkv', '/m/show/x.mkv', 'D:\\m\\x.mkv'].map((path) => movie({ path }))
-    const failures = ['/m/Show/x.mkv', '/m/show/x.mkv', 'd:/m/x.mkv'].map((path, i) => ({
-      job: job({ id: i + 1, state: 'failed', payload: { paths: [path] } }),
-      error: 'boom',
-    }))
-    renderOverview([], titles, [], 0, failures)
+    const paths = ['/m/Show/x.mkv', '/m/show/x.mkv', 'd:/m/x.mkv']
+    const run = job({ id: 7, kind: 'scan', state: 'failed', payload: { paths: ['/m/Show/x.mkv'] } })
+    const failures = [
+      { key: 'run 7', run, error: 'the mount went away' },
+      ...paths.map((path, id) => ({ key: `file ${id}`, file: { id, path, error: 'boom' }, error: 'boom' })),
+    ]
+    const { container } = renderOverview([], titles, [], 0, failures)
+    const names = [...container.querySelectorAll('.fail-row .bad')]
+    expect(names.map((name) => name.textContent)).toEqual(['#7 Library scan', 'x.mkv', 'x.mkv', 'x.mkv'])
+    // files that share the name are told apart by the path
+    expect(names.map((name) => name.getAttribute('title'))).toEqual([null, ...paths])
+    // each opens its own title, also when another differs in case only
     for (const button of screen.getAllByText('DETAILS')) await fireEvent.click(button)
     expect(opened.mock.calls.flat()).toEqual(titles)
+    await fireEvent.click(screen.getAllByText('DISMISS')[1])
+    expect(dismissed.mock.lastCall).toEqual([failures[1]])
+  })
+
+  it('expands the error of one file, also when another has its name', async () => {
+    const error = 'x'.repeat(80)
+    const { container } = renderOverview([], [], [], 0, [failedFile(1, error), failedFile(2, error)])
+    const errors = [...container.querySelectorAll('.err-expandable')]
+    await fireEvent.click(errors[0])
+    expect(errors.map((e) => e.getAttribute('aria-expanded'))).toEqual(['true', 'false'])
+    await fireEvent.click(errors[0])
+    expect(errors[0].getAttribute('aria-expanded')).toBe('false')
   })
 
   it('lists four failures, counts the rest and dismisses them all', async () => {
     const error = "[Errno 2] No such file or directory: '/m/a.mkv'"
-    const failed = (count: number) =>
-      Array.from({ length: count }, (_, i) => ({ job: job({ id: i + 1, state: 'failed', error }), error }))
-    const { container } = renderOverview([], [], [], 0, failed(5))
-    expect(container.querySelectorAll('.fail-row')).toHaveLength(4)
-    expect(container.querySelector('.fail-row .err')?.textContent).toContain('file not found: a.mkv')
-    expect(screen.getByText('1 more →')).toBeTruthy()
-    await fireEvent.click(screen.getByText('DISMISS ALL'))
-    expect(dismissed.mock.calls.flat()).toEqual([1, 2, 3, 4, 5])
-    for (const [count, all, jobs] of [[4, 1, 1], [1, 0, 1], [0, 0, 0]]) {
+    const failed = (count: number) => Array.from({ length: count }, (_, i) => failedFile(i, error))
+    for (const [listed, unlisted, rows, more, all, jobs] of [
+      [5, 0, 4, '1 more →', 1, 1],
+      [4, 2, 4, '2 more →', 1, 1],
+      [2, 3, 2, '3 more →', 1, 1],
+      [0, 2, 0, '2 more →', 1, 1],
+      [4, 0, 4, null, 1, 1],
+      [1, 0, 1, null, 0, 1],
+      [0, 0, 0, null, 0, 0],
+    ] as const) {
       cleanup()
-      renderOverview([], [], [], 0, failed(count))
-      expect(screen.queryByText(/more →/)).toBeNull()
+      const { container } = renderOverview([], [], [], 0, failed(listed), status, false, unlisted)
+      expect(container.querySelectorAll('.fail-row')).toHaveLength(rows)
+      expect(screen.queryByText(/more →/)?.textContent ?? null).toBe(more)
       expect(screen.queryAllByText('DISMISS ALL')).toHaveLength(all)
       expect(screen.queryAllByText('JOBS →')).toHaveLength(jobs)
+      if (rows > 0) expect(container.querySelector('.fail-row .err')?.textContent).toContain('file not found: a.mkv')
+      if (all > 0) await fireEvent.click(screen.getByText('DISMISS ALL'))
+      if (all > 0) expect(dismissed.mock.lastCall).toEqual(['all'])
+      expect(screen.queryAllByText('no open failures')).toHaveLength(jobs === 0 ? 1 : 0)
     }
   })
 
@@ -602,7 +620,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       probeTicks: [],
     }
     const running = { id: 4, kind: 'encode', state: 'running', created_at: '2026-10-24T10:00:00Z', started_at: '2026-10-24T10:00:00Z', finished_at: null, payload: {}, result: { plans: [] }, error: null } as unknown as Job
-    const { container } = render(OverviewPage, { movies: [] as Movie[], history: [running], status: null, targetVmaf: 96, savedTotalGb: 0, measuredCount: 0, missingMovies: [], runningJobs: [running], runningProgress: progressStub as never, failures: [], scanPaths: [], outputDir: '', ondismiss: () => {}, ongoto: () => {}, onopenmovie: () => {} })
+    const { container } = render(OverviewPage, { movies: [] as Movie[], history: [running], status: null, targetVmaf: 96, savedTotalGb: 0, measuredCount: 0, missingMovies: [], runningJobs: [running], runningProgress: progressStub as never, failures: [], failureCount: 0, scanPaths: [], outputDir: '', ondismiss: () => {}, ongoto: () => {}, onopenmovie: () => {} })
     const text = (container.textContent ?? '').replace(/\s+/g, ' ')
     expect(text).toContain('Encode')
     expect(text).toContain('30.5%')
@@ -633,6 +651,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       runningJobs: [running],
       runningProgress: progressStub as never,
       failures: [],
+      failureCount: 0,
       scanPaths: ['/m'],
       outputDir: '/out',
       ondismiss: () => {},

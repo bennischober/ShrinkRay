@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS files (
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
 
+CREATE TABLE IF NOT EXISTS failures (
+    -- a new failure of the file replaces its row and gets a new id
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    stage TEXT NOT NULL,
+    error TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS encodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -476,6 +484,21 @@ MIGRATIONS = {
         # column is appended at the end, exactly where ALTER TABLE puts it.
         "ALTER TABLE jobs ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
         "UPDATE jobs SET stage = 1 WHERE json_extract(payload, '$.pipeline') IS NOT NULL",
+        # the watcher marks its one-file jobs from now on. An older one names a
+        # file of the library, where every other job names folders
+        "UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true')) "
+        "WHERE stage = 0 AND json_extract(payload, '$.paths[0]') IN (SELECT path FROM files)",
+        # the dashboard's open failures: the job history cannot say them,
+        # because it is pruned and names files without their folder. For the
+        # same reason the table starts empty
+        """
+        CREATE TABLE IF NOT EXISTS failures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            stage TEXT NOT NULL,
+            error TEXT NOT NULL
+        )
+        """,
     ],
 }
 
@@ -1143,6 +1166,59 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
     return {row["path"]: row for row in rows}
 
 
+def record_failure(connection: sqlite3.Connection, path: Path, stage: str, error: str) -> None:
+    """Records that a file failed, in place of its earlier failure (issue #799).
+
+    It stays open until something is decided about the file (`clear_failure`)
+    or the file is gone (`prune_missing`).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+        stage (str): The stage that failed (the job kinds' names).
+        error (str): What went wrong.
+    """
+    connection.execute(
+        "INSERT OR REPLACE INTO failures (path, stage, error) VALUES (?, ?, ?)",
+        (str(path.resolve()), stage, error),
+    )
+    connection.commit()
+
+
+def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
+    """Drops a file's open failure, because something was decided about it.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+        planned (bool): Only a plan was made, which says nothing about an
+            encode that failed.
+    """
+    connection.execute(
+        "DELETE FROM failures WHERE path = ? AND NOT (? AND stage = 'encode')",
+        (str(path.resolve()), planned),
+    )
+    connection.commit()
+
+
+def open_failures(connection: sqlite3.Connection, limit: int) -> tuple[int, list[sqlite3.Row]]:
+    """Returns the files whose last failure nothing has settled.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        limit (int): How many of them to return, the newest first.
+
+    Returns:
+        tuple[int, list[sqlite3.Row]]: The number of all of them, and the rows
+        (id, path, error).
+    """
+    total = connection.execute("SELECT COUNT(*) FROM failures").fetchone()[0]
+    rows = connection.execute(
+        "SELECT id, path, error FROM failures ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return int(total), rows
+
+
 def add_encode(
     connection: sqlite3.Connection,
     file_id: int,
@@ -1590,7 +1666,7 @@ def prune_missing(
     MISSING_GRACE consecutive scans still do not see them. Files that
     reappear while flagged are reset to normal. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
-    of wiping the whole scope).
+    of wiping the whole scope). The open failure of a file goes with its row.
 
     With a scope, only rows inside the given scope directory are
     considered: a scan of one folder must never touch the history of files
@@ -1635,17 +1711,21 @@ def prune_missing(
         {str(Path(p).resolve()) for p in except_paths} if except_paths is not None else None
     )
     result = PruneResult()
-    in_scope = 0
-    for row in rows:
-        path = row["path"]
+
+    def looked_at(path: str) -> bool:
         if only_normalized is not None:
             # an explicit scan reconciles exactly its enumerated files (issue
             # #453): rows it did not enumerate are out of its opinion
             if path not in only_normalized:
-                continue
+                return False
         elif scope_normalized is not None and not path.startswith(scope_normalized):
-            continue
-        if except_normalized is not None and any(_is_below(path, ex) for ex in except_normalized):
+            return False
+        return except_normalized is None or not any(_is_below(path, ex) for ex in except_normalized)
+
+    in_scope = 0
+    for row in rows:
+        path = row["path"]
+        if not looked_at(path):
             continue
         in_scope += 1
         if path in existing_paths:
@@ -1672,6 +1752,13 @@ def prune_missing(
                 (scans, row["id"]),
             )
             result.flagged += 1
+    # a failure goes with its file: with the row above, or right away when the
+    # file never had one because it could not be read
+    for row in connection.execute(
+        "SELECT id, path FROM failures WHERE path NOT IN (SELECT path FROM files)"
+    ).fetchall():
+        if looked_at(row["path"]) and row["path"] not in existing_paths:
+            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]
     )

@@ -1,4 +1,5 @@
-import type { Job, Movie } from '../src/lib/api.js'
+import type { FileFailures, Job, JobOutcome, Movie } from '../src/lib/api.js'
+import { isFailedOutcome } from '../src/lib/format.js'
 import type { Fixture } from '../src/lib/fixtures.js'
 
 /** Scale scenarios are generated, not committed (issue #628): 20 000 titles of
@@ -100,6 +101,16 @@ function outcome(id: number): Record<string, unknown> {
   }
 }
 
+/** The files whose job failed, as the server lists them: the newest 100. */
+function fileFailures(jobs: Job[]): FileFailures {
+  const failed = jobs.flatMap((job) => {
+    const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
+    const error = job.error ?? outcomes.find(isFailedOutcome)?.error
+    return error ? [{ id: job.id ?? 0, path: (job.payload.paths as string[])[0], error }] : []
+  })
+  return { total: failed.length, newest: failed.sort((a, b) => b.id - a.id).slice(0, 100) }
+}
+
 /** `busy`: one file mid-CRF-search, the next queued, 40 queued files, 300
  * finished jobs with mixed outcomes and a 2 000-title library. */
 export function busy(): Fixture {
@@ -119,6 +130,7 @@ export function busy(): Fixture {
   for (let i = 2; i <= 41; i += 1) jobs.push(job(i, 'queued', 'encode', 0))
   for (let i = 42; i <= 341; i += 1) {
     const finished = job(i, i % 9 === 0 ? 'failed' : 'done', i % 4 === 0 ? 'plan' : 'encode', i)
+    finished.payload.watcher = true
     if (finished.state === 'done') {
       // a plan writes `plans`, an encode writes `outcomes` — both keyed by
       // kind the way the server's job trail is
@@ -153,6 +165,7 @@ export function busy(): Fixture {
     },
     library: Array.from({ length: 2000 }, (_, i) => movie(i)),
     jobs,
+    failures: fileFailures(jobs),
     retained: [{
       source_path: '/media/Filme/Titel 7 (2020).mkv',
       retained_path: '/media/Filme/Titel 7 (2020).mkv.shrinkray-original',
@@ -333,12 +346,16 @@ export function busyCached(): Fixture {
 
 /** `huge`: 20 000 titles and 1 500 jobs — scale and performance. */
 export function huge(): Fixture {
-  const fixture = busy()
+  const jobs = Array.from({ length: 1_500 }, (_, i) => {
+    const finished = job(1000 + i, i % 7 === 0 ? 'failed' : 'done', i % 5 === 0 ? 'plan' : 'encode', i)
+    finished.payload.watcher = true
+    if (finished.state === 'failed') finished.error = 'HandBrakeCLI exited with code 1'
+    return finished
+  })
   return {
-    ...fixture,
+    ...busy(),
     library: Array.from({ length: 20_000 }, (_, i) => movie(i, i % 13 === 0)),
-    jobs: Array.from({ length: 1_500 }, (_, i) =>
-      job(1000 + i, i % 7 === 0 ? 'failed' : 'done', i % 5 === 0 ? 'plan' : 'encode', i),
-    ),
+    jobs,
+    failures: fileFailures(jobs),
   }
 }

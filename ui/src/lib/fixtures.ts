@@ -2,7 +2,7 @@ import emptyJson from '../../fixtures/empty.json' with { type: 'json' }
 import nastyNamesJson from '../../fixtures/nasty-names.json' with { type: 'json' }
 import failuresJson from '../../fixtures/failures.json' with { type: 'json' }
 import overlapProbeJson from '../../fixtures/overlap-probe.json' with { type: 'json' }
-import type { Config, Job, Movie, MovieDetail, RetainedFile, Status } from './api.js'
+import type { Config, FileFailures, Job, Movie, MovieDetail, RetainedFile, Status } from './api.js'
 
 /** A scenario a page can be rendered against with no resident process
  * (issue #628): every GET route's body, plus the events the SSE stream would
@@ -33,6 +33,7 @@ type FixtureBody = {
   status: Status
   library: Movie[]
   jobs: Job[]
+  failures: FileFailures
   retained: RetainedFile[]
   config: Config
   movie: MovieDetail | null

@@ -89,6 +89,10 @@ WATCH_OUTPUT_ENV = "SHRINKRAY_WATCH_OUTPUT"
 # a crash loop must not repeat forever
 MAX_RESUME_ATTEMPTS = 3
 
+# how many of the open failures the snapshot names, the newest ones (issue #799):
+# in a library that cannot be read, every file fails
+LISTED_FAILURES = 100
+
 _T = TypeVar("_T")
 
 # issue #646: the dashboard's reclaimed figure is the true per-title library
@@ -1157,10 +1161,9 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
     """Returns the recent job history, newest first.
 
     Args:
-        limit (int): Maximum number of finished runs, of the watcher's one-file
-            jobs that failed, of its other finished ones, of failed per-file
-            stage rows, and of the other finished stage rows; every running and
-            queued row is returned on top (JobQueue.history_window).
+        limit (int): Maximum number of finished runs, of the watcher's finished
+            one-file jobs, and of finished per-file stage rows; every running
+            and queued row is returned on top (JobQueue.history_window).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1191,6 +1194,19 @@ def get_job(job_id: int, conn: sqlite3.Connection = Depends(db_access)) -> dict:
 # response_model=None: the handler returns either a dict payload or a 304
 # Response, which is not a valid Pydantic field type. FastAPI would otherwise
 # try to infer a model from the annotation and refuse to start.
+def _open_failures(connection: sqlite3.Connection) -> dict:
+    """Returns the files whose last failure nothing has settled.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        dict: How many there are, and the newest `LISTED_FAILURES` of them.
+    """
+    total, newest = db.open_failures(connection, LISTED_FAILURES)
+    return {"total": total, "newest": [dict(row) for row in newest]}
+
+
 @app.get("/api/snapshot", response_model=None)
 def snapshot(
     jobs_limit: int = 100,
@@ -1206,21 +1222,23 @@ def snapshot(
     while status stays fresh. The jobs fingerprint covers (id, state) of
     the returned window: a job row never mutates except on a state
     transition (result/error are written with the final state), so the
-    pair is a sound change signal. An older run comes without its per-file
-    results (`result_omitted`, see `JobQueue.all_jobs`); `/api/jobs/{id}`
-    returns them. The three individual endpoints remain available (curl,
-    scripts, tests).
+    pair is a sound change signal; and the number and the newest id of the
+    open failures, whose rows are only added and deleted. An older run comes
+    without its per-file results (`result_omitted`, see `JobQueue.all_jobs`);
+    `/api/jobs/{id}` returns them. The three individual endpoints remain
+    available (curl, scripts, tests).
 
     Args:
         jobs_limit (int): Maximum number of finished runs, of the watcher's
-            one-file jobs that failed, of its other finished ones, of failed
-            per-file stage rows, and of the other finished stage rows, in the
+            finished one-file jobs, and of finished per-file stage rows, in the
             history; running and queued rows come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:
-        dict: {"status": ..., "jobs": [...] | None, "jobs_etag": str,
-        "library": [...] | None, "library_etag": str}
+        dict: {"status": ..., "jobs": [...] | None, "failures": {...} | None,
+        "jobs_etag": str, "library": [...] | None, "library_etag": str}; the
+        open failures come with the jobs: {"total": int, "newest": [{"id",
+        "path", "error"}]}
     """
     import hashlib
 
@@ -1248,8 +1266,10 @@ def snapshot(
         # mutates (live progress is flow on /api/events, the row keeps
         # result = NULL), and a terminated row is written exactly once
         # by the state transition itself. The jobs are read only when it
-        # moved, because that reads the results of every listed run
-        etag_jobs = tag("jobs-", s.queue.history_window(limit=jobs_limit))
+        # moved, because that reads the results of every listed run. The open
+        # failures are sent with them: a run on the command line can settle one
+        failures = tuple(c.execute("SELECT COUNT(*), MAX(id) FROM failures").fetchone())
+        etag_jobs = tag("jobs-", (s.queue.history_window(limit=jobs_limit), failures))
         jobs = None if etag_jobs in sent else s.queue.all_jobs(limit=jobs_limit)
         # the queue's live rows, never a filter over the job history (issue
         # #799): queued_jobs() returns exactly the running and queued ones,
@@ -1274,6 +1294,7 @@ def snapshot(
         ).fetchone()
         return {
             "jobs": jobs,
+            "failures": None if jobs is None else _open_failures(c),
             "jobs_etag": etag_jobs,
             "running": running,
             "fingerprint": tuple(fingerprint),
@@ -1395,6 +1416,7 @@ def snapshot(
             "reveal_available": _reveal_available(),
         },
         "jobs": None if data["jobs"] is None else [j.to_dict() for j in data["jobs"]],
+        "failures": data["failures"],
         "jobs_etag": data["jobs_etag"],
         "library": library,
         "library_etag": etag_lib,

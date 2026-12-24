@@ -364,9 +364,6 @@ class TestJobs(unittest.TestCase):
         self.assertIn("last write", by_movie["young.mkv"]["reason"])
         self.assertEqual(by_movie["sparse.mkv"]["state"], "skip")
         self.assertIn("appears incomplete", by_movie["sparse.mkv"]["reason"])
-        # neither skip is a decision, and the entries say so (issue #799)
-        undecided = {name for name, entry in by_movie.items() if entry.get("undecided")}
-        self.assertEqual(undecided, {"young.mkv", "sparse.mkv"})
         self.assertEqual(by_movie["settled.mkv"]["state"], "encode")
         unsettled_rows = self.connection.execute(
             "SELECT COUNT(*) FROM plans p JOIN files f ON f.id = p.file_id WHERE f.path IN (?, ?)",
@@ -1765,52 +1762,6 @@ class TestJobs(unittest.TestCase):
         stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         self.assertEqual(stored, 101)
 
-    def test_a_file_that_failed_outlasts_the_watchers_jobs_that_worked(self):
-        """Issue #799: a failed encode ends its one-file job as done, and so
-        does its stage row. That job is the only record of the failure, so a
-        hundred new files that worked must not delete it."""
-
-        def outcome(state, error=None):
-            return {"outcomes": [{"movie": "a.mkv", "state": state, "error": error}]}
-
-        def one_file(result):
-            job = self.queue.enqueue(
-                jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/m/a"], "watcher": True})
-            )
-            self.assertEqual(self.queue.take_next().id, job.id)
-            if result is None:
-                self.queue.fail(job, "OSError: the mount went away")
-            else:
-                self.queue.finish(job, result)
-            return job.id
-
-        with mock.patch.object(jobs, "JOB_RETENTION", 3):
-            # the failures do not push a run out either
-            run = self._finished(jobs.JobKind.ENCODE, outcome("encoded"), paths=["/m"])
-            failures = [
-                one_file(outcome("failed", "HandBrakeCLI exited with 3")),
-                one_file(outcome("skipped", "the swap was declined: the source changed")),
-                one_file(None),
-            ]
-            worked = [
-                one_file(result)
-                for result in (
-                    *(outcome("encoded") for _ in range(4)),
-                    outcome("skipped", "already efficient"),
-                    {},
-                )
-            ]
-            expected = [run, *failures, *worked[-3:]]
-            self.assertEqual(sorted(job.id for job in self.queue.all_jobs(limit=3)), expected)
-            stored = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
-            self.assertEqual(sorted(stored), expected)
-            # they have a limit too, and a newer failure leaves the others alone
-            newest = one_file(outcome("failed", "HandBrakeCLI exited with 3"))
-            expected = [run, *failures[1:], *worked[-3:], newest]
-            self.assertEqual(sorted(job.id for job in self.queue.all_jobs(limit=3)), expected)
-            stored = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
-            self.assertEqual(sorted(stored), expected)
-
     def _insert(self, state: str, count: int = 1, *, stage: int = 0, hours: int = 0) -> list[int]:
         """Writes rows that ended `hours` ago and returns their ids."""
         added = [
@@ -1825,32 +1776,31 @@ class TestJobs(unittest.TestCase):
         return [row_id for row_id in added if row_id is not None]
 
     def test_each_limit_counts_its_own_rows_only(self):
-        """Issue #799: the runs, the failed stage rows and the other stage rows
-        each have the limit for themselves, however many of the others are
-        newer, and whichever way a row ended."""
-        ends = ("done", "cancelled", "interrupted")
+        """Issue #799: the runs and the stage rows each have the limit for
+        themselves, however many of the others are newer, and whichever way a
+        row ended."""
         with mock.patch.object(jobs, "JOB_RETENTION", 2):
-            for state in ends:
+            for state in ("done", "failed", "cancelled", "interrupted"):
                 with self.subTest(state=state):
                     self.connection.execute("DELETE FROM jobs")
                     run = self._insert(state)
-                    young = self._insert(state, stage=1, hours=23)
-                    failed = self._insert("failed", 3, stage=1)
+                    stages = self._insert(state, 3, stage=1, hours=23)
                     live = self._insert("running", 3, stage=1)
-                    expected = {*run, *young, *failed[1:], *live}
+                    expected = {*run, *stages[1:], *live}
                     self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
                     runs = self._insert("failed", 2)
-                    expected = {*runs, *young, *failed[1:], *live}
+                    expected = {*runs, *stages[1:], *live}
                     self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
+                    # the retention deletes stage rows by their age only
                     self.queue._prune_history()
                     kept = {row["id"] for row in self.connection.execute("SELECT id FROM jobs")}
-                    self.assertEqual(kept, expected)
-            self.connection.execute("DELETE FROM jobs")
-            self._insert("failed")
-            runs = self._insert("done", 2)
-            self.queue._prune_history()
-            kept = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
-            self.assertEqual(kept, runs)
+                    self.assertEqual(kept, {*expected, stages[0]})
+                    self.connection.execute(
+                        "UPDATE jobs SET finished_at = datetime('now', '-25 hours')"
+                    )
+                    self.queue._prune_history()
+                    kept = {row["id"] for row in self.connection.execute("SELECT id FROM jobs")}
+                    self.assertEqual(kept, {*runs, *live})
 
     def test_a_stage_row_never_takes_the_results_of_a_run(self):
         """The stage rows are newer than the run they belong to, and a run
@@ -2008,10 +1958,10 @@ class TestJobs(unittest.TestCase):
             "UPDATE jobs SET finished_at = ? WHERE stage = 1 AND id <= ?",
             (old, folder.id + 50),
         )
-        # however they ended, apart from a failure
-        for remainder, state in enumerate(("cancelled", "interrupted")):
+        # however they ended
+        for remainder, state in enumerate(("cancelled", "interrupted", "failed")):
             self.connection.execute(
-                "UPDATE jobs SET state = ? WHERE stage = 1 AND id % 3 = ?", (state, remainder)
+                "UPDATE jobs SET state = ? WHERE stage = 1 AND id % 4 = ?", (state, remainder)
             )
         self.connection.commit()
         self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "tail"}))
@@ -2023,28 +1973,6 @@ class TestJobs(unittest.TestCase):
         )
         # the age prune never touches the real rows' cap
         self.assertEqual(real_terminated(), 100)
-
-    def test_a_failed_stage_row_outlives_the_age_window(self):
-        """Issue #799: the run calls a file whose decision or search raised
-        skipped, so only the stage row says that it failed. It must not go
-        with its age, nor with the rows of the files behind it."""
-        failed = []
-        for i in range(105):
-            row = self.queue.stage(
-                jobs.JobKind.DECISION, {"paths": [f"/m/bad-{i}.mkv"], "pipeline": "encode"}
-            )
-            self.queue.fail_stage(row, "ffprobe could not read the file")
-            failed.append(row.id)
-        self.connection.execute("UPDATE jobs SET finished_at = datetime('now', '-25 hours')")
-        self.connection.commit()
-        self._write_stage_rows(120)
-        # as many as the runs, so a library that cannot be read stays bounded
-        newest = failed[-jobs.JOB_RETENTION :]
-        stored = self.connection.execute("SELECT id FROM jobs WHERE state = 'failed' ORDER BY id")
-        self.assertEqual([row["id"] for row in stored], newest)
-        listed = self.queue.all_jobs(limit=100)
-        self.assertEqual([j.id for j in listed if j.state.value == "failed"], newest[::-1])
-        self.assertEqual(len(listed), 200)
 
     def test_cancel_queued_job(self):
         job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={}))

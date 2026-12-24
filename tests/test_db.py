@@ -1,5 +1,6 @@
 """Database layer tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -537,7 +538,34 @@ class TestDb(unittest.TestCase):
             self.assertEqual(rows[0]["stage"], 0)
             self.assertEqual(rows[1]["stage"], 1)
             self.assertEqual(rows[2]["stage"], 1)
+            # the job history is no source for the open failures
+            self.assertEqual(db.open_failures(migrated, 1), (0, []))
             migrated.close()
+
+    def test_migration_to_v23_marks_the_watchers_older_jobs(self):
+        """Issue #799: without the mark a one-file job from before the upgrade
+        would count as a run, for 100 runs."""
+        file_id = db.upsert_file(self.connection, self._record("/m/a.mkv"))
+        self.assertIsNotNone(file_id)
+        stored = str(Path("/m/a.mkv"))
+        payloads = (
+            {"paths": [stored], "quality": True},
+            {"paths": ["/m"], "quality": True},
+            {"paths": [stored], "pipeline": "encode"},
+            {},
+        )
+        self.connection.executemany(
+            "INSERT INTO jobs (kind, payload, state) VALUES ('encode', ?, 'failed')",
+            [(json.dumps(payload),) for payload in payloads],
+        )
+        self.connection.execute("UPDATE schema_version SET version = 22")
+        self.connection.commit()
+        with contextlib.closing(db.connect(Path(self.tmp.name) / "test.db")) as migrated:
+            rows = migrated.execute("SELECT payload FROM jobs ORDER BY id").fetchall()
+        self.assertEqual(
+            [json.loads(row["payload"]) for row in rows],
+            [{**payloads[0], "watcher": True}, *payloads[1:]],
+        )
 
     def test_migration_to_v23_completes_after_a_kill_behind_the_new_column(self):
         """Issue #799: SQLite commits the ALTER on its own, so a kill can leave

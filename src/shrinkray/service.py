@@ -322,6 +322,7 @@ def record_plan(
     """
     row = db.get_file_by_path(connection, movie)
     if row is None:
+        db.clear_failure(connection, movie, planned=True)
         return None
     stat = movie.stat()
     run_mtime = getattr(result, "input_mtime", None)
@@ -357,7 +358,7 @@ def record_plan(
         # a duck-typed result without the #436 field (the tests' SimpleNamespace
         # fakes): the commit-time stat is the only identity available
         run_mtime = stat.st_mtime
-    return db.save_plan(
+    plan_id = db.save_plan(
         connection,
         row["id"],
         result.chosen_crf,
@@ -385,6 +386,9 @@ def record_plan(
         result.vmaf_recipe or "",
         result.min_saving_percent,
     )
+    # the record first: a kill in between leaves the failure listed
+    db.clear_failure(connection, movie, planned=True)
+    return plan_id
 
 
 def save_encode(
@@ -460,7 +464,7 @@ def save_encode(
         # must reach the swap's own "source changed" decline, not crash here
         # (issue #647, round 5)
         generation = derive_generation(connection, movie, size=input_size)
-    return db.add_encode(
+    encode_id = db.add_encode(
         connection,
         file_id,
         preset,
@@ -490,6 +494,8 @@ def save_encode(
         crf_source=crf_source,
         plan_created_at=plan_created_at,
     )
+    db.clear_failure(connection, movie)
+    return encode_id
 
 
 def save_skip(
@@ -514,6 +520,7 @@ def save_skip(
     """
     file_id = ensure_file_row(connection, movie)
     db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
+    db.clear_failure(connection, movie)
 
 
 def library_root_of(roots: list[Path]) -> Path:

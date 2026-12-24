@@ -25,7 +25,14 @@ let libraryPayload: unknown[] = LIBRARY
  * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
 let snapshotCalls = 0
 
-vi.mock('./lib/api', () => ({
+/** The open failures the live-mode snapshot serves. */
+let failuresPayload: { total: number; newest: { id: number; path: string; error: string }[] } | null = {
+  total: 0,
+  newest: [],
+}
+
+vi.mock('./lib/api', async (importOriginal) => ({
+  failedRuns: (await importOriginal<typeof import('./lib/api')>()).failedRuns,
   api: {
     snapshot: () => {
       if (mode === 'live') {
@@ -42,6 +49,7 @@ vi.mock('./lib/api', () => ({
               error: null,
             },
           ],
+          failures: failuresPayload,
           library: libraryPayload,
         })
       }
@@ -76,6 +84,7 @@ vi.mock('./lib/progress.svelte', async (importOriginal) => {
 })
 
 import App from './App.svelte'
+import { POLL_IDLE } from './lib/connection'
 
 const TITLE_HASH = '#/title/' + encodeURIComponent('/media/Legend (2015)/Legend.mkv')
 
@@ -104,40 +113,56 @@ describe('the shell data states (issue #629)', () => {
     expect(container.querySelectorAll('.rail-badge')).toHaveLength(0)
     expect(container.textContent).toContain('Locked')
   })
-  it('asks for attention once per failed file, until a later run settles it (issue #799)', async () => {
+  it('asks for attention for every open failure, until it is settled or dismissed (issue #799)', async () => {
     mode = 'live'
-    const failedAt = (id: number, hour: number) => ({
-      id,
-      kind: 'encode',
-      payload: { paths: ['/media'] },
-      state: 'done',
-      result: { outcomes: [{ movie: 'Legend.mkv', state: 'failed', error: `HandBrakeCLI exited with ${id}` }] },
-      error: null,
-      finished_at: `2026-12-15 ${hour}:00:00`,
-    })
-    jobsPayload = [failedAt(9, 12), failedAt(5, 11), failedAt(1, 10)]
-    const encoded = (at: string) => [
-      { ...LIBRARY[0], name: 'Legend', encode: { preset: 'av1', outcome: 'applied', encoded_at: at } },
+    jobsPayload = [
+      { id: 4, kind: 'scan', payload: { paths: ['/media'] }, state: 'failed', result: null, error: 'the mount went away' },
     ]
+    vi.useFakeTimers()
+    const files = (...ids: number[]) =>
+      ids.map((id) => ({ id, path: `/media/File ${id}.mkv`, error: `HandBrakeCLI exited with ${id}` }))
+    const { container } = render(App)
+    const rows = () => [...container.querySelectorAll('.fail-row .bad')].map((row) => row.textContent)
+    const badge = () => container.querySelector('.rail-badge.bad')?.textContent
+    const button = (label: string) => [...container.querySelectorAll('button')].find((b) => b.textContent === label)!
+    const answer = async (failures: typeof failuresPayload) => {
+      failuresPayload = failures
+      const calls = snapshotCalls
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(snapshotCalls).toBe(calls + 1)
+    }
     try {
-      libraryPayload = encoded('2026-12-15 09:00:00')
-      const failing = render(App).container
-      await vi.waitFor(() => expect(failing.textContent).toContain('1 need you'))
-      expect(failing.querySelectorAll('.fail-row')).toHaveLength(1)
-      expect(failing.querySelector('.rail-badge.bad')?.textContent).toBe('1')
-      expect(failing.textContent).toContain('HandBrakeCLI exited with 9')
-      // the older runs do not come up in place of the dismissed one
-      failing.querySelector<HTMLButtonElement>('.fail-row button[aria-label^="Dismiss"]')!.click()
-      await vi.waitFor(() => expect(failing.textContent).toContain('no open failures'))
-      cleanup()
-      libraryPayload = encoded('2026-12-15 13:00:00')
-      const settled = render(App).container
-      await vi.waitFor(() => expect(settled.textContent).toContain('no open failures'))
-      expect(settled.textContent).not.toContain('need you')
-      expect(settled.querySelector('.rail-badge.bad')).toBeNull()
+      await vi.waitFor(() => expect(container.textContent).toContain('1 need you'))
+      expect(rows()).toEqual(['#4 Library scan'])
+      // the server names the newest files and counts the others
+      await answer({ total: 5, newest: files(9, 7) })
+      expect(rows()).toEqual(['#4 Library scan', 'File 9.mkv', 'File 7.mkv'])
+      expect(container.textContent).toContain('6 need you')
+      expect(container.textContent).toContain('3 more →')
+      expect(badge()).toBe('6')
+      for (const [row, left] of [['File 9.mkv', '5'], ['#4 Library scan', '4']]) {
+        container.querySelector<HTMLButtonElement>(`button[aria-label="Dismiss the failure of ${row} from the overview"]`)!.click()
+        await vi.waitFor(() => expect(badge()).toBe(left))
+      }
+      expect(rows()).toEqual(['File 7.mkv'])
+      // unchanged since the last poll: the list stays
+      await answer(null)
+      expect(badge()).toBe('4')
+      button('DISMISS ALL').click()
+      await vi.waitFor(() => expect(container.textContent).toContain('no open failures'))
+      expect(badge()).toBeUndefined()
+      // a file that fails again has a new id, and one more is only counted now
+      await answer({ total: 5, newest: files(12, 10) })
+      expect(rows()).toEqual(['File 12.mkv', 'File 10.mkv'])
+      expect(badge()).toBe('2')
+      await answer({ total: 5, newest: files(13, 12) })
+      expect(badge()).toBe('4')
+      await answer({ total: 0, newest: [] })
+      expect(container.textContent).toContain('no open failures')
     } finally {
+      vi.useRealTimers()
       jobsPayload = []
-      libraryPayload = LIBRARY
+      failuresPayload = { total: 0, newest: [] }
     }
   })
 

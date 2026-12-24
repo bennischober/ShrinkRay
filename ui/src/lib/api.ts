@@ -60,8 +60,22 @@ export interface JobOutcome {
   estimated_size?: number | null
   saved_percent?: number | null
   reason?: string
-  /** a plan entry that skips the file only because it is not complete yet */
-  undecided?: boolean
+}
+
+/** The runs that failed as a whole and have not finished since: of each kind
+ * of run over the same folders the newest that ended counts (issue #799). A
+ * stage row and a watcher's job name one file, whose failure the server lists
+ * itself (`Snapshot.failures`). The input is newest first. */
+export function failedRuns(jobs: readonly Job[]): Job[] {
+  const seen = new Set<string>()
+  return jobs.filter((job) => {
+    if (isStageRow(job) || job.payload.watcher != null) return false
+    if (job.state !== 'failed' && job.state !== 'done') return false
+    const run = [job.kind, ...jobPaths(job).map(pathKey).sort()].join('\n')
+    if (seen.has(run)) return false
+    seen.add(run)
+    return job.state === 'failed'
+  })
 }
 
 /** The movie's own entry in a job's per-movie result list (null when the
@@ -75,7 +89,7 @@ export function movieOutcome(job: Job, movieName: string): JobOutcome | null {
   return list.find((o) => o.movie === movieName) ?? null
 }
 
-import { isFailedOutcome } from './format'
+import { isFailedOutcome, isStageRow } from './format'
 
 /** Re-exported so a page keeps importing the vocabulary from one module;
  * the definition lives in `format.ts` beside the rest of it. */
@@ -543,10 +557,26 @@ export function rawErrorText(raw: string): string {
 let libraryEtag: string | null = null
 let jobsEtag: string | null = null
 
+/** A file whose last failure nothing has settled (issue #799). A new failure of
+ * the file gets a new id. */
+export interface FileFailure {
+  id: number
+  path: string
+  error: string
+}
+
+/** How many files have an open failure, and the newest of them. */
+export interface FileFailures {
+  total: number
+  newest: FileFailure[]
+}
+
 export interface Snapshot {
   status: Status
   /** null when unchanged since the last poll (client keeps its copy). */
   jobs: Job[] | null
+  /** null together with `jobs`. */
+  failures: FileFailures | null
   jobs_etag: string
   /** null when the library is unchanged (client keeps its copy). */
   library: Movie[] | null
