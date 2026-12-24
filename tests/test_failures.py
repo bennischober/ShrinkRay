@@ -6,6 +6,7 @@ So the server records a failure per file, every decision about the file clears
 it, whoever made it, and a scan drops it with the file.
 """
 
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -16,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import typer
 from fastapi.testclient import TestClient
 
 from shrinkray import db, service, telemetry
@@ -120,25 +122,36 @@ class TestTheRecord(FailuresCase):
 
     def test_an_encode_on_the_command_line_clears_the_failure_once_it_is_in_place(self) -> None:
         """A swap that is declined discards the encode, and the file is as it
-        was: its failure stays."""
-        for declined, replace, still_open in (
-            (True, True, [("A/S01E01.mkv", "bad")]),
-            (False, True, []),
-            (False, False, []),
+        was: its failure stays. So it does when the encode does not get to its
+        place in the output folder."""
+        still = [("A/S01E01.mkv", "bad")]
+        output = Path(self.tmp.name) / "out"
+        placed = output / "A" / "S01E01.mkv"
+        # move: how the move to the output folder ends; None: it is really made
+        for replace, declined, move, still_open in (
+            (True, True, None, still),
+            (True, False, None, []),
+            (False, False, None, []),
+            (False, False, "the source changed during the encode", still),
+            (False, False, OSError(5, "Input/output error"), still),
         ):
-            with self.subTest(declined=declined, replace=replace):
+            with self.subTest(replace=replace, declined=declined, move=move):
                 self._file("A/S01E01.mkv")
                 retained = retained_path_for(self.movie)
                 retained.unlink(missing_ok=True)
+                placed.unlink(missing_ok=True)
                 if declined:
                     retained.write_bytes(b"older")
                 db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
                 recorded = SimpleNamespace(encode_id=None)
-                output = Path(self.tmp.name) / "out"
+                moved = {"side_effect": [move]} if move else {"wraps": service.publish_output}
+                failed = isinstance(move, OSError)
                 with (
                     patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=_shrunk),
                     patch("shrinkray.__main__.record_quality_results", return_value=recorded),
                     patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
+                    patch("shrinkray.__main__.publish_output", **moved) as publish,
+                    self.assertRaises(typer.Exit) if failed else contextlib.nullcontext(),
                 ):
                     _record_encodes(
                         self.connection,
@@ -152,7 +165,11 @@ class TestTheRecord(FailuresCase):
                         threads=None,
                         db_file=Path(self.tmp.name) / "test.db",
                         replace=replace,
+                        # like the command: every run with an output folder has one
+                        layout=service.MirroredLayout.of(output, [self.root]),
                     )
+                self.assertEqual(publish.call_count, 0 if replace else 1)
+                self.assertEqual(placed.exists(), not replace and move is None)
                 self.assertEqual(self._open(), still_open)
 
     def test_a_link_clears_the_failure_of_its_target(self) -> None:
