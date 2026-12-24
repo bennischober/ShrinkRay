@@ -1916,7 +1916,7 @@ def prune_missing(
             # #453): rows it did not enumerate are out of its opinion
             if path not in only_normalized:
                 continue
-        elif scope_normalized is not None and not path.startswith(scope_normalized):
+        elif scope_normalized is not None and not _is_below(path, scope_normalized):
             continue
         if except_normalized is not None and any(_is_below(path, ex) for ex in except_normalized):
             continue

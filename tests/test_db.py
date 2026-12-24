@@ -3865,6 +3865,27 @@ class TestDb(unittest.TestCase):
             self.assertEqual(result.pruned, 1)
             self.assertIsNone(db.get_file_by_path(self.connection, root / "gone.mkv"))
 
+    def test_prune_missing_spares_a_neighbour_whose_name_starts_the_same(self):
+        # "TV" is a text prefix of "TV Shows", not its parent (issue #875)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "TV"
+            neighbour = Path(tmp).resolve() / "TV Shows"
+            ids = {}
+            for movie in (root / "a.mkv", root / "gone.mkv", neighbour / "b.mkv"):
+                ids[movie.name] = db.upsert_file(self.connection, self._record(str(movie)))
+                db.add_encode(self.connection, ids[movie.name], "p", "svt_av1", 2, 1, 50.0)
+
+            for _ in range(db.MISSING_GRACE):
+                result = db.prune_missing(self.connection, {str(root / "a.mkv")}, scope=str(root))
+                kept = db.get_file_by_path(self.connection, neighbour / "b.mkv")
+                self.assertIsNotNone(kept)
+                self.assertEqual(kept["missing_scans"], 0)
+
+            self.assertEqual(result.pruned, 1)  # gone.mkv, the only one below the scope
+            self.assertIsNone(db.get_file_by_path(self.connection, root / "gone.mkv"))
+            self.assertEqual(len(db.get_encodes_for_file(self.connection, ids["b.mkv"])), 1)
+
 
 class TestInPlaceAuditTrail(unittest.TestCase):
     """An in-place encode row must describe the artifact's real location
