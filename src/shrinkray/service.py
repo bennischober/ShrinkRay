@@ -7,6 +7,8 @@ presentation logic — the CLI prints, this module decides and records.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import re
 import shlex
@@ -15,7 +17,8 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -28,14 +31,18 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
+from shrinkray.engine.lock import EncodeBusyError, guard_encodes
 from shrinkray.engine.scan import human_size
-from shrinkray.logger import log_error
+from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
+from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
 from shrinkray.tools.ffprobe import probe_duration_seconds as probe_duration
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from shrinkray.config import Conf
     from shrinkray.engine.plan import QualityResult
 
@@ -82,6 +89,46 @@ class SwapOutcome:
     reason: str | None = None
     size_before: int | None = None
     size_after: int | None = None
+
+
+def _why_unfit(
+    source: Path, error: str | None, input_size: int | None, input_mtime: float | None
+) -> str | None:
+    """Returns why an encode must not go to its final path, if it must not.
+
+    Args:
+        source (Path): The source file.
+        error (str | None): The verification finding of the encode.
+        input_size (int | None): The source's size in the run identity.
+        input_mtime (float | None): The source's mtime in the run identity.
+
+    Returns:
+        str | None: The reason, or None when it may.
+    """
+    if input_size is not None and input_mtime is not None:
+        # the swap is the most consequential write of the run (issue #585): a
+        # source that changed since the encode was decided (a resumed download,
+        # a mover's re-copy) must not be replaced by an encode of its old
+        # bytes. #436's identity guards the decisions and the encode's start;
+        # this is the same comparison at the swap, the last code before the
+        # library - strict, like `ensure_unchanged`, because the identity was
+        # captured by a stat of this very file and an unchanged file re-stats
+        # identical. A same-size, mtime-preserved change is the remaining
+        # boundary (#438's case).
+        try:
+            current = source.stat()
+        except OSError:
+            current = None
+        if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
+            return "the source changed during the encode"
+    if error is not None:
+        # the artifact is fine (the picture measured at target), but the
+        # encode broke a promise the swap would make permanent: a lost track
+        # cannot be recovered from the swapped-in file, and the operator
+        # never asked for a library file with fewer tracks. Decline, keep
+        # the original, and say why (issue #240, review finding 1)
+        return f"the encode failed verification: {error}"
+    return None
 
 
 def swap_encode_into_place(
@@ -135,37 +182,13 @@ def swap_encode_into_place(
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
     """
-    if input_size is not None and input_mtime is not None:
-        # the swap is the most consequential write of the run (issue #585): a
-        # source that changed since the encode was decided (a resumed download,
-        # a mover's re-copy) must not be replaced by an encode of its old
-        # bytes. #436's identity guards the decisions and the encode's start;
-        # this is the same comparison at the swap, the last code before the
-        # library - strict, like `ensure_unchanged`, because the identity was
-        # captured by a stat of this very file and an unchanged file re-stats
-        # identical. A same-size, mtime-preserved change is the remaining
-        # boundary (#438's case).
-        try:
-            current = source.stat()
-        except OSError:
-            current = None
-        if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
-            reason = "the source changed during the encode"
-            log_error(f"Not replacing '{source.name}': {reason}")
-            _encode_discarded(connection, encode_id, reason)
-            return SwapOutcome(replaced=False, reason=reason)
-    if error is not None:
-        # the artifact is fine (the picture measured at target), but the
-        # encode broke a promise the swap would make permanent: a lost track
-        # cannot be recovered from the swapped-in file, and the operator
-        # never asked for a library file with fewer tracks. Decline, keep
-        # the original, and say why (issue #240, review finding 1). The
-        # encode row is corrected like any declined swap (issue #232): the
-        # artifact is discarded with its staging directory.
-        reason = f"the encode failed verification: {error}"
-        log_error(f"Not replacing '{source.name}': {reason}")
-        _encode_discarded(connection, encode_id, reason)
-        return SwapOutcome(replaced=False, reason=reason)
+    unfit = _why_unfit(source, error, input_size, input_mtime)
+    if unfit is not None:
+        # the encode row is corrected like any declined swap (issue #232): the
+        # artifact is discarded with its staging directory
+        log_error(f"Not replacing '{source.name}': {unfit}")
+        _encode_discarded(connection, encode_id, unfit)
+        return SwapOutcome(replaced=False, reason=unfit)
     size_before = source.stat().st_size
     size_after = output.stat().st_size
     if size_after >= size_before:
@@ -425,6 +448,8 @@ def save_encode(
     generation: int | None = None,
     crf_source: str | None = None,
     plan_created_at: str | None = None,
+    outcome: str = "applied",
+    outcome_reason: str | None = None,
 ) -> int:
     """Stores an encode record for the given movie in the database.
 
@@ -460,6 +485,8 @@ def save_encode(
             when reused from a stored plan, 'probe' when measured now.
         plan_created_at (str | None): When the trusted plan was probed
             ('plan' provenance only).
+        outcome (str): What the artifact became (see db.add_encode).
+        outcome_reason (str | None): Why, unless it was applied.
     """
     file_id = ensure_file_row(connection, movie)
     saved_percent = round((1 - output_size / input_size) * 100, 2) if input_size else 0.0
@@ -499,6 +526,8 @@ def save_encode(
         generation=generation,
         crf_source=crf_source,
         plan_created_at=plan_created_at,
+        outcome=outcome,
+        outcome_reason=outcome_reason,
     )
 
 
@@ -556,7 +585,9 @@ class TargetUnreadable(ValueError):
 
 @dataclass(frozen=True)
 class MirroredLayout:
-    """Where the resident jobs write encodes in an output folder (issue #775).
+    """Where encodes land in an output folder (issues #775, #837).
+
+    The resident jobs and the CLI's two-folder mode use the same layout.
 
     The output folder mirrors the library (the maintainer's decision):
     `/media/A/x.mkv` encodes to `/output/A/x.mkv`, so two library files with
@@ -567,23 +598,32 @@ class MirroredLayout:
     roots `/mnt/user/movies` and `/mnt/user/tv` is a valid output folder.
 
     Attributes:
-        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT).
+        output_dir (Path): The output folder ($SHRINKRAY_WATCH_OUTPUT, or the
+            CLI's output directory).
         library_root (Path): The resolved folder the layout is relative to.
         roots (tuple[Path, ...]): The resolved scanned roots: folders, or
             the file a single-file job names.
+        linked (dict[Path, Path]): Movies whose file lies outside the library,
+            mapped to the path below library_root that leads to them
+            (`engine.scan.linked_sources`). Only the CLI has them: a resident
+            job refuses such a file.
     """
 
     output_dir: Path
     library_root: Path
     roots: tuple[Path, ...]
+    linked: dict[Path, Path] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, output_dir: Path, roots: list[Path]) -> MirroredLayout:
+    def of(
+        cls, output_dir: Path, roots: list[Path], linked: dict[Path, Path] | None = None
+    ) -> MirroredLayout:
         """Builds the layout for an output folder and the scanned roots.
 
         Args:
             output_dir (Path): The output folder.
             roots (list[Path]): The scanned roots (see library_root_of).
+            linked (dict[Path, Path] | None): The linked movies' places.
 
         Returns:
             MirroredLayout: The layout.
@@ -591,7 +631,12 @@ class MirroredLayout:
         Raises:
             ValueError: The roots share no common folder.
         """
-        return cls(output_dir, library_root_of(roots), tuple(root.resolve() for root in roots))
+        return cls(
+            output_dir,
+            library_root_of(roots),
+            tuple(root.resolve() for root in roots),
+            linked or {},
+        )
 
     def target(self, movie: Path) -> Path:
         """Returns the output path of a movie.
@@ -608,20 +653,30 @@ class MirroredLayout:
             Path: `output_dir / <the movie's path below library_root>`.
 
         Raises:
-            ValueError: The movie's folder is not inside library_root, the
-                target folder resolves outside output_dir (a symlinked
-                subfolder would carry the write elsewhere), the target itself
-                is a symbolic link or a hard-linked file (the same, one level
-                lower), or the target
+            TargetUnreadable: The target cannot be inspected.
+            ValueError: The movie's folder is not inside library_root (and the
+                movie is not a linked one), the target folder resolves outside
+                output_dir (a symlinked subfolder would carry the write
+                elsewhere), the target itself is a symbolic link or a
+                hard-linked file (the same, one level lower), or the target
                 lies inside a scanned root (an output folder overlapping the
                 library).
         """
-        folder = movie.parent.resolve()
-        if not folder.is_relative_to(self.library_root):
-            raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
-        target = self.output_dir / folder.relative_to(self.library_root) / movie.name
-        target_folder = target.parent.resolve()
-        if not target_folder.is_relative_to(self.output_dir.resolve()):
+        place = self.linked.get(movie)
+        if place is None:
+            folder = movie.parent.resolve()
+            if not folder.is_relative_to(self.library_root):
+                raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
+            place = folder.relative_to(self.library_root) / movie.name
+        target = self.output_dir / place
+        try:
+            target_folder = target.parent.resolve()
+            contained = target_folder.is_relative_to(self.output_dir.resolve())
+        except RuntimeError as error:  # a loop of links, before Python 3.13
+            raise TargetUnreadable(
+                f"the output path '{target}' cannot be inspected: {error}"
+            ) from error
+        if not contained:
             raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
         # the engine writes straight to its output path, so an existing link
         # at the target name would carry the write to whatever it points at -
@@ -638,7 +693,12 @@ class MirroredLayout:
             ) from error
         if entry is not None and stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"the output path '{target}' is a symbolic link")
-        if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+        if (
+            entry is not None
+            and stat.S_ISREG(entry.st_mode)
+            and entry.st_nlink > 1
+            and not _is_half_published(target, entry)
+        ):
             # a hard link shares the inode, so the write would truncate the
             # linked file too
             raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
@@ -671,6 +731,734 @@ class MirroredLayout:
         return target
 
 
+# a mirrored encode writes '.shrinkray-partial-<hash><suffix>' beside its output
+# and moves it onto the output name only once recorded (issue #775): a name in
+# ShrinkRay's own namespace, so an interrupted partial is never confused with
+# a file at the output name, which is never removed
+PARTIAL_OUTPUT_PREFIX = ".shrinkray-partial-"
+
+# `<output name>.shrinkray-kept`: a finished encode whose source is gone
+# (settle_partial)
+KEPT_SUFFIX = ".shrinkray-kept"
+
+
+def partial_output_path(target: Path) -> Path:
+    """The name a mirrored encode writes before its output is recorded.
+
+    A fixed-length name derived from the output name: unique per output in
+    its folder, and never longer than any filesystem's name limit, however
+    long the output name is (a name built on the output's own stem was 18
+    characters longer and could exceed the limit the output fits).
+
+    Args:
+        target (Path): The mirrored output path.
+
+    Returns:
+        Path: `.shrinkray-partial-<16 hex digits><suffix>` beside `target`.
+    """
+    return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{_name_digest(target)}{target.suffix}")
+
+
+def _name_digest(target: Path) -> str:
+    """16 hex digits that stand for an output name of any length."""
+    return hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
+
+
+def _is_half_published(target: Path, entry: os.stat_result) -> bool:
+    """Whether the second name of the file at `target` is its own partial name.
+
+    `publish_output` links the finished output to its name and then drops the
+    partial name; a kill in between leaves both. The next encode of this
+    output removes the partial name (clear_stale_partial), or the next run that
+    comes to the file (clear_interrupted).
+
+    Args:
+        target (Path): The mirrored output path.
+        entry (os.stat_result): The file's status there.
+
+    Returns:
+        bool: True when the file has these two names and no other.
+    """
+    try:
+        partial = os.lstat(partial_output_path(target))
+    except OSError:
+        return False
+    return entry.st_nlink == 2 and os.path.samestat(partial, entry)
+
+
+# why an encode counts as discarded until it stands at its mirrored output path
+ENDED_BEFORE_OUTPUT = "the run ended before the encode was recorded at its output path"
+
+
+def _complete_killed_run(
+    connection: sqlite3.Connection, layout: MirroredLayout, movie: Path
+) -> None:
+    """Completes the row of a run killed between its move and the record of it.
+
+    That row still says that the run ended first. The move keeps a file's time
+    and the row says when its encode was written, so the file at the output path
+    is that encode when it has the size and was last written in that time.
+    Another run's encode with the same settings has the same size, but not the
+    time. The row of an encode that is just being moved looks the same;
+    completing it twice changes nothing.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        layout (MirroredLayout): Where the run's outputs land.
+        movie (Path): The source file.
+    """
+    file_row = db.get_file_by_path(connection, movie)
+    row = None if file_row is None else db.get_latest_encode(connection, int(file_row["id"]))
+    if row is None or row["outcome_reason"] != ENDED_BEFORE_OUTPUT:
+        return
+    try:
+        target = layout.target(movie)
+        found = os.lstat(target)
+    except (OSError, ValueError):
+        return  # not there, or no run writes there
+    recorded_at = datetime.fromisoformat(row["encoded_at"]).replace(tzinfo=timezone.utc)
+    written = found.st_mtime - recorded_at.timestamp()
+    # up to a minute later, because a file server's clock can be ahead; no other
+    # run writes here that soon, it has to wait for the killed run's lock
+    in_time = -(row["encode_seconds"] or 0) <= written <= 60
+    if in_time and found.st_size == int(row["output_size"]):
+        db.complete_encode(connection, int(row["id"]), str(target.resolve()))
+
+
+def _recorded_encode(
+    connection: sqlite3.Connection, movie: Path, target: Path
+) -> sqlite3.Row | None:
+    """The encode of `movie` that produced the file at `target`, if one did.
+
+    The latest encode counts by its size alone (`has_output_for_latest_encode`),
+    because its recorded path differs after the output folder moved. A later
+    skip or discarded attempt does not make the file somebody else's, so an
+    earlier encode counts too, when it recorded this very path.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+
+    Returns:
+        sqlite3.Row | None: The encode's row, or None when the file at
+            `target` is not an encode of `movie`.
+    """
+    file_row = db.get_file_by_path(connection, movie)
+    if file_row is None:
+        return None
+    file_id = int(file_row["id"])
+    if db.has_output_for_latest_encode(connection, file_id, target):
+        return db.get_latest_encode(connection, file_id)
+    try:
+        encode = db.latest_ancestry(connection, str(target.resolve()), target.stat().st_size)
+    except OSError:
+        return None
+    return encode if encode is not None and int(encode["file_id"]) == file_id else None
+
+
+class TargetOccupied(Exception):
+    """The mirrored output path holds a file this job must not write over."""
+
+
+class PartialStuck(TargetOccupied):
+    """What an interrupted run left in the output's place cannot be removed."""
+
+
+def _source_change(encode: sqlite3.Row, movie: Path) -> str | None:
+    """How the source differs from the one an encode was made from.
+
+    Args:
+        encode (sqlite3.Row): The encode's row.
+        movie (Path): The source file.
+
+    Returns:
+        str | None: "<now> bytes now, <then> when encoded", or None when the
+            size is the encoded one or cannot be read.
+    """
+    try:
+        now = movie.stat().st_size
+    except OSError:
+        return None
+    if int(encode["input_size"]) == now:
+        return None
+    return f"{now} bytes now, {int(encode['input_size'])} when encoded"
+
+
+def occupied_reason(connection: sqlite3.Connection | None, movie: Path, target: Path) -> str | None:
+    """Why an encode must not write `target`, or None (issues #775, #837).
+
+    This movie's own finished output was filtered out before, so a file at
+    `target` is either one matching a recorded encode of this movie that
+    the finished check did not accept, or one ShrinkRay never wrote (a
+    user's copy, another source under a second mount, a two-folder CLI run).
+    Both are kept: an encode never writes over or removes a file at its
+    output name, and deleting an output the operator may keep is never
+    implicit (invariant 3).
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run, which cannot tell whose file it is.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+
+    Returns:
+        str | None: The skip reason, or None when `target` is free.
+    """
+    if target.name.startswith(PARTIAL_OUTPUT_PREFIX):
+        return (
+            f"the output name '{target.name}' is in ShrinkRay's own "
+            f"'{PARTIAL_OUTPUT_PREFIX}' namespace; rename the source to encode it"
+        )
+    if not os.path.lexists(target):
+        return None
+    if connection is None:
+        return (
+            f"the output path '{target}' already holds a file; it is kept, never "
+            "overwritten - remove it to have the file re-encoded"
+        )
+    encode = _recorded_encode(connection, movie, target)
+    if encode is not None:
+        changed = _source_change(encode, movie)
+        if changed is not None:
+            # the source was replaced since its encode (#775 round 26): the
+            # earlier output is still never written over, and the skip says
+            # why the file is not re-decided
+            return (
+                f"the source changed since its encode ({changed}); its earlier output "
+                f"at '{target}' is kept, never overwritten - remove it to have the "
+                "file re-encoded"
+            )
+        return (
+            f"the output path '{target}' holds a file matching this file's recorded "
+            f"encode (recorded at '{encode['output_file'] or target}') that this run "
+            "did not accept as finished; it is kept, never overwritten"
+        )
+    return (
+        f"the output path '{target}' already holds a file that is not "
+        "this file's recorded output; it is never overwritten"
+    )
+
+
+def output_slots(output_dir: Path, target: Path) -> list[Path]:
+    """The folders an encode into an output folder holds (issue #837).
+
+    The output folder keeps two runs into it apart. The folder the file lands
+    in is the one every writer of that file shares: `encode lib out` and
+    `encode lib/A/x.mkv out/A` name different output folders and write the same
+    `out/A/x.mkv`, under the same partial name.
+
+    Args:
+        output_dir (Path): The run's output folder.
+        target (Path): The output path below it.
+
+    Returns:
+        list[Path]: The resolved folders, each once, in one order for all runs.
+    """
+    return sorted({output_dir.resolve(), target.parent.resolve()})
+
+
+@contextlib.contextmanager
+def removing_empty_folders(output_dir: Path, target: Path) -> Iterator[None]:
+    """Removes the folders made for `target` meanwhile, unless they are in use.
+
+    Taking the slot of the folder a file lands in creates it. A file that is
+    then skipped, or swapped into the library, leaves nothing there.
+
+    Args:
+        output_dir (Path): The run's output folder, which always stays.
+        target (Path): The output path below it.
+
+    Yields:
+        None: The body takes and releases the slots.
+    """
+    missing = [
+        folder
+        for folder in target.parents
+        if folder != output_dir
+        and folder.is_relative_to(output_dir)
+        and not os.path.lexists(folder)
+    ]
+    try:
+        yield
+    finally:
+        for folder in missing:  # the deepest first
+            try:
+                folder.rmdir()
+            except FileNotFoundError:
+                continue  # it was never made, its parent may have been
+            except OSError:
+                break  # it holds a file
+
+
+def _is_recorded_output(
+    connection: sqlite3.Connection | None, movie: Path, target: Path
+) -> bool | None:
+    """Asks the database whether the file at `target` is an encode of `movie`.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        target (Path): The output path; a file stands there.
+
+    Returns:
+        bool | None: True for a recorded encode of `movie`, False for a file
+            the database knows as something else, None when it does not know
+            the file.
+
+    Raises:
+        OSError: The file at `target` cannot be read.
+    """
+    if connection is None:
+        return None
+    real = target.resolve()
+    encode = db.latest_ancestry(connection, str(real), real.stat().st_size)
+    if encode is not None:
+        source = db.get_file_by_path(connection, movie)
+        return source is not None and encode["file_id"] == source["id"]
+    return None if db.get_file_by_path(connection, real) is None else False
+
+
+def _overwrite_refusal(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    target: Path,
+) -> str | None:
+    """Why `--overwrite` must keep the file at `target` where it is, or None.
+
+    `--overwrite` re-encodes this movie's earlier output. An earlier output is
+    AV1, since ShrinkRay writes nothing else, and has the source's running
+    time. That is a likeness, not a proof: an in-place encode is the library
+    file itself, and two episodes can be equally long. So a file that passes
+    here without being recorded is set aside, never replaced (publish_output).
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        target (Path): The output path.
+
+    Returns:
+        str | None: The reason, or None when the path is free or holds what
+            can be this movie's earlier output.
+    """
+    from shrinkray.engine.pipeline import durations_match
+
+    if not os.path.lexists(target):
+        return None
+    try:
+        video = get_video_stream(run_ffprobe(target).get("streams", []))
+        recorded = _is_recorded_output(connection, movie, target)
+    except (RuntimeError, OSError) as e:
+        found = f"a file that cannot be read ({e})"
+    else:
+        codec = video.get("codec_name") if video else None
+        if codec != "av1":
+            found = f"a file ShrinkRay did not write (video codec: {codec or 'none'})"
+        elif recorded:
+            return None
+        elif recorded is False:
+            found = "a file the database knows as another one"
+        elif probe_duration(target) is None or probe_duration(movie) is None:
+            found = "a file whose running time could not be compared with the source's"
+        elif not durations_match(movie, target):
+            found = "a file with another running time than the source"
+        else:
+            aside = retained_path_for(target)
+            try:
+                aside.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as e:  # the longer name does not fit, for one
+                found = (
+                    "a file that is not recorded as this file's encode and cannot be set "
+                    f"aside as '{aside.name}' ({e.strerror})"
+                )
+            else:
+                return (
+                    f"the output path '{target}' holds a file that is not recorded as this "
+                    f"file's encode, and the one an earlier run set aside, '{aside.name}', is "
+                    "still there - move or delete that one to have the file encoded again"
+                )
+    return (
+        f"the output path '{target}' holds {found}; it is kept, also with "
+        "--overwrite - move it away to have the file encoded there"
+    )
+
+
+def _replace_output(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    partial: Path,
+    target: Path,
+) -> None:
+    """Puts an encode in the place of the earlier output at `target`.
+
+    A recorded encode of `movie` is replaced. Any other file is renamed aside
+    as `<name>.shrinkray-original`, as the in-place swap does with a source.
+    The encode takes the swap's staging name first: when a kill or a refused
+    rename leaves `target` empty, the next run that takes the folder puts the
+    file back (`replace.recover`).
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path; a file stands there.
+
+    Raises:
+        OSError: A move failed; the file at `target` is where it was.
+        SwapError: The same from the move aside, or the file could not be put
+            back either; the message then says where it is.
+    """
+    if _is_recorded_output(connection, movie, target):
+        os.replace(partial, target)
+        return
+    size_before, size_after = target.stat().st_size, partial.stat().st_size
+    staged = staging_path_for(target)
+    os.replace(partial, staged)
+    try:
+        retained = swap_into_library(target, staged)
+    except SwapError:
+        if os.path.lexists(target):
+            os.replace(staged, partial)
+        else:
+            # the recovery needs the staging name to put the file back, and
+            # then deletes it; the encode can be the last copy (settle_partial)
+            try:
+                os.link(staged, partial)
+            except OSError as e:
+                log_error(
+                    f"The encode of '{movie.name}' stays at '{staged}' ({e}): "
+                    "move it away, the next run that comes to this folder deletes it"
+                )
+        raise
+    log(
+        f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
+        f"it was an encode of '{movie.name}'; delete it once you do not need it"
+    )
+    if connection is not None:
+        # the output directory may be relative; the ledger is read from anywhere
+        db.add_retained(
+            connection, target.resolve(), retained.resolve(), None, size_before, size_after
+        )
+
+
+def claim_target(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    target: Path,
+    *,
+    overwrite: bool,
+) -> None:
+    """Prepares `target`'s partial name for this encode, under the slot (issue #775).
+
+    Runs inside `guard_encodes`, so nothing another encoder writes into the
+    output folder is classified as debris (engine/AGENTS.md: the slot before
+    the debris filter). The output name is checked again (a file may have
+    appeared while the search ran) and a partial an interrupted run left
+    under ShrinkRay's own partial name is removed.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or None
+            for a stateless run.
+        movie (Path): The source file.
+        target (Path): Its mirrored output path.
+        overwrite (bool): The explicit opt-in to replace an earlier output.
+
+    Raises:
+        TargetOccupied: `target` holds a file this job must not replace.
+        PartialStuck: The stale partial cannot be removed.
+    """
+    reason = (_overwrite_refusal if overwrite else occupied_reason)(connection, movie, target)
+    if reason is not None:
+        raise TargetOccupied(reason)
+    clear_stale_partial(movie, target)
+
+
+def clear_stale_partial(movie: Path, target: Path) -> None:
+    """Removes the partial an interrupted run left for `target`, under the slot.
+
+    The source can have gone since the run listed its files. Then the partial
+    can be a whole encode, and the last copy: it stays.
+
+    Args:
+        movie (Path): The source file.
+        target (Path): The mirrored output path.
+
+    Raises:
+        TargetOccupied: The source is gone, so the partial stays.
+        PartialStuck: The stale partial cannot be removed.
+    """
+    partial = partial_output_path(target)
+    if os.path.lexists(partial):
+        if not os.path.exists(movie):
+            raise TargetOccupied(
+                f"the source is gone or cannot be read any more, so '{partial}', which an "
+                "interrupted run left, can be its last copy"
+            )
+        try:
+            partial.unlink()
+        except OSError as e:
+            raise PartialStuck(
+                f"the interrupted partial output '{partial}' cannot be removed: {e}"
+            ) from e
+        log(f"Removed the interrupted partial output '{partial}'")
+
+
+def clear_interrupted(
+    connection: sqlite3.Connection | None, output_dir: Path, layout: MirroredLayout, movie: Path
+) -> None:
+    """Clears up after a run that was killed at the output of `movie`.
+
+    A kill can leave a whole encode under the partial name, or under the
+    staging name of `_replace_output`, or an output without its record
+    (_complete_killed_run). A file that is skipped before its encode never
+    reaches `claim_target`, so every run asks here first, for each file. Taking
+    the folder's slot resolves the staging name (`replace.recover`). An encode
+    that another run may be writing stays.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        output_dir (Path): The run's output folder.
+        layout (MirroredLayout): Where the run's outputs land.
+        movie (Path): The source file.
+    """
+    if connection is not None:
+        _complete_killed_run(connection, layout, movie)
+    try:
+        target = layout.target(movie)
+    except ValueError:
+        return  # no run writes there; the caller names the reason
+    if not any(map(os.path.lexists, (partial_output_path(target), staging_path_for(target)))):
+        return
+    try:
+        with contextlib.ExitStack() as slots:
+            for folder in output_slots(output_dir, target):
+                slots.enter_context(guard_encodes(folder, holder="cleanup"))
+            clear_stale_partial(movie, target)
+    except (EncodeBusyError, TargetOccupied) as e:
+        log(f"The unfinished output of '{movie.name}' stays for now: {e}")
+
+
+def publish_output(
+    connection: sqlite3.Connection | None,
+    movie: Path,
+    partial: Path,
+    target: Path,
+    *,
+    overwrite: bool,
+    encode_id: int | None,
+    error: str | None,
+    input_size: int | None,
+    input_mtime: float | None,
+    on_placed: Callable[[], None] | None = None,
+) -> str | None:
+    """Moves a recorded encode from its partial name onto `target` (issue #775).
+
+    Runs under the encode slot, right after the record. An encode of bytes the
+    source no longer has does not get the name: the next run would keep it as
+    finished. The same goes for one whose source is gone, which another file can
+    replace. With `overwrite` the move takes the place of an earlier output
+    (_replace_output), if it still may (_overwrite_refusal, asked again because
+    the encode took hours) and the encode is fit to: one that lost a track never
+    costs a file that is there. At a free name it stands, and the engine has
+    reported the finding.
+    Without it the move never replaces a file: a hard link fails when `target`
+    exists, and where the filesystem has no hard links, the name is checked
+    and the file renamed (no other ShrinkRay encoder writes this name
+    meanwhile; the slot holds the folder).
+
+    The row counts as discarded until the encode stands at `target`
+    (record_quality_results): a killed run must not leave a claim to a path its
+    encode never reached, because --overwrite replaces a file that a row claims.
+
+    The encode is flushed to disk first: after a power loss its new name could
+    otherwise stand for a cut-off file.
+
+    Args:
+        connection (sqlite3.Connection | None): The database connection, or
+            None for a stateless run.
+        movie (Path): The source file.
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+        overwrite (bool): The explicit opt-in to replace an earlier output.
+        encode_id (int | None): The encode's own row (None: stateless).
+        error (str | None): The verification finding of the encode.
+        input_size (int | None): The source's size in the run identity.
+        input_mtime (float | None): The source's mtime in the run identity.
+        on_placed (Callable[[], None] | None): Called once the output stands at
+            `target`. The record that follows can still raise, which says
+            nothing about the encode any more.
+
+    Returns:
+        str | None: None once the output stands at `target`; otherwise which
+            file was kept there instead. The row then says so, and the encode
+            keeps its partial name, which the caller ends (settle_partial).
+
+    Raises:
+        OSError: The move itself failed; the same goes for the row and the
+            partial name (_replace_output says when the encode stays for the
+            recovery).
+    """
+
+    def complete() -> None:
+        if on_placed is not None:
+            on_placed()
+        if connection is not None and encode_id is not None:
+            db.complete_encode(connection, encode_id, str(target.resolve()))
+
+    def give_up(reason: str) -> str:
+        if connection is not None and encode_id is not None:
+            db.set_encode_output(connection, encode_id, None, reason)
+        return reason
+
+    try:
+        _flush(partial)
+        if not os.path.lexists(target):
+            unfit = _why_unfit(movie, None, input_size, input_mtime)
+            if unfit is not None:
+                return give_up(unfit)
+        elif overwrite:
+            unfit = _why_unfit(movie, error, input_size, input_mtime)
+            if unfit is not None:
+                return give_up(f"{unfit}; the file at '{target}' is kept")
+            refusal = _overwrite_refusal(connection, movie, target)
+            if refusal is not None:
+                return give_up(refusal)
+            _replace_output(connection, movie, partial, target)
+            complete()
+            return None
+        _take_free_name(partial, target)
+    except FileExistsError:
+        return give_up(
+            f"a file appeared at the output path '{target}' during the encode; "
+            "it is kept, never overwritten"
+        )
+    except (OSError, SwapError) as e:
+        raise OSError(give_up(f"the output could not be moved to '{target}': {e}")) from e
+    else:
+        # the link IS the publish: the output stands at its name, so a
+        # failure to drop the partial name never discards the encode
+        complete()
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError as e:
+            log_error(
+                f"The output '{target}' is in place, but its partial name "
+                f"'{partial}' could not be removed ({e}); remove it by hand"
+            )
+        return None
+
+
+def _flush(encode: Path) -> None:
+    """Writes an encode's bytes to disk before it gets its name."""
+    # writable, because Windows flushes no other handle
+    with encode.open("r+b") as handle:
+        os.fsync(handle.fileno())
+
+
+def _take_free_name(partial: Path, target: Path) -> None:
+    """Gives an encode the name `target`, and never replaces a file there.
+
+    The partial name can still stand afterwards, as a second link.
+
+    Args:
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+
+    Raises:
+        FileExistsError: A file stands at `target`.
+        OSError: The filesystem refused the move.
+    """
+    try:
+        os.link(partial, target)
+    except OSError:
+        if os.path.lexists(target):
+            raise FileExistsError(target) from None
+        os.rename(partial, target)
+
+
+def _take_kept_name(partial: Path, target: Path) -> Path:
+    """Gives an encode the first free `<name>.shrinkray-kept` beside `target`.
+
+    An output name can fit the filesystem's limit where the longer one does
+    not. The digest of the partial name then stands for it.
+
+    Args:
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+
+    Returns:
+        Path: The name; `-2` and so on is added when it is taken.
+
+    Raises:
+        OSError: The filesystem refused both names.
+    """
+    name, short, number = target.name, _name_digest(target), 1
+    while True:
+        kept = target.with_name(name + KEPT_SUFFIX + (f"-{number}" if number > 1 else ""))
+        try:
+            _take_free_name(partial, kept)
+        except FileExistsError:
+            number += 1
+        except OSError:
+            if name == short:
+                raise
+            name = short
+        else:
+            return kept
+
+
+def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: float | None) -> None:
+    """Ends an encode's partial name, whatever became of the encode (issue #837).
+
+    What still stands there was not moved to its place, and goes. But if the
+    source is gone by now, the encode can be the last copy, unless it is
+    measured as cut off. It is renamed to `<name>.shrinkray-kept`, for the
+    operator to use or delete: no run clears that name, as each does with a
+    partial one, or takes it for the output of a file that comes back. No other
+    place deletes the finished encode of a source that is gone but the engine,
+    if it is not smaller than a source it has just seen: the source can vanish
+    at any moment of the run, and most of them end it with an error.
+
+    Args:
+        movie (Path): The source file.
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+        input_seconds (float | None): The source's duration as read before the
+            encode.
+    """
+    from shrinkray.engine.pipeline import is_whole
+
+    if not os.path.exists(movie) and os.path.exists(partial) and os.path.getsize(partial):
+        lost = f"'{movie}' is gone or cannot be read any more"
+        whole = is_whole(partial, input_seconds)
+        if whole is False:
+            log_error(f"{lost}; its encode is cut off and is removed")
+        else:
+            doubt = "" if whole else ", but nothing could tell whether it is whole"
+            try:
+                _flush(partial)
+                kept = _take_kept_name(partial, target)
+            except OSError as e:
+                log_error(
+                    f"{lost}; its encode stays at '{partial}', because it could not be renamed "
+                    f"({e}){doubt}: move it away, the next run that comes to '{target}' deletes it"
+                )
+                return
+            log_error(f"{lost}; its encode is kept as '{kept}'{doubt}")
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as e:
+        # reported, not raised: the next encode of the file clears the name
+        # again (claim_target)
+        log_error(f"Could not remove the partial output '{partial}': {e}")
+
+
 def finished_movies(
     connection: sqlite3.Connection,
     movies: list[Path],
@@ -697,9 +1485,10 @@ def finished_movies(
         connection: The database connection.
         movies (list[Path]): The movie files of the run.
         output_dir (Path): The output directory of the run.
-        layout (MirroredLayout | None): Where the resident jobs write (issue
-            #775), or None for the flat `output_dir / name` the CLI's
-            two-folder mode still writes (issue #837).
+        layout (MirroredLayout | None): Where the encodes land (issue #775):
+            the resident jobs' mirrored output, and the CLI's two-folder mode
+            since issue #837. None is the flat `output_dir / name` the
+            resident jobs' in-place runs fall back to.
 
     Returns:
         set[str]: The movie paths (as strings) that can be skipped.
@@ -711,6 +1500,8 @@ def finished_movies(
         file_row = db.get_file_by_path(connection, movie)
         if file_row is None:
             continue
+        if layout is not None:
+            _complete_killed_run(connection, layout, movie)
         # in place the artifact IS the source path once the swap succeeded
         # (issue #232): the row's output_file carries it, and a run that
         # replaced the source finds its own work by comparing the row against
@@ -732,13 +1523,11 @@ def finished_movies(
             continue
         from shrinkray.logger import log_warning
 
-        # the flat two-folder mode writes over it; the mirrored layout
-        # never overwrites a file, so the job encodes only into a free
-        # mirrored path - which may differ from the recorded one (#775)
+        # without the layout the output is written over; the mirrored layout
+        # never overwrites a file (#775). Whether the file is encoded again
+        # then depends on the mirrored path, and the skip says so itself
         consequence = (
-            "it will be re-encoded"
-            if layout is None
-            else "it is kept; the file is encoded again only if its mirrored output path is free"
+            "it will be re-encoded" if layout is None else "it is kept, never written over"
         )
         if layout is not None and os.path.normcase(
             os.path.abspath(output_file)
@@ -748,11 +1537,10 @@ def finished_movies(
             # release, same running time) must not stay finished (invariant
             # 9), so its size is compared with the one the encode was made
             # from (#775 rounds 25-27); the job then never writes over the
-            # earlier output. The CLI's flat mode is left as it was: there
-            # the finished set is the only guard before the engine writes
-            # over the output (issue #837). An in-place row records the
-            # source's own path, where the swapped-in output is by design
-            # smaller than its input (round 28): it is not compared
+            # earlier output. The CLI's two-folder mode passes the layout
+            # since issue #837, so the guard covers it too. An in-place row
+            # records the source's own path, where the swapped-in output is
+            # by design smaller than its input (round 28): it is not compared
             latest = db.get_latest_encode(connection, int(file_row["id"]))
             try:
                 current_size = movie.stat().st_size
@@ -781,6 +1569,7 @@ def record_quality_results(
     result: QualityResult,
     config: Conf,
     final_output: Path | None = None,
+    unmoved: bool = False,
 ) -> EncodeOutcome:
     """Persists the result of one quality-mode encode (or skip).
 
@@ -794,16 +1583,18 @@ def record_quality_results(
             path, which a successful swap gives the encoded file. The row must
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
-            as vanished and broke the generation chain. The resident jobs'
-            mirrored output (issue #775) passes its output name too: the
-            engine writes a partial name that is moved there once recorded.
-            None when the engine's output path IS the artifact's location
-            (the CLI's two-folder mode).
+            as vanished and broke the generation chain. None when the
+            engine's output path IS the artifact's location.
+        unmoved (bool): The encode is under a partial name (issues #775,
+            #837) and publish_output still has to move it. Its row counts as
+            discarded and names no path until then, which is the truth if the
+            run is killed first.
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).
     """
     if result.success:
+        output_file = final_output or result.output
         encode_id = save_encode(
             connection,
             movie,
@@ -832,11 +1623,11 @@ def record_quality_results(
             input_bitrate=result.input_bitrate,
             output_bitrate=result.output_bitrate,
             source_file=str(movie.resolve()),
-            output_file=str(final_output.resolve())
-            if final_output
-            else (str(result.output.resolve()) if result.output else None),
+            output_file=None if unmoved or output_file is None else str(output_file.resolve()),
             crf_source=result.crf_source or "probe",
             plan_created_at=result.plan_created_at,
+            outcome="discarded" if unmoved else "applied",
+            outcome_reason=ENDED_BEFORE_OUTPUT if unmoved else None,
         )
         return EncodeOutcome(movie=str(movie), encoded=True, encode_id=encode_id)
     if result.skipped_reason is not None:

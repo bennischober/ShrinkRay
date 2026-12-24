@@ -72,7 +72,7 @@ A skipped file is never recorded as decided: a later run, or the watcher once th
 
 - **A fully reserved (`fallocate`) download that stalls for more than 60 s.** Its unwritten parts are allocated, so `stat` cannot see them. Only a filesystem-specific query (FIEMAP) could, which is not portable and not reliable in a container. What happens when the download resumes depends on when:
   - **While the file is being measured (probes and CRF search):** the run identity (#436, `ensure_unchanged` in `engine/identity.py`) aborts the run before a decision is committed or the final encode starts.
-  - **During the final encode:** the swap rechecks the source against the run identity before it replaces anything (`service.swap_encode_into_place` and the watcher's `_swap`, issue #585): a size or mtime change declines the swap, keeps the source in place and discards the encode, with the reason logged. What remains is a change that preserves BOTH size and mtime (#438's stat-identity boundary); nothing portable can see it, and the original is still kept as `<name>.shrinkray-original`, recoverable with `shrinkray retained`.
+  - **During the final encode:** the swap rechecks the source against the run identity before it replaces anything (`service.swap_encode_into_place` and the watcher's `_swap`, issue #585): a size or mtime change declines the swap, keeps the source in place and discards the encode, with the reason logged. An encode for an output folder is checked the same way before it gets its name (`service.publish_output`): one whose source changed is discarded. If the source is gone, the encode can be its last copy and is not deleted, unless its length shows that it is cut off: it is renamed to `<name>.shrinkray-kept`, which no run deletes or takes for an output (`service.settle_partial`, for the command line and the resident jobs). What remains is a change that preserves BOTH size and mtime (#438's stat-identity boundary); nothing portable can see it, and the original is still kept as `<name>.shrinkray-original`, recoverable with `shrinkray retained`.
   - **After the swap:** where the downloader's writes land depends on how it writes. A writer that keeps the file open follows the renamed original; a writer that reopens the path writes into the encoded file.
 - **A sparse download that stalls with less than 10 % left to write.** It is at least 90 % allocated, so it passes the not-sparse check. The cutoff leaves this margin so that a finished file on a compressing filesystem does not fail; what happens if it is encoded is the same as for the stalled `fallocate` download above.
 - **A mount that reports no allocation** (Windows, or 0 blocks for a non-empty file). Only the age check applies there, so any stalled download is accepted after a minute. What Unraid's user share (`shfs`) reports is not yet measured.
@@ -317,9 +317,19 @@ same-size replaced or corrupt artifact; a TRUNCATED artifact is smaller than
 the record and fails the size identity first; for an IN-PLACE row the file
 would be compared with itself, so the size identity is the whole check there —
 a same-size foreign file at an in-place path is not detectable by these two
-checks, a named limit). A legacy row with no path claim (`output_file` IS NULL) falls back to
-the run's output directory, where the duration check does compare two different
-files (issue #647). The
+checks, a named limit), AND, in a run with an output folder and for an
+OUT-OF-PLACE row, the source still has the size it was encoded from (an IN-PLACE
+row's source is the encode itself, smaller than its input by design). A source
+replaced at its path since then no longer counts as encoded in such a run, but its
+earlier output is kept, and while that output stands at the output path the source
+is skipped with the reason; it is encoded again once the path is free, or with
+`--overwrite` or `--replace` (#775 for the resident jobs, #837 for the CLI). A legacy row with no path claim (`output_file`
+IS NULL) falls back to the run's output directory, where the duration check does
+compare two different files (issue #647). An
+encode for an output folder that mirrors the library counts as discarded, with no output
+path, until it stands at that path. When a run is killed right after the move, the next
+run to the same output path that comes to the file completes the row, provided the file
+there has the recorded size and was last written during that encode (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
 the source path: without it, a restored original — the documented recovery path,
 delete the AV1 output and rename the retained `<name>.shrinkray-original` back —

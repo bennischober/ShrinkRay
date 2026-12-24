@@ -1287,7 +1287,12 @@ def watch(
                         # failed read is not re-attempted until then
                         continue
                     # no queue in play (a stateless/test run): the direct path
-                    # below is the engine's own, and it records through `record`
+                    # below is the engine's own, and it records through `record`.
+                    # Unreachable in two-directory production (issue #837): the
+                    # server always passes submit (app.py), so no shipped entry
+                    # point reaches this route - the CLI carries the mirrored
+                    # layout itself, and this flat name never fires in a
+                    # deployed watcher.
                     try:
                         # hold the encode slot on the MOVIE'S OWN DIRECTORY:
                         # that is where the staging copy and the swap's two

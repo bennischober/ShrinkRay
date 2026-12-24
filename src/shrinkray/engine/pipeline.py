@@ -480,9 +480,29 @@ def durations_match(input_file: Path, output_file: Path) -> bool:
         return False
     if source is None:
         return True
+    return _same_length(source, encoded)
+
+
+def _same_length(source: float, encoded: float) -> bool:
     # tolerate frame rounding; 1% or 2s, whichever is larger
-    tolerance = max(2.0, source * 0.01)
-    return abs(source - encoded) <= tolerance
+    return abs(source - encoded) <= max(2.0, source * 0.01)
+
+
+def is_whole(output_file: Path, input_seconds: float | None) -> bool | None:
+    """Whether an encode has the length of its source, which is gone by now.
+
+    Args:
+        output_file (Path): The encoded file.
+        input_seconds (float | None): The source's duration as read before the
+            encode.
+
+    Returns:
+        bool | None: None when either length is unknown.
+    """
+    encoded = probe_duration_seconds(output_file)
+    if input_seconds is None or encoded is None:
+        return None
+    return _same_length(input_seconds, encoded)
 
 
 def _encode_with_command(

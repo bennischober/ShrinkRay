@@ -1,9 +1,13 @@
 """CLI command tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
 import contextlib
+import errno
+import itertools
 import json
 import os
 import re
+import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -1722,6 +1726,1879 @@ class TestEncodeInPlace(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertTrue((out / "one.mkv").exists(), "the output was not written")
         self.assertEqual(self.movie.read_bytes(), b"x" * 100, "the source was touched")
+
+
+class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
+    """Issue #837: the two-folder mode writes each encode at its
+    library-relative path below the output folder — the mirrored layout the
+    resident jobs already use (#775/#828) — so same-named files never share
+    one output path, a not-smaller result unlinks only its own output, and a
+    file already at a mirrored target is kept, never overwritten
+    (--overwrite overrides; invariant 3)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.library = self.root / "lib"
+        (self.library / "A").mkdir(parents=True)
+        (self.library / "B").mkdir()
+        self.movie_a = self.library / "A" / "x.mkv"
+        self.movie_b = self.library / "B" / "x.mkv"
+        self.movie_a.write_bytes(b"a" * 100)
+        self.movie_b.write_bytes(b"b" * 100)
+        self.out = self.root / "out"
+        # the skip/refusal reports the run printed (loguru writes stderr,
+        # which CliRunner does not capture): captured through the suite's
+        # standard seam, __main__'s log/log_error
+        self.messages: list[str] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _default_fake(movie, output, **kwargs):
+        """Writes a per-source output and reports a successful encode."""
+        from shrinkray.engine.plan import QualityResult
+
+        source = Path(movie)
+        target = Path(output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(f"enc:{source.parent.name}/{source.name}".encode())
+        return QualityResult(
+            input=source,
+            output=target,
+            success=True,
+            chosen_crf=20,
+            achieved_vmaf=96.0,
+            input_size=source.stat().st_size,
+            output_size=target.stat().st_size,
+            encode_seconds=60.0,
+        )
+
+    def _encode(self, *argv: str, fake=None) -> "object":
+        """Runs encode with the engine faked to write a per-source output.
+
+        Returns (result, calls): the CliRunner result and the movie paths the
+        engine was handed, so a test can tell an encode from a skip.
+        """
+        engine_fake = fake or self._default_fake
+        calls: list[Path] = []
+        self.messages = []
+
+        def recording_fake(movie, output, **kwargs):
+            calls.append(Path(movie))
+            return engine_fake(movie, output, **kwargs)
+
+        def recording_message(message, *args, **kwargs):
+            self.messages.append(str(message))
+
+        runner = CliRunner()
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            from shrinkray.engine import watch as watch_mod
+
+            with (
+                patch(
+                    "shrinkray.engine.pipeline.encode_with_quality",
+                    side_effect=recording_fake,
+                ),
+                patch("shrinkray.tools.handbrake.find_handbrake", return_value="hb"),
+                patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
+                patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
+                patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+                patch("shrinkray.__main__.log", side_effect=recording_message),
+                patch("shrinkray.__main__.log_error", side_effect=recording_message),
+                patch("shrinkray.service.log", side_effect=recording_message),
+                patch("shrinkray.service.log_error", side_effect=recording_message),
+                # the stability constants (issue #437): the real seam runs
+                # instantly - no test sleeps
+                patch.object(watch_mod, "STABLE_MIN_AGE", 0.0),
+                patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+            ):
+                result = runner.invoke(app, list(argv))
+        finally:
+            os.chdir(previous)
+        return result, calls
+
+    def test_two_folder_encodes_to_mirrored_paths(self) -> None:
+        """Two same-named sources in different folders each keep their own
+        output at the source's library-relative path (issue #837)."""
+        result, _calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_a_not_smaller_encode_keeps_the_earlier_output(self) -> None:
+        """A not-smaller encode unlinks only its own mirrored path; the first
+        file's output survives (issue #837: the flat name let the gate delete
+        another file's encode)."""
+        from shrinkray.engine.plan import QualityResult
+
+        def fake(movie, output, **kwargs):
+            source = Path(movie)
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.parent.name == "B":
+                target.write_bytes(b"grown")
+                # the engine's not-smaller gate: write, then unlink
+                # (engine/pipeline.py encode_with_quality)
+                target.unlink()
+                return QualityResult(
+                    input=source,
+                    output=target,
+                    success=False,
+                    skipped_reason="output not smaller",
+                    error="skipped: the encode did not shrink the file (100 -> 5 bytes)",
+                    input_size=source.stat().st_size,
+                    output_size=source.stat().st_size,
+                )
+            target.write_bytes(b"enc:A/x.mkv")
+            return QualityResult(
+                input=source,
+                output=target,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=100,
+                output_size=11,
+            )
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=fake
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertFalse(
+            (self.out / "B" / "x.mkv").exists(),
+            "B's own output survived its not-smaller gate",
+        )
+
+    def test_two_folder_a_replaced_source_is_re_decided(self) -> None:
+        """With --db, a source replaced since its encode (another release,
+        same running time) is not "already encoded": the layout makes
+        finished_movies compare the source's size with the one the encode was
+        made from (issue #837's second hazard), and the earlier output at the
+        mirrored target is kept."""
+        db_file = self.root / "metadata.db"
+        from shrinkray import service
+
+        connection = db.connect(db_file)
+        try:
+            file_id = service.ensure_file_row(connection, self.movie_a)
+            db.add_encode(
+                connection,
+                file_id,
+                "VMAF>95",
+                "svt_av1",
+                self.movie_a.stat().st_size,
+                50,
+                50.0,
+                output_file=str(self.out / "A" / "x.mkv"),
+            )
+        finally:
+            connection.close()
+        (self.out / "A").mkdir(parents=True)
+        (self.out / "A" / "x.mkv").write_bytes(b"o" * 50)
+        self.movie_a.write_bytes(b"z" * 105)  # another release, same running time
+        result, calls = self._encode(
+            "encode", str(self.library), str(self.out), "--db", str(db_file), "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("already encoded", "\n".join(self.messages), result.output)
+        self.assertIn("changed since its encode", "\n".join(self.messages))
+        self.assertIn("kept, never overwritten", "\n".join(self.messages))
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"o" * 50, result.output)
+        self.assertNotIn(self.movie_a, calls, "the replaced source was re-encoded")
+
+    def test_two_folder_occupied_target_is_kept(self) -> None:
+        """A file already at the mirrored target is kept, never overwritten
+        or unlinked implicitly (invariant 3, the resident occupied-target
+        rule #775); the skip says so (issue #837, the db-less run)."""
+        (self.out / "A").mkdir(parents=True)
+        (self.out / "A" / "x.mkv").write_bytes(b"keep me")
+        result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"keep me", result.output)
+        self.assertIn("kept, never overwritten", "\n".join(self.messages))
+        self.assertNotIn(self.movie_a, calls, "the occupied target was re-encoded")
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_occupied_target_is_kept_with_a_db(self) -> None:
+        """With a database the resident occupied-target rule runs in full:
+        a file at the mirrored target that no encode row claims (the first,
+        db-less run wrote it) is named and kept (issue #837)."""
+        # the first run is db-less: the outputs land, no encode rows exist
+        result, _calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        # the second run opens a database: the file at the mirrored target is
+        # not any row's recorded output, and it is kept
+        db_file = self.root / "metadata.db"
+        second, second_calls = self._encode(
+            "encode", str(self.library), str(self.out), "--db", str(db_file), "--quality"
+        )
+        self.assertEqual(second.exit_code, 0, second.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", second.output)
+        self.assertIn("never overwritten", "\n".join(self.messages))
+        self.assertEqual(second_calls, [], "an occupied target was re-encoded")
+
+    def _truncating(self, movie, output, **kwargs):
+        """The engine's truncated or failed encode: it returns the failure and
+        leaves the file it wrote (engine/pipeline.py `_encode_with_command`)."""
+        from shrinkray.engine.plan import QualityResult
+
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        Path(output).write_bytes(b"half")
+        return QualityResult(
+            input=Path(movie),
+            output=Path(output),
+            success=False,
+            error="output is truncated (duration mismatch)",
+            input_size=100,
+        )
+
+    def test_two_folder_a_failed_encode_leaves_nothing_and_is_retried(self) -> None:
+        """A failed encode's file must not stand at the output name: the next
+        run would keep it as the finished output and never encode the file."""
+        first, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=self._truncating
+        )
+        self.assertEqual(first.exit_code, 1, first.output)
+        left = [p for p in self.out.rglob("*") if p.is_file() and p.suffix == ".mkv"]
+        self.assertEqual(left, [], "a failed encode left its file")
+        second, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(second.exit_code, 0, second.output)
+        self.assertEqual(calls, [self.movie_a, self.movie_b])
+
+    def test_two_folder_a_killed_encode_is_retried(self) -> None:
+        """A hard kill cannot clean up. What it leaves is under ShrinkRay's
+        partial name, so the next run removes it and encodes the file."""
+
+        def killed(movie, output, **kwargs):
+            self._truncating(movie, output)
+            raise KeyboardInterrupt  # stands for the kill: nothing after it runs
+
+        with patch("shrinkray.__main__.settle_partial"):
+            self._encode("encode", str(self.movie_a), str(self.out), "--quality", fake=killed)
+        self.assertFalse((self.out / "x.mkv").exists(), "a half-written file has the final name")
+        self.assertEqual(len(list(self.out.glob(".shrinkray-partial-*"))), 1)
+        again, calls = self._encode("encode", str(self.movie_a), str(self.out), "--quality")
+        self.assertEqual(again.exit_code, 0, again.output)
+        self.assertEqual(calls, [self.movie_a])
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual(list(self.out.glob(".shrinkray-partial-*")), [])
+
+    def test_two_folder_a_file_that_appears_during_the_encode_is_kept(self) -> None:
+        """The search and the encode take hours: a file that takes the output
+        name meanwhile is not ShrinkRay's to replace, and the database must
+        not claim it as the encode."""
+        db_file = self.root / "metadata.db"
+
+        def intruded(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            (self.out / "x.mkv").write_bytes(b"theirs")
+            return result
+
+        result, _calls = self._encode(
+            "encode",
+            str(self.movie_a),
+            str(self.out),
+            "--db",
+            str(db_file),
+            "--quality",
+            fake=intruded,
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"theirs")
+        self.assertIn("appeared at the output path", "\n".join(self.messages))
+        self.assertIn("skipped 1", result.output)
+        connection = db.connect(db_file)
+        try:
+            row = connection.execute("SELECT output_file, outcome FROM encodes").fetchone()
+        finally:
+            connection.close()
+        self.assertIsNone(row["output_file"])
+        self.assertEqual(row["outcome"], "discarded")
+
+    def test_two_folder_replace_swaps_from_the_mirrored_output(self) -> None:
+        """`--replace` with an output folder: each source holds its own encode,
+        its original is kept, and the swap leaves no copy behind."""
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--replace", "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        for folder, original in (("A", b"a" * 100), ("B", b"b" * 100)):
+            encode = f"enc:{folder}/x.mkv".encode()
+            source = self.library / folder / "x.mkv"
+            self.assertEqual(source.read_bytes(), encode)
+            self.assertEqual(source.with_name("x.mkv.shrinkray-original").read_bytes(), original)
+        self.assertEqual([p for p in self.out.rglob("*") if p.suffix == ".mkv"], [])
+
+    def test_two_folder_a_replace_whose_swap_failed_is_retried(self) -> None:
+        """The encode must not reach its output name before the swap: a
+        declined or killed swap would leave it there, and the next run would
+        keep it and never touch the source again."""
+        from shrinkray.replace import SwapError
+
+        db_file = str(self.root / "metadata.db")
+        for case, (movie, extra, failure) in {
+            "disk full": (self.movie_a, [], SwapError("no space left on device")),
+            "killed, with a database": (self.movie_b, ["--db", db_file], KeyboardInterrupt()),
+        }.items():
+            command = ["encode", str(movie), str(self.out), "--replace", "--quality", *extra]
+            original = movie.read_bytes()
+            with self.subTest(case=case):
+                with (
+                    patch("shrinkray.service.stage_for_swap", side_effect=failure),
+                    # a kill runs no cleanup
+                    patch("shrinkray.__main__.settle_partial"),
+                ):
+                    self._encode(*command)
+                self.assertEqual(movie.read_bytes(), original)
+                self.assertFalse((self.out / "x.mkv").exists())
+                again, calls = self._encode(*command)
+                self.assertEqual(again.exit_code, 0, again.output)
+                self.assertEqual(calls, [movie])
+                self.assertEqual(movie.read_bytes(), f"enc:{movie.parent.name}/x.mkv".encode())
+                self.assertEqual([p for p in self.out.rglob("*") if p.suffix == ".mkv"], [])
+
+    def test_two_folder_replace_leaves_a_file_at_the_output_name_alone(self) -> None:
+        """`--replace` writes nothing at the output name, so a file there is
+        neither in the way nor touched."""
+        self.out.mkdir()
+        (self.out / "x.mkv").write_bytes(b"theirs")
+        result, calls = self._encode(
+            "encode", str(self.movie_a), str(self.out), "--replace", "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [self.movie_a])
+        self.assertEqual(self.movie_a.read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"theirs")
+
+    def test_two_folder_the_mirrored_folder_is_held_during_the_encode(self) -> None:
+        """`encode lib out` and `encode lib/A/x.mkv out/A` write the same file:
+        a run that held only its own output folder let the second one remove
+        the first one's running encode."""
+        from shrinkray.engine.lock import EncodeBusyError, guard_encodes
+
+        refused: list[Path] = []
+
+        def contended(movie, output, **kwargs):
+            for folder in (self.out, Path(output).parent):
+                try:
+                    with guard_encodes(folder, holder="other"):
+                        pass
+                except EncodeBusyError:
+                    refused.append(folder)
+            return self._default_fake(movie, output)
+
+        for extra in ([], ["--replace"]):
+            with self.subTest(extra=extra):
+                refused.clear()
+                result, _calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality", *extra, fake=contended
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(
+                    refused, [self.out, self.out / "A", self.out, self.out / "B"], result.output
+                )
+                for output in self.out.rglob("*.mkv"):
+                    output.unlink()
+
+    def test_two_folder_a_bracket_pattern_mirrors_below_its_literal_folder(self) -> None:
+        """A pattern with `[` but no `*` took the pattern itself as the
+        library root, and every file was refused as outside it."""
+        result, calls = self._encode(
+            "encode", str(self.library / "[AB]" / "x.mkv"), str(self.out), "--quality"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [self.movie_a, self.movie_b])
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv")
+
+    def test_two_folder_a_linked_source_lands_where_the_library_shows_it(self) -> None:
+        """A link in the library to a file on another disk: the scan hands on
+        the real path, which is not below the library. The output goes to the
+        link's own place in the library."""
+        disk = self.root / "disk2"
+        (disk / "C").mkdir(parents=True)
+        (disk / "y.mkv").write_bytes(b"y" * 100)
+        (disk / "C" / "z.mkv").write_bytes(b"z" * 100)
+        try:
+            (self.library / "A" / "linked.mkv").symlink_to(disk / "y.mkv")
+            (self.library / "C").symlink_to(disk / "C", target_is_directory=True)
+            # a link to itself somewhere in the library is nobody's source
+            (self.library / "loop").symlink_to(self.library / "loop")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        for argument, output, encode in (
+            (self.library, "A/linked.mkv", b"enc:disk2/y.mkv"),
+            (self.library / "*" / "z.mkv", "C/z.mkv", b"enc:C/z.mkv"),
+            (self.library / "[C]" / "z.mkv", "C/z.mkv", b"enc:C/z.mkv"),
+        ):
+            with self.subTest(argument=argument):
+                (self.out / output).unlink(missing_ok=True)
+                result, _calls = self._encode("encode", str(argument), str(self.out), "--quality")
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual((self.out / output).read_bytes(), encode, self.messages)
+
+    def test_two_folder_a_link_never_leads_the_output_to_a_hidden_place(self) -> None:
+        """The scan ignores dot folders and other file types. A second link to
+        the same file there, or a file kept there, is not where the library
+        shows the film."""
+        hidden = self.library / ".trash"
+        hidden.mkdir()
+        disk = self.root / "disk2"
+        disk.mkdir()
+        for name in ("p.mkv", "q.mkv"):
+            (disk / name).write_bytes(name.encode() * 20)
+        (hidden / "kept.mkv").write_bytes(b"k" * 100)
+        try:
+            (hidden / "p.mkv").symlink_to(disk / "p.mkv")
+            (self.library / "A" / "p-film.mkv").symlink_to(disk / "p.mkv")
+            (self.library / "A" / "q.bak").symlink_to(disk / "q.mkv")
+            (self.library / "A" / "q-film.mkv").symlink_to(disk / "q.mkv")
+            (self.library / "A" / "stored.mkv").symlink_to(hidden / "kept.mkv")
+            # a second name of a film the library shows anyway
+            (self.library / "A" / "again.mkv").symlink_to(self.movie_b)
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        for argument in (self.library, self.library / "**" / "*.mkv"):
+            with self.subTest(argument=argument):
+                shutil.rmtree(self.out, ignore_errors=True)
+                result, _calls = self._encode("encode", str(argument), str(self.out), "--quality")
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(
+                    sorted(p.relative_to(self.out).as_posix() for p in self.out.rglob("*.*")),
+                    ["A/p-film.mkv", "A/q-film.mkv", "A/stored.mkv", "A/x.mkv", "B/x.mkv"],
+                )
+
+    def test_two_folder_a_link_keeps_the_container_of_its_file(self) -> None:
+        """The engine picks the container by the source's own extension, and
+        `--replace` puts the result at the source's own path. The added
+        extension never takes the place of another file."""
+        disk = self.root / "disk2"
+        disk.mkdir()
+        (disk / "real.mp4").write_bytes(b"r" * 100)
+        (self.library / "A" / "film.mp4").write_bytes(b"f" * 100)
+        try:
+            (self.library / "A" / "film.mkv").symlink_to(disk / "real.mp4")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        config = self.root / "both.json"
+        config.write_text('{"file": {"extensions": [".mkv", ".mp4"]}}', encoding="utf-8")
+        written: list[str] = []
+
+        def fake(movie, output, **kwargs):
+            written.append(Path(output).suffix)
+            return self._default_fake(movie, output)
+
+        for extra in ([], ["--replace"]):
+            with self.subTest(extra=extra):
+                written.clear()
+                result, calls = self._encode(
+                    "encode",
+                    str(self.library / "A"),
+                    str(self.out),
+                    "--quality",
+                    "--config",
+                    str(config),
+                    *extra,
+                    fake=fake,
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual([movie.suffix for movie in calls], written)
+                self.assertIn(".mp4", written)
+                if not extra:
+                    for output, encode in (
+                        ("film.mkv.mp4", b"enc:disk2/real.mp4"),
+                        ("film.mp4", b"enc:A/film.mp4"),
+                    ):
+                        self.assertEqual((self.out / output).read_bytes(), encode)
+
+    def test_two_folder_a_named_link_lands_under_its_own_name(self) -> None:
+        """All three argument shapes agree on the output's name."""
+        store = self.root / "store"
+        store.mkdir()
+        (store / "abc123.mkv").write_bytes(b"s" * 100)
+        link = self.library / "A" / "film.mkv"
+        try:
+            link.symlink_to(store / "abc123.mkv")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        result, _calls = self._encode("encode", str(link), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual([p.name for p in self.out.iterdir() if p.suffix != ".lock"], ["film.mkv"])
+
+    def test_two_folder_a_pattern_guards_its_folder_without_a_wildcard(self) -> None:
+        """That folder is the library the output mirrors. An output folder in
+        it could be one the pattern takes a source from."""
+        film = self.library / "A" / "B" / "x.mkv"
+        film.parent.mkdir()
+        film.write_bytes(b"a film")
+        for pattern, output in (
+            ("lib/*/**/*.mkv", self.library / "A"),
+            ("lib/[AB]/x.mkv", self.library / "A"),
+            ("li*/**/*.mkv", self.out),
+        ):
+            with self.subTest(pattern=pattern), self._probed_as("av1"):
+                _result, calls = self._encode(
+                    "encode", pattern, str(output), "--quality", "--overwrite"
+                )
+                self.assertEqual(calls, [])
+                self.assertIn("inside the library", "\n".join(self.messages))
+        self.assertEqual(film.read_bytes(), b"a film")
+        result, _calls = self._encode("encode", "lib/*/x.mkv", str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+
+    def test_two_folder_a_looping_link_costs_only_its_own_files(self) -> None:
+        """Before Python 3.13 resolving one raises a RuntimeError."""
+        self.out.mkdir()
+        try:
+            (self.out / "A").symlink_to(self.out / "A")
+            (self.library / "loop").symlink_to(self.library / "loop")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        for argument in (str(self.library), "lib/*/x.mkv"):
+            with self.subTest(argument=argument):
+                (self.out / "B" / "x.mkv").unlink(missing_ok=True)
+                result, calls = self._encode("encode", argument, str(self.out), "--quality")
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("skipped 0, failed 1", result.output)
+                self.assertEqual([movie.parent.name for movie in calls], ["B"])
+
+    def test_two_folder_a_kill_between_link_and_unlink_leaves_a_usable_output(self) -> None:
+        """The output then still has its partial name too: a second name of
+        ShrinkRay's own, not a link to somebody's file."""
+        from shrinkray import service
+
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        partial.write_bytes(b"a finished encode")
+        try:
+            os.link(partial, target)
+        except OSError:
+            self.skipTest("this platform does not let the test create hard links")
+        encode = ("encode", str(self.movie_a), str(self.out), "--quality")
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("already holds a file", "\n".join(self.messages))
+        with self._probed_as("av1"):
+            result, _calls = self._encode(*encode, "--overwrite")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+        self.assertFalse(partial.exists())
+        # with any other name the file is somebody's: it stays refused
+        os.link(target, self.root / "elsewhere.mkv")
+        with self._probed_as("av1"):
+            _result, calls = self._encode(*encode, "--overwrite")
+        self.assertEqual(calls, [])
+        self.assertIn("is a hard link", "\n".join(self.messages))
+
+    def test_two_folder_a_skipped_file_keeps_nothing_of_a_killed_run(self) -> None:
+        """A kill can leave a whole encode under ShrinkRay's own names. A file
+        that is skipped from then on never reaches the encode that would
+        remove it, so every run that comes to the file does."""
+        from shrinkray import service
+        from shrinkray.engine.lock import guard_encodes
+        from shrinkray.replace import staging_path_for
+
+        # why the next run skips the file: finished, swapped in, or, without a
+        # database, because a file stands at the output path
+        for case, (database, extra) in enumerate(((True, []), (True, ["--replace"]), (False, []))):
+            for name_left in (service.partial_output_path, staging_path_for):
+                with self.subTest(database=database, extra=extra, left=name_left.__name__):
+                    out = self.root / f"out-{case}-{name_left.__name__}"
+                    library = self.root / f"lib-{case}-{name_left.__name__}"
+                    source = library / "A" / "x.mkv"
+                    source.parent.mkdir(parents=True)
+                    source.write_bytes(b"a" * 100)
+                    encode = ["encode", str(library), str(out), "--quality", *extra]
+                    if database:
+                        encode += ["--db", str(library.with_suffix(".db"))]
+                    target = out / "A" / "x.mkv"
+                    with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+                        result, calls = self._encode(*encode)
+                        self.assertEqual((result.exit_code, len(calls)), (0, 1), result.output)
+                        finished = source if extra else target
+                        if extra and name_left is staging_path_for:
+                            continue  # --replace writes nothing at the output name
+                        left = name_left(target)
+                        left.parent.mkdir(exist_ok=True)
+                        # another run may be writing it: its folder is taken
+                        with guard_encodes(out, holder="another"):
+                            left.write_bytes(b"a killed run's encode")
+                            result, calls = self._encode(*encode)
+                        self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                        self.assertTrue(left.exists())
+                        result, calls = self._encode(*encode)
+                    self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                    self.assertIn("skipped 1, failed 0", result.output)
+                    self.assertFalse(left.exists())
+                    self.assertEqual(finished.read_bytes(), b"enc:A/x.mkv")
+
+    def test_two_folder_a_later_skip_does_not_disown_the_recorded_output(self) -> None:
+        """An `--overwrite` that ends without a new output writes a newer row;
+        the file at the output path is still this file's encode."""
+        from shrinkray.engine.plan import QualityResult
+
+        def not_smaller(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                skipped_reason="output not smaller",
+                input_size=Path(movie).stat().st_size,
+            )
+
+        encode = ("encode", str(self.movie_a), str(self.out), "--db", str(self.root / "m.db"))
+        self._encode(*encode)
+        with self._probed_as("av1"):
+            _result, calls = self._encode(*encode, "--overwrite", fake=not_smaller)
+        self.assertEqual(len(calls), 1)
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("matching this file's recorded encode", "\n".join(self.messages))
+        # and a source replaced since that encode is still named as the reason
+        self.movie_a.write_bytes(b"another film" * 20)
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("240 bytes now, 100 when encoded", "\n".join(self.messages))
+
+    def test_two_folder_an_output_path_that_cannot_be_read_is_a_failure(self) -> None:
+        """A name too long there, or a folder nobody may enter: no policy
+        kept the file from being encoded, so the exit code says so."""
+        target = self.out / "A" / "x.mkv"
+        real_lstat = os.lstat
+
+        def refusing(path, *args, **kwargs):
+            if Path(path) == target:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("shrinkray.service.os.lstat", side_effect=refusing):
+            result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("skipped 0, failed 1", result.output)
+        self.assertEqual([movie.parent.name for movie in calls], ["B"])
+
+    @unittest.skipIf(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        "needs a folder this user cannot enter",
+    )
+    def test_two_folder_a_closed_output_folder_costs_only_its_own_files(self) -> None:
+        """The resume check asks for the recorded outputs before the first
+        file. Before Python 3.14 `Path.is_file` raises for a folder that may
+        not be entered, which ended the whole run."""
+        encode = ("encode", str(self.library), str(self.out), "--db", str(self.root / "m.db"))
+        result, calls = self._encode(*encode)
+        self.assertEqual((result.exit_code, len(calls)), (0, 2), result.output)
+        (self.out / "B" / "x.mkv").unlink()
+        (self.out / "A").chmod(0)
+        try:
+            result, calls = self._encode(*encode)
+        finally:
+            (self.out / "A").chmod(0o755)
+        self.assertEqual(calls, [self.movie_b], result.output)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+        self.assertIn("cannot be inspected", "\n".join(self.messages))
+
+    def test_two_folder_an_unusable_subfolder_leaves_no_parent_behind(self) -> None:
+        deep = self.library / "C" / "bad"
+        deep.mkdir(parents=True)
+        (deep / "z.mkv").write_bytes(b"z" * 100)
+        real_mkdir = Path.mkdir
+
+        def refusing(path, *args, **kwargs):
+            if path.name == "bad":
+                real_mkdir(path.parent, parents=True, exist_ok=True)
+                raise OSError(errno.EINVAL, "invalid argument")
+            return real_mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", refusing):
+            result, _calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["A", "B"])
+
+    def test_two_folder_one_unusable_output_folder_does_not_end_the_run(self) -> None:
+        """A folder the output filesystem refuses costs its own files: the
+        others are encoded, and the run still ends with an error."""
+        self.out.mkdir()
+        (self.out / "A").write_bytes(b"a file where the folder should be")
+        for extra in ([], ["--replace"]):
+            with self.subTest(extra=extra):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality", *extra
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(calls, [self.movie_b])
+                self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+                self.assertIn("could not use", "\n".join(self.messages))
+                self.assertEqual(self.movie_a.read_bytes(), b"a" * 100)
+                (self.out / "B" / "x.mkv").unlink(missing_ok=True)
+
+    def test_two_folder_one_busy_output_folder_does_not_end_the_run(self) -> None:
+        from shrinkray.engine.lock import guard_encodes
+
+        with guard_encodes(self.out / "A", holder="another"):
+            result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [self.movie_b])
+        self.assertIn("Encoded 1 file(s), skipped 1, failed 0", result.output)
+        self.assertIn("another encoder", "\n".join(self.messages))
+
+    def test_two_folder_a_busy_output_directory_ends_the_run(self) -> None:
+        """Every file needs the output directory itself: nothing to go on with,
+        whether the first file lands in it or in a folder below."""
+        from shrinkray.engine.lock import guard_encodes
+
+        for first in ("A/x.mkv", "0.mkv"):
+            (self.library / first).write_bytes(b"0" * 100)
+            with self.subTest(first=first), guard_encodes(self.out, holder="another"):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality"
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(calls, [])
+                self.assertNotIn("not encoded", "\n".join(self.messages))
+
+    def test_two_folder_leaves_no_empty_folders(self) -> None:
+        """A file that is not encoded, or swapped into the library, leaves
+        nothing below the output folder. A folder that was there stays."""
+        from shrinkray.engine.plan import QualityResult
+
+        deep = self.library / "C" / "D"
+        deep.mkdir(parents=True)
+        (deep / "y.mkv").write_bytes(b"y" * 100)
+        (self.out / "B").mkdir(parents=True)
+
+        def skipped(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                skipped_reason="resolution too low",
+                input_size=100,
+            )
+
+        for extra, fake in (([], skipped), (["--replace"], None)):
+            with self.subTest(extra=extra):
+                result, calls = self._encode(
+                    "encode", str(self.library), str(self.out), "--quality", *extra, fake=fake
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(list(self.out.rglob("*")), [self.out / "B"])
+
+    def test_two_folder_an_encode_that_cannot_be_moved_is_a_failure(self) -> None:
+        """Hours of work are gone: the run must not report success."""
+        db_file = self.root / "metadata.db"
+        broken = OSError(errno.EIO, "input/output error")
+        for extra in ([], ["--overwrite"]):
+            with (
+                self.subTest(extra=extra),
+                patch("shrinkray.service.os.link", side_effect=broken),
+                patch("shrinkray.service.os.rename", side_effect=broken),
+                patch("shrinkray.service.os.replace", side_effect=broken),
+            ):
+                result, _calls = self._encode(
+                    "encode",
+                    str(self.movie_a),
+                    str(self.out),
+                    "--db",
+                    str(db_file),
+                    "--quality",
+                    *extra,
+                )
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("Encoded 0 file(s), skipped 0, failed 1", result.output)
+                self.assertIn("could not be moved", "\n".join(self.messages))
+                self.assertEqual([p.name for p in self.out.iterdir()], [])
+                with contextlib.closing(db.connect(db_file)) as connection:
+                    row = connection.execute(
+                        "SELECT output_file, outcome FROM encodes ORDER BY id DESC"
+                    ).fetchone()
+                self.assertEqual((row["output_file"], row["outcome"]), (None, "discarded"))
+
+    @contextlib.contextmanager
+    def _probed_as(self, codec: str | None, seconds: "dict[Path, float] | None" = None):
+        """ffprobe's answers: the codec of the file at the output path (None:
+        unreadable) and the running times (every other file: 100 s)."""
+        streams = [{"codec_type": "video", "codec_name": codec}]
+        times = {path.resolve(): value for path, value in (seconds or {}).items()}
+
+        def duration(path):
+            return times.get(Path(path).resolve(), 100.0)
+
+        with (
+            patch("shrinkray.service.run_ffprobe", return_value={"streams": streams})
+            if codec is not None
+            else patch("shrinkray.service.run_ffprobe", side_effect=RuntimeError("bad file")),
+            patch("shrinkray.service.probe_duration", side_effect=duration),
+            patch("shrinkray.engine.pipeline.probe_duration_seconds", side_effect=duration),
+        ):
+            yield
+
+    def _record(self, db_file: Path, movie: Path, output: Path) -> None:
+        """Records `output` as the encode of `movie`."""
+        from shrinkray import service
+
+        with contextlib.closing(db.connect(db_file)) as connection:
+            db.add_encode(
+                connection,
+                service.ensure_file_row(connection, movie),
+                "VMAF>95",
+                "svt_av1",
+                100,
+                output.stat().st_size,
+                50.0,
+                output_file=str(output.resolve()),
+            )
+
+    def test_two_folder_overwrite_keeps_an_av1_file_of_another_film(self) -> None:
+        """AV1 alone does not prove an earlier output of this file: an in-place
+        encode is the library file itself, and may be the only copy."""
+        from shrinkray import service
+
+        other = self.root / "other"
+        other.mkdir()
+        target = other / "x.mkv"
+        cases = ("another running time", "cataloged", "encoded in place", "another file's output")
+        for case in cases:
+            with self.subTest(case=case):
+                target.write_bytes(b"another film")
+                db_file = self.root / f"{len(case)}.db"
+                extra = [] if case == "another running time" else ["--db", str(db_file)]
+                if case == "cataloged":
+                    with contextlib.closing(db.connect(db_file)) as connection:
+                        service.ensure_file_row(connection, target)
+                elif case == "encoded in place":
+                    self._record(db_file, target, target)
+                elif extra:
+                    self._record(db_file, self.movie_b, target)
+                seconds = {} if extra else {target: 200.0}
+                with self._probed_as("av1", seconds):
+                    result, calls = self._encode(
+                        "encode",
+                        str(self.movie_a),
+                        str(other),
+                        "--overwrite",
+                        "--quality",
+                        *extra,
+                    )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [])
+                self.assertEqual(target.read_bytes(), b"another film")
+                self.assertIn("kept, also with --overwrite", "\n".join(self.messages))
+
+    def test_two_folder_overwrite_replaces_the_recorded_output_of_a_changed_source(self) -> None:
+        """The database knows the file as this source's own encode, so another
+        release with another running time replaces it."""
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        target.write_bytes(b"an earlier output")
+        db_file = self.root / "metadata.db"
+        self._record(db_file, self.movie_a, target)
+        with self._probed_as("av1", {target: 200.0}):
+            result, _calls = self._encode(
+                "encode",
+                str(self.movie_a),
+                str(self.out),
+                "--overwrite",
+                "--quality",
+                "--db",
+                str(db_file),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv", self.messages)
+        self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+
+    def test_two_folder_overwrite_never_replaces_a_source(self) -> None:
+        """Issue #837: no output path may be another source file. ShrinkRay
+        writes AV1 only, so a file in another codec, or one that cannot be
+        read, is kept with --overwrite too: nothing would bring it back."""
+        for codec in ("h264", None):
+            with self.subTest(codec=codec), self._probed_as(codec):
+                result, calls = self._encode(
+                    "encode",
+                    str(self.movie_a),
+                    str(self.library / "B"),
+                    "--overwrite",
+                    "--quality",
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.movie_b.read_bytes(), b"b" * 100)
+                self.assertIn("kept, also with --overwrite", "\n".join(self.messages))
+
+    def test_two_folder_overwrite_keeps_a_source_that_appears_during_the_encode(self) -> None:
+        def intruded(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            (self.out / "x.mkv").write_bytes(b"theirs")
+            return result
+
+        with self._probed_as("hevc"):
+            result, _calls = self._encode(
+                "encode",
+                str(self.movie_a),
+                str(self.out),
+                "--overwrite",
+                "--quality",
+                fake=intruded,
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"theirs")
+
+    def test_two_folder_overwrite_keeps_an_output_the_new_encode_is_no_match_for(self) -> None:
+        """An encode that lost a track, or that was made from bytes the source
+        no longer has, never costs an earlier output, as it never costs a
+        source with --replace."""
+        target = self.out / "x.mkv"
+        db_file = self.root / "metadata.db"
+        source = self.movie_a.read_bytes()
+        lost = "output lost 1 audio track(s)"
+
+        def lost_track(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            result.error = lost
+            return result
+
+        def changed_source(movie, output, **kwargs):
+            before = movie.stat()
+            result = self._default_fake(movie, output)
+            result.input_size, result.input_mtime = before.st_size, before.st_mtime
+            movie.write_bytes(source + b" and more")
+            return result
+
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        for extra in (["--db", str(db_file)], []):
+            for fake, reason in (
+                (lost_track, f"the encode failed verification: {lost}"),
+                (changed_source, "the source changed during the encode"),
+            ):
+                with (
+                    self.subTest(extra=extra, reason=reason),
+                    self._probed_as("av1", {target: 100.9}),
+                ):
+                    self.messages.clear()
+                    self.movie_a.write_bytes(source)
+                    shutil.rmtree(self.out, ignore_errors=True)
+                    self.out.mkdir()
+                    target.write_bytes(b"an earlier output")
+                    if extra:
+                        self._record(db_file, self.movie_a, target)
+                    result, _calls = self._encode(*command, *extra, "--overwrite", fake=fake)
+                    self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+                    self.assertEqual(target.read_bytes(), b"an earlier output")
+                    self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+                    self.assertIn(reason, "\n".join(self.messages))
+                    self.assertIn("is kept", "\n".join(self.messages))
+        with contextlib.closing(db.connect(db_file)) as connection:
+            rows = connection.execute("SELECT outcome, outcome_reason FROM encodes ORDER BY id")
+            outcomes = [tuple(row) for row in rows]
+        self.assertEqual([outcome for outcome, _ in outcomes], ["applied", "discarded"] * 2)
+        self.assertIn(lost, outcomes[1][1])
+        # at a free path the lost track is reported (by the engine), and the
+        # encode stands. One of older bytes does not: every later run would
+        # keep it as finished
+        for extra in (["--db", str(db_file)], []):
+            for fake, encoded in ((lost_track, 1), (changed_source, 0), (lost_track, 1)):
+                with self.subTest(free=True, extra=extra, fake=fake.__name__):
+                    self.messages.clear()
+                    self.movie_a.write_bytes(source)
+                    target.unlink(missing_ok=True)
+                    result, _calls = self._encode(*command, *extra, fake=fake)
+                    self.assertIn(f"Encoded {encoded} file(s)", result.output)
+                    self.assertEqual(len(list(self.out.iterdir())), encoded)
+                    if not encoded:
+                        reason = "the source changed during the encode"
+                        self.assertIn(reason, "\n".join(self.messages))
+
+    def test_two_folder_an_encode_outlives_its_source(self) -> None:
+        """A source removed after the engine's last look at it leaves the encode
+        as the last copy, which never takes the name of an output."""
+
+        def removed(movie, output, **kwargs):
+            before = movie.stat()
+            result = self._default_fake(movie, output)
+            result.input_size, result.input_mtime = before.st_size, before.st_mtime
+            movie.unlink()
+            return result
+
+        target = self.out / "x.mkv"
+        source = self.movie_a.read_bytes()
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--overwrite"]
+        for earlier in (None, b"an earlier output"):
+            with self.subTest(earlier=earlier), self._probed_as("av1", {target: 100.9}):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.out.mkdir()
+                self.movie_a.write_bytes(source)
+                if earlier is not None:
+                    target.write_bytes(earlier)
+                with patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0):
+                    result, _calls = self._encode(*command, fake=removed)
+                self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+                kept = self.out / "x.mkv.shrinkray-kept"
+                self.assertEqual(kept.read_bytes(), b"enc:A/x.mkv")
+                self.assertEqual(target.read_bytes() if target.exists() else None, earlier)
+
+        # an original that an older swap has left there is not this source's
+        shutil.rmtree(self.out)
+        self.movie_a.write_bytes(source)
+        self.movie_a.with_name("x.mkv.shrinkray-original").write_bytes(b"older")
+        with (
+            self._probed_as("av1"),
+            patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
+        ):
+            result, _calls = self._encode(*command, fake=removed)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
+        self.assertNotIn("failed swap", result.output)
+        self.assertEqual((self.out / "x.mkv.shrinkray-kept").read_bytes(), b"enc:A/x.mkv")
+
+    def _removing_engine(self, encode: bytes = b"encode", seconds: float | None = 3600.0):
+        """The real engine, with an encoder that removes its source at the end."""
+        from shrinkray.engine import pipeline
+
+        real = pipeline.encode_with_quality
+
+        def engine(movie, output, **kwargs):
+            script = (
+                f"import os, sys; open(sys.argv[2], 'wb').write({encode!r}); os.remove(sys.argv[1])"
+            )
+            command = [sys.executable, "-c", script, str(movie), str(output)]
+            with (
+                patch.object(pipeline, "find_handbrake", return_value="hb"),
+                patch.object(pipeline, "_tool_versions", return_value="hb=1"),
+                patch.object(pipeline, "detect_crop_summary_cached", return_value=None),
+                patch.object(pipeline, "_probe_movie", return_value=(20, 96.5, [], None)),
+                patch.object(pipeline, "build_encode_command", return_value=command),
+            ):
+                return real(movie, output, **kwargs)
+
+        def length(path):
+            if Path(path).name.startswith(".shrinkray-partial"):
+                return seconds
+            return 3600.0 if Path(path).exists() else None
+
+        for reader in ("engine.pipeline", "tools.ffprobe"):
+            reading = patch(f"shrinkray.{reader}.probe_duration_seconds", side_effect=length)
+            reading.start()
+            self.addCleanup(reading.stop)
+        return engine
+
+    def _files_in_out(self) -> list[Path]:
+        return [path for path in self.out.rglob("*") if path.is_file()]
+
+    def test_two_folder_a_run_that_loses_its_source_keeps_the_encode(self) -> None:
+        """The engine cannot finish without the source, so the run fails and
+        names it. The whole encode is in the output folder, also one that is
+        not smaller: it can be the last copy."""
+        source = self.movie_a.read_bytes()
+        db_file = self.root / "metadata.db"
+        for argument, landing in ((self.library, "A/x.mkv"), (self.movie_a, "x.mkv")):
+            for extra in ([], ["--db", str(db_file)], ["--replace"]):
+                for encode in (b"encode", source + b"!"):
+                    with self.subTest(argument=argument.name, extra=extra, size=len(encode)):
+                        self.movie_a.write_bytes(source)
+                        shutil.rmtree(self.out, ignore_errors=True)
+                        command = ["encode", str(argument), str(self.out), "--quality", *extra]
+                        engine = self._removing_engine(encode)
+                        result, _calls = self._encode(*command, fake=engine)
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        kept = self.out / f"{landing}.shrinkray-kept"
+                        self.assertEqual(self._files_in_out(), [kept])
+                        self.assertEqual(kept.read_bytes(), encode)
+                        messages = "\n".join(self.messages)
+                        self.assertIn(f"its encode is kept as '{kept}'", messages)
+                        self.assertIn("No such file or directory", messages)
+
+    def test_two_folder_only_a_cut_off_encode_is_no_last_copy(self) -> None:
+        """The source went away and took the end of the encode with it: the
+        length that was read before the encode says so. A length that cannot be
+        read says nothing."""
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        source = self.movie_a.read_bytes()
+        kept = self.out / "x.mkv.shrinkray-kept"
+        for seconds, left, said in (
+            (1800.0, [], "its encode is cut off and is removed"),
+            (None, [kept], f"kept as '{kept}', but nothing could tell whether it is whole"),
+        ):
+            with self.subTest(seconds=seconds):
+                self.movie_a.write_bytes(source)
+                engine = self._removing_engine(seconds=seconds)
+                result, _calls = self._encode(*command, fake=engine)
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(self._files_in_out(), left)
+                self.assertIn(said, "\n".join(self.messages))
+
+    def test_two_folder_a_whole_encode_of_a_source_that_is_there_goes(self) -> None:
+        """The swap was declined, because the source changed: no last copy."""
+
+        def changing(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            result.input_size, result.input_mtime = movie.stat().st_size, 1.0
+            return result
+
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--replace"]
+        source = self.movie_a.read_bytes()
+        with (
+            patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=3600.0),
+            patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=3600.0),
+        ):
+            result, _calls = self._encode(*command, fake=changing)
+        self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+        self.assertEqual(self.movie_a.read_bytes(), source)
+        self.assertEqual(self._files_in_out(), [])
+
+    def test_two_folder_the_encode_of_a_source_of_unknown_length_is_kept(self) -> None:
+        """Nothing tells whether it is whole. An empty file is no encode."""
+        from shrinkray import service
+
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        for encode, left in ((b"", []), (b"encode", ["x.mkv.shrinkray-kept"])):
+            with (
+                self.subTest(encode=encode),
+                patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=3600.0),
+            ):
+                partial.write_bytes(encode)
+                service.settle_partial(self.root / "gone.mkv", partial, target, None)
+                self.assertEqual([path.name for path in self._files_in_out()], left)
+
+    def test_two_folder_a_killed_runs_encode_outlives_its_source(self) -> None:
+        """A run lists its files at the start and can come to one hours later.
+        When the source has gone since, what a killed run left can be a whole
+        encode, and the last copy."""
+        from shrinkray import service
+
+        def removing(movie, output, **kwargs):
+            self.movie_b.unlink()
+            return self._default_fake(movie, output)
+
+        films = {movie: movie.read_bytes() for movie in (self.movie_a, self.movie_b)}
+        partial = service.partial_output_path(self.out / "B" / "x.mkv")
+        command = ["encode", str(self.library), str(self.out), "--quality"]
+        # the run sees that the file has gone while it waits for it, or later
+        for seen in ("could not be read", None):
+            for extra in ([], ["--overwrite"], ["--replace"], ["--db", str(self.root / "m.db")]):
+                with self.subTest(seen=seen, extra=extra):
+                    shutil.rmtree(self.out, ignore_errors=True)
+                    partial.parent.mkdir(parents=True)
+                    partial.write_bytes(b"a killed run's encode")
+                    for movie, source in films.items():
+                        movie.write_bytes(source)
+                    self.movie_a.with_name("x.mkv.shrinkray-original").unlink(missing_ok=True)
+                    with (
+                        patch(
+                            "shrinkray.engine.watch.wait_until_settled", side_effect=[None, seen]
+                        ),
+                        patch("shrinkray.engine.pipeline.durations_match", return_value=True),
+                    ):
+                        result, _calls = self._encode(*command, *extra, fake=removing)
+                    self.assertIn("skipped 1, failed 0", result.output)
+                    self.assertEqual(partial.read_bytes(), b"a killed run's encode")
+                    self.assertIn(f"so '{partial}', which an", "\n".join(self.messages))
+
+    def test_two_folder_a_source_that_vanishes_during_the_swap(self) -> None:
+        """The copy beside the source takes minutes for a large file. The swap
+        then fails, and the encode is kept in the output folder."""
+        import shrinkray.replace
+
+        real_copy = shutil.copyfileobj
+        command = ["encode", str(self.library), str(self.out), "--quality", "--replace"]
+        for whole_folder in (True, False):
+            with self.subTest(whole_folder=whole_folder):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.movie_a.parent.mkdir(exist_ok=True)
+                self.movie_a.write_bytes(b"a" * 100)
+                shutil.rmtree(self.library / "B", ignore_errors=True)
+
+                def vanishing_copy(src, dst, whole_folder=whole_folder):
+                    real_copy(src, dst)
+                    if whole_folder:
+                        shutil.rmtree(self.movie_a.parent)
+                    else:
+                        self.movie_a.unlink()
+
+                def length(path):
+                    return 3600.0 if Path(path).exists() else None
+
+                with (
+                    patch.object(shrinkray.replace.shutil, "copyfileobj", vanishing_copy),
+                    patch("shrinkray.engine.pipeline.probe_duration_seconds", side_effect=length),
+                    patch("shrinkray.tools.ffprobe.probe_duration_seconds", side_effect=length),
+                ):
+                    result, _calls = self._encode(*command)
+                self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
+                self.assertEqual(self._files_in_out(), [self.out / "A" / "x.mkv.shrinkray-kept"])
+                self.assertIn("its encode is kept as", "\n".join(self.messages))
+
+    def test_two_folder_an_encode_without_its_source_replaces_nothing(self) -> None:
+        """A file at its path is kept, whoever put it there, and so is every
+        encode that was kept before."""
+        target = self.out / "x.mkv"
+        names = [f"x.mkv.shrinkray-kept{number}" for number in ("", "-2", "-3", "-4")]
+        kept = [self.out / name for name in names]
+        source = self.movie_a.read_bytes()
+        self.out.mkdir()
+        runs = itertools.product(("--overwrite", "--replace"), (False, True))
+        for number, (extra, link_refused) in enumerate(runs, start=1):
+            encode = b"encode %d" % number
+            with (
+                self.subTest(extra, link_refused=link_refused),
+                self._probed_as("av1", {target: 100.9}),
+            ):
+                self.movie_a.write_bytes(source)
+                target.write_bytes(b"an earlier output")
+                command = ["encode", str(self.movie_a), str(self.out), extra, "--quality"]
+                engine = self._removing_engine(encode)
+                refusal = OSError(errno.EPERM, "no links") if link_refused else None
+                with patch("shrinkray.service.os.link", side_effect=refusal, wraps=os.link):
+                    result, _calls = self._encode(*command, fake=engine)
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertCountEqual(self._files_in_out(), [target, *kept[:number]])
+                self.assertEqual(target.read_bytes(), b"an earlier output")
+                self.assertEqual(kept[number - 1].read_bytes(), encode)
+                self.assertIn(
+                    f"its encode is kept as '{kept[number - 1]}'", "\n".join(self.messages)
+                )
+
+    def test_two_folder_an_encode_without_its_source_can_have_a_long_name(self) -> None:
+        """The output name just fits, and nothing longer does."""
+        source = self.movie_a.with_name("\u00d6" * 125 + ".mkv")
+        self.movie_a.rename(source)
+        command = ["encode", str(source), str(self.out), "--quality"]
+        for number in ("", "-2"):
+            source.write_bytes(b"a" * 100)
+            self._encode(*command, fake=self._removing_engine(b"encode" + number.encode()))
+            (kept,) = [path for path in self._files_in_out() if path.name.endswith("kept" + number)]
+            self.assertRegex(kept.name, f"^[0-9a-f]{{16}}\\.shrinkray-kept{number}$")
+            self.assertEqual(kept.read_bytes(), b"encode" + number.encode())
+            messages = "\n".join(self.messages)
+            self.assertIn(source.name, messages)
+            self.assertIn(f"its encode is kept as '{kept}'", messages)
+        # a run that comes to the path clears neither
+        source.write_bytes(b"another release" * 99)
+        result, _calls = self._encode(*command)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(self._files_in_out()), 3)
+
+    def test_two_folder_an_encode_that_the_failed_swap_left_staged_is_kept(self) -> None:
+        """The disk refused to put the earlier file back too, so its recovery
+        needs the staging name, and deletes the encode there."""
+        from shrinkray import service
+        from shrinkray.replace import staging_path_for
+
+        target = self.out / "x.mkv"
+        partial, staged = service.partial_output_path(target), staging_path_for(target)
+        broken = OSError(errno.EIO, "Input/output error")
+        rename = os.rename
+
+        def only_aside(source, destination):
+            if str(destination).endswith(".shrinkray-original"):
+                return rename(source, destination)
+            raise broken
+
+        for refused in (False, True):
+            with self.subTest(link_refused=refused):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.out.mkdir()
+                target.write_bytes(b"earlier")
+                partial.write_bytes(b"encode")
+                with (
+                    patch("shrinkray.replace.os.rename", side_effect=only_aside),
+                    patch(
+                        "shrinkray.service.os.link",
+                        side_effect=broken if refused else None,
+                        wraps=os.link,
+                    ),
+                    patch("shrinkray.service.log_error") as logged,
+                    self.assertRaises(service.SwapError),
+                ):
+                    service._replace_output(None, self.movie_a, partial, target)
+                self.assertEqual(staged.read_bytes(), b"encode")
+                self.assertEqual(partial.exists(), not refused)
+                said = "".join(call.args[0] for call in logged.call_args_list)
+                self.assertEqual(f"stays at '{staged}'" in said, refused)
+                self.assertEqual(
+                    "the next run that comes to this folder deletes it" in said, refused
+                )
+
+    def test_two_folder_a_file_that_comes_back_is_encoded(self) -> None:
+        """The kept encode is not its output: the file can be another one."""
+        db_file = self.root / "metadata.db"
+        for extra in ([], ["--db", str(db_file)]):
+            with self.subTest(extra=extra):
+                shutil.rmtree(self.out, ignore_errors=True)
+                command = ["encode", str(self.movie_a), str(self.out), "--quality", *extra]
+                self._encode(*command, fake=self._removing_engine())
+                self.movie_a.write_bytes(b"another release" * 10)
+                result, _calls = self._encode(*command)
+                self.assertIn("Encoded 1 file(s)", result.output)
+                self.assertEqual((self.out / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+                kept = self.out / "x.mkv.shrinkray-kept"
+                self.assertEqual(kept.read_bytes(), b"encode")
+
+    def test_two_folder_no_moment_costs_the_source_and_its_encode(self) -> None:
+        """The source is removed before each file-system call that follows the
+        encode, also when the disk then refuses every move. A copy of the film
+        is always left, and so is the file that stood at the output path, also
+        after another film with the same output path. Only an encode that is
+        deleted with the source still there cannot help against a removal from
+        then on, and one that the disk lets nobody rename is only announced."""
+        from shrinkray import service
+
+        source, encode = self.movie_a.read_bytes(), b"enc:A/x.mkv"
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        moves = ("link", "rename", "replace")
+        real = {name: getattr(os, name) for name in ("stat", "lstat", "unlink", "fsync", *moves)}
+
+        def contents() -> list[bytes]:
+            return [path.read_bytes() for path in self.root.rglob("*") if path.is_file()]
+
+        def run(extra: list[str], earlier: bytes | None, refused: tuple[str, ...], nth: int) -> int:
+            """One run; returns the number of calls after the encode."""
+            calls: list[str] = []
+            late: list[bool] = []
+            encoded: list[bool] = []
+
+            def engine(movie, output, **kwargs):
+                result = self._default_fake(movie, output)
+                result.input_mtime = movie.stat().st_mtime
+                encoded.append(True)
+                return result
+
+            def counted(name):
+                def call(*args, **kwargs):
+                    if encoded:
+                        calls.append(name)
+                        if len(calls) == nth:
+                            encoded.clear()  # this test's own calls do not count
+                            deleting = name == "unlink" and args[0] == partial
+                            late.append(deleting or encode not in contents())
+                            self.movie_a.unlink(missing_ok=True)
+                            encoded.append(True)
+                        if name in refused:
+                            raise OSError(errno.EIO, "Input/output error")
+                    return real[name](*args, **kwargs)
+
+                return call
+
+            shutil.rmtree(self.root)
+            self.movie_a.parent.mkdir(parents=True)
+            self.movie_a.write_bytes(source)
+            self.out.mkdir()
+            if earlier is not None:
+                target.write_bytes(earlier)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(self._probed_as("av1"))
+                probe = patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0)
+                stack.enter_context(probe)
+                for name in real:
+                    stack.enter_context(patch.object(os, name, counted(name)))
+                self._encode(
+                    "encode", str(self.movie_a), str(self.out), "--quality", *extra, fake=engine
+                )
+            for again in (False, True):
+                if again:
+                    if any("deletes it" in message for message in self.messages):
+                        break
+                    other = self.root / "other" / "x.mkv"
+                    other.parent.mkdir()
+                    other.write_bytes(b"another film" * 10)
+                    self._encode("encode", str(other), str(self.out), "--quality")
+                left = contents()
+                if late != [True]:
+                    self.assertTrue(source in left or encode in left, (left, calls[nth - 2 : nth]))
+                if earlier is not None:
+                    self.assertIn(earlier, left)
+            return len(calls)
+
+        for extra, earlier in (
+            ([], None),
+            (["--overwrite"], b"an earlier output"),
+            (["--replace"], None),
+        ):
+            for refused in ((), ("rename",), ("link", "rename"), moves):
+                with self.subTest(extra=extra, refused=refused):
+                    after = run(extra, earlier, refused, 0)
+                    self.assertGreater(after, 2)
+                for nth in range(1, after + 1):
+                    with self.subTest(extra=extra, refused=refused, nth=nth):
+                        run(extra, earlier, refused, nth)
+
+    def test_two_folder_a_last_copy_that_cannot_be_moved_stays(self) -> None:
+        """Under its hidden name, which the run tells."""
+        from shrinkray import service
+
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        refusal = OSError(errno.EIO, "Input/output error")
+        with (
+            patch("shrinkray.service.os.link", side_effect=refusal),
+            patch("shrinkray.service.os.rename", side_effect=refusal),
+        ):
+            self._encode(*command, fake=self._removing_engine(seconds=None))
+        partial = service.partial_output_path(self.out / "x.mkv")
+        self.assertEqual(self._files_in_out(), [partial])
+        self.assertEqual(partial.read_bytes(), b"encode")
+        messages = "\n".join(self.messages)
+        self.assertIn(f"its encode stays at '{partial}'", messages)
+        self.assertIn("but nothing could tell whether it is whole", messages)
+        self.assertIn(f"the next run that comes to '{self.out / 'x.mkv'}' deletes it", messages)
+
+    def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
+        """An AV1 file with a similar running time is most likely an earlier
+        output, but it can be another film, or a library file encoded in place.
+        Unless the database records it as this file's encode, it is kept."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        db_file = self.root / "metadata.db"
+        for extra in ([], ["--db", str(db_file)]):
+            command = ["encode", str(self.movie_a), str(self.out), "--overwrite", "--quality"]
+            with self.subTest(extra=extra), self._probed_as("av1", {target: 100.9}):
+                self.out.mkdir(exist_ok=True)
+                target.write_bytes(b"an earlier output, or not")
+                result, _calls = self._encode(*command, *extra)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(target.read_bytes(), b"enc:A/x.mkv", self.messages)
+                self.assertEqual(aside.read_bytes(), b"an earlier output, or not")
+                self.assertIn(aside.name, "\n".join(self.messages))
+
+                # the kept file is never written over by the next run
+                target.write_bytes(b"yet another one")
+                again, calls = self._encode(*command, *extra)
+                self.assertEqual(again.exit_code, 0, again.output)
+                self.assertEqual(calls, [], "hours of encoding for a move that is refused")
+                self.assertEqual(target.read_bytes(), b"yet another one")
+                self.assertEqual(aside.read_bytes(), b"an earlier output, or not")
+                self.assertIn("is still there", "\n".join(self.messages))
+                shutil.rmtree(self.out)
+        with contextlib.closing(db.connect(db_file)) as connection:
+            kept = [Path(row["retained_path"]).name for row in db.list_retained(connection)]
+        self.assertEqual(kept, [aside.name], "`retained list` does not know the kept file")
+
+    def _overwrite_with_broken_renames(self, broken: "dict[str, BaseException]"):
+        """Runs --overwrite over an unrecorded output; a rename of a file with
+        one of the suffixes raises."""
+        self.out.mkdir(exist_ok=True)
+        (self.out / "x.mkv").write_bytes(b"an earlier output")
+        real_rename = os.rename
+
+        def rename(source, destination):
+            for suffix, error in broken.items():
+                if str(source).endswith(suffix):
+                    raise error
+            return real_rename(source, destination)
+
+        with self._probed_as("av1"), patch("shrinkray.replace.os.rename", side_effect=rename):
+            result, _calls = self._encode(
+                "encode", str(self.movie_a), str(self.out), "--overwrite", "--quality"
+            )
+        return result, sorted(p.name for p in self.out.iterdir() if p.suffix != ".lock")
+
+    def test_two_folder_overwrite_restores_the_output_when_the_move_fails(self) -> None:
+        refused = OSError(errno.EIO, "input/output error")
+        result, left = self._overwrite_with_broken_renames({".shrinkray-staging": refused})
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("failed 1", result.output)
+        self.assertEqual(left, ["x.mkv"])
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"an earlier output")
+
+    def test_two_folder_overwrite_interrupted_between_its_renames_is_recovered(self) -> None:
+        """What a kill there leaves, or a restore that is refused as well, is
+        the in-place swap's own state: the next run in the folder resolves it."""
+        refused = OSError(errno.EIO, "input/output error")
+        cases = {
+            "killed": {".shrinkray-staging": KeyboardInterrupt()},
+            "restore refused": {".shrinkray-staging": refused, ".shrinkray-original": refused},
+        }
+        for case, broken in cases.items():
+            with self.subTest(case=case):
+                _result, left = self._overwrite_with_broken_renames(broken)
+                self.assertEqual(left, ["x.mkv.shrinkray-original", "x.mkv.shrinkray-staging"])
+                result, calls = self._encode(
+                    "encode", str(self.movie_a), str(self.out), "--quality"
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [])
+                self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+                self.assertEqual((self.out / "x.mkv").read_bytes(), b"an earlier output")
+
+    def test_two_folder_overwrite_never_takes_its_own_row_as_proof(self) -> None:
+        """The encode is recorded before it is moved: a file of the same size
+        at the output path would match the new row."""
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        target.write_bytes(b"other bytes")
+        self.assertEqual(target.stat().st_size, len(b"enc:A/x.mkv"))
+        with self._probed_as("av1"):
+            result, _calls = self._encode(
+                "encode",
+                str(self.movie_a),
+                str(self.out),
+                "--overwrite",
+                "--quality",
+                "--db",
+                str(self.root / "metadata.db"),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual((self.out / "x.mkv.shrinkray-original").read_bytes(), b"other bytes")
+
+    def test_two_folder_a_killed_runs_row_is_no_proof_either(self) -> None:
+        """A kill between the record and the move leaves the row of an encode
+        that never stood at the output path."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        killed = {
+            "before the move": patch(
+                "shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt
+            ),
+            "between its renames": patch(
+                "shrinkray.service.swap_into_library", side_effect=KeyboardInterrupt
+            ),
+        }
+        for number, (case, kill) in enumerate(killed.items()):
+            command = ["encode", str(self.movie_a), str(self.out), "--overwrite", "--quality"]
+            command += ["--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(case=case), self._probed_as("av1"):
+                self.out.mkdir()
+                target.write_bytes(b"other bytes")
+                os.utime(target, (time.time() - 3600,) * 2)
+                self.assertEqual(target.stat().st_size, len(b"enc:A/x.mkv"))
+                with kill:
+                    self._encode(*command)
+                self.assertEqual(target.read_bytes(), b"other bytes")
+                result, _calls = self._encode(*command)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+                self.assertEqual(aside.read_bytes(), b"other bytes")
+                # its own encode did reach the path, so that row is a proof
+                again, calls = self._encode(*command)
+                self.assertEqual(again.exit_code, 0, again.output)
+                self.assertEqual(calls, [self.movie_a])
+                self.assertEqual(aside.read_bytes(), b"other bytes")
+                shutil.rmtree(self.out)
+
+    def _killed_around_the_move(self, point: str, target: Path, *, links: bool):
+        """The patches that end a run at one point of its move, without cleanup."""
+
+        def rename(source, destination):
+            if str(source).endswith(".shrinkray-staging"):
+                raise KeyboardInterrupt
+            return real_rename(source, destination)
+
+        real_rename = os.rename
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("shrinkray.__main__.settle_partial"))
+        if not links:
+            refused = PermissionError("no links")
+            stack.enter_context(patch("shrinkray.service.os.link", side_effect=refused))
+        if point == "before":
+            kill = patch("shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt)
+        elif point == "between":
+            kill = patch("shrinkray.replace.os.rename", side_effect=rename)
+        else:
+            kill = patch("shrinkray.db.complete_encode", side_effect=KeyboardInterrupt)
+        stack.enter_context(kill)
+        return stack
+
+    def test_two_folder_a_run_killed_around_the_move_is_resumed(self) -> None:
+        """The row counts as discarded until the encode is at the output path. The
+        next run finds out whether it got there, so nothing is claimed that is
+        not there, a finished encode counts as one, and `doctor` is content."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        cases = [
+            (standing, point, links)
+            for standing in ("nothing", "recorded", "unrecorded")
+            for point in ("before", "between", "after")
+            for links in (True, False)
+            if point != "between" or standing == "unrecorded"
+        ]
+
+        def encode(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            Path(output).write_bytes(b"ENCODE BYTE")
+            return result
+
+        for number, (standing, point, links) in enumerate(cases):
+            database = ["--db", str(self.root / f"metadata{number}.db")]
+            command = ["encode", str(self.movie_a), str(self.out), "--quality", *database]
+            with (
+                self.subTest(standing=standing, point=point, links=links),
+                self._probed_as("av1"),
+            ):
+                if standing == "recorded":
+                    self._encode(*command)
+                elif standing == "unrecorded":
+                    self.out.mkdir()
+                    target.write_bytes(b"other bytes")
+                if standing != "nothing":
+                    os.utime(target, (time.time() - 3600,) * 2)
+                earlier = target.read_bytes() if standing != "nothing" else None
+                with self._killed_around_the_move(point, target, links=links):
+                    self._encode(*command, "--overwrite", fake=encode)
+
+                result, calls = self._encode(*command, fake=encode)
+                self.assertEqual(result.exit_code, 0, result.output)
+                moved = point == "after"
+                self.assertEqual(calls, [] if moved or earlier else [self.movie_a])
+                expected = earlier if earlier and not moved else b"ENCODE BYTE"
+                self.assertEqual(target.read_bytes(), expected)
+                finished = [m for m in self.messages if "already encoded" in m]
+                self.assertEqual(len(finished), int(moved), self.messages)
+                names = {p.name for p in self.out.iterdir() if p.suffix != ".lock"}
+                kept = {aside.name} if moved and standing == "unrecorded" else set()
+                self.assertEqual(names, {target.name} | kept)
+                report, _calls = self._encode("doctor", *database)
+                self.assertEqual(report.exit_code, 0, report.output)
+
+                # and only what is proven is replaced from here on
+                again, _calls = self._encode(*command, "--overwrite", fake=encode)
+                self.assertEqual(again.exit_code, 0, again.output)
+                with contextlib.closing(sqlite3.connect(database[1])) as connection:
+                    latest = connection.execute(
+                        "SELECT output_file, outcome, outcome_reason FROM encodes ORDER BY id DESC"
+                    ).fetchone()
+                self.assertEqual(latest, (str(target.resolve()), "applied", None))
+                self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
+                self.assertEqual(aside.exists(), standing == "unrecorded")
+                if standing == "unrecorded":
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+            shutil.rmtree(self.out, ignore_errors=True)
+
+    def test_two_folder_overwrite_right_after_a_kill_knows_the_output(self) -> None:
+        """The killed run finished its encode, so nothing is set aside for it."""
+        target = self.out / "x.mkv"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        command += ["--db", str(self.root / "metadata.db")]
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=True):
+                self._encode(*command)
+            result, calls = self._encode(*command, "--overwrite")
+        self.assertEqual((result.exit_code, calls), (0, [self.movie_a]), result.output)
+        self.assertEqual({p.name for p in self.out.glob("x.mkv*")}, {target.name})
+
+    def test_two_folder_a_row_never_claims_what_a_run_without_it_left(self) -> None:
+        """A run that does not know this database cleans up after the killed
+        one too, so a missing partial does not say that the encode was moved.
+        Its output has the same size when the settings are the same."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        stateless = ["encode", str(self.movie_a), str(self.out), "--quality"]
+
+        def same_size(content):
+            def encode(movie, output, **kwargs):
+                result = self._default_fake(movie, output)
+                Path(output).write_bytes(content)
+                return result
+
+            return encode
+
+        cases = [(True, "before", -3600), (True, "between", -3600), (False, "before", 3600)]
+        for number, (standing, point, age) in enumerate(cases):
+            for other in ([], ["--db", str(self.root / f"other{number}.db")]):
+                command = [*stateless, "--db", str(self.root / f"metadata{number}{len(other)}.db")]
+                with self.subTest(point=point, other=other), self._probed_as("av1"):
+                    if standing:
+                        self._encode(*stateless, fake=same_size(b"other bytes"))
+                        os.utime(target, (time.time() + age,) * 2)
+                    with self._killed_around_the_move(point, target, links=True):
+                        self._encode(*command, "--overwrite", fake=same_size(b"ENCODE BYTE"))
+                    self._encode(*stateless, *other, fake=same_size(b"other bytes"))
+                    if not standing:
+                        os.utime(target, (time.time() + age,) * 2)
+                    self.assertEqual({p.name for p in self.out.glob("*.mkv")}, {target.name})
+                    self.assertEqual(target.read_bytes(), b"other bytes")
+
+                    result, _calls = self._encode(
+                        *command, "--overwrite", fake=same_size(b"ENCODE BYTE")
+                    )
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+                shutil.rmtree(self.out)
+
+    def test_two_folder_a_killed_encode_is_made_again_wherever_the_next_run_writes(self) -> None:
+        """Its only copy is a hidden file in the first run's output folder."""
+        target = self.out / "x.mkv"
+        elsewhere = str(self.root / "elsewhere")
+        for number, following in enumerate(
+            (
+                [str(self.movie_a), elsewhere],
+                [str(self.movie_a), elsewhere, "--replace"],
+                [str(self.library), str(self.out)],
+                [str(self.movie_a)],
+            )
+        ):
+            options = ["--quality", "--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(following=following[1:]), self._probed_as("av1"):
+                with self._killed_around_the_move("before", target, links=True):
+                    self._encode("encode", str(self.movie_a), str(self.out), *options)
+                report, _calls = self._encode("doctor", *options[1:])
+                self.assertEqual(report.exit_code, 0, report.output)
+                result, calls = self._encode("encode", *following, *options)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn(self.movie_a, calls, self.messages)
+            shutil.rmtree(self.out)
+            shutil.rmtree(elsewhere, ignore_errors=True)
+
+    def test_two_folder_a_killed_runs_row_says_nothing_about_the_hidden_name(self) -> None:
+        """Another run can have been killed since, with its own file there."""
+        from shrinkray import service
+
+        target = self.out / "x.mkv"
+        hidden = service.partial_output_path(target)
+        aside = self.out / "x.mkv.shrinkray-original"
+        for number, point in enumerate(("before", "after")):
+            command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+            command += ["--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(point=point), self._probed_as("av1"):
+                with self._killed_around_the_move(point, target, links=True):
+                    self._encode(*command)
+                encode = b"enc:A/x.mkv"
+                hidden.unlink()
+                if point == "before":
+                    # a run without the database encoded the file again, later
+                    # and with the same size, and was killed after its link
+                    target.write_bytes(b"other bytes")
+                    os.utime(target, (time.time() + 3600,) * 2)
+                    os.link(target, hidden)
+                    self._encode(*command, "--overwrite")
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+                else:
+                    hidden.write_bytes(b"the start of another encode")
+                    result, calls = self._encode(*command)
+                    self.assertEqual((result.exit_code, calls), (0, []), result.output)
+                    self.assertIn("already encoded", "\n".join(self.messages))
+                self.assertEqual(target.read_bytes(), encode)
+                self.assertFalse(hidden.exists())
+            shutil.rmtree(self.out)
+
+    def test_two_folder_a_killed_swap_counts_without_the_file_it_kept(self) -> None:
+        """The README says to delete the kept file once it is not needed."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        command += ["--db", str(self.root / "metadata.db")]
+        self.out.mkdir()
+        target.write_bytes(b"other bytes")
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=True):
+                self._encode(*command, "--overwrite")
+            aside.unlink()
+            # the row comes some time after the encode's last write
+            os.utime(target, (time.time() - 30,) * 2)
+            result, calls = self._encode(*command)
+            self.assertEqual((result.exit_code, calls), (0, []), result.output)
+            self.assertIn("already encoded", "\n".join(self.messages))
+            # its own output now: replaced, not set aside
+            self._encode(*command, "--overwrite")
+        self.assertFalse(aside.exists())
+
+    def test_two_folder_a_killed_runs_row_never_claims_another_file(self) -> None:
+        """Somebody put another file at the output path before the next run."""
+        target = self.out / "x.mkv"
+        db_file = self.root / "metadata.db"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--db", str(db_file)]
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=False):
+                self._encode(*command)
+            target.write_bytes(b"a longer file of somebody else")
+            result, calls = self._encode(*command)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(calls, [])
+        self.assertEqual(target.read_bytes(), b"a longer file of somebody else")
+        with contextlib.closing(sqlite3.connect(db_file)) as connection:
+            rows = connection.execute("SELECT output_file, outcome FROM encodes").fetchall()
+        self.assertEqual(rows, [(None, "discarded")])
+
+    def test_two_folder_overwrite_records_the_kept_file_by_its_full_path(self) -> None:
+        """The ledger is read from any folder."""
+        self.out.mkdir()
+        (self.out / "x.mkv").write_bytes(b"an earlier output")
+        with self._probed_as("av1"):
+            result, _calls = self._encode(
+                *("encode", str(self.movie_a), "out", "--overwrite", "--quality"),
+                *("--db", str(self.root / "metadata.db")),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        with contextlib.closing(sqlite3.connect(self.root / "metadata.db")) as connection:
+            rows = connection.execute("SELECT source_path, retained_path FROM retained").fetchall()
+        kept = self.out.resolve() / "x.mkv"
+        self.assertEqual(rows, [(str(kept), f"{kept}.shrinkray-original")])
+
+    def test_two_folder_overwrite_refuses_a_name_that_cannot_be_set_aside(self) -> None:
+        """The longer name does not fit: say so before hours of encoding."""
+        name = "n" * 240 + ".mkv"
+        movie = self.library / "A" / name
+        movie.write_bytes(b"n" * 100)
+        self.out.mkdir()
+        (self.out / name).write_bytes(b"an earlier output")
+        with self._probed_as("av1"):
+            result, calls = self._encode(
+                "encode", str(movie), str(self.out), "--overwrite", "--quality"
+            )
+        self.assertEqual(calls, [])
+        self.assertIn("cannot be set aside", "\n".join(self.messages))
+        self.assertEqual((self.out / name).read_bytes(), b"an earlier output")
+        self.assertEqual(result.exit_code, 0, result.output)
+
+    def test_two_folder_a_refused_target_is_skipped_and_the_run_continues(self) -> None:
+        """A per-file ValueError refusal (a symlink at the mirrored target)
+        is reported, that file is skipped, and the run continues with the
+        rest (issue #837)."""
+        (self.out / "A").mkdir(parents=True)
+        victim = self.root / "victim.txt"
+        victim.write_bytes(b"do not touch")
+        (self.out / "A" / "x.mkv").symlink_to(victim)
+        result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("symbolic link", "\n".join(self.messages))
+        self.assertEqual(victim.read_bytes(), b"do not touch", "the write went through the link")
+        self.assertNotIn(self.movie_a, calls, "the refused file was encoded")
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+
+    def test_two_folder_an_output_folder_inside_the_library_refuses_every_file(self) -> None:
+        """An output folder inside the scanned folder used to be only excluded
+        from the scan, so the engine could be handed a source file as its
+        output path; the layout's inside-library guard now refuses every file
+        and the run reports it per file instead of writing (issue #837's
+        second hazard)."""
+        inside = self.library / "out"
+        result, calls = self._encode("encode", str(self.library), str(inside), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("lies inside the library", "\n".join(self.messages))
+        self.assertEqual(calls, [], "a file was encoded into the library")
+        self.assertFalse((inside / "A" / "x.mkv").exists())
+        self.assertFalse((inside / "x.mkv").exists())
+
+    def test_a_single_file_argument_writes_the_flat_name(self) -> None:
+        """A single-file argument passes the file itself as the layout root,
+        so its output stays `output_dir / name` — no folder level is added
+        (issue #837's single-file decision)."""
+        result, _calls = self._encode("encode", str(self.movie_a), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertFalse((self.out / "A").exists(), "a folder level was added")
+
+    def test_a_glob_mirrors_under_its_leading_directory(self) -> None:
+        """A glob mirrors under its leading literal directory (issue #837's
+        glob decision): out/A/x.mkv and out/B/x.mkv, never a flat name."""
+        pattern = str(self.library / "*" / "*.mkv")
+        result, _calls = self._encode("encode", pattern, str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv", result.output)
+        self.assertEqual((self.out / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv", result.output)
+        self.assertFalse((self.out / "x.mkv").exists(), "a flat name was written")
 
 
 class TestToolchainPreflight(unittest.TestCase):

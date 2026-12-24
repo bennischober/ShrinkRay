@@ -763,6 +763,15 @@ class TestTheJobs(FailuresCase):
                 self.assertTrue(proof.exists())
                 self.connection.execute("DELETE FROM encodes")
 
+    def test_a_database_error_after_the_move_to_the_output_folder_is_no_files_failure(self) -> None:
+        out = Path(self.tmp.name) / "out"
+        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        locked = sqlite3.OperationalError("database is locked")
+        with patch("shrinkray.db.complete_encode", side_effect=locked):
+            state = self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+        self.assertEqual((state, self._open()), ("failed", []))
+        self.assertTrue((out / "A" / "S01E01.mkv").exists())
+
     def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
         def raises(*args, **kwargs):
             raise sqlite3.OperationalError("database is locked")
@@ -868,7 +877,7 @@ class TestTheJobs(FailuresCase):
     def test_a_leftover_that_cannot_be_removed_is_a_failure(self) -> None:
         """Not a file that is kept: nothing was there to keep."""
         out = Path(self.tmp.name) / "out"
-        partial = jobs.partial_output_path(out / "A" / "S01E01.mkv")
+        partial = service.partial_output_path(out / "A" / "S01E01.mkv")
         partial.mkdir(parents=True)  # `unlink` refuses a folder
         self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out), "done")
         ((path, error),) = self._open()
@@ -879,6 +888,29 @@ class TestTheJobs(FailuresCase):
         partial.rmdir()
         self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
         self.assertEqual(self._open(), [])
+
+    def test_an_encode_for_the_output_folder_that_is_discarded_is_a_failure(self) -> None:
+        """Hours of work are gone, unlike when a file stands at the output path
+        already and is kept. When the move itself fails, that file is no excuse."""
+        out = Path(self.tmp.name) / "out"
+        target = out / "A" / "S01E01.mkv"
+        for outcome, occupied, lost in (
+            ("the source changed during the encode", False, True),
+            ("a file is kept", True, False),
+            (OSError(5, "Input/output error"), True, True),
+        ):
+            with (
+                self.subTest(outcome),
+                patch("shrinkray.service.publish_output", side_effect=[outcome]),
+                patch("shrinkray.service.occupied_reason", return_value=None),
+            ):
+                self.connection.execute("DELETE FROM failures")
+                if occupied:
+                    target.write_bytes(b"kept")
+                self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+                self.assertEqual(
+                    [path for path, _ in self._open()], ["A/S01E01.mkv"] if lost else []
+                )
 
     def test_a_swap_that_cannot_be_recovered_is_a_failure(self) -> None:
         """Only the operator can put the file back, until a run finds it again."""
