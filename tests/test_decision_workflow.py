@@ -443,7 +443,7 @@ class TestDecisionWorkflow(unittest.TestCase):
                     if "brief_markdown" in override:
                         self.assertEqual(result["brief_markdown"], override["brief_markdown"])
 
-    def test_synthesis_validation_requires_exact_sections_in_order_and_label_forms(self) -> None:
+    def test_synthesis_validation_requires_the_sections_in_order_and_label_forms(self) -> None:
         reordered = VALID_BRIEF.replace(
             "### Question\nWhich option?\n\n### Options\n- Option A\n- Option B\n",
             "### Options\n- Option A\n- Option B\n\n### Question\nWhich option?\n",
@@ -452,7 +452,6 @@ class TestDecisionWorkflow(unittest.TestCase):
             "### Evidence for and against each option", "### Evidence"
         )
         wrong_level = VALID_BRIEF.replace("### Question", "## Question", 1)
-        extra = VALID_BRIEF.replace("### Recommendation", "### Notes\nExtra.\n\n### Recommendation")
         label_outside_evidence = VALID_BRIEF.replace(
             "- (measured) Option A saves time.\n", ""
         ).replace("### Recommendation\nOption A.", "### Recommendation\nOption A was measured.")
@@ -460,7 +459,6 @@ class TestDecisionWorkflow(unittest.TestCase):
             (reordered, "order"),
             (abbreviated, "Evidence for and against each option"),
             (wrong_level, "Question"),
-            (extra, "exactly"),
             (label_outside_evidence, "measured"),
         ]
         for brief, needle in cases:
@@ -506,12 +504,42 @@ class TestDecisionWorkflow(unittest.TestCase):
             "(clean)", {call["opts"]["label"]: call["prompt"] for call in calls}["synthesize #12"]
         )
 
-    def test_headings_inside_a_nested_code_block_are_not_sections(self) -> None:
-        block = "````text\n```sh\n# a comment\n```\n# another\n````\n"
-        brief = VALID_BRIEF.replace("- (measured)", block + "- (measured)", 1)
-        self.assertNotEqual(brief, VALID_BRIEF)
-        result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
-        self.assertEqual(result["outcome"], "brief_posted", result["note"])
+    def test_other_headings_and_code_blocks_do_not_fail_a_posted_brief(self) -> None:
+        additions = {
+            "a heading per option": "#### Option A\n",
+            "an extra section": "### Notes\nExtra.\n",
+            "a nested code block": "````text\n```sh\n# a comment\n```\n# another\n````\n",
+            "a code block that opens in a bullet": "- ```\n  # a comment\n  ```\n",
+            "code on a fence line": "```cmd```\n",
+        }
+        for name, text in additions.items():
+            with self.subTest(name):
+                brief = VALID_BRIEF.replace("- (measured)", text + "- (measured)", 1)
+                self.assertNotEqual(brief, VALID_BRIEF)
+                result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
+                self.assertEqual(result["outcome"], "brief_posted", result["note"])
+
+    def test_the_debate_is_kept_from_the_preference_of_the_author(self) -> None:
+        _, calls = run()
+        self.assertIn(
+            "leave out who prefers or recommends which option", prompt_for(calls, "frame #12")
+        )
+        self.assertIn(
+            "Do not read the issue, its comments", prompt_for(calls, "debate #12 skeptic")
+        )
+
+    def test_problems_that_a_step_reports_reach_the_brief_and_the_result(self) -> None:
+        steps = {
+            "frame #12": "frame",
+            "measure #12": "measurement",
+            "research #12": "research",
+            "debate #12 skeptic": "debate skeptic",
+        }
+        result, calls = run(**{label: {"note": f"PROBLEM {label}"} for label in steps})
+        expected = [f"{step}: PROBLEM {label}" for label, step in steps.items()]
+        self.assertEqual(result["notes"], expected)
+        for line in expected:
+            self.assertIn(line, prompt_for(calls, "synthesize #12"))
 
     def test_the_label_is_added_before_the_comment_that_can_report_it(self) -> None:
         _, calls = run()
@@ -519,14 +547,6 @@ class TestDecisionWorkflow(unittest.TestCase):
             c["prompt"] for c in calls if c["opts"]["label"].startswith("synthesize")
         ).split("Rules:")[-1]
         self.assertLess(prompt.index("--add-label"), prompt.index("gh issue comment"))
-
-    def test_a_section_may_have_deeper_headings(self) -> None:
-        brief = VALID_BRIEF.replace("- (measured)", "#### Option A\n- (measured)", 1).replace(
-            "- (read)", "#### Option B\n- (read)", 1
-        )
-        self.assertNotEqual(brief, VALID_BRIEF)
-        result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
-        self.assertEqual(result["outcome"], "brief_posted", result["note"])
 
     def test_synthesis_forbidden_side_effects_fail_even_when_the_run_stops(self) -> None:
         for status in ("closed", "already_decided", "failed"):

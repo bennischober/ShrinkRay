@@ -179,7 +179,7 @@ Steps:
 0. Before anything else, run \`git status --porcelain\` in the current checkout and return its output verbatim as git_status: changes that are there already belong to someone else, and the end of the run is compared with it.
 1. Read the issue and all comments (\`${F.issueState(iid)}\`, \`${F.issueView(iid)}\`), the linked issues and pull requests named there, and the project's AGENTS.md Part I, 1 ("Ask or decide"), AGENTS.md Part II (Hard invariants) and AGENTS.md Part II (Where to read more) with the relevant docs and code. Read library code where the choice depends on its behaviour.
 2. If the issue is closed, return status closed without posting anything. If the issue or its comments already record the maintainer's decision, return status already_decided and say where it was decided. Otherwise return status ready.
-3. Your task is to restate the decision question in your own words. List the options, including keeping the current behaviour as an option, and for each option say what would count as evidence for and against it. List the constraints from the hard invariants, product rules and the issue; call out any option that conflicts with a hard invariant. Separate facts, hypotheses and open questions; do not pick a preferred option.
+3. Your task is to restate the decision question in your own words. List the options, including keeping the current behaviour as an option, and for each option say what would count as evidence for and against it. List the constraints from the hard invariants, product rules and the issue; call out any option that conflicts with a hard invariant. Separate facts, hypotheses and open questions; do not pick a preferred option. The frame goes to independent debaters who must not know what the author or a commenter prefers: leave out who prefers or recommends which option. An argument for or against an option belongs to that option, without its author; a maintainer's ruling that is binding for every option is a constraint.
 4. Return the frame only: post no comment, change no label, change no tracked file and merge nothing.`,
   { label: `frame #${iid}`, phase: 'Frame', schema: FRAME_SCHEMA })
 
@@ -261,7 +261,7 @@ phase('Debate')
 const debates = await parallel(PERSPECTIVES.map(p => () => agent(`You are one independent perspective in a decision debate on ${F.name} issue #${iid}. ${ENV}
 Perspective: ${p.id}
 Character: ${p.character}
-You receive the same evidence and constraints as every other independent perspective, and you are given no preferred answer: do not assume an author, maintainer or anyone else prefers an option, and you do not see the other perspectives' arguments.
+You receive the same evidence and constraints as every other independent perspective, and you are given no preferred answer: do not assume an author, maintainer or anyone else prefers an option, and you do not see the other perspectives' arguments. Do not read the issue, its comments or linked discussions: they can name a preference, and the frame below holds what you need from them.
 The evidence and constraints common to all perspectives:
 ${evidenceBlock}
 
@@ -279,6 +279,13 @@ for (let i = 0; i < PERSPECTIVES.length; i++) {
   }
 }
 
+// What an agent reports as failed or unclear must reach the brief and whoever started the run.
+const notes = [
+  ['frame', frame], ['measurement', measure], ['research', research],
+  ...PERSPECTIVES.map((p, i) => [`debate ${p.id}`, debates[i]]),
+].filter(([, answer]) => typeof answer.note === 'string' && answer.note.trim())
+  .map(([step, answer]) => `${step}: ${answer.note.trim()}`)
+
 const debateBlock = PERSPECTIVES.map((p, i) => {
   const d = debates[i]
   return `Perspective ${p.id} (preferred option: ${d.preferred_option || 'undecided'}; dissent: ${d.dissent || 'none stated'}):
@@ -291,6 +298,9 @@ ${evidenceBlock}
 
 Debate from independent perspectives:
 ${debateBlock}
+
+Problems and gaps the earlier steps reported (what matters for the decision belongs in the section on open questions):
+${bullets(notes)}
 
 Rules:
 - Change nothing except posting ONE comment on issue #${iid} and, only if it is missing, adding the label \`${LABELS.decision}\`: never remove the \`${LABELS.decision}\` label, never close or reopen the issue, never implement the change, never edit tracked files, never create a branch, commit, push, open or change a pull request, never merge. Leave the decision open and ask the maintainer to decide.
@@ -341,26 +351,22 @@ if (!commentUrl) {
   return result('failed', 'synthesis agent returned no comment URL for the posted decision brief', posted)
 }
 if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown', posted)
-const briefLines = brief.split(/\r?\n/)
-const headings = []
-let fence = '' // the marker that opened the current code block; only the same or a longer one closes it
-for (let i = 0; i < briefLines.length; i++) {
-  const marker = (briefLines[i].match(/^\s*(`{3,}|~{3,})/) || [])[1]
-  if (marker && !fence) { fence = marker; continue }
-  if (marker && marker.startsWith(fence) && briefLines[i].trim() === marker) { fence = ''; continue }
-  // Deeper headings only structure a section, such as one per option; they are not sections.
-  if (!fence && /^#{1,3}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
+// The brief is already on the issue here, so the check asks only for what a reader needs: every
+// required heading, in order. Anything else in the brief (more headings, code blocks) is no reason
+// to fail the run.
+const briefLines = brief.split(/\r?\n/).map(line => line.trimEnd())
+const sectionAt = {}
+let from = 0
+for (const heading of BRIEF_SECTIONS) {
+  const at = briefLines.indexOf(heading, from)
+  if (at < 0) {
+    return result('failed', `decision brief has no section "${heading.replace(/^#+\s+/, '')}" in its place; the required order is: ${BRIEF_SECTIONS.join(', ')}`, posted)
+  }
+  sectionAt[heading] = at
+  from = at + 1
 }
-const headingTexts = headings.map(h => h.text)
-const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
-if (missingSections.length) {
-  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, posted)
-}
-if (headingTexts.length !== BRIEF_SECTIONS.length || headingTexts.some((heading, i) => heading !== BRIEF_SECTIONS[i])) {
-  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, posted)
-}
-const evidenceHeadingIndex = headings.findIndex(h => h.text === EVIDENCE_SECTION)
-const evidence = briefLines.slice(headings[evidenceHeadingIndex].index + 1, headings[evidenceHeadingIndex + 1].index).join('\n')
+const afterEvidence = BRIEF_SECTIONS[BRIEF_SECTIONS.indexOf(EVIDENCE_SECTION) + 1]
+const evidence = briefLines.slice(sectionAt[EVIDENCE_SECTION] + 1, sectionAt[afterEvidence]).join('\n')
 const hasLabel = label => new RegExp(
   `(\`${label}\`|\\(\\s*${label}\\s*\\)|\\*\\*${label}:?\\*\\*|^\\s*(?:[-*]\\s+)?${label}\\s*[:—-])`, 'im'
 ).test(evidence)
@@ -390,6 +396,7 @@ return result('brief_posted', synth.note || `decision brief posted on issue #${i
   confidence: synth.confidence,
   what_would_change_it: synth.what_would_change_it,
   label_present: true,
+  notes,
   not_measured: Array.isArray(measure.not_measured) ? measure.not_measured : [],
   required_work: Array.isArray(measure.required_work) ? measure.required_work : [],
   debates: PERSPECTIVES.map((p, i) => ({
