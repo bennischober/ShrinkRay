@@ -8,7 +8,6 @@ import {
   openFailures,
   parseLibraryView,
   savingBytes,
-  settledAt,
   type LibraryStatusContext,
 } from './libraryStatus'
 import type { EncodeInfo, Job, Movie, MoviePlan } from './api'
@@ -282,38 +281,83 @@ describe('the library view hash (issue #634 requirement 3)', () => {
   })
 })
 
-describe('openFailures — the failures nothing has settled since (issue #799)', () => {
-  const FAILED_RUN = {
-    id: 1,
-    kind: 'encode',
-    state: 'done',
-    payload: {},
-    error: null,
-    finished_at: '2026-12-15 10:00:00',
-    result: { outcomes: [{ movie: 'S01E01.mkv', state: 'failed', error: 'HandBrake exited with 3' }] },
-  } as unknown as Job
+describe('openFailures — the failures that still need the operator (issue #799)', () => {
+  const ran = (id: number, hour: number, over: Record<string, unknown> = {}): Job =>
+    ({
+      id,
+      kind: 'encode',
+      state: 'done',
+      payload: { paths: ['/m'] },
+      error: null,
+      finished_at: `2026-12-15 ${hour}:00:00`,
+      result: { outcomes: [{ movie: 'S01E01.mkv', state: 'failed', error: `run ${id}` }] },
+      ...over,
+    }) as unknown as Job
+  // a decision or a search that raised: the run calls the file skipped, only
+  // the stage row holds the failure
+  const stage = (id: number, hour: number, folder: string): Job =>
+    ran(id, hour, {
+      kind: 'crf-search',
+      state: 'failed',
+      payload: { paths: [`/m/${folder}/S01E01.mkv`], pipeline: 'encode' },
+      error: `search ${id}`,
+      result: null,
+    })
   const LATER = { encoded_at: '2026-12-15 11:00:00' }
   const title = (folder: string, over: Partial<EncodeInfo> | null): Movie =>
     movie({ path: `/m/${folder}/S01E01.mkv`, encode: over && encode(over) })
-  const open = (...movies: Movie[]) => openFailures(FAILED_RUN, settledAt(movies)).length
+  const open = (jobs: Job[], ...movies: Movie[]) => openFailures(jobs, movies).map((f) => f.error)
 
   it('a later encode or skip settles a failure, an earlier one does not', () => {
-    expect(open(title('A', LATER))).toBe(0)
-    expect(open(title('A', { ...LATER, outcome: 'skipped' }))).toBe(0)
-    expect(open(title('A', { encoded_at: '2026-12-15 09:00:00' }))).toBe(1)
+    for (const [failed, error] of [[ran(1, 10), 'run 1'], [stage(1, 10, 'A'), 'search 1']] as const) {
+      expect(open([failed], title('A', LATER))).toEqual([])
+      expect(open([failed], title('A', { ...LATER, outcome: 'skipped' }))).toEqual([])
+      expect(open([failed], title('A', { encoded_at: '2026-12-15 09:00:00' }))).toEqual([error])
+    }
   })
 
   it('nothing else does', () => {
-    expect(open()).toBe(1)
-    expect(open(title('A', null))).toBe(1)
-    expect(open(title('A', { encoded_at: null }))).toBe(1)
+    expect(open([ran(1, 10)])).toEqual(['run 1'])
+    expect(open([ran(1, 10)], title('A', null))).toEqual(['run 1'])
+    expect(open([ran(1, 10)], title('A', { encoded_at: null }))).toEqual(['run 1'])
     // a declined swap is lost work itself
-    expect(open(title('A', { ...LATER, outcome: 'discarded' }))).toBe(1)
+    expect(open([ran(1, 10)], title('A', { ...LATER, outcome: 'discarded' }))).toEqual(['run 1'])
+    // a run that failed as a whole is no file's failure
+    const whole = ran(1, 10, { state: 'failed', error: 'boom', result: null })
+    expect(open([whole], title('A', LATER))).toEqual(['boom'])
   })
 
-  it('a file of the same name in another folder settles nothing', () => {
-    expect(open(title('A', LATER), title('B', null))).toBe(1)
-    expect(open(title('B', null), title('A', LATER))).toBe(1)
-    expect(open(title('A', LATER), title('B', LATER))).toBe(0)
+  it('a file that fails in every run counts once, by its newest failure', () => {
+    expect(open([ran(5, 14), ran(3, 12), ran(1, 10)], title('A', null))).toEqual(['run 5'])
+    expect(open([stage(6, 14, 'A'), ran(3, 12), stage(2, 10, 'A')], title('A', null))).toEqual(['search 6'])
+    const both = ran(1, 10, {
+      result: {
+        outcomes: [
+          { movie: 'S01E01.mkv', state: 'failed', error: 'known' },
+          { movie: 'S01E02.mkv', state: 'failed', error: 'only here' },
+        ],
+      },
+    })
+    expect(open([ran(3, 12), both], title('A', null))).toEqual(['run 3', 'only here'])
+  })
+
+  it('a settled failure does not hide one that ended after the record', () => {
+    // the long run started first and ended last
+    expect(open([ran(2, 10), ran(1, 12)], title('A', LATER))).toEqual(['run 1'])
+  })
+
+  it('files that share a name stay apart as far as the rows tell them apart', () => {
+    expect(open([ran(1, 10)], title('A', LATER), title('B', null))).toEqual(['run 1'])
+    expect(open([ran(1, 10)], title('B', null), title('A', LATER))).toEqual(['run 1'])
+    expect(open([ran(1, 10)], title('A', LATER), title('B', LATER))).toEqual([])
+    expect(open([stage(3, 10, 'B'), stage(2, 10, 'A')], title('A', null), title('B', null))).toEqual([
+      'search 3',
+      'search 2',
+    ])
+    expect(open([stage(2, 10, 'A')], title('A', LATER), title('B', null))).toEqual([])
+    expect(open([stage(3, 12, 'A'), ran(1, 10)], title('A', null), title('B', null))).toEqual([
+      'search 3',
+      'run 1',
+    ])
   })
 })

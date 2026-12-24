@@ -20,7 +20,7 @@
   import TitlePage from './lib/pages/TitlePage.svelte'
   import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from './lib/progress.svelte'
   import { isStageRow } from './lib/format'
-  import { openFailures, settledAt } from './lib/libraryStatus'
+  import { openFailures, type OpenFailure } from './lib/libraryStatus'
   import { deriveConnection, freshnessText, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from './lib/connection'
 
   type Page = 'overview' | 'library' | 'jobs' | 'retained' | 'config'
@@ -318,6 +318,7 @@
   // update, so nothing shown changes.
   const NO_MOVIES: Movie[] = []
   const NO_JOBS: Job[] = []
+  const NO_FAILURES: OpenFailure[] = []
   const NO_RETAINED: RetainedFile[] = []
   const NO_PATHS: string[] = []
 
@@ -470,14 +471,10 @@
   )
   // failed work: jobs that FAILED, and DONE jobs whose per-movie outcomes
   // failed (the engine completed but the work did not — a green DONE must
-  // not hide them), until a later run has settled the file
-  const settled = $derived(settledAt(movies))
-  const failedJobs = $derived(
-    history.filter((j) => {
-      if (j.id === null || dismissed.has(j.id)) return false
-      if (j.state === 'failed') return true
-      return openFailures(j, settled).length > 0
-    })
+  // not hide them), until a later run has settled the file. Dismissed last:
+  // an older failure of the same file must not come up in its place
+  const failures = $derived(
+    openFailures(history, movies).filter((f) => f.job.id !== null && !dismissed.has(f.job.id)),
   )
   function dismissFailed(id: number | null) {
     if (id === null) return
@@ -533,7 +530,7 @@
         >
           <svg class="rail-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">{@html PAGE_ICONS[p]}</svg>
           <span class="rail-label">{PAGE_LABELS[p]}</span>
-          {#if p === 'overview' && showCounts && failedJobs.length > 0}<span class="rail-badge bad mono">{failedJobs.length}</span>{/if}
+          {#if p === 'overview' && showCounts && failures.length > 0}<span class="rail-badge bad mono">{failures.length}</span>{/if}
           {#if p === 'library' && showCounts}<span class="rail-badge mono">{movies.length}</span>{/if}
           {#if p === 'jobs' && showCounts && runningJobs.length > 0}<span class="rail-badge warn mono" title={queueLabel(runningJobs.length)} aria-label={queueLabel(runningJobs.length)}>{runningJobs.length}</span>{/if}
           {#if p === 'retained' && showCounts && retainedFiles.filter((f) => f.present).length > 0}<span class="rail-badge warn mono">
@@ -666,7 +663,7 @@
           missingMovies={page === 'overview' ? missingMovies : NO_MOVIES}
           runningJobs={page === 'overview' ? runningJobs : NO_JOBS}
           runningProgress={page === 'overview' ? runningProgress : null}
-          failedJobs={page === 'overview' ? failedJobs : NO_JOBS}
+          failures={page === 'overview' ? failures : NO_FAILURES}
           scanPaths={page === 'overview' ? scanPaths : NO_PATHS}
           outputDir={page === 'overview' ? outputDir : ''}
           retainedFiles={page === 'overview' ? retainedFiles : NO_RETAINED}

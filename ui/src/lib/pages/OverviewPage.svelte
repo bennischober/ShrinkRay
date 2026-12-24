@@ -1,7 +1,7 @@
 <script lang="ts">
   import { humanizeError, isFailedOutcome, jobPaths, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
-  import { fileKey, openFailures, settledAt } from '../libraryStatus'
+  import { fileKey, type OpenFailure } from '../libraryStatus'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
   import WorkProgress from '../components/WorkProgress.svelte'
@@ -22,7 +22,7 @@
     missingMovies,
     runningJobs,
     runningProgress = null,
-    failedJobs,
+    failures,
     scanPaths,
     outputDir,
     retainedFiles = [],
@@ -41,7 +41,7 @@
     runningJobs: Job[]
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
-    failedJobs: Job[]
+    failures: OpenFailure[]
     scanPaths: string[]
     outputDir: string
     /** the retention ledger's rows (App.svelte) — the panel totals the
@@ -189,7 +189,6 @@
   const planTargetVmaf = $derived(
     typeof lastPlan?.payload?.target_vmaf === 'number' ? lastPlan.payload.target_vmaf : targetVmaf
   )
-  const settled = $derived(settledAt(movies))
   /** A discarded attempt is not an encode (issue #625): the title is still
    * open, the prediction was never realised; neither is a skip record, whose
    * preset says skipped (…) because nothing was written (issue #630, case 6). */
@@ -295,8 +294,8 @@
       running: runningJob ? { movie: runningProgress?.movie ?? null } : null,
       etaSeconds: progressEta(runningProgress),
       queued: status?.queue?.filter((j) => j.state === 'queued').length ?? 0,
-      needYou: failedJobs.length,
-      failed: failedJobs.filter((j) => j.state === 'failed').length,
+      needYou: failures.length,
+      failed: failures.filter((f) => f.job.state === 'failed').length,
       watching: status?.watcher === 'running',
       // stale data is not a snapshot of the queue's current state (issue #633)
       snapshotPresent: status != null && !stale,
@@ -376,17 +375,15 @@
       <div class="panel-head">
         <span class="legend">ATTENTION — FAILURES</span>
         <span class="head-tools">
-          {#if failedJobs.length > 1}<button class="link legend" onclick={() => failedJobs.forEach((j) => ondismiss(j.id))} aria-label="Dismiss all {failedJobs.length} failed jobs from the overview">DISMISS ALL</button>{/if}
-          {#if failedJobs.length > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
+          {#if failures.length > 1}<button class="link legend" onclick={() => failures.forEach((f) => ondismiss(f.job.id))} aria-label="Dismiss all {failures.length} failed jobs from the overview">DISMISS ALL</button>{/if}
+          {#if failures.length > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
         </span>
       </div>
-      {#if failedJobs.length === 0}
+      {#if failures.length === 0}
         <div class="dim pad">no open failures</div>
       {:else}
-        {#each failedJobs.slice(0, 4) as job, i (job.id)}
-          {@const failedOutcome = openFailures(job, settled)[0]}
-          {@const rawErr = job.error ?? failedOutcome?.error ?? ''}
-          {@const errText = rawErr ? humanizeError(null, rawErr) : ''}
+        {#each failures.slice(0, 4) as { job, error }, i (job.id)}
+          {@const errText = error ? humanizeError(null, error) : ''}
           {@const target = movies.find((m) => jobPaths(job).some((jp) => pathEq(m.path, jp)))}
           <div class="fail-row">
             <span class="mono bad">#{job.id} {kindWord(job.kind)}</span>
@@ -410,8 +407,8 @@
             <button class="link mono" onclick={() => ondismiss(job.id)} aria-label="Dismiss failed job #{job.id} from the overview">DISMISS</button>
           </div>
         {/each}
-        {#if failedJobs.length > 4}
-          <button class="link legend more" onclick={() => ongoto('jobs')}>{failedJobs.length - 4} more →</button>
+        {#if failures.length > 4}
+          <button class="link legend more" onclick={() => ongoto('jobs')}>{failures.length - 4} more →</button>
         {/if}
       {/if}
     </section>

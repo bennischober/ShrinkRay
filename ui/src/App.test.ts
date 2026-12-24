@@ -103,19 +103,18 @@ describe('the shell data states (issue #629)', () => {
     expect(container.querySelectorAll('.rail-badge')).toHaveLength(0)
     expect(container.textContent).toContain('Locked')
   })
-  it('stops asking for attention once a later run has encoded the file (issue #799)', async () => {
+  it('asks for attention once per failed file, until a later run settles it (issue #799)', async () => {
     mode = 'live'
-    jobsPayload = [
-      {
-        id: 1,
-        kind: 'encode',
-        payload: { paths: ['/media'] },
-        state: 'done',
-        result: { outcomes: [{ movie: 'Legend.mkv', state: 'failed', error: 'HandBrakeCLI exited with 3' }] },
-        error: null,
-        finished_at: '2026-12-15 10:00:00',
-      },
-    ]
+    const failedAt = (id: number, hour: number) => ({
+      id,
+      kind: 'encode',
+      payload: { paths: ['/media'] },
+      state: 'done',
+      result: { outcomes: [{ movie: 'Legend.mkv', state: 'failed', error: `HandBrakeCLI exited with ${id}` }] },
+      error: null,
+      finished_at: `2026-12-15 ${hour}:00:00`,
+    })
+    jobsPayload = [failedAt(9, 12), failedAt(5, 11), failedAt(1, 10)]
     const encoded = (at: string) => [
       { ...LIBRARY[0], name: 'Legend', encode: { preset: 'av1', outcome: 'applied', encoded_at: at } },
     ]
@@ -123,9 +122,13 @@ describe('the shell data states (issue #629)', () => {
       libraryPayload = encoded('2026-12-15 09:00:00')
       const failing = render(App).container
       await vi.waitFor(() => expect(failing.textContent).toContain('1 need you'))
-      expect(failing.textContent).toContain('HandBrakeCLI exited with 3')
+      expect(failing.querySelectorAll('.fail-row')).toHaveLength(1)
+      expect(failing.textContent).toContain('HandBrakeCLI exited with 9')
+      // the older runs do not come up in place of the dismissed one
+      failing.querySelector<HTMLButtonElement>('.fail-row button[aria-label^="Dismiss"]')!.click()
+      await vi.waitFor(() => expect(failing.textContent).toContain('no open failures'))
       cleanup()
-      libraryPayload = encoded('2026-12-15 11:00:00')
+      libraryPayload = encoded('2026-12-15 13:00:00')
       const settled = render(App).container
       await vi.waitFor(() => expect(settled.textContent).toContain('no open failures'))
       expect(settled.textContent).not.toContain('need you')

@@ -9,7 +9,7 @@
  */
 
 import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
-import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
+import { absolute, bytes, crf, isFailedOutcome, isStageRow, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
 /** The one status a library row can carry. The keys are the Status
@@ -167,28 +167,63 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 /** A path's file name, which is all a per-file entry of a job carries. */
 export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
 
-/** Per file name, the time since which every title of that name has an encode
- * record; empty when one has none. A discarded encode is lost work itself. */
-export function settledAt(movies: readonly Movie[]): Map<string, string> {
-  const settled = new Map<string, string>()
-  for (const m of movies) {
-    const recorded = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
-    const known = settled.get(fileKey(m.path))
-    if (known === undefined || recorded < known) settled.set(fileKey(m.path), recorded)
-  }
-  return settled
+const normPath = (path: string): string => path.replace(/[\\/]+/g, '/').toLowerCase()
+
+/** A row of the job list whose failure still needs the operator, and why. */
+export interface OpenFailure {
+  job: Job
+  error: string
 }
 
-/** The failures of a finished encode run that no later record has settled
- * (issue #799: a run stays listed until 100 newer ones have finished, long
- * after the next run encoded the file). */
-export function openFailures(job: Job, settled: ReadonlyMap<string, string>): JobOutcome[] {
-  if (job.state !== 'done' || job.kind !== 'encode') return []
-  const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
-  const ended = job.finished_at
-  return outcomes.filter(
-    (o) => isFailedOutcome(o) && (ended == null || (settled.get(fileKey(o.movie)) ?? '') < ended),
-  )
+/** The failures nothing has settled since, one row per file (issue #799: a run
+ * stays listed until 100 newer ones have finished, long after the next run
+ * encoded the file or failed on it again).
+ *
+ * An encode record from after the failure settles it; a discarded encode is
+ * lost work itself and settles nothing. Of the open failures of one file only
+ * the newest counts. A stage row names its file by path, an outcome by file
+ * name: titles that share the name count as one there, settled when all are.
+ * A run that failed as a whole always stays. */
+export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
+  const titles = new Map<string, { id: string; settled: string }>()
+  for (const m of movies) {
+    const settled = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
+    const own = { id: normPath(m.path), settled }
+    titles.set(own.id, own)
+    const name = fileKey(m.path)
+    const shared = titles.get(name)
+    titles.set(
+      name,
+      shared ? { id: name, settled: settled < shared.settled ? settled : shared.settled } : own,
+    )
+  }
+  const reported = new Set<string>()
+  const open: OpenFailure[] = []
+  for (const job of jobs) {
+    if (job.state === 'failed' && !isStageRow(job)) {
+      open.push({ job, error: job.error ?? '' })
+      continue
+    }
+    let failed: { file: string; error: string }[] = []
+    if (job.state === 'failed') {
+      failed = jobPaths(job).map((path) => ({ file: normPath(path), error: job.error ?? '' }))
+    } else if (job.state === 'done' && job.kind === 'encode') {
+      const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
+      failed = outcomes
+        .filter(isFailedOutcome)
+        .map((o) => ({ file: fileKey(o.movie), error: o.error ?? '' }))
+    }
+    let error: string | null = null
+    for (const f of failed) {
+      const title = titles.get(f.file) ?? { id: f.file, settled: '' }
+      if (job.finished_at != null && title.settled >= job.finished_at) continue
+      if (reported.has(title.id)) continue
+      reported.add(title.id)
+      error ??= f.error
+    }
+    if (error !== null) open.push({ job, error })
+  }
+  return open
 }
 
 /** The job-trail context the status derivation reads, resolved once for
@@ -207,7 +242,6 @@ export interface JobStatusContexts {
 }
 
 export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
-  const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
   // the queue's line order is creation order (the job id): a queued job's
   // position is 1 + the queued jobs created before it — the trail's
   // newest-first order cannot carry it
@@ -217,7 +251,7 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
     .sort((a, b) => (a.id as number) - (b.id as number))
     .forEach((j, i) => {
       for (const p of jobPaths(j)) {
-        const key = norm(p)
+        const key = normPath(p)
         if (!queuedPositions.has(key)) queuedPositions.set(key, i + 1)
       }
     })

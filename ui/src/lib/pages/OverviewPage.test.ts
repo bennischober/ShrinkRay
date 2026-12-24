@@ -11,6 +11,7 @@ vi.mock('../progress.svelte', async (importOriginal) => {
 })
 import type { Job, Movie, Status } from '../api'
 import { reclaimedTotalBytes } from '../format'
+import { openFailures, type OpenFailure } from '../libraryStatus'
 
 /** The overview is the status window's front page. Issue #239: it rendered
  * a CANCEL button wired to nothing (oncancel was a prop App.svelte never
@@ -59,7 +60,7 @@ function renderOverview(
   movies: Movie[] = [movie()],
   history?: Job[],
   savedTotalGb = 0.5,
-  failedJobs: Job[] = [],
+  failures: OpenFailure[] = [],
   statusOverride: Status | null = status,
   stale = false,
 ) {
@@ -72,7 +73,7 @@ function renderOverview(
     measuredCount: 0,
     missingMovies: [],
     runningJobs,
-    failedJobs,
+    failures,
     scanPaths: ['/m'],
     outputDir: '/out',
     stale,
@@ -151,7 +152,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
         outcomes: [{ movie: 'b.mkv', state: 'skipped', error: 'the swap was declined: verification failed' }],
       },
     })
-    const { container } = renderOverview([], [movie()], [failed, declined], 0.5, [failed, declined])
+    const { container } = renderOverview([], [movie()], [failed, declined], 0.5, openFailures([failed, declined], [movie()]))
     expect(container.querySelector('.status-line')?.textContent).toContain(
       '● 2 need you — 1 failed · the watcher is watching',
     )
@@ -525,7 +526,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       probeTicks: [],
     }
     const running = { id: 4, kind: 'encode', state: 'running', created_at: '2026-10-24T10:00:00Z', started_at: '2026-10-24T10:00:00Z', finished_at: null, payload: {}, result: { plans: [] }, error: null } as unknown as Job
-    const { container } = render(OverviewPage, { movies: [] as Movie[], history: [running], status: null, targetVmaf: 96, savedTotalGb: 0, measuredCount: 0, missingMovies: [], runningJobs: [running], runningProgress: progressStub as never, failedJobs: [], scanPaths: [], outputDir: '', ondismiss: () => {}, ongoto: () => {}, onopenmovie: () => {} })
+    const { container } = render(OverviewPage, { movies: [] as Movie[], history: [running], status: null, targetVmaf: 96, savedTotalGb: 0, measuredCount: 0, missingMovies: [], runningJobs: [running], runningProgress: progressStub as never, failures: [], scanPaths: [], outputDir: '', ondismiss: () => {}, ongoto: () => {}, onopenmovie: () => {} })
     const text = (container.textContent ?? '').replace(/\s+/g, ' ')
     expect(text).toContain('Encode')
     expect(text).toContain('30.5%')
@@ -555,7 +556,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       missingMovies: [],
       runningJobs: [running],
       runningProgress: progressStub as never,
-      failedJobs: [],
+      failures: [],
       scanPaths: ['/m'],
       outputDir: '/out',
       ondismiss: () => {},
