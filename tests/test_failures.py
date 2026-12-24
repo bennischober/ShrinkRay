@@ -155,6 +155,14 @@ class TestTheRecord(FailuresCase):
                     )
                 self.assertEqual(self._open(), still_open)
 
+    def test_a_link_clears_the_failure_of_its_target(self) -> None:
+        target = self.root / "real.mkv"
+        self.movie.rename(target)
+        self.movie.symlink_to(target)
+        db.record_failure(self.connection, target, "bad")
+        db.clear_failure(self.connection, self.movie)
+        self.assertEqual(self._open(), [])
+
     def test_a_scan_drops_the_failure_with_the_file(self) -> None:
         """A file the library lists keeps it through the grace period; one that
         was never listed, because it could not be read, goes at once."""
@@ -204,6 +212,13 @@ class TestAFileThatIsGone(FailuresCase):
         self.twin.unlink()
         self.twin.parent.rmdir()
         self.assertEqual(self._pass(self.root / "A"), [b, c])
+        # the watched folder can be a link; the failures stand under real paths
+        linked = Path(self.tmp.name) / "linked"
+        linked.symlink_to(self.root)
+        self.assertEqual(self._pass(linked), [c])
+        # all that are gone, in one pass
+        for name in ("one", "two"):
+            db.record_failure(self.connection, self.root / "A" / f"{name}.mkv", "bad")
         self.assertEqual(self._pass(), [c])
         # an empty folder can be one that is not mounted
         third.unlink()
@@ -575,8 +590,14 @@ class TestTheJobs(FailuresCase):
     def test_an_error_between_two_files_is_no_files_failure(self) -> None:
         """The run fails, and its row says so."""
         name = "shrinkray.config.refresh_config"
-        for kind in (jobs.JobKind.ENCODE, jobs.JobKind.PLAN):
-            with self.subTest(kind):
+        skipped = {"decide_quality": self._ineligible}
+        for kind, seams in (
+            (jobs.JobKind.ENCODE, {}),
+            (jobs.JobKind.ENCODE, skipped),
+            (jobs.JobKind.PLAN, {}),
+            (jobs.JobKind.PLAN, skipped),
+        ):
+            with self.subTest(kind, skipped=bool(seams)):
                 answers = iter([load_config(), OSError("the config cannot be read")])
 
                 def second_raises(answers=answers):
@@ -585,7 +606,8 @@ class TestTheJobs(FailuresCase):
                         raise answer
                     return answer
 
-                self.assertEqual(self._run(kind, [self.root], **{name: second_raises}), "failed")
+                state = self._run(kind, [self.root], **{name: second_raises}, **seams)
+                self.assertEqual(state, "failed")
                 self.assertEqual(self._open(), [])
 
     def test_an_error_after_the_encode_is_no_files_failure(self) -> None:
@@ -619,12 +641,91 @@ class TestTheJobs(FailuresCase):
                 raise sqlite3.OperationalError("database is locked")
             finish(queue, job, result)
 
-        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        out = Path(self.tmp.name) / "out"
+        for output_dir, proof in (
+            (None, retained_path_for(self.movie)),
+            (out, out / "A" / "S01E01.mkv"),
+        ):
+            with self.subTest(proof=proof.name):
+                self._file("A/S01E01.mkv")
+                self.connection.execute("DELETE FROM jobs")
+                db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+                with patch.object(jobs.JobQueue, "finish_stage", locked):
+                    state = self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=output_dir)
+                self.assertEqual(state, "failed")
+                self.assertEqual(self._open(), [])
+                self.assertEqual(self.queue.all_jobs()[0].state.value, "failed")
+                self.assertTrue(proof.exists())
+                self.connection.execute("DELETE FROM encodes")
+
+    def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
+        def raises(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        seams = {"decide_quality": self._ineligible, "record_quality_results": raises}
+        self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.movie], **seams), "failed")
+        (stage,) = [job for job in self.queue.all_jobs() if job.payload.get("pipeline")]
+        self.assertEqual(stage.state.value, "done")
+
+    def test_a_link_to_itself_in_a_folder_run_is_its_files_failure(self) -> None:
+        """It took the file's place after the run had listed its files."""
+        resolve = Path.resolve
+
+        def looped(path, strict=False):
+            if path == self.movie:
+                raise RuntimeError("Symlink loop")
+            return resolve(path, strict=strict)
+
+        patched = patch.object(Path, "resolve", looped)
+
+        def replaced():
+            if not self.movie.is_symlink():
+                self.movie.unlink()
+                self.movie.symlink_to(self.movie)
+                patched.start()
+                self.addCleanup(patched.stop)
+            return load_config()
+
+        seams = {
+            "shrinkray.config.refresh_config": replaced,
+            "decide_quality": self._raises(RuntimeError("cannot be read")),
+        }
+        self._run(jobs.JobKind.ENCODE, [self.movie], **seams)
+        self.assertEqual([path for path, _ in self._open()], ["A/S01E01.mkv"])
+
+    def test_a_database_error_after_a_failed_encode_is_the_files_failure(self) -> None:
+        """Nothing was put in its place."""
+
+        def locked(queue, job, result):
+            raise sqlite3.OperationalError("database is locked")
+
+        def fails(movie, output, *args, **kwargs):
+            return SimpleNamespace(error="bad", input_size=16, output_size=0)
+
         with patch.object(jobs.JobQueue, "finish_stage", locked):
-            self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.root / "A"]), "failed")
+            self._run(
+                jobs.JobKind.ENCODE,
+                [self.movie],
+                encode_with_quality=fails,
+                **{"shrinkray.server.jobs.JobQueue.stage": lambda *a, **k: None},
+            )
+        self.assertEqual([path for path, _ in self._open()], ["A/S01E01.mkv"])
+
+    def test_a_failed_decision_after_another_files_encode_is_a_failed_decision(self) -> None:
+        """A good plan settles it."""
+
+        def busy(movie, output, *args, **kwargs):
+            raise EncodeBusyError("another encoder")
+
+        self._run(
+            jobs.JobKind.ENCODE,
+            [self.root],
+            encode_with_quality=busy,
+            decide_quality=self._raises(KeyError("bad"), only="B"),
+        )
+        self.assertEqual([path for path, _ in self._open()], ["B/S01E01.mkv"])
+        self._run(jobs.JobKind.PLAN, [self.twin])
         self.assertEqual(self._open(), [])
-        self.assertEqual(self.queue.all_jobs()[0].state.value, "failed")
-        self.assertTrue(retained_path_for(self.movie).exists())
 
     def test_a_folder_that_can_never_be_encoded_in_is_a_failure(self) -> None:
         """Another encoder in the folder goes away again; a folder without
@@ -709,6 +810,8 @@ class TestTheJobs(FailuresCase):
                 ((path, error),) = self._open()
                 self.assertEqual(path, "A/S01E01.mkv")
                 self.assertIn("interrupted swap not recovered", error)
+                (row,) = db.open_failures(self.connection, 1)[1]
+                self.assertTrue(row["path_empty"])
         # a job for the file fails earlier than its own look at the swap
         with patch("tempfile.TemporaryDirectory", side_effect=refused):
             self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
@@ -752,6 +855,14 @@ class TestTheJobs(FailuresCase):
         self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out, encode_with_quality=taken)
         (outcome,) = self.queue.all_jobs()[-1].result["outcomes"]
         self.assertIn("a file appeared at the output path", outcome["error"])
+        self.assertEqual(self._open(), [])
+
+        def taken_earlier(decision, *args, **kwargs):
+            (out / "A" / "S01E01.mkv").write_bytes(b"theirs")
+            return _prediction(decision.input)
+
+        (out / "A" / "S01E01.mkv").unlink()
+        self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out, search_quality=taken_earlier)
         self.assertEqual(self._open(), [])
         db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
         (out / "A" / "S01E01.mkv").unlink()
@@ -810,12 +921,75 @@ class TestTheJobs(FailuresCase):
 
     def test_a_linked_file_settles_what_was_recorded_without_the_link(self) -> None:
         """An interrupted swap left the link's place empty."""
-        db.record_failure(self.connection, self.movie, "interrupted swap not recovered")
         target = Path(self.tmp.name) / "real.mkv"
-        self.movie.rename(target)
-        self.movie.symlink_to(target)
-        self._run(jobs.JobKind.PLAN, [self.movie])
-        self.assertEqual(self._open(), [])
+        for kind in (jobs.JobKind.PLAN, jobs.JobKind.ENCODE):
+            with self.subTest(kind):
+                self.movie.unlink(missing_ok=True)
+                # an encode also settles one of the file that the link replaced
+                error, encode_failed = "interrupted swap", kind is jobs.JobKind.ENCODE
+                db.record_failure(self.connection, self.movie, error, encode_failed=encode_failed)
+                target.write_bytes(b"x" * 16)
+                os.utime(target, (0, 0))  # old enough for the witness (#586)
+                self.movie.symlink_to(target)
+                self._run(kind, [self.movie])
+                self.assertEqual(self._open(), [])
+
+    def test_an_error_after_the_swap_of_a_linked_file_ends_with_the_next_decision(self) -> None:
+        """The swap put a file in the place of the link, and nothing decides
+        about the link's target any more."""
+
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        target = Path(self.tmp.name).resolve() / "real.mkv"
+        for name in ("shrinkray.server.jobs.JobQueue.finish_stage", "shrinkray.db.add_retained"):
+            for watcher in (False, True):
+                with self.subTest(name, watcher=watcher):
+                    retained_path_for(self.movie).unlink(missing_ok=True)
+                    self.movie.unlink()
+                    target.write_bytes(b"x" * 16)
+                    os.utime(target, (0, 0))  # old enough for the witness (#586)
+                    self.movie.symlink_to(target)
+                    db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+                    self.connection.execute("DELETE FROM encodes")
+
+                    failing = {} if "finish" in name else {name: locked}
+                    finish = jobs.JobQueue.finish_stage
+
+                    def finish_locked(queue, job, result, name=name, finish=finish):
+                        if "finish" in name and result.get("encoded"):
+                            locked()
+                        finish(queue, job, result)
+
+                    with patch.object(jobs.JobQueue, "finish_stage", finish_locked):
+                        state = self._run(
+                            jobs.JobKind.ENCODE, [self.movie], watcher=watcher, **failing
+                        )
+                    self.assertEqual(state, "failed")
+                    self.assertFalse(self.movie.is_symlink())
+                    error = "OperationalError: database is locked"
+                    self.assertEqual(self._open(), [("A/S01E01.mkv", error)] if watcher else [])
+                    if watcher:  # the job's own error, which is not about the encode
+                        self.assertFalse(
+                            db.open_failures(self.connection, 1)[1][0]["encode_failed"]
+                        )
+                    service.save_skip(self.connection, self.movie, "already efficient")
+                    self.assertEqual(self._open(), [])
+
+    def test_a_job_for_a_link_that_leads_to_itself_records_its_failure(self) -> None:
+        """Python before 3.13 raises for it where others only cannot read it."""
+        self.movie.unlink()
+        self.movie.symlink_to(self.movie)
+        resolve = Path.resolve
+
+        def looped(path, strict=False):
+            if path == self.movie:
+                raise RuntimeError("Symlink loop")
+            return resolve(path, strict=strict)
+
+        with patch.object(Path, "resolve", looped):
+            state = self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+        self.assertEqual((state, [path for path, _ in self._open()]), ("failed", ["A/S01E01.mkv"]))
 
     def test_a_name_that_is_not_utf8_does_not_end_the_run(self) -> None:
         """The database cannot hold it, so its failure is only logged, and a
@@ -880,6 +1054,25 @@ class TestTheJobs(FailuresCase):
         state = self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True, **{gone: missing})
         self.assertEqual(state, "failed")
         self.assertEqual(self._open(), [("A/S01E01.mkv", "FileNotFoundError: the file is gone")])
+
+    def test_only_a_path_that_a_swap_left_empty_counts_as_empty(self) -> None:
+        """The watcher drops such a failure as soon as a file is there."""
+
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("bad")
+
+        gone = {"shrinkray.server.jobs.resolve_movies": missing}
+        for there, leftover in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(there=there, leftover=leftover):
+                self._file("A/S01E01.mkv")
+                retained_path_for(self.movie).unlink(missing_ok=True)
+                if leftover:
+                    retained_path_for(self.movie).write_bytes(b"original")
+                if not there:
+                    self.movie.unlink()
+                self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True, **gone)
+                (row,) = db.open_failures(self.connection, 1)[1]
+                self.assertEqual(bool(row["path_empty"]), leftover and not there)
 
     def test_a_kill_after_the_record_leaves_the_job_to_run_again(self) -> None:
         """The other order would lose the failure of a one-file job."""
@@ -971,18 +1164,36 @@ class TestAnEndThatCannotBeWritten(FailuresCase):
         """Only the database gets a second chance."""
         queue = jobs.JobQueue(self.connection)
         worker = jobs.JobWorker(self.connection, queue)
-        for _ in range(2):
-            queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []}))
+        first, second = (
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []})) for _ in range(2)
+        )
+        refusals = [TypeError("bad"), SystemError("bad"), None]
         with (
             patch("shrinkray.server.jobs.execute_plan", return_value={"plans": []}),
-            patch.object(queue, "finish", side_effect=[TypeError("bad"), SystemError("bad"), None]),
+            patch.object(queue, "finish", side_effect=refusals) as finish,
         ):
             with self.assertRaises(TypeError):
                 worker._run_one()
-            with self.assertRaises(SystemError):  # the second job
+            with self.assertRaises(SystemError):  # sqlite3's commit raised one (#649)
                 worker._run_one()
-            worker._run_one()
-        self.assertEqual(queue.queued_jobs()[0].state.value, "running")
+            for _ in range(2):  # the write that worked is not repeated
+                worker._run_one()
+        ended = [call.args[0].id for call in finish.call_args_list]
+        self.assertEqual(ended, [first.id, second.id, second.id])
+
+    def test_a_job_of_an_unknown_kind_ends_like_any_other(self) -> None:
+        queue = jobs.JobQueue(self.connection)
+        worker = jobs.JobWorker(self.connection, queue)
+        job = queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []}))
+        full = sqlite3.OperationalError("database or disk is full")
+        with patch.object(queue, "_prune_history", side_effect=full):
+            taken = queue.take_next()
+            taken.kind = SimpleNamespace(value="other")
+            with self.assertRaises(sqlite3.OperationalError):
+                worker._execute(taken)
+        taken.kind = jobs.JobKind.PLAN
+        worker._run_one()
+        self.assertEqual(queue.get(job.id).state.value, "failed")
 
     def test_a_run_ends_whatever_its_error_names(self) -> None:
         """A name that is not UTF-8, a folder that cannot be read, a link to

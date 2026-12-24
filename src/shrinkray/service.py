@@ -14,7 +14,7 @@ import shutil
 import sqlite3
 import stat
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -92,6 +92,7 @@ def swap_encode_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
+    on_placed: Callable[[], None] | None = None,
 ) -> SwapOutcome:
     """Swaps a verified encode into the source's path, retaining the original.
 
@@ -127,6 +128,9 @@ def swap_encode_into_place(
             Compared strictly, like `engine.identity.ensure_unchanged`; the
             1 s tolerance in `db.py` belongs to the plan cache's fingerprint,
             a different mechanism.
+        on_placed: Called once the output stands in the source's path. What
+            follows can still raise (the ledger write), which says nothing
+            about the encode any more.
 
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
@@ -176,6 +180,8 @@ def swap_encode_into_place(
         log_error(f"Not replacing '{source.name}': {error}")
         _encode_discarded(connection, encode_id, str(error))
         return SwapOutcome(replaced=False, reason=str(error))
+    if on_placed is not None:
+        on_placed()
     if connection is not None:
         db.add_retained(
             connection,

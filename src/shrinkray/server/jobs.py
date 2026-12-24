@@ -1410,15 +1410,23 @@ class _AtWork:
             the error.
         stage (Job | None): The row of the stage it is in, which ends with the
             run.
+        placed (Path | None): The file whose encode stands where it belongs.
+            Its open failure is over, also when an error ends the run before
+            the run has said so.
     """
 
     file: Path | None = None
     encoding: bool = False
     stage: Job | None = None
+    placed: Path | None = None
 
     def move_to(self, file: Path | None) -> None:
         """Goes to the next file, or to none."""
-        self.file, self.encoding, self.stage = file, False, None
+        self.file, self.encoding, self.stage, self.placed = file, False, None, None
+
+    def place(self) -> None:
+        """The encode is where it belongs: an error is no longer its file's."""
+        self.placed, self.file, self.encoding = self.file, None, False
 
 
 def execute_plan(
@@ -2185,8 +2193,8 @@ def _encode_measured(
         config = refresh_config()
         apply_reloaded_config(config)
         # the target of a link, whose place an encode takes: the file's failure
-        # is kept under it
-        source = movie.resolve()
+        # is kept under it (not Path.resolve: db.record_failure)
+        source = Path(os.path.realpath(movie))
         at_work.move_to(source)
         if str(movie) in encoded_paths:
             db.clear_failure(connection, movie)
@@ -2511,6 +2519,8 @@ def _encode_measured(
                                 db.set_encode_output(connection, outcome.encode_id, None, reason)
                             log_error(f"'{movie.name}': {reason}")
                             declined_error = f"{reason} (the encode is discarded)"
+                        else:
+                            at_work.place()
                     else:
                         # a failed or truncated encode can leave its partial
                         # (only cancel, stall and not-smaller unlink it); an
@@ -2542,6 +2552,7 @@ def _encode_measured(
                         # last comparison before the library
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
+                        on_placed=at_work.place,
                     )
                     declined = not swap.replaced
                     if declined:
@@ -2562,9 +2573,6 @@ def _encode_measured(
                 else:
                     declined = declined_error is not None
                 if outcome.encoded and not declined:
-                    # the encode is where it belongs: an error from here on is
-                    # no longer this file's
-                    at_work.file, at_work.encoding = None, False
                     db.clear_failure(connection, source)
                     db.clear_failure(connection, movie)
         except _TargetOccupied as e:
@@ -2977,6 +2985,8 @@ class JobWorker:
             the file. Before the job's own end: the next start runs a job
             again that has not ended.
             """
+            if at_work.placed is not None:
+                db.clear_failure(self.connection, at_work.placed)
             file = at_work.file or one_file
             if file is not None:
                 db.record_failure(
@@ -2989,8 +2999,7 @@ class JobWorker:
 
         try:
             if job.payload.get("watcher"):
-                # the target of a link, whose place the job's encode takes
-                one_file = Path(job.payload["paths"][0]).resolve()
+                one_file = Path(job.payload["paths"][0])
             if unknown_kind:
                 result = {}
             elif job.kind == JobKind.SCAN:
