@@ -317,14 +317,14 @@ same-size replaced or corrupt artifact; a TRUNCATED artifact is smaller than
 the record and fails the size identity first; for an IN-PLACE row the file
 would be compared with itself, so the size identity is the whole check there —
 a same-size foreign file at an in-place path is not detectable by these two
-checks, a named limit), AND, for an encode in an output folder, the source still
-has the size it was encoded from. A source replaced at its path since no longer
-counts as encoded, but its earlier output is kept, and while that output stands at
-the output path the source is skipped with the reason; it is encoded again once the
-path is free, or with `--overwrite` or `--replace` (#775 for the resident jobs, #837
-for the CLI). A legacy row with no path claim (`output_file` IS NULL) falls back to
-the run's output directory, where the duration check does compare two different
-files (issue #647). The
+checks, a named limit), AND, in a run with an output folder, the source still
+has the size it was encoded from. In such a run, a source replaced at its path
+since no longer counts as encoded, but its earlier output is kept, and while that
+output stands at the output path the source is skipped with the reason; it is
+encoded again once the path is free, or with `--overwrite` or `--replace` (#775 for
+the resident jobs, #837 for the CLI). A legacy row with no path claim (`output_file`
+IS NULL) falls back to the run's output directory, where the duration check does
+compare two different files (issue #647). The
 identity rule exists because in-place encoding (#232) made the output path equal
 the source path: without it, a restored original — the documented recovery path,
 delete the AV1 output and rename the retained `<name>.shrinkray-original` back —

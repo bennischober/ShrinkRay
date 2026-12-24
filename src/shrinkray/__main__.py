@@ -47,7 +47,6 @@ from shrinkray.engine.scan import (
     linked_sources,
     resolve_input_paths,
     scan_movies,
-    searched_folders,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import file_scope, log, log_error, log_warning
@@ -484,9 +483,8 @@ def encode(
             raise typer.Exit(1) from e
         # where the encodes land below the output directory (issue #837), in
         # two-folder mode only. A folder or glob mirrors under the resolved
-        # root (a glob's leading literal directory; the folders it searches
-        # are what no output may lie in), and a linked file lands where the
-        # library shows it; a single FILE argument stands for itself:
+        # root (a glob's leading literal directory), and a linked file lands
+        # where the library shows it; a single FILE argument stands for itself:
         # resolve_input_paths returns its parent as the root, and the parent
         # would make the layout's inside-library guard refuse an output folder
         # beside the source. library_root_of treats an existing file as its
@@ -494,13 +492,10 @@ def encode(
         named_file = not any(char in path for char in "*?") and Path(path).is_file()
         layout: MirroredLayout | None = None
         if output_dir is not None:
-            linked = linked_sources(path, root, files, config.extensions, exclude=output_dir)
-            layout = (
-                MirroredLayout.of(output_dir, [files[0]], linked)
-                if named_file
-                else MirroredLayout(
-                    output_dir, root, tuple(searched_folders(path, output_dir)), linked
-                )
+            layout = MirroredLayout.of(
+                output_dir,
+                [files[0] if named_file else root],
+                linked_sources(path, root, files, config.extensions, exclude=output_dir),
             )
         _, movies, _ = scan_movies(
             root, config, connection=connection, exclude=output_dir, files=files, walked=walked

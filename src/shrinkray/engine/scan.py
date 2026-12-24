@@ -274,33 +274,6 @@ def linked_sources(
     return places
 
 
-def searched_folders(argument: str, exclude: Path) -> list[Path]:
-    """The folders a folder argument or a glob pattern takes its movies from.
-
-    For a pattern, those its folder part matches up to a `**`: `/m/Mov*/**/*.mkv`
-    searches `/m/Movies` but not `/m`, so `/m/out` lies beside them.
-
-    Args:
-        argument (str): The folder or glob pattern from the CLI.
-        exclude (Path): The output directory. The scan leaves it out, also when
-            the pattern matches it.
-
-    Returns:
-        list[Path]: The folders, resolved.
-    """
-    if not any(char in argument for char in "*?") and Path(argument).is_dir():
-        return [Path(argument).resolve()]
-    parts = Path(argument).parent.parts
-    if "**" in parts:
-        parts = parts[: parts.index("**")]
-    matches = (Path(match).resolve() for match in glob.glob(str(Path(*parts))))
-    return [
-        folder
-        for folder in matches
-        if folder.is_dir() and not _is_within(folder, exclude.resolve())
-    ]
-
-
 def _is_within(path: Path, directory: Path) -> bool:
     """Reports whether a path sits inside a directory.
 

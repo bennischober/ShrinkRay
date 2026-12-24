@@ -567,7 +567,7 @@ class MirroredLayout:
             CLI's output directory).
         library_root (Path): The resolved folder the layout is relative to.
         roots (tuple[Path, ...]): The resolved scanned roots: folders, or
-            the file a single-file job names. No output may lie in one.
+            the file a single-file job names.
         linked (dict[Path, Path]): Movies whose file lies outside the library,
             mapped to the path below library_root that leads to them
             (`engine.scan.linked_sources`). Only the CLI has them: a resident
@@ -634,8 +634,14 @@ class MirroredLayout:
                 raise ValueError(f"'{movie}' is not inside the library root '{self.library_root}'")
             place = folder.relative_to(self.library_root) / movie.name
         target = self.output_dir / place
-        target_folder = target.parent.resolve()
-        if not target_folder.is_relative_to(self.output_dir.resolve()):
+        try:
+            target_folder = target.parent.resolve()
+            contained = target_folder.is_relative_to(self.output_dir.resolve())
+        except RuntimeError as error:  # a loop of links, before Python 3.13
+            raise TargetUnreadable(
+                f"the output path '{target}' cannot be inspected: {error}"
+            ) from error
+        if not contained:
             raise ValueError(f"the output path '{target}' resolves outside '{self.output_dir}'")
         # the engine writes straight to its output path, so an existing link
         # at the target name would carry the write to whatever it points at -
@@ -652,7 +658,12 @@ class MirroredLayout:
             ) from error
         if entry is not None and stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"the output path '{target}' is a symbolic link")
-        if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+        if (
+            entry is not None
+            and stat.S_ISREG(entry.st_mode)
+            and entry.st_nlink > 1
+            and not _is_half_published(target, entry)
+        ):
             # a hard link shares the inode, so the write would truncate the
             # linked file too
             raise ValueError(f"the output path '{target}' is a hard link ({entry.st_nlink} names)")
@@ -708,6 +719,27 @@ def partial_output_path(target: Path) -> Path:
     """
     digest = hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
     return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{digest}{target.suffix}")
+
+
+def _is_half_published(target: Path, entry: os.stat_result) -> bool:
+    """Whether the second name of the file at `target` is its own partial name.
+
+    `publish_output` links the finished output to its name and then drops the
+    partial name; a kill in between leaves both. The next encode of this
+    output removes the partial name (clear_stale_partial).
+
+    Args:
+        target (Path): The mirrored output path.
+        entry (os.stat_result): The file's status there.
+
+    Returns:
+        bool: True when the file has these two names and no other.
+    """
+    try:
+        partial = os.lstat(partial_output_path(target))
+    except OSError:
+        return False
+    return entry.st_nlink == 2 and os.path.samestat(partial, entry)
 
 
 def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: Path) -> Path | None:

@@ -2228,27 +2228,72 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual([p.name for p in self.out.iterdir() if p.suffix != ".lock"], ["film.mkv"])
 
-    def test_two_folder_a_pattern_guards_only_the_folders_it_searches(self) -> None:
-        """An output folder beside them is fine, also once it exists and the
-        pattern matches it too; one inside them is refused, as for a folder."""
-        for pattern in ("li*/**/*.mkv", "*/**/*.mkv"):
-            for overwrite in ([], ["--overwrite"]):
-                with self.subTest(pattern=pattern, overwrite=overwrite), self._probed_as("av1"):
-                    result, calls = self._encode(
-                        "encode", pattern, str(self.out), "--quality", *overwrite
-                    )
-                    self.assertEqual(result.exit_code, 0, result.output)
-                    self.assertNotIn("inside the library", "\n".join(self.messages))
-                    encoded = {movie.parent.name for movie in calls}
-                    self.assertLessEqual(encoded, {"A", "B"})
-        self.assertEqual((self.out / "lib" / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv")
-        self.assertEqual((self.out / "lib" / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv")
-        inside = self.library / "small"
-        for pattern in ("li*/**/*.mkv", "lib/**/*.mkv"):
-            with self.subTest(inside=pattern):
-                _result, calls = self._encode("encode", pattern, str(inside), "--quality")
+    def test_two_folder_a_pattern_guards_its_folder_without_a_wildcard(self) -> None:
+        """That folder is the library the output mirrors. An output folder in
+        it could be one the pattern takes a source from."""
+        film = self.library / "A" / "B" / "x.mkv"
+        film.parent.mkdir()
+        film.write_bytes(b"a film")
+        for pattern, output in (
+            ("lib/*/**/*.mkv", self.library / "A"),
+            ("lib/[AB]/x.mkv", self.library / "A"),
+            ("li*/**/*.mkv", self.out),
+        ):
+            with self.subTest(pattern=pattern), self._probed_as("av1"):
+                _result, calls = self._encode(
+                    "encode", pattern, str(output), "--quality", "--overwrite"
+                )
                 self.assertEqual(calls, [])
                 self.assertIn("inside the library", "\n".join(self.messages))
+        self.assertEqual(film.read_bytes(), b"a film")
+        result, _calls = self._encode("encode", "lib/*/x.mkv", str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual((self.out / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+
+    def test_two_folder_a_looping_link_costs_only_its_own_files(self) -> None:
+        """Before Python 3.13 resolving one raises a RuntimeError."""
+        self.out.mkdir()
+        try:
+            (self.out / "A").symlink_to(self.out / "A")
+            (self.library / "loop").symlink_to(self.library / "loop")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        for argument in (str(self.library), "lib/*/x.mkv"):
+            with self.subTest(argument=argument):
+                (self.out / "B" / "x.mkv").unlink(missing_ok=True)
+                result, calls = self._encode("encode", argument, str(self.out), "--quality")
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("skipped 0, failed 1", result.output)
+                self.assertEqual([movie.parent.name for movie in calls], ["B"])
+
+    def test_two_folder_a_kill_between_link_and_unlink_leaves_a_usable_output(self) -> None:
+        """The output then still has its partial name too: a second name of
+        ShrinkRay's own, not a link to somebody's file."""
+        from shrinkray import service
+
+        self.out.mkdir()
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        partial.write_bytes(b"a finished encode")
+        try:
+            os.link(partial, target)
+        except OSError:
+            self.skipTest("this platform does not let the test create hard links")
+        encode = ("encode", str(self.movie_a), str(self.out), "--quality")
+        _result, calls = self._encode(*encode)
+        self.assertEqual(calls, [])
+        self.assertIn("already holds a file", "\n".join(self.messages))
+        with self._probed_as("av1"):
+            result, _calls = self._encode(*encode, "--overwrite")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+        self.assertFalse(partial.exists())
+        # with any other name the file is somebody's: it stays refused
+        os.link(target, self.root / "elsewhere.mkv")
+        with self._probed_as("av1"):
+            _result, calls = self._encode(*encode, "--overwrite")
+        self.assertEqual(calls, [])
+        self.assertIn("is a hard link", "\n".join(self.messages))
 
     def test_two_folder_an_output_path_that_cannot_be_read_is_a_failure(self) -> None:
         """A name too long there, or a folder nobody may enter: no policy
