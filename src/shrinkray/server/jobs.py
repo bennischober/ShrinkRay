@@ -2055,6 +2055,9 @@ def _encode_measured(
                                 target,
                                 overwrite=bool(payload.get("overwrite")),
                                 encode_id=outcome.encode_id,
+                                error=result.error,
+                                input_size=result.input_size,
+                                input_mtime=getattr(result, "input_mtime", None),
                             )
                         except OSError as e:
                             reason = str(e)

@@ -91,6 +91,46 @@ class SwapOutcome:
     size_after: int | None = None
 
 
+def _why_unfit(
+    source: Path, error: str | None, input_size: int | None, input_mtime: float | None
+) -> str | None:
+    """Returns why an encode must not take the place of a file, if it must not.
+
+    Args:
+        source (Path): The source file.
+        error (str | None): The verification finding of the encode.
+        input_size (int | None): The source's size in the run identity.
+        input_mtime (float | None): The source's mtime in the run identity.
+
+    Returns:
+        str | None: The reason, or None when it may.
+    """
+    if input_size is not None and input_mtime is not None:
+        # the swap is the most consequential write of the run (issue #585): a
+        # source that changed since the encode was decided (a resumed download,
+        # a mover's re-copy) must not be replaced by an encode of its old
+        # bytes. #436's identity guards the decisions and the encode's start;
+        # this is the same comparison at the swap, the last code before the
+        # library - strict, like `ensure_unchanged`, because the identity was
+        # captured by a stat of this very file and an unchanged file re-stats
+        # identical. A same-size, mtime-preserved change is the remaining
+        # boundary (#438's case).
+        try:
+            current = source.stat()
+        except OSError:
+            current = None
+        if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
+            return "the source changed during the encode"
+    if error is not None:
+        # the artifact is fine (the picture measured at target), but the
+        # encode broke a promise the swap would make permanent: a lost track
+        # cannot be recovered from the swapped-in file, and the operator
+        # never asked for a library file with fewer tracks. Decline, keep
+        # the original, and say why (issue #240, review finding 1)
+        return f"the encode failed verification: {error}"
+    return None
+
+
 def swap_encode_into_place(
     connection: sqlite3.Connection | None,
     source: Path,
@@ -138,37 +178,13 @@ def swap_encode_into_place(
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
     """
-    if input_size is not None and input_mtime is not None:
-        # the swap is the most consequential write of the run (issue #585): a
-        # source that changed since the encode was decided (a resumed download,
-        # a mover's re-copy) must not be replaced by an encode of its old
-        # bytes. #436's identity guards the decisions and the encode's start;
-        # this is the same comparison at the swap, the last code before the
-        # library - strict, like `ensure_unchanged`, because the identity was
-        # captured by a stat of this very file and an unchanged file re-stats
-        # identical. A same-size, mtime-preserved change is the remaining
-        # boundary (#438's case).
-        try:
-            current = source.stat()
-        except OSError:
-            current = None
-        if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
-            reason = "the source changed during the encode"
-            log_error(f"Not replacing '{source.name}': {reason}")
-            _encode_discarded(connection, encode_id, reason)
-            return SwapOutcome(replaced=False, reason=reason)
-    if error is not None:
-        # the artifact is fine (the picture measured at target), but the
-        # encode broke a promise the swap would make permanent: a lost track
-        # cannot be recovered from the swapped-in file, and the operator
-        # never asked for a library file with fewer tracks. Decline, keep
-        # the original, and say why (issue #240, review finding 1). The
-        # encode row is corrected like any declined swap (issue #232): the
-        # artifact is discarded with its staging directory.
-        reason = f"the encode failed verification: {error}"
-        log_error(f"Not replacing '{source.name}': {reason}")
-        _encode_discarded(connection, encode_id, reason)
-        return SwapOutcome(replaced=False, reason=reason)
+    unfit = _why_unfit(source, error, input_size, input_mtime)
+    if unfit is not None:
+        # the encode row is corrected like any declined swap (issue #232): the
+        # artifact is discarded with its staging directory
+        log_error(f"Not replacing '{source.name}': {unfit}")
+        _encode_discarded(connection, encode_id, unfit)
+        return SwapOutcome(replaced=False, reason=unfit)
     size_before = source.stat().st_size
     size_after = output.stat().st_size
     if size_after >= size_before:
@@ -1193,12 +1209,18 @@ def publish_output(
     *,
     overwrite: bool,
     encode_id: int | None,
+    error: str | None,
+    input_size: int | None,
+    input_mtime: float | None,
 ) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
     Runs under the encode slot, right after the record. With `overwrite` the
     move takes the place of an earlier output (_replace_output), if it still
-    may (_overwrite_refusal, asked again because the encode took hours).
+    may (_overwrite_refusal, asked again because the encode took hours) and the
+    encode is fit to: one that lost a track, or whose source changed meanwhile,
+    never costs a file that is there. At a free name such an encode stands, as
+    the engine's own report of the finding says.
     Without it the move never replaces a file: a hard link fails when `target`
     exists, and where the filesystem has no hard links, the name is checked
     and the file renamed (no other ShrinkRay encoder writes this name
@@ -1219,6 +1241,9 @@ def publish_output(
         target (Path): The mirrored output path.
         overwrite (bool): The explicit opt-in to replace an earlier output.
         encode_id (int | None): The encode's own row (None: stateless).
+        error (str | None): The verification finding of the encode.
+        input_size (int | None): The source's size in the run identity.
+        input_mtime (float | None): The source's mtime in the run identity.
 
     Returns:
         str | None: None once the output stands at `target`; otherwise which
@@ -1245,6 +1270,9 @@ def publish_output(
         with partial.open("r+b") as encode:
             os.fsync(encode.fileno())
         if overwrite and os.path.lexists(target):
+            unfit = _why_unfit(movie, error, input_size, input_mtime)
+            if unfit is not None:
+                return give_up(f"{unfit}; the file at '{target}' is kept")
             refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
                 return give_up(refusal)

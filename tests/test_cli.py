@@ -2651,6 +2651,61 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual((self.out / "x.mkv").read_bytes(), b"theirs")
 
+    def test_two_folder_overwrite_keeps_an_output_the_new_encode_is_no_match_for(self) -> None:
+        """An encode that lost a track, or that was made from bytes the source
+        no longer has, never costs an earlier output, as it never costs a
+        source with --replace. At a free path it stands, and the engine has
+        reported the finding."""
+        target = self.out / "x.mkv"
+        db_file = self.root / "metadata.db"
+        source = self.movie_a.read_bytes()
+        lost = "output lost 1 audio track(s)"
+
+        def lost_track(movie, output, **kwargs):
+            result = self._default_fake(movie, output)
+            result.error = lost
+            return result
+
+        def changed_source(movie, output, **kwargs):
+            before = movie.stat()
+            result = self._default_fake(movie, output)
+            result.input_size, result.input_mtime = before.st_size, before.st_mtime
+            movie.write_bytes(source + b" and more")
+            return result
+
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        for extra in (["--db", str(db_file)], []):
+            for fake, reason in (
+                (lost_track, f"the encode failed verification: {lost}"),
+                (changed_source, "the source changed during the encode"),
+            ):
+                with (
+                    self.subTest(extra=extra, reason=reason),
+                    self._probed_as("av1", {target: 100.9}),
+                ):
+                    self.messages.clear()
+                    self.movie_a.write_bytes(source)
+                    shutil.rmtree(self.out, ignore_errors=True)
+                    self.out.mkdir()
+                    target.write_bytes(b"an earlier output")
+                    if extra:
+                        self._record(db_file, self.movie_a, target)
+                    result, _calls = self._encode(*command, *extra, "--overwrite", fake=fake)
+                    self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+                    self.assertEqual(target.read_bytes(), b"an earlier output")
+                    self.assertEqual([p.name for p in self.out.iterdir()], ["x.mkv"])
+                    self.assertIn(reason, "\n".join(self.messages))
+                    self.assertIn("is kept", "\n".join(self.messages))
+        with contextlib.closing(db.connect(db_file)) as connection:
+            rows = connection.execute("SELECT outcome, outcome_reason FROM encodes ORDER BY id")
+            outcomes = [tuple(row) for row in rows]
+        self.assertEqual([outcome for outcome, _ in outcomes], ["applied", "discarded"] * 2)
+        self.assertIn(lost, outcomes[1][1])
+        target.unlink()
+        result, _calls = self._encode(*command, fake=lost_track)
+        self.assertIn("Encoded 1 file(s)", result.output)
+        self.assertTrue(target.exists())
+
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
         """An AV1 file with a similar running time is most likely an earlier
         output, but it can be another film, or a library file encoded in place.

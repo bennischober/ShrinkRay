@@ -870,6 +870,10 @@ class TestTheOutputDirReachesTheJobs(unittest.TestCase):
         )
 
 
+# what publish_output takes from an encode without a finding
+FIT: dict = {"error": None, "input_size": None, "input_mtime": None}
+
+
 def _encode_seams(encode):
     """The stage seams of one measured encode job, with `encode` standing in
     for the engine (eligible decision, passing search, recording faked)."""
@@ -1156,6 +1160,33 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertEqual(self._rows(), [(str(target.resolve()), "applied", None)])
 
+    def test_an_open_dashboard_sees_why_the_move_was_refused(self) -> None:
+        """A poll can fall between the record and the refusal, which changes
+        only the reason of the row (issue #837). Neither library request may
+        answer "unchanged" then."""
+        from fastapi.testclient import TestClient
+
+        target = self.out / "A" / self.movies[0].name
+        self.addCleanup(setattr, app_module, "state", app_module.state)
+        app_module.state = self.state
+        client = TestClient(app_module.app)
+        etags = {}
+        real = service.publish_output
+
+        def publish(*args, **kwargs):
+            etags["library"] = client.get("/api/library").headers["ETag"]
+            etags["snapshot"] = client.get("/api/snapshot").json()["library_etag"]
+            target.write_bytes(b"THEIRS")
+            return real(*args, **kwargs)
+
+        self._run_recorded(self._watcher_jobs()[0], publish)
+        listed = client.get("/api/library", headers={"If-None-Match": etags["library"]})
+        polled = client.get("/api/snapshot", headers={"If-None-Match": etags["snapshot"]}).json()
+        self.assertEqual(listed.status_code, 200)
+        for movies in (listed.json(), polled["library"]):
+            (encode,) = [movie["encode"] for movie in movies if movie["encode"]]
+            self.assertIn("a file appeared at the output path", encode["outcome_reason"])
+
     def _finished(self, layout) -> set[str]:
         with patch("shrinkray.engine.pipeline.durations_match", return_value=True):
             return service.finished_movies(
@@ -1269,7 +1300,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             patch("shrinkray.service.log_error") as logged,
         ):
             reason = service.publish_output(
-                None, target, partial, target, overwrite=False, encode_id=None
+                None, target, partial, target, overwrite=False, encode_id=None, **FIT
             )
         self.assertIsNone(reason)
         self.assertEqual(target.read_bytes(), b"AA")
@@ -1311,11 +1342,15 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                     arguments = (None, self.movies[0], partial, target)
                     if case == "disk error":
                         with self.assertRaisesRegex(OSError, "input/output error"):
-                            service.publish_output(*arguments, overwrite=False, encode_id=None)
+                            service.publish_output(
+                                *arguments, overwrite=False, encode_id=None, **FIT
+                            )
                         self.assertFalse(target.exists())
                     else:
                         overwrite = case == "overwrite"
-                        service.publish_output(*arguments, overwrite=overwrite, encode_id=None)
+                        service.publish_output(
+                            *arguments, overwrite=overwrite, encode_id=None, **FIT
+                        )
                         self.assertEqual(len(flushed), 1)
                         self.assertEqual(target.read_bytes(), b"OURS")
                 self.assertFalse(partial.exists())
@@ -1338,6 +1373,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                     free,
                     overwrite=False,
                     encode_id=None,
+                    **FIT,
                 )
             )
             reason = service.publish_output(
@@ -1347,6 +1383,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 taken,
                 overwrite=False,
                 encode_id=None,
+                **FIT,
             )
         self.assertEqual(free.read_bytes(), b"OURS")
         self.assertIn("appeared", reason or "")

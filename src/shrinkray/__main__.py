@@ -961,6 +961,9 @@ def _record_encodes(
                                             target,
                                             overwrite=overwrite,
                                             encode_id=outcome.encode_id if outcome else None,
+                                            error=result.error,
+                                            input_size=result.input_size,
+                                            input_mtime=getattr(result, "input_mtime", None),
                                         )
                                     except OSError as e:
                                         # hours of work are gone: a failure,

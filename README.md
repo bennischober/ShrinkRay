@@ -63,7 +63,8 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > file is replaced then. An AV1 file with the source's running time is most likely an earlier
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
-> source is skipped.
+> source is skipped. An encode that lost a track, or whose source changed while it ran, never
+> takes the place of a file that is there.
 > The output directory must lie outside the folder you encode: inside it, every file is
 > refused, because an output could land on another source. For a pattern, that folder is the
 > part before the first wildcard: `lib` for `lib/*/x.mkv`, and `/mnt` for `/mnt/Mov*/*.mkv`.
