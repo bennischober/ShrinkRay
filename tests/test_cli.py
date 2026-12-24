@@ -2749,6 +2749,80 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
         self.assertEqual((self.out / "x.mkv.shrinkray-original").read_bytes(), b"other bytes")
 
+    def test_two_folder_a_killed_runs_row_is_no_proof_either(self) -> None:
+        """A kill between the record and the move leaves the row of an encode
+        that never stood at the output path."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        killed = {
+            "before the move": patch(
+                "shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt
+            ),
+            "between its renames": patch(
+                "shrinkray.service.swap_into_library", side_effect=KeyboardInterrupt
+            ),
+        }
+        for number, (case, kill) in enumerate(killed.items()):
+            command = ["encode", str(self.movie_a), str(self.out), "--overwrite", "--quality"]
+            command += ["--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(case=case), self._probed_as("av1"):
+                self.out.mkdir()
+                target.write_bytes(b"other bytes")
+                self.assertEqual(target.stat().st_size, len(b"enc:A/x.mkv"))
+                with kill:
+                    self._encode(*command)
+                self.assertEqual(target.read_bytes(), b"other bytes")
+                result, _calls = self._encode(*command)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+                self.assertEqual(aside.read_bytes(), b"other bytes")
+                # its own encode did reach the path, so that row is a proof
+                again, calls = self._encode(*command)
+                self.assertEqual(again.exit_code, 0, again.output)
+                self.assertEqual(calls, [self.movie_a])
+                self.assertEqual(aside.read_bytes(), b"other bytes")
+                shutil.rmtree(self.out)
+
+    def test_two_folder_a_run_killed_around_the_move_is_resumed(self) -> None:
+        """Before the move there is no output yet, whatever the partial name
+        holds; after it the output is finished, although the row does not say
+        yet where it stands."""
+        from shrinkray.service import partial_output_path
+
+        target = self.out / "x.mkv"
+        no_links = patch("shrinkray.service.os.link", side_effect=PermissionError("no links"))
+        after = patch("shrinkray.db.set_encode_output", side_effect=KeyboardInterrupt)
+        cases = {
+            "before": (
+                [patch("shrinkray.__main__.publish_output", side_effect=KeyboardInterrupt)],
+                1,
+            ),
+            "after": ([after], 0),
+            "after, without hard links": ([no_links, after], 0),
+        }
+        for number, (case, patches) in enumerate(cases.items()):
+            seams, encodes = patches
+            command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+            command += ["--db", str(self.root / f"metadata{number}.db")]
+            with self.subTest(case=case), self._probed_as("av1"):
+                with contextlib.ExitStack() as stack:
+                    for seam in seams:
+                        stack.enter_context(seam)
+                    self._encode(*command)
+                self.assertEqual(target.exists(), encodes == 0)
+                if encodes:
+                    # the exception still cleaned up; a real kill does not
+                    partial_output_path(target).write_bytes(b"enc:A/x.mkv")
+                result, calls = self._encode(*command)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(calls, [self.movie_a] * encodes, self.messages)
+                finished = [m for m in self.messages if "already encoded" in m]
+                self.assertEqual(len(finished), 1 - encodes, self.messages)
+                self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
+                left = [p.name for p in self.out.iterdir() if p.suffix != ".lock"]
+                self.assertEqual(left, ["x.mkv"])
+                shutil.rmtree(self.out)
+
     def test_two_folder_overwrite_records_the_kept_file_by_its_full_path(self) -> None:
         """The ledger is read from any folder."""
         self.out.mkdir()

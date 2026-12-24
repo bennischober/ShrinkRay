@@ -2041,9 +2041,9 @@ def _encode_measured(
                     # path once the swap succeeds (issue #232); the row records it
                     # up front and a DECLINED swap clears it, because the encode is
                     # then discarded with its staging directory
-                    # the mirrored layout records the output name the
-                    # encode is moved onto just below (issue #775)
-                    final_output=movie if in_place else target if partial_output else None,
+                    # in the mirrored layout publish_output records the move
+                    # onto the output name (issue #775)
+                    final_output=movie if in_place else partial_output,
                 )
                 declined_error: str | None = None
                 if partial_output is not None:

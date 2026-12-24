@@ -1098,6 +1098,35 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertFalse(partial.exists(), "the encode moved onto the output name")
 
+    def test_the_row_names_the_output_path_only_once_the_encode_is_there(self) -> None:
+        """A run killed in between must not leave a claim to a file that its
+        encode never replaced (issue #837)."""
+        from shrinkray import db
+
+        movie_a = self.movies[0]
+        target = self.out / "A" / movie_a.name
+        file_id = service.ensure_file_row(self.state.connection, movie_a)
+        before_the_move = []
+
+        def record(connection, movie, result, config, final_output=None):
+            encode_id = db.add_encode(
+                *(connection, file_id, "VMAF>95", "svt_av1", 16, 2, 50.0),
+                output_file=str(final_output),
+            )
+            before_the_move.append((final_output, target.exists()))
+            return SimpleNamespace(encoded=True, skipped=False, error=None, encode_id=encode_id)
+
+        with contextlib.ExitStack() as stack:
+            for seam in _encode_seams(_encoded):
+                stack.enter_context(seam)
+            stack.enter_context(patch("shrinkray.service.record_quality_results", record))
+            jobs_module.execute_encode(
+                self._watcher_jobs()[0], self.state.connection, threading.Event()
+            )
+        self.assertEqual(before_the_move, [(service.partial_output_path(target), False)])
+        self.assertEqual(target.read_bytes(), b"AA")
+        self.assertEqual(db.get_latest_encode_output(self.state.connection, file_id), target)
+
     def test_the_mirrored_folder_is_held_during_the_encode(self) -> None:
         """Issue #837: a CLI run into a subfolder of the output folder writes
         the same file and the same partial name as this job, so the job holds

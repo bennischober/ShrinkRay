@@ -907,7 +907,7 @@ def removing_empty_folders(output_dir: Path, target: Path) -> Iterator[None]:
 
 
 def _is_recorded_output(
-    connection: sqlite3.Connection | None, movie: Path, target: Path, encode_id: int | None
+    connection: sqlite3.Connection | None, movie: Path, target: Path
 ) -> bool | None:
     """Asks the database whether the file at `target` is an encode of `movie`.
 
@@ -916,8 +916,6 @@ def _is_recorded_output(
             None for a stateless run.
         movie (Path): The source file.
         target (Path): The output path; a file stands there.
-        encode_id (int | None): The row of the encode that is about to move to
-            `target`, once it has one; it is no proof about the file there.
 
     Returns:
         bool | None: True for a recorded encode of `movie`, False for a file
@@ -930,7 +928,7 @@ def _is_recorded_output(
     if connection is None:
         return None
     real = target.resolve()
-    encode = db.latest_ancestry(connection, str(real), real.stat().st_size, ignore_encode=encode_id)
+    encode = db.latest_ancestry(connection, str(real), real.stat().st_size)
     if encode is not None:
         source = db.get_file_by_path(connection, movie)
         return source is not None and encode["file_id"] == source["id"]
@@ -941,7 +939,6 @@ def _overwrite_refusal(
     connection: sqlite3.Connection | None,
     movie: Path,
     target: Path,
-    encode_id: int | None = None,
 ) -> str | None:
     """Why `--overwrite` must keep the file at `target` where it is, or None.
 
@@ -956,7 +953,6 @@ def _overwrite_refusal(
             None for a stateless run.
         movie (Path): The source file.
         target (Path): The output path.
-        encode_id (int | None): See _is_recorded_output.
 
     Returns:
         str | None: The reason, or None when the path is free or holds what
@@ -968,7 +964,7 @@ def _overwrite_refusal(
         return None
     try:
         video = get_video_stream(run_ffprobe(target).get("streams", []))
-        recorded = _is_recorded_output(connection, movie, target, encode_id)
+        recorded = _is_recorded_output(connection, movie, target)
     except (RuntimeError, OSError) as e:
         found = f"a file that cannot be read ({e})"
     else:
@@ -1011,7 +1007,6 @@ def _replace_output(
     movie: Path,
     partial: Path,
     target: Path,
-    encode_id: int | None,
 ) -> None:
     """Puts an encode in the place of the earlier output at `target`.
 
@@ -1027,14 +1022,13 @@ def _replace_output(
         movie (Path): The source file.
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path; a file stands there.
-        encode_id (int | None): See _is_recorded_output.
 
     Raises:
         OSError: A move failed; the file at `target` is where it was.
         SwapError: The same from the move aside, or the file could not be put
             back either; the message then says where it is.
     """
-    if _is_recorded_output(connection, movie, target, encode_id):
+    if _is_recorded_output(connection, movie, target):
         os.replace(partial, target)
         return
     size_before, size_after = target.stat().st_size, partial.stat().st_size
@@ -1157,6 +1151,10 @@ def publish_output(
     and the file renamed (no other ShrinkRay encoder writes this name
     meanwhile; the slot holds the folder).
 
+    The row names the partial until the encode stands at `target`: a killed
+    run must not leave a claim to a path its encode never reached, because
+    --overwrite replaces a file that a row claims.
+
     Args:
         connection (sqlite3.Connection | None): The database connection, or
             None for a stateless run.
@@ -1175,13 +1173,19 @@ def publish_output(
         OSError: The move itself failed, and the partial is removed too
             (_replace_output says when the encode stays for the recovery).
     """
+
+    def record_place() -> None:
+        if connection is not None and encode_id is not None:
+            db.set_encode_output(connection, encode_id, str(target.resolve()))
+
     try:
         if overwrite and os.path.lexists(target):
-            refusal = _overwrite_refusal(connection, movie, target, encode_id)
+            refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
                 discard_partial(partial)
                 return refusal
-            _replace_output(connection, movie, partial, target, encode_id)
+            _replace_output(connection, movie, partial, target)
+            record_place()
             return None
         try:
             os.link(partial, target)
@@ -1191,6 +1195,7 @@ def publish_output(
             if os.path.lexists(target):
                 raise FileExistsError(target) from None
             os.rename(partial, target)
+            record_place()
             return None
     except FileExistsError:
         discard_partial(partial)
@@ -1204,6 +1209,7 @@ def publish_output(
     else:
         # the link IS the publish: the output stands at its name, so a
         # failure to drop the partial name never discards the encode
+        record_place()
         try:
             partial.unlink()
         except OSError as e:
@@ -1277,7 +1283,9 @@ def finished_movies(
         # the movie's path - not against a per-run staging directory, which
         # never matched anything and made every in-place batch re-encode.
         recorded = db.get_latest_encode_output(connection, int(file_row["id"]))
-        if recorded is not None:
+        # a partial name says that the run was killed around its move: the
+        # encode is finished only if it stands where this run writes
+        if recorded is not None and not recorded.name.startswith(PARTIAL_OUTPUT_PREFIX):
             output_file = recorded
         elif layout is None:
             output_file = output_dir / movie.name
@@ -1351,11 +1359,10 @@ def record_quality_results(
             path, which a successful swap gives the encoded file. The row must
             describe the artifact's REAL location: a row pointing at the
             per-run staging path made `doctor` report every in-place encode
-            as vanished and broke the generation chain. The resident jobs'
-            mirrored output (issue #775) and the CLI's two-folder mode (issue
-            #837) pass the output name too: the engine writes a partial name
-            that is moved there once recorded. None when the engine's output
-            path IS the artifact's location.
+            as vanished and broke the generation chain. None when the
+            engine's output path IS the artifact's location; an encode under
+            a partial name (issues #775, #837) is recorded there until
+            publish_output has moved it.
 
     Returns:
         EncodeOutcome: What happened (encoded / skipped / failed).

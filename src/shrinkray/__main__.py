@@ -944,8 +944,9 @@ def _record_encodes(
                                         # source's own path once the swap succeeds
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
-                                        # is then discarded with its staging directory
-                                        final_output=movie if replace else target,
+                                        # is then discarded with its staging directory;
+                                        # publish_output records the move onto the target
+                                        final_output=movie if replace else written,
                                     )
                                 else:
                                     outcome = None
