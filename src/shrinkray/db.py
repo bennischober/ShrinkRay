@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from shrinkray.logger import log_error
-from shrinkray.replace import is_gone, swap_leftover
+from shrinkray.replace import swap_leftover
 
 SCHEMA_VERSION = 23
 
@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS failures (
     -- an encode of the file has failed, which a plan does not settle
     encode_failed INTEGER NOT NULL,
     -- the failure is that the file's path stands empty, until it is filled again
-    path_empty INTEGER NOT NULL
+    path_empty INTEGER NOT NULL,
+    -- the scans in a row that did not find the file (prune_missing)
+    missing_scans INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS encodes (
@@ -522,7 +524,8 @@ MIGRATIONS = {
             path TEXT NOT NULL UNIQUE,
             error TEXT NOT NULL,
             encode_failed INTEGER NOT NULL,
-            path_empty INTEGER NOT NULL
+            path_empty INTEGER NOT NULL,
+            missing_scans INTEGER NOT NULL DEFAULT 0
         )
         """,
     ],
@@ -1720,6 +1723,20 @@ def _is_below(path: str, directory: str) -> bool:
     return path.startswith(prefix) and len(path) > len(prefix) and path[len(prefix)] in "/\\"
 
 
+def _is_missing(path: Path) -> bool:
+    """Whether nothing stands at a path, and no swap that failed left it empty.
+
+    The disk says so: a scan's list misses a file that has arrived since.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return not swap_leftover(path)
+    except OSError:
+        pass  # a folder that cannot be read hides its files
+    return False
+
+
 def prune_missing(
     connection: sqlite3.Connection,
     existing_paths: set[str],
@@ -1736,7 +1753,7 @@ def prune_missing(
     reappear while flagged are reset to normal. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
     of wiping the whole scope). The open failure of a file
-    goes with its row, or as soon as the disk says that the file is gone.
+    goes with its row, or after as many scans when the file has none.
 
     With a scope, only rows inside the given scope directory are
     considered: a scan of one folder must never touch the history of files
@@ -1822,12 +1839,22 @@ def prune_missing(
                 (scans, row["id"]),
             )
             result.flagged += 1
-    # a file that could not be read has no row that goes. The disk says whether
-    # it is gone; the scan's list cannot, a file can have arrived since
-    for row in connection.execute("SELECT id, path FROM failures").fetchall():
-        failed = Path(row["path"])
-        if is_gone(failed, [failed.parent if scope is None else Path(scope).resolve()]):
+    # a file that could not be read has no row that goes, so its failure has the
+    # same grace of its own
+    for row in connection.execute("SELECT id, path, missing_scans FROM failures").fetchall():
+        path = row["path"]
+        if only_normalized is not None:
+            if path not in only_normalized:
+                continue
+        elif scope_normalized is not None and not _is_below(path, scope_normalized):
+            continue
+        scans = int(row["missing_scans"]) + 1 if _is_missing(Path(path)) else 0
+        if scans >= MISSING_GRACE:
             connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
+        else:
+            connection.execute(
+                "UPDATE failures SET missing_scans = ? WHERE id = ?", (scans, row["id"])
+            )
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]
     )

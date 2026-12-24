@@ -289,48 +289,6 @@ def swap_leftover(source: Path) -> bool:
     return os.path.lexists(retained_path_for(source)) or os.path.lexists(staging_path_for(source))
 
 
-def is_gone(path: Path, roots: list[Path]) -> bool:
-    """Whether a file was removed, and not only the folder it is in unmounted.
-
-    The folder of a mount that is not there stands empty. So the closest folder
-    above the file that still exists must hold something, apart from the
-    watcher's own staging folder. A file with its original or a staging copy
-    beside it is not gone either: a swap that failed halfway leaves its path
-    empty. A path that leads elsewhere, because a folder in it was replaced by
-    a link, is gone: what fails there now is recorded under its own path.
-
-    Args:
-        path (Path): The file.
-        roots (list[Path]): The folders that were looked at; outside them nothing
-            is gone.
-
-    Returns:
-        bool: True when the file is gone for certain.
-    """
-    try:
-        path.lstat()
-        return path.resolve() != path
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except (OSError, RuntimeError):
-        # RuntimeError: a link that leads to itself, before Python 3.13
-        return False
-    if swap_leftover(path):
-        return False
-    if path.resolve() != path:
-        return True
-    for folder in path.parents:
-        if not any(folder.is_relative_to(root) for root in roots):
-            return False
-        try:
-            return any(not name.startswith(STAGING_DIR_PREFIX) for name in os.listdir(folder))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            return False
-    return False
-
-
 def staging_only(source: Path) -> bool:
     """Tells whether a source's path is empty with only its staging copy left.
 
