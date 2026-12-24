@@ -364,6 +364,9 @@ class TestJobs(unittest.TestCase):
         self.assertIn("last write", by_movie["young.mkv"]["reason"])
         self.assertEqual(by_movie["sparse.mkv"]["state"], "skip")
         self.assertIn("appears incomplete", by_movie["sparse.mkv"]["reason"])
+        # neither skip is a decision, and the entries say so (issue #799)
+        undecided = {name for name, entry in by_movie.items() if entry.get("undecided")}
+        self.assertEqual(undecided, {"young.mkv", "sparse.mkv"})
         self.assertEqual(by_movie["settled.mkv"]["state"], "encode")
         unsettled_rows = self.connection.execute(
             "SELECT COUNT(*) FROM plans p JOIN files f ON f.id = p.file_id WHERE f.path IN (?, ?)",

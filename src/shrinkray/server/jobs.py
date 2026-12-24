@@ -1462,7 +1462,8 @@ def execute_plan(
             # reports a decided skip as "skip" with a reason, and the
             # dashboard matches only "skip" for plans (a "skipped" entry
             # renders as the red failed chip and reads as planned on the
-            # detail page), so the witness's skip is a "skip" too
+            # detail page), so the witness's skip is a "skip" too; "undecided"
+            # tells it from a decided one (issue #799)
             log(f"Plan for '{movie.name}': skip ({stability.not_settled_reason})")
             plans.append(
                 {
@@ -1473,6 +1474,7 @@ def execute_plan(
                     "estimated_size": 0,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
+                    "undecided": True,
                 }
             )
             continue

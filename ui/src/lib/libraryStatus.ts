@@ -185,9 +185,10 @@ interface DecidingRun {
 }
 
 /** The finished runs whose results are listed. A run turned away as a whole
- * looked at no file: its entries name its own paths. A skipped file was decided
- * about only if a record says so (it may have been busy), and an entry with an
- * error has a failed row of its own if there was anything to decide. */
+ * looked at no file: its entries name its own paths. A file that an encode run
+ * skipped was decided about only if a record says so (it may have been busy), a
+ * plan's entry says it itself, and an entry with an error has a failed row of
+ * its own if there was anything to decide. */
 function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
   const runs: DecidingRun[] = []
   for (const job of jobs) {
@@ -196,7 +197,7 @@ function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
     const entries = r.outcomes ?? r.plans ?? []
     const roots = jobPaths(job).map((path) => normPath(path).replace(/\/$/, ''))
     if (entries.some((o) => o.movie === '*' || roots.includes(normPath(o.movie)))) continue
-    const undecided = entries.filter((o) => o.state === 'skipped' || o.state === 'error')
+    const undecided = entries.filter((o) => o.undecided || o.state === 'skipped' || o.state === 'error')
     runs.push({
       kind: job.kind as string,
       started: job.started_at,

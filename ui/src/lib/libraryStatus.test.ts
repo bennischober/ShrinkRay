@@ -10,7 +10,7 @@ import {
   savingBytes,
   type LibraryStatusContext,
 } from './libraryStatus'
-import type { EncodeInfo, Job, Movie, MoviePlan } from './api'
+import type { EncodeInfo, Job, JobOutcome, Movie, MoviePlan } from './api'
 
 const NOW = new Date('2026-11-28T12:00:00Z')
 const GIB = 1024 ** 3
@@ -357,7 +357,12 @@ describe('openFailures — the failures that still need the operator (issue #799
 
   it('an encode that raised is one failure, although its run fails with it', () => {
     const raised = (id: number, hour: number, paths: string[]): Job[] => [
-      { ...stage(id + 1, hour, 'A'), kind: 'encode', error: 'disk full' } as Job,
+      {
+        ...stage(id + 1, hour, 'A'),
+        kind: 'encode',
+        error: 'disk full',
+        started_at: `2026-12-15 ${hour - 1}:45:00`,
+      } as Job,
       ran(id, hour, {
         state: 'failed',
         payload: { paths },
@@ -397,14 +402,17 @@ describe('openFailures — the failures that still need the operator (issue #799
         expect(open([later(paths, []), failed], title('A', null))).toEqual([])
       }
     }
-    // a plan that could not read the file, or read it without a failure
-    const plan = (state: string) =>
+    // a plan that could not read the file, or found it still being copied
+    const plan = (state: string, over: Partial<JobOutcome> = {}) =>
       ran(9, 13, {
         kind: 'plan',
         started_at: '2026-12-15 12:00:00',
-        result: { plans: [{ movie: 'S01E01.mkv', state, error: 'gone' }] },
+        result: { plans: [{ movie: 'S01E01.mkv', state, ...over }] },
       })
-    expect(open([plan('error'), stage(1, 10, 'A')], title('A', null))).toEqual(['search 1'])
+    for (const left of [plan('error', { error: 'gone' }), plan('skip', { undecided: true })]) {
+      expect(open([left, stage(1, 10, 'A')], title('A', null))).toEqual(['search 1'])
+    }
+    // one that decided to skip it
     expect(open([plan('skip'), stage(1, 10, 'A')], title('A', null))).toEqual([])
     // a file name with a backslash is a file, not a path of the run
     const odd = { movie: 'Show\\S01E02.mkv', state: 'skipped' }

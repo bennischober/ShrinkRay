@@ -53,6 +53,8 @@ export interface JobOutcome {
   estimated_size?: number | null
   saved_percent?: number | null
   reason?: string
+  /** a plan entry that skips the file only because it is not complete yet */
+  undecided?: boolean
 }
 
 /** The movie's own entry in a job's per-movie result list (null when the
