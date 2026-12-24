@@ -472,6 +472,14 @@ class TestDecisionWorkflow(unittest.TestCase):
                 self.assertEqual(result["comment_url"], COMMENT_URL)
                 self.assertEqual(result["brief_markdown"], brief)
 
+    def test_a_section_may_have_deeper_headings(self) -> None:
+        brief = VALID_BRIEF.replace("- (measured)", "#### Option A\n- (measured)", 1).replace(
+            "- (read)", "#### Option B\n- (read)", 1
+        )
+        self.assertNotEqual(brief, VALID_BRIEF)
+        result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
+        self.assertEqual(result["outcome"], "brief_posted", result["note"])
+
     def test_synthesis_forbidden_side_effects_fail_even_when_the_run_stops(self) -> None:
         for status in ("closed", "already_decided", "failed"):
             for flag in ("changed_tracked_files", "committed", "pushed", "merged"):

@@ -294,7 +294,7 @@ Rules:
 - Change nothing except posting ONE comment on issue #${iid} and, only if it is missing, adding the label \`${LABELS.decision}\`: never remove the \`${LABELS.decision}\` label, never close or reopen the issue, never implement the change, never edit tracked files, never create a branch, commit, push, open or change a pull request, never merge. Leave the decision open and ask the maintainer to decide.
 - Before posting, read the issue state (\`${F.issueState(iid)}\`); if it is closed return status closed without posting; if its comments already record the decision return status already_decided without posting.
 - Write the comment as one PR-style Markdown comment to a scratch file outside the repository (for example under <scratch>), search it for local absolute paths and replace each with <main checkout>, <scratch> or a short <name>, and post it with \`${F.issueComment(iid)}\` (write "<file>" as that scratch file path). The posted comment contains no local absolute paths, no secrets and no personal data. Verify the posted comment is on the issue and note its URL.
-- The comment must contain exactly these sections, in this order:
+- The comment must contain exactly these sections, in this order (inside a section, use only \`####\` or deeper headings):
 ## Decision brief
 ### Question
 ### Options
@@ -335,7 +335,8 @@ const headings = []
 let fenced = false
 for (let i = 0; i < briefLines.length; i++) {
   if (/^\s*(?:```|~~~)/.test(briefLines[i])) { fenced = !fenced; continue }
-  if (!fenced && /^#{1,6}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
+  // Deeper headings only structure a section, such as one per option; they are not sections.
+  if (!fenced && /^#{1,3}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
 }
 const headingTexts = headings.map(h => h.text)
 const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
