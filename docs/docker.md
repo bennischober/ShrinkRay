@@ -482,7 +482,13 @@ running, whether new work is paused and whether the boot's recovery walk still
 holds both back (`shrinkray_worker_up`, `shrinkray_watcher_up`, `shrinkray_paused`,
 `shrinkray_starting`, issue #773; the two `_up` gauges read 0 while
 `shrinkray_starting` is 1, without a failure). Every value is a query over state that already
-exists - the route measures nothing new.
+exists, or a look at the disk (the free space, and whether each retained original is still
+there) - the route measures no video.
+
+The two retained gauges count the originals that are still on disk, like
+`shrinkray retained list`. When one of them cannot be checked (a folder the process may not
+read), both are left out of the scrape instead of reporting a number that is too low, and a
+comment line in their place says why. An unmounted share looks like deleted files and reads as 0.
 
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
 a swap is declined or a restored original stops corroborating a record, because it

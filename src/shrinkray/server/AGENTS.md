@@ -148,7 +148,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   shape the console prints.
 - `render_metrics` uses a gauge for anything that can fall (job counts, retained
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
-  unreadable filesystem omits the disk gauge instead of reporting a misleading zero.
+  unreadable filesystem omits the disk gauge instead of reporting a misleading zero,
+  and an original that cannot be checked omits the retained gauges. The originals are
+  checked before the render, outside the database lock (`app.py`, #790).
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
   exits loudly when unwritable, when it overlaps an allowed root (the output folder
   must lie outside every watched folder) or when the roots share no common folder

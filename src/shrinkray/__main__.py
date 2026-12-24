@@ -37,6 +37,7 @@ from shrinkray.engine.scan import (
     find_movies,
     get_category,
     get_name,
+    human_size,
     resolve_input_paths,
     scan_movies,
 )
@@ -67,6 +68,7 @@ from shrinkray.service import (
     finished_movies,
     record_plan,
     record_quality_results,
+    retained_states,
 )
 
 app = typer.Typer(
@@ -1347,28 +1349,45 @@ def retained(
         raise typer.Exit(1)
     connection = db.connect(db_file)
     try:
-        rows = db.list_retained(connection)
-        if not rows:
+        states = retained_states(db.list_retained(connection))
+        if not states:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
-        total = sum(int(row["size_before"]) for row in rows)
-        for row in rows:
-            missing = "" if Path(row["retained_path"]).exists() else " (already removed)"
+        for state in states:
+            row = state.row
+            note = {
+                "held": "",
+                "gone": " (already removed)",
+                "superseded": " (an earlier swap of the same file)",
+                "unchecked": f" (could not be checked: {state.error})",
+            }[state.status]
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
             console.print(
                 f"{row['retained_path']}  "
-                f"{int(row['size_before']) / (1024**3):.2f} GB -> "
-                f"{int(row['size_after']) / (1024**3):.2f} GB  "
-                f"{row['created_at']}{missing}",
+                f"{human_size(int(row['size_before']))} -> "
+                f"{human_size(int(row['size_after']))}  "
+                f"{row['created_at']}{note}",
                 markup=False,
                 emoji=False,
                 soft_wrap=True,
             )
+        # the ledger keeps every swap; the total covers only what the disk
+        # still holds, and what is left out of it is said (issue #790)
+        held = [state.size for state in states if state.status == "held"]
+        gone = sum(state.status == "gone" for state in states)
+        unchecked = sum(state.status == "unchecked" for state in states)
+        if gone:
+            console.print(f"{gone} of {len(states)} ledger rows have no file on disk.")
+        if unchecked:
+            console.print(
+                f"{unchecked} of {len(states)} ledger rows could not be checked "
+                "and are not in the total."
+            )
         console.print(
-            f"\n[green]{len(rows)} retained original(s), "
-            f"{total / (1024**3):.2f} GB reclaimable.[/green] "
+            f"\n[green]{len(held)} retained original(s), "
+            f"{human_size(sum(held))} reclaimable.[/green] "
             "ShrinkRay never deletes them: remove them yourself when satisfied."
         )
     finally:
@@ -1395,9 +1414,10 @@ def doctor(
     """Checks the library's health: db reality vs disk reality.
 
     Reports dead paths (files the db knows but the disk lost), encode
-    rows whose output vanished, stale probe-scratch workdirs (crash
-    debris on the scratch volume, report-only), and with --probe-all
-    corrupt/truncated files. Read-only: doctor never repairs anything
+    rows whose output vanished, swapped files that changed after a scan
+    (an original put back by hand, a replaced encode), stale probe-scratch
+    workdirs (crash debris on the scratch volume, report-only), and with
+    --probe-all corrupt/truncated files. Read-only: doctor never repairs anything
     (delete-flagging stays the scan's job with its grace period).
 
     With no database (a fresh install) the library check is skipped and

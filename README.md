@@ -396,7 +396,9 @@ uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an int
 ShrinkRay never deletes a source: a replaced original is renamed to
 `<name>.shrinkray-original` next to the new file. `list` shows the swaps recorded in the
 database (the resident app's, or a run with `--db`); a stateless one-shot run records
-nothing, so its originals are found by that suffix on disk. `recover` walks the folder
+nothing, so its originals are found by that suffix on disk. Its total covers the originals
+that are still on disk; it says separately how many recorded swaps have no original left,
+and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
 swap a crash interrupted; a folder another encoder is working in is left alone and named,
 and the command then exits 1 (as it does when a folder could not be read or locked, or a
@@ -442,6 +444,14 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
 - **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
   for more than an hour (an interrupted staging step); the finding names the recover
   command that removes it.
+
+For a swap recorded in the database, once a scan has read the encode, `doctor` also compares
+the file's size with the catalog. It reports when they differ because you put the original
+back by hand, or replaced or edited the encode. The next scan that can read the file corrects
+the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
+of its next passes (at its next start at the latest), which encodes the file again if it is
+still eligible. After that, further changes to a replaced or edited file are ordinary ones
+and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless
