@@ -65,8 +65,9 @@ the killed run's encode lock left to its heartbeat.
   only the last 14 are kept, while the last build of each month is kept for two
   years ([their retention policy](https://github.com/BtbN/FFmpeg-Builds#release-retention-policy)).
   Daily pins broke the v0.7.0 release's image build (issue #742) and rotted again
-  two weeks after the re-pin (issue #856), so the pin is always a month's last
-  build and `tests/test_workflows.py` refuses any other. A weekly
+  two weeks after the re-pin (issue #856), so the pin must be a month's last
+  build. `tests/test_workflows.py` refuses a tag not dated the last day of a month;
+  it cannot see whether upstream published a later build that same day. A weekly
   scheduled check (`.github/workflows/pin-check.yml`) reads the pin from the
   Dockerfile, verifies the asset URL still answers and the pinned digest still
   matches BtbN's published `checksums.sha256`, and opens an issue when it rots -
