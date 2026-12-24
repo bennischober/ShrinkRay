@@ -7,7 +7,11 @@ is what your contribution is held to. This file covers the human-facing part
 (how to propose a change, what will not be accepted); the machine-facing part
 lives in [AGENTS.md](AGENTS.md) (working method, hard invariants, conventions
 and commands), and the issue-to-`main` process for agents is defined in the
-workflow `.claude/workflows/issue.js`. **The two must not drift**, so when you
+workflow `.claude/workflows/issue.js`; an open issue labelled `needs-decision`
+is investigated by the decision workflow `.claude/workflows/make-decision.js`
+before the decision is asked of the maintainer, which measures, researches and
+debates the options and posts one evidence-backed brief on the issue, leaving
+the decision with the maintainer. **The two must not drift**, so when you
 change one, check the other.
 
 ## Before you start
