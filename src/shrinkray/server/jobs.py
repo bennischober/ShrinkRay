@@ -1695,8 +1695,10 @@ def _encode_measured(
         publish_output,
         record_plan,
         record_quality_results,
+        settle_partial,
         swap_encode_into_place,
     )
+    from shrinkray.tools.ffprobe import probe_duration_seconds
 
     # The job's ONE payload scan (issue #374): execute_encode passes no
     # movies, so the walk the caller used to throw away is gone and the one
@@ -2002,6 +2004,10 @@ def _encode_measured(
                     claim_target(
                         connection, movie, target, overwrite=bool(payload.get("overwrite"))
                     )
+                    # before the slot is released, however the encode ends
+                    slots.callback(
+                        settle_partial, movie, partial_output, target, probe_duration_seconds(movie)
+                    )
                 result = encode_with_quality(
                     movie,
                     partial_output if partial_output is not None else target,
@@ -2045,35 +2051,24 @@ def _encode_measured(
                     unmoved=partial_output is not None,
                 )
                 declined_error: str | None = None
-                if partial_output is not None:
-                    if outcome.encoded:
-                        try:
-                            reason = publish_output(
-                                connection,
-                                movie,
-                                partial_output,
-                                target,
-                                overwrite=bool(payload.get("overwrite")),
-                                encode_id=outcome.encode_id,
-                                error=result.error,
-                                input_size=result.input_size,
-                                input_mtime=getattr(result, "input_mtime", None),
-                            )
-                        except OSError as e:
-                            reason = str(e)
-                        if reason is not None:
-                            log_error(f"'{movie.name}': {reason}")
-                            declined_error = f"{reason} (the encode is discarded)"
-                    else:
-                        # a failed or truncated encode can leave its partial
-                        # (only cancel, stall and not-smaller unlink it); an
-                        # error here costs this file's cleanup, never the job
-                        try:
-                            partial_output.unlink(missing_ok=True)
-                        except OSError as e:
-                            log_error(
-                                f"Could not remove the partial output '{partial_output}': {e}"
-                            )
+                if partial_output is not None and outcome.encoded:
+                    try:
+                        reason = publish_output(
+                            connection,
+                            movie,
+                            partial_output,
+                            target,
+                            overwrite=bool(payload.get("overwrite")),
+                            encode_id=outcome.encode_id,
+                            error=result.error,
+                            input_size=result.input_size,
+                            input_mtime=getattr(result, "input_mtime", None),
+                        )
+                    except OSError as e:
+                        reason = str(e)
+                    if reason is not None:
+                        log_error(f"'{movie.name}': {reason}")
+                        declined_error = f"{reason} (the encode is discarded)"
                 if in_place and outcome.encoded:
                     report_stage_progress(
                         progress_event(

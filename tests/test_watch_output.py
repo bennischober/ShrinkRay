@@ -1383,6 +1383,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                         )
                         self.assertEqual(len(flushed), 1)
                         self.assertEqual(target.read_bytes(), b"OURS")
+                service.settle_partial(self.movies[0], partial, target, None)
                 self.assertFalse(partial.exists())
 
     def test_without_hard_links_the_publish_still_never_replaces_a_file(self) -> None:
@@ -1422,7 +1423,30 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(free.read_bytes(), b"OURS")
         self.assertIn("appeared", reason or "")
         self.assertEqual(taken.read_bytes(), b"THEIRS")
+        service.settle_partial(taken, service.partial_output_path(taken), taken, None)
         self.assertFalse(service.partial_output_path(taken).exists())
+
+    def test_a_job_that_loses_its_source_keeps_the_encode(self) -> None:
+        """The same rule as on the command line (issue #837): the engine ends
+        the job, and the whole encode can be the last copy."""
+
+        def losing(movie, output, *args, **kwargs):
+            _encoded(movie, output)
+            movie.unlink()
+            raise FileNotFoundError(2, "No such file or directory", str(movie))
+
+        job = self._watcher_jobs()[0]
+        with (
+            patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
+            patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=100.0),
+            patch("shrinkray.service._flush", wraps=service._flush) as flush,
+            self.assertRaises(FileNotFoundError),
+        ):
+            self._run(job, encode=losing)
+        flush.assert_called_once()
+        left = [path for path in self.out.rglob("*") if path.is_file()]
+        self.assertEqual(left, [self.out / "A" / self.movies[0].name])
+        self.assertEqual(left[0].read_bytes(), b"AA")
 
     def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
         """Round 12: a failed or truncated encode writes a partial the engine
@@ -2022,7 +2046,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 )
             )
             stack.enter_context(patch.object(Path, "unlink", failing_unlink))
-            logged = stack.enter_context(patch("shrinkray.server.jobs.log_error"))
+            logged = stack.enter_context(patch("shrinkray.service.log_error"))
             result = jobs_module.execute_encode(job, self.state.connection, threading.Event())
         self.assertEqual(result["outcomes"][0]["state"], "failed")
         self.assertIn("Could not remove the partial output", logged.call_args[0][0])

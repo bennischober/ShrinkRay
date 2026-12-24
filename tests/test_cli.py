@@ -2877,7 +2877,11 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertIn("its encode is kept at", "\n".join(self.messages))
 
     def test_two_folder_an_encode_without_its_source_replaces_nothing(self) -> None:
-        """A file at its path is kept, whoever put it there."""
+        """A file at its path is kept, whoever put it there, and the encode
+        stays under its hidden name, which the run tells."""
+        from shrinkray import service
+
+        partial = service.partial_output_path(self.out / "x.mkv")
         target = self.out / "x.mkv"
         source = self.movie_a.read_bytes()
         self.out.mkdir()
@@ -2895,11 +2899,94 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                     with patch("shrinkray.service.os.link", side_effect=refusal, wraps=os.link):
                         result, _calls = self._encode(*command, fake=engine)
                     self.assertEqual(result.exit_code, 1, result.output)
-                    self.assertEqual(self._files_in_out(), [target])
+                    self.assertCountEqual(self._files_in_out(), [target, partial])
                     self.assertEqual(target.read_bytes(), b"an earlier output")
+                    self.assertEqual(partial.read_bytes(), b"encode")
                     self.assertIn(
-                        f"discarded, because a file stands at '{target}'", "\n".join(self.messages)
+                        f"its encode stays at '{partial}', because it could not be moved to "
+                        f"'{target}': a file stands there",
+                        "\n".join(self.messages),
                     )
+
+    def test_two_folder_no_moment_costs_the_source_and_its_encode(self) -> None:
+        """The source is removed before each file-system call that follows the
+        encode, also when the disk then refuses every move. A copy of the film
+        is always left, and so is the file that stood at the output path. Only
+        an encode that is deleted with the source still there cannot help
+        against a removal from then on."""
+        from shrinkray import service
+
+        source, encode = self.movie_a.read_bytes(), b"enc:A/x.mkv"
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        moves = ("link", "rename", "replace")
+        real = {name: getattr(os, name) for name in ("stat", "lstat", "unlink", "fsync", *moves)}
+
+        def contents() -> list[bytes]:
+            return [path.read_bytes() for path in self.root.rglob("*") if path.is_file()]
+
+        def run(extra: list[str], earlier: bytes | None, refused: tuple[str, ...], nth: int) -> int:
+            """One run; returns the number of calls after the encode."""
+            calls: list[str] = []
+            late: list[bool] = []
+            encoded: list[bool] = []
+
+            def engine(movie, output, **kwargs):
+                result = self._default_fake(movie, output)
+                result.input_mtime = movie.stat().st_mtime
+                encoded.append(True)
+                return result
+
+            def counted(name):
+                def call(*args, **kwargs):
+                    if encoded:
+                        calls.append(name)
+                        if len(calls) == nth:
+                            encoded.clear()  # this test's own calls do not count
+                            deleting = name == "unlink" and args[0] == partial
+                            late.append(deleting or encode not in contents())
+                            self.movie_a.unlink(missing_ok=True)
+                            encoded.append(True)
+                        if name in refused:
+                            raise OSError(errno.EIO, "Input/output error")
+                    return real[name](*args, **kwargs)
+
+                return call
+
+            shutil.rmtree(self.root)
+            self.movie_a.parent.mkdir(parents=True)
+            self.movie_a.write_bytes(source)
+            self.out.mkdir()
+            if earlier is not None:
+                target.write_bytes(earlier)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(self._probed_as("av1"))
+                probe = patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0)
+                stack.enter_context(probe)
+                for name in real:
+                    stack.enter_context(patch.object(os, name, counted(name)))
+                self._encode(
+                    "encode", str(self.movie_a), str(self.out), "--quality", *extra, fake=engine
+                )
+            left = contents()
+            if late != [True]:
+                self.assertTrue(source in left or encode in left, (left, calls[nth - 2 : nth]))
+            if earlier is not None:
+                self.assertIn(earlier, left)
+            return len(calls)
+
+        for extra, earlier in (
+            ([], None),
+            (["--overwrite"], b"an earlier output"),
+            (["--replace"], None),
+        ):
+            for refused in ((), ("link", "rename"), moves):
+                with self.subTest(extra=extra, refused=refused):
+                    after = run(extra, earlier, refused, 0)
+                    self.assertGreater(after, 2)
+                for nth in range(1, after + 1):
+                    with self.subTest(extra=extra, refused=refused, nth=nth):
+                        run(extra, earlier, refused, nth)
 
     def test_two_folder_a_last_copy_that_cannot_be_moved_stays(self) -> None:
         """Under its hidden name, which the run tells."""

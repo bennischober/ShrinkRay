@@ -1100,7 +1100,7 @@ def _replace_output(
         retained = swap_into_library(target, staged)
     except SwapError:
         if os.path.lexists(target):
-            discard_partial(staged)
+            os.replace(staged, partial)
         raise
     log(
         f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
@@ -1249,12 +1249,13 @@ def publish_output(
 
     Returns:
         str | None: None once the output stands at `target`; otherwise which
-            file was kept there instead. The row then says so, and the
-            partial is removed.
+            file was kept there instead. The row then says so, and the encode
+            keeps its partial name, which the caller ends (settle_partial).
 
     Raises:
-        OSError: The move itself failed; the row says so and the partial goes
-            (_replace_output says when the encode stays for the recovery).
+        OSError: The move itself failed; the same goes for the row and the
+            partial name (_replace_output says when the encode stays for the
+            recovery).
     """
 
     def complete() -> None:
@@ -1264,18 +1265,15 @@ def publish_output(
     def give_up(reason: str) -> str:
         if connection is not None and encode_id is not None:
             db.set_encode_output(connection, encode_id, None, reason)
-        discard_partial(partial)
         return reason
 
     try:
-        # writable, because Windows flushes no other handle
-        with partial.open("r+b") as encode:
-            os.fsync(encode.fileno())
+        _flush(partial)
         if not os.path.lexists(target):
-            if os.path.exists(movie):
-                unfit = _why_unfit(movie, None, input_size, input_mtime)
-                if unfit is not None:
-                    return give_up(unfit)
+            unfit = _why_unfit(movie, None, input_size, input_mtime)
+            # looked for afterwards: a source that is gone reads as changed
+            if unfit is not None and os.path.exists(movie):
+                return give_up(unfit)
         elif overwrite:
             unfit = _why_unfit(movie, error, input_size, input_mtime)
             if unfit is not None:
@@ -1308,6 +1306,13 @@ def publish_output(
         return None
 
 
+def _flush(encode: Path) -> None:
+    """Writes an encode's bytes to disk before it gets its name."""
+    # writable, because Windows flushes no other handle
+    with encode.open("r+b") as handle:
+        os.fsync(handle.fileno())
+
+
 def _take_free_name(partial: Path, target: Path) -> None:
     """Gives an encode the name `target`, and never replaces a file there.
 
@@ -1329,30 +1334,16 @@ def _take_free_name(partial: Path, target: Path) -> None:
         os.rename(partial, target)
 
 
-def discard_partial(partial: Path) -> None:
-    """Removes what an encode left under its partial name, if anything.
-
-    The engine unlinks its file only on a cancel, a stall or a not-smaller
-    result; a failed or truncated encode leaves it. An error is reported, not
-    raised: the next encode of the file clears the name again (claim_target).
-
-    Args:
-        partial (Path): The partial name (see partial_output_path).
-    """
-    try:
-        partial.unlink(missing_ok=True)
-    except OSError as e:
-        log_error(f"Could not remove the partial output '{partial}': {e}")
-
-
 def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: float | None) -> None:
     """Ends an encode's partial name, whatever became of the encode (issue #837).
 
-    What is still there was not moved to its place, and goes. But if the source
-    is gone by now, a whole encode can be the last copy, so it is moved to the
-    output path. This is asked here, where the file would be deleted, and not
-    where an encode ends: the source can vanish at any moment of the run, and
-    most of them end it with an error.
+    What still stands there was not moved to its place, and goes. But if the
+    source is gone by now, a whole encode can be the last copy, so it takes the
+    output path, or stays where it is if it cannot. No other place deletes an
+    encode for the output folder but the engine: the source can vanish at any
+    moment of the run, and most of them end it with an error. The engine only
+    deletes a cut-off encode, or one that is not smaller than a source it has
+    just seen.
 
     Args:
         movie (Path): The source file.
@@ -1364,26 +1355,28 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
     from shrinkray.engine.pipeline import durations_match
 
     if (
-        os.path.exists(movie)
-        or input_seconds is None
-        or not durations_match(movie, partial, input_seconds)
+        not os.path.exists(movie)
+        and input_seconds is not None
+        and durations_match(movie, partial, input_seconds)
     ):
-        discard_partial(partial)
-        return
-    lost = f"'{movie}' is gone or cannot be read any more"
-    try:
-        # writable, because Windows flushes no other handle
-        with partial.open("r+b") as encode:
-            os.fsync(encode.fileno())
-        _take_free_name(partial, target)
-    except FileExistsError:
-        log_error(f"{lost}; its encode is discarded, because a file stands at '{target}'")
-    except OSError as e:
-        log_error(f"{lost}; its encode stays at '{partial}', because it could not be moved: {e}")
-        return
-    else:
+        lost = f"'{movie}' is gone or cannot be read any more"
+        try:
+            _flush(partial)
+            _take_free_name(partial, target)
+        except OSError as e:
+            reason = "a file stands there" if isinstance(e, FileExistsError) else str(e)
+            log_error(
+                f"{lost}; its encode stays at '{partial}', because it could not be "
+                f"moved to '{target}': {reason}"
+            )
+            return
         log_error(f"{lost}; its encode is kept at '{target}'")
-    discard_partial(partial)
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as e:
+        # reported, not raised: the next encode of the file clears the name
+        # again (claim_target)
+        log_error(f"Could not remove the partial output '{partial}': {e}")
 
 
 def finished_movies(
