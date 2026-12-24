@@ -15,6 +15,7 @@ us all three in one PR so the uniform pin survives the next bump.
 
 import re
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -130,6 +131,23 @@ class TestFfmpegPinCheckWatchesTheDockerfile(unittest.TestCase):
                 f"the workflow restates {name}'s value - a re-pin of the Dockerfile "
                 "alone would go unnoticed",
             )
+
+    def test_the_pin_is_a_build_upstream_keeps(self) -> None:
+        """#856: BtbN deletes a daily build once 14 newer ones exist, but keeps
+        the last build of each month for two years. A daily pin rots within
+        weeks of every re-pin, so the tag must carry a month's last day."""
+        version = FFMPEG_VERSION_ARG_RE.search(DOCKERFILE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(version, "the Dockerfile lost its FFMPEG_VERSION ARG")
+        tag = version.group(1)
+        dated = re.fullmatch(r"autobuild-(\d{4}-\d{2}-\d{2})-\d{2}-\d{2}", tag)
+        self.assertIsNotNone(dated, f"{tag} is not a dated autobuild tag")
+        built = date.fromisoformat(dated.group(1))
+        self.assertEqual(
+            (built + timedelta(days=1)).day,
+            1,
+            f"{tag} is a daily build, which upstream deletes within weeks - pin the "
+            "last build of a month (docs/docker.md, 'A pinned, checksummed toolchain')",
+        )
 
     def test_a_rotted_pin_lands_in_an_issue(self) -> None:
         """A silent red run protects nothing: the failure path must create or
