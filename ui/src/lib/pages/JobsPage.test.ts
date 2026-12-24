@@ -76,6 +76,18 @@ describe('JobsPage render', () => {
     load.mockRestore()
   })
 
+  it('DETAIL lists two files with the same name', async () => {
+    const outcomes = [
+      { movie: 'S01E01.mkv', state: 'done' },
+      { movie: 'S01E01.mkv', state: 'skipped', reason: 'resolution too low' },
+    ]
+    render(JobsPage, {
+      props: { history: [job({ result: { outcomes } as unknown as Job['result'] })], onopenMovie: vi.fn() },
+    })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(screen.getAllByText('S01E01.mkv')).toHaveLength(2)
+  })
+
   it('tries again after a load that failed while the row was closed', async () => {
     let fail: (e: Error) => void = () => {}
     const load = vi.spyOn(api, 'job').mockImplementation(() => new Promise((_, reject) => (fail = reject)))

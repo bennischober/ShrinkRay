@@ -348,7 +348,8 @@
                 <div class="d-block">
                   <span class="legend">WHAT IT DID</span>
                   <div class="d-table">
-                    {#each outcomesOf(job) as o (o.movie)}
+                    <!-- no key: files in different folders can share a name -->
+                    {#each outcomesOf(job) as o}
                       <div class="d-row mono">
                         <span class="d-file" title={o.movie}>{o.movie}</span>
                         <span class="d-state">{stateWord(o.state)}</span>

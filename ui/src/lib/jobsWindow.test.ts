@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { ViteDevServer } from 'vite'
 import { fixtureMock, jobsWindow } from '../../fixtureMock.js'
 import { busy } from '../../fixtures/generated.js'
-import type { Job } from './api'
+import type { Job, Movie } from './api'
+import { jobStatusContexts, libraryStatus } from './libraryStatus'
 
 /** The fixture mock's jobs window (issue #799): the mock must answer the
  * way the resident app's `all_jobs` does after the fix — real (non-stage)
@@ -127,6 +128,38 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     })
     const jobs = [run(1, 'done'), run(2, 'cancelled'), run(3, 'running')]
     expect(jobsWindow(jobs, 100, new Date(NOW)).filter((j) => j.result_omitted)).toEqual([])
+  })
+
+  it('a failure stays taken back when the later encode has left the window', () => {
+    // the watcher's jobs have a cap of their own, so the job that encoded the
+    // file goes before the older folder run in which it failed
+    const run = (id: number, hoursAgo: number, outcome: object, watcher = false): Job => ({
+      ...job(id, 'done', 'encode', hoursAgo),
+      payload: watcher ? { path: `/m/${id}.mkv`, watcher: true } : { path: '/m' },
+      result: { outcomes: [outcome] } as unknown as Job['result'],
+    })
+    const jobs = [
+      run(1, 5, { movie: 'x.mkv', state: 'failed', error: 'HandBrake exited with 3' }),
+      run(2, 4, { movie: 'x.mkv', state: 'done' }, true),
+      ...Array.from({ length: 100 }, (_, i) =>
+        run(3 + i, 1, { movie: `file-${3 + i}.mkv`, state: 'done' }, true),
+      ),
+    ]
+    const window = jobsWindow(jobs, 100, new Date(NOW))
+    expect(window.some((j) => j.id === 1)).toBe(true)
+    expect(window.some((j) => j.id === 2)).toBe(false)
+    const status = (encodedAt: string | null | undefined) =>
+      libraryStatus(
+        {
+          name: 'x.mkv',
+          encode: { preset: 'av1', outcome: 'applied', encoded_at: encodedAt },
+        } as Movie,
+        jobStatusContexts(window).failures.get('x.mkv'),
+      ).key
+    expect(status(jobs[1].finished_at)).toBe('encoded')
+    // an encode from before the failed run takes nothing back
+    expect(status(job(0, 'done', 'encode', 6).finished_at)).toBe('failed')
+    expect(status(null)).toBe('failed')
   })
 
   it('a deep queue does not use up the limit of the finished rows', () => {

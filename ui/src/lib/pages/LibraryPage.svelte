@@ -103,7 +103,7 @@
   // badge reads the same maps, so the two surfaces cannot disagree
   const jobCtx = $derived(jobStatusContexts(jobs))
   const queuedPositions = $derived(jobCtx.queuedPositions)
-  const failedReasons = $derived(jobCtx.failedReasons)
+  const failures = $derived(jobCtx.failures)
 
   const statuses = $derived.by(() => {
     const map = new Map<string, LibraryStatus>()
@@ -116,7 +116,7 @@
           runningStage: running?.stage ?? null,
           queuedHere: queuedPositions.has(normPath(m.path)),
           queuedPosition: queuedPositions.get(normPath(m.path)) ?? null,
-          failedReason: failedReasons.get(m.name) ?? null,
+          ...failures.get(m.name),
         }),
       )
     }

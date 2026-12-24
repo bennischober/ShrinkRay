@@ -1145,6 +1145,11 @@ class TestDb(unittest.TestCase):
             self.assertEqual(encode["probe_count"], 3)
             self.assertAlmostEqual(encode["probe_seconds"], 30.0)
             self.assertEqual(encode["tool_versions"], "hb=1.9 libvmaf=2.3.1")
+            # the dashboard compares it with the end of a failed run (issue
+            # #799); it reads the snapshot's rows
+            (stored,) = self.connection.execute("SELECT encoded_at FROM encodes").fetchone()
+            (row,) = client.get("/api/snapshot").json()["library"]
+            self.assertEqual((encode["encoded_at"], row["encode"]["encoded_at"]), (stored, stored))
         finally:
             app_module.state.shutdown()
             app_module.state = None

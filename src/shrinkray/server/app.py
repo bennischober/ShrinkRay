@@ -1318,6 +1318,7 @@ def snapshot(
                         # but no surface may count it as an applied encode
                         "outcome": r["outcome"],
                         "outcome_reason": r["outcome_reason"],
+                        "encoded_at": r["encoded_at"],
                     }
                     # the identity rule (issue #647): the LATEST row is the
                     # one judged - an applied row claiming this path whose
@@ -1342,7 +1343,7 @@ def snapshot(
                            e.encode_seconds,
                            e.probe_count, e.probe_seconds, e.tool_versions,
                            e.generation, e.input_bitrate, e.output_bitrate,
-                           e.outcome, e.outcome_reason, e.output_file,
+                           e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                            {_RECLAIMED_COLUMN}
                     {_LIBRARY_FROM}
                     ORDER BY f.category, f.name
@@ -1532,7 +1533,7 @@ def library(
                    f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
-                   e.encode_seconds, e.outcome, e.outcome_reason, e.output_file,
+                   e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                    e.probe_count, e.probe_seconds, e.tool_versions,
                    p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                    p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
@@ -1575,6 +1576,7 @@ def library(
                 # snapshot's library and /api/movie's history carry
                 "outcome": r["outcome"],
                 "outcome_reason": r["outcome_reason"],
+                "encoded_at": r["encoded_at"],
             }
             # the identity rule (issue #647): the LATEST row is the one
             # judged - an applied row claiming this path whose recorded

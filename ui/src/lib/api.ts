@@ -209,6 +209,9 @@ export interface EncodeInfo {
    * A discarded attempt keeps its measurements but reclaimed nothing. */
   outcome?: string
   outcome_reason?: string | null
+  /** when the record was written, in the clock and format of a job's
+   * `finished_at` */
+  encoded_at?: string | null
 }
 
 /** One historical encode of a movie (GET /api/movie history entry).

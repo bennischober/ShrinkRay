@@ -49,6 +49,8 @@ export interface LibraryStatusContext {
    * that outcome failed (the page resolves it with `isFailedOutcome`,
    * issue #665) — a newer success or skip supersedes an older failure. */
   failedReason?: string | null
+  /** When the run that reported `failedReason` ended. */
+  failedAt?: string | null
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
 }
@@ -65,10 +67,13 @@ export interface LibraryStatusContext {
  *    lost work (issue #625), not as a failure or a measurement, and this
  *    check runs before the job trail's failed outcome so the one event
  *    never reads twice;
- * 5. the job trail's newest outcome for this title, when it failed —
- *    the trail is newest-first, so a newer success or skip supersedes
- *    an older failure (a failed-then-encoded title reads its real
- *    state, issue #752 round 1);
+ * 5. the job trail's newest outcome for this title, when it failed and
+ *    no encode record is newer — the trail is newest-first, so a newer
+ *    success or skip supersedes an older failure (a failed-then-encoded
+ *    title reads its real state, issue #752 round 1). The record is asked
+ *    too because the trail has gaps: the watcher's jobs have a cap of
+ *    their own, so the job that encoded the file can be gone while the
+ *    older run that failed is still listed (issue #799);
  * 6. a stored plan that is not stale — a stale plan's prediction no longer
  *    holds (the file's mtime moved), so it reads as undecided;
  * 7. the encode record itself (a skip, or an applied encode);
@@ -101,7 +106,9 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
       detail: encode.crf != null ? `CRF ${crf(encode.crf)}` : undefined,
     }
   }
-  if (ctx.failedReason) {
+  const encodedSince =
+    encode?.encoded_at != null && ctx.failedAt != null && encode.encoded_at >= ctx.failedAt
+  if (ctx.failedReason && !encodedSince) {
     return { key: 'failed', text: `Failed — ${reasonText(ctx.failedReason)}` }
   }
   const plan = movie.plan
@@ -162,9 +169,10 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** movie name → the newest FAILED outcome's raw reason (a newer
-   * success or skip supersedes an older failure, issue #665) */
-  failedReasons: Map<string, string>
+  /** movie name → the newest outcome, when it FAILED (a newer success or
+   * skip supersedes an older failure, issue #665): its raw reason and the
+   * end of its run, as `libraryStatus` takes them */
+  failures: Map<string, Pick<LibraryStatusContext, 'failedReason' | 'failedAt'>>
 }
 
 export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
@@ -186,7 +194,7 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
   // reads: the trail is newest-first, so the first hit per name is the
   // newest (issue #665) — a title that failed once and was later encoded
   // or skipped shows its real state, not the superseded failure
-  const newest = new Map<string, { failed: boolean; reason: string }>()
+  const newest = new Map<string, { failed: boolean; reason: string; at: string | null }>()
   for (const job of jobs) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
@@ -197,12 +205,15 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
       newest.set(o.movie, {
         failed: isFailedOutcome(o),
         reason: o.error ?? o.reason ?? 'the encode failed',
+        at: job.finished_at ?? null,
       })
     }
   }
-  const failedReasons = new Map<string, string>()
-  for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
-  return { queuedPositions, failedReasons }
+  const failures: JobStatusContexts['failures'] = new Map()
+  for (const [name, o] of newest) {
+    if (o.failed) failures.set(name, { failedReason: o.reason, failedAt: o.at })
+  }
+  return { queuedPositions, failures }
 }
 
 /** The density chip class (tokens.css) each status renders as. `discarded`
