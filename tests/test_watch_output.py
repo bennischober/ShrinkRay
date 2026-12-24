@@ -1135,7 +1135,10 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
 
     def test_the_row_counts_as_discarded_until_the_encode_is_at_its_output_path(self) -> None:
         """A run killed in between must not leave a claim to a file that its
-        encode never replaced (issue #837)."""
+        encode never replaced (issue #837). The metric does not count it, a
+        Prometheus counter must never fall."""
+        from shrinkray.server.metrics import render_metrics
+
         target = self.out / "A" / self.movies[0].name
         before_the_move = []
         real = service.publish_output
@@ -1143,6 +1146,8 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         def publish(*args, **kwargs):
             before_the_move.extend(self._rows())
             self.assertFalse(target.exists())
+            metrics = render_metrics(self.state.connection, None)
+            self.assertIn("shrinkray_encodes_discarded_total 0\n", metrics)
             return real(*args, **kwargs)
 
         self._run_recorded(self._watcher_jobs()[0], publish)
@@ -1269,6 +1274,51 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertIn("remove it by hand", logged.call_args[0][0])
+
+    def test_the_encode_is_on_disk_before_it_gets_the_output_name(self) -> None:
+        """After a power loss the name could otherwise stand for a cut-off
+        file, which a run without a database keeps as finished (issue #837)."""
+        target = self.out / "A" / self.movies[0].name
+        target.parent.mkdir()
+        partial = service.partial_output_path(target)
+        real_fsync, real_link = os.fsync, os.link
+        for case in ("link", "rename", "overwrite", "disk error"):
+            with self.subTest(case=case):
+                partial.write_bytes(b"OURS")
+                target.unlink(missing_ok=True)
+                if case == "overwrite":
+                    target.write_bytes(b"EARLIER")
+                earlier = target.read_bytes() if target.exists() else None
+                flushed = []
+
+                def fsync(
+                    descriptor, flushed=flushed, earlier=earlier, broken=case == "disk error"
+                ):
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), partial.stat()))
+                    self.assertEqual(target.read_bytes() if target.exists() else None, earlier)
+                    if broken:
+                        raise OSError("input/output error")
+                    flushed.append(descriptor)
+                    real_fsync(descriptor)
+
+                refused = PermissionError("no links") if case == "rename" else real_link
+                with (
+                    patch("shrinkray.service.os.fsync", side_effect=fsync),
+                    patch("shrinkray.service.os.link", side_effect=refused),
+                    patch("shrinkray.service._overwrite_refusal", return_value=None),
+                    patch("shrinkray.service._is_recorded_output", return_value=True),
+                ):
+                    arguments = (None, self.movies[0], partial, target)
+                    if case == "disk error":
+                        with self.assertRaisesRegex(OSError, "input/output error"):
+                            service.publish_output(*arguments, overwrite=False, encode_id=None)
+                        self.assertFalse(target.exists())
+                    else:
+                        overwrite = case == "overwrite"
+                        service.publish_output(*arguments, overwrite=overwrite, encode_id=None)
+                        self.assertEqual(len(flushed), 1)
+                        self.assertEqual(target.read_bytes(), b"OURS")
+                self.assertFalse(partial.exists())
 
     def test_without_hard_links_the_publish_still_never_replaces_a_file(self) -> None:
         """Round 21: where the filesystem has no hard links, the checked

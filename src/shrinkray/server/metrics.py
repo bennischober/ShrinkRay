@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from shrinkray.service import RetainedState
+from shrinkray.service import ENDED_BEFORE_OUTPUT, RetainedState
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -134,13 +134,16 @@ def render_metrics(
         [f"shrinkray_encodes_total {encodes}"],
     )
 
+    # without the encodes that wait for their move, or were killed before it:
+    # they can still be applied, and a counter must not fall
     discarded = connection.execute(
-        "SELECT COUNT(*) AS n FROM encodes WHERE outcome = 'discarded'"
+        "SELECT COUNT(*) AS n FROM encodes WHERE outcome = 'discarded' AND outcome_reason IS NOT ?",
+        (ENDED_BEFORE_OUTPUT,),
     ).fetchone()["n"]
     out += _family(
         "shrinkray_encodes_discarded_total",
         "counter",
-        "Measured encodes whose swap was declined (issue #625).",
+        "Measured encodes whose swap or move to the output path was declined (issue #625).",
         [f"shrinkray_encodes_discarded_total {discarded}"],
     )
 

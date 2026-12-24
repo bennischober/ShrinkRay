@@ -752,7 +752,7 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
 
 
 # why an encode counts as discarded until it stands at its mirrored output path
-_ENDED_BEFORE_OUTPUT = "the run ended before the encode was recorded at its output path"
+ENDED_BEFORE_OUTPUT = "the run ended before the encode was recorded at its output path"
 
 
 def _complete_killed_run(
@@ -774,7 +774,7 @@ def _complete_killed_run(
     """
     file_row = db.get_file_by_path(connection, movie)
     row = None if file_row is None else db.get_latest_encode(connection, int(file_row["id"]))
-    if row is None or row["outcome_reason"] != _ENDED_BEFORE_OUTPUT:
+    if row is None or row["outcome_reason"] != ENDED_BEFORE_OUTPUT:
         return
     try:
         target = layout.target(movie)
@@ -1208,6 +1208,9 @@ def publish_output(
     (record_quality_results): a killed run must not leave a claim to a path its
     encode never reached, because --overwrite replaces a file that a row claims.
 
+    The encode is flushed to disk first: after a power loss its new name could
+    otherwise stand for a cut-off file.
+
     Args:
         connection (sqlite3.Connection | None): The database connection, or
             None for a stateless run.
@@ -1238,6 +1241,9 @@ def publish_output(
         return reason
 
     try:
+        # writable, because Windows flushes no other handle
+        with partial.open("r+b") as encode:
+            os.fsync(encode.fileno())
         if overwrite and os.path.lexists(target):
             refusal = _overwrite_refusal(connection, movie, target)
             if refusal is not None:
@@ -1460,7 +1466,7 @@ def record_quality_results(
             crf_source=result.crf_source or "probe",
             plan_created_at=result.plan_created_at,
             outcome="discarded" if unmoved else "applied",
-            outcome_reason=_ENDED_BEFORE_OUTPUT if unmoved else None,
+            outcome_reason=ENDED_BEFORE_OUTPUT if unmoved else None,
         )
         return EncodeOutcome(movie=str(movie), encoded=True, encode_id=encode_id)
     if result.skipped_reason is not None:
