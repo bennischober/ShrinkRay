@@ -1396,12 +1396,31 @@ def execute_scan(
     }
 
 
+@dataclass
+class _AtWork:
+    """The file a run is working on: an error that ends the run is its failure.
+
+    Attributes:
+        file (Path | None): The file, or None between two files.
+        encoding (bool): Its encode has begun, so a good plan does not settle
+            the error.
+    """
+
+    file: Path | None = None
+    encoding: bool = False
+
+    def move_to(self, file: Path | None) -> None:
+        """Goes to the next file, or to none."""
+        self.file, self.encoding = file, False
+
+
 def execute_plan(
     job: Job,
     connection: sqlite3.Connection,
     cancel: threading.Event,
     progress: ProgressCallback | None = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Executes a plan job (probing only, no encodes).
 
@@ -1412,6 +1431,7 @@ def execute_plan(
         progress (callable | None): Callback progress(dict) for live updates.
         queue (JobQueue | None): The queue that records the per-file stage
             rows (issue #602); None for a direct executor call.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie plan summary.
@@ -1431,6 +1451,7 @@ def execute_plan(
     movies = resolve_movies(payload, config, connection=connection, db_file=_db_file_of(connection))
 
     plans: list[dict] = []
+    at_work = at_work or _AtWork()
 
     def failed(movie: Path, error: Exception) -> None:
         db.record_failure(connection, movie, str(error))
@@ -1438,6 +1459,7 @@ def execute_plan(
 
     total = len(movies)
     for index, movie in enumerate(movies):
+        at_work.move_to(None)
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -1449,6 +1471,7 @@ def execute_plan(
         # (issue #247)
         config = refresh_config()
         apply_reloaded_config(config)
+        at_work.move_to(movie)
         # the completeness witness (issues #437, #479, #586): the boot
         # backlog's jobs run on whatever the boot scan catalogued - a copy
         # a container restart interrupted, or a stalled sparse download,
@@ -1736,6 +1759,7 @@ def execute_encode(
     cancel: threading.Event,
     progress: ProgressCallback | None = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Executes an encode job (the measured quality path - the only mode).
 
@@ -1747,6 +1771,7 @@ def execute_encode(
         progress (callable | None): Callback progress(dict) for live updates.
         queue (JobQueue | None): The queue that records the per-file stage
             rows (issue #602); None for a direct executor call.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -1833,6 +1858,7 @@ def execute_encode(
             in_place=output_dir is None,
             layout=layout,
             queue=queue,
+            at_work=at_work,
         )
     return outcomes
 
@@ -1864,6 +1890,10 @@ def _recorded_output_path(connection: sqlite3.Connection, movie: Path, target: P
 
 class _TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
+
+
+class _PartialStuck(_TargetOccupied):
+    """What an interrupted run left in the output's place cannot be removed."""
 
 
 def _source_change(connection: sqlite3.Connection, movie: Path) -> str | None:
@@ -1959,8 +1989,8 @@ def _claim_target(
         overwrite (bool): The payload's explicit opt-in to write over `target`.
 
     Raises:
-        _TargetOccupied: `target` holds a file this job must not replace, or
-            the stale partial cannot be removed.
+        _TargetOccupied: `target` holds a file this job must not replace.
+        _PartialStuck: The stale partial cannot be removed.
     """
     if not overwrite:
         reason = _occupied_reason(connection, movie, target)
@@ -1971,7 +2001,7 @@ def _claim_target(
         try:
             partial.unlink()
         except OSError as e:
-            raise _TargetOccupied(
+            raise _PartialStuck(
                 f"the interrupted partial output '{partial}' cannot be removed: {e}"
             ) from e
         log(f"Removed the interrupted partial output '{partial}'")
@@ -2052,6 +2082,7 @@ def _encode_measured(
     in_place: bool,
     layout: "MirroredLayout | None" = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Runs one encode job's body (the measured quality path) against write_dir.
 
@@ -2073,6 +2104,8 @@ def _encode_measured(
             folder (issue #775); None in place, where the per-run staging
             directory takes the bare name and the swap moves it into the
             library.
+        queue (JobQueue | None): The queue that records the stage rows.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -2108,6 +2141,7 @@ def _encode_measured(
     # a single movie FILE (per-movie action from the UI) — scanning it as a
     # directory finds nothing and the job reported done with 0 outcomes
     outcomes: list[dict] = []
+    at_work = at_work or _AtWork()
     # a named file whose swap a crash interrupted is put back first, through
     # the folder's slot (issue #774 round 6): resolve_movies drops a path that
     # does not exist, so a resumed or watcher-submitted job for that file would
@@ -2129,6 +2163,7 @@ def _encode_measured(
         else finished_movies(connection, movies, output_dir, layout)
     )
     for index, movie in enumerate(movies):
+        at_work.move_to(None)
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2143,6 +2178,7 @@ def _encode_measured(
         # the target of a link, whose place an encode takes: the file's failure
         # is kept under it
         source = movie.resolve()
+        at_work.move_to(source)
         if str(movie) in encoded_paths:
             db.clear_failure(connection, movie)
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
@@ -2377,6 +2413,7 @@ def _encode_measured(
                 db.record_failure(connection, movie, str(e), encode_failed=True)
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
+        at_work.encoding = True
         try:
             # hold the encode slot on the MOVIE'S OWN DIRECTORY (in place): that
             # is where the staging copy and the swap's two renames happen, so it
@@ -2514,6 +2551,8 @@ def _encode_measured(
         except _TargetOccupied as e:
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+            if isinstance(e, _PartialStuck):
+                db.record_failure(connection, source, str(e), encode_failed=True)
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         except EncodeBusyError as e:
@@ -2534,7 +2573,6 @@ def _encode_measured(
             # folder job fails too, and the row carries the same reason
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
-            db.record_failure(connection, source, str(e), encode_failed=True)
             raise
         if queue is not None and encode_row is not None:
             queue.finish_stage(
@@ -2571,6 +2609,7 @@ def _encode_measured(
             # only now: the encode is where it belongs
             db.clear_failure(connection, source)
             db.clear_failure(connection, movie)
+        at_work.move_to(None)
         if progress:
             progress(
                 progress_event(
@@ -2580,6 +2619,8 @@ def _encode_measured(
                     detail=f"{movie.name}: {entry['state']}",
                 )
             )
+    # what the caller still does (the staging folder goes) is no file's failure
+    at_work.move_to(None)
     return {"outcomes": outcomes, "cancelled": cancel.is_set()}
 
 
@@ -2893,6 +2934,7 @@ class JobWorker:
 
         unknown_kind = job.kind not in (JobKind.SCAN, JobKind.PLAN, JobKind.ENCODE)
         one_file: Path | None = None
+        at_work = _AtWork()
         try:
             if job.payload.get("watcher"):
                 # the target of a link, whose place the job's encode takes
@@ -2903,11 +2945,21 @@ class JobWorker:
                 result = execute_scan(job, self.connection, cancel, progress=progress)
             elif job.kind == JobKind.PLAN:
                 result = execute_plan(
-                    job, self.connection, cancel, progress=progress, queue=self.queue
+                    job,
+                    self.connection,
+                    cancel,
+                    progress=progress,
+                    queue=self.queue,
+                    at_work=at_work,
                 )
             else:
                 result = execute_encode(
-                    job, self.connection, cancel, progress=progress, queue=self.queue
+                    job,
+                    self.connection,
+                    cancel,
+                    progress=progress,
+                    queue=self.queue,
+                    at_work=at_work,
                 )
         except Cancelled:
             # the engine raised between checkpoints (subprocess terminated);
@@ -2923,11 +2975,14 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = f"{type(e).__name__}: {e}"
-            if one_file is not None:
-                # a one-file job that fails is that file's failure, also when
-                # it never got to the file's first stage. Before the job's own
-                # end: the next start runs a job again that has not ended
-                db.record_failure(self.connection, one_file, failure, encode_failed=True)
+            # a one-file job that fails is that file's failure, also when it
+            # never got to the file. Before the job's own end: the next start
+            # runs a job again that has not ended
+            failed_file = at_work.file or one_file
+            if failed_file is not None:
+                db.record_failure(
+                    self.connection, failed_file, failure, encode_failed=at_work.encoding
+                )
             self.queue.fail(job, failure)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary

@@ -214,6 +214,24 @@ class TestAFileThatIsGone(FailuresCase):
         (self.root / f"{STAGING_DIR_PREFIX}abc").mkdir(parents=True)
         self.assertEqual(self._pass(), [("A/S01E01.mkv", "bad")])
 
+    def test_a_folder_replaced_by_a_link_drops_its_failures(self) -> None:
+        """Its files moved with it, and fail under their new path from now on."""
+        disk = Path(self.tmp.name).resolve() / "disk"
+        disk.mkdir()
+        for name, movie in (("still in there", self.movie), ("removed", self.twin)):
+            with self.subTest(name):
+                db.record_failure(self.connection, movie, "bad")
+                folder = movie.parent.rename(disk / movie.parent.name)
+                movie.parent.symlink_to(folder)
+                if name == "removed":
+                    movie.unlink()
+                self.assertEqual(self._pass(), [])
+        db.record_failure(self.connection, self.movie, "bad")
+        with patch.object(watch, "WATCH_LOCK_FILE", Path(self.tmp.name) / "watch.lock"):
+            watch._drop_failures_of_gone_files([self.root], Path(self.tmp.name) / "test.db")
+        (row,) = db.open_failures(self.connection, 10)[1]
+        self.assertEqual(row["path"], str(disk / "A" / "S01E01.mkv"))
+
     def test_a_file_with_a_swap_leftover_keeps_its_failure(self) -> None:
         """A swap that failed halfway left its path empty: something must be put
         back, and only the failure says so."""
@@ -319,6 +337,12 @@ class TestTheJobs(FailuresCase):
         return stage
 
     @staticmethod
+    def _ineligible(movie, *args, **kwargs):
+        decision = _eligible_decision(movie)
+        decision.eligible, decision.skipped_reason = False, "too short"
+        return decision
+
+    @staticmethod
     def _raises_always(*args, **kwargs):
         raise RuntimeError("bad")
 
@@ -351,7 +375,7 @@ class TestTheJobs(FailuresCase):
                 {"encode_with_quality": encode_raises},
                 [self.movie],
                 "failed",
-                "no space left",
+                "OSError: no space left",
             ),
             ("busy", {"encode_with_quality": busy}, [self.movie], "done", None),
         ):
@@ -392,6 +416,95 @@ class TestTheJobs(FailuresCase):
         self.assertEqual(self._open(), disk_full)
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), disk_full)
+        self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+        self.assertEqual(self._open(), [])
+
+    def test_an_error_that_ends_the_run_is_the_failure_of_its_file(self) -> None:
+        """Whatever raised it: a stage with an error it does not expect, or the
+        record of a verdict. No encode was started, so a good plan settles it."""
+        denied = PermissionError(13, "Permission denied")
+        no_gain = _prediction(self.movie)
+        no_gain.skipped_reason = "no size gain"
+        record = "shrinkray.service.record_quality_results"
+
+        def record_raises(*args, **kwargs):
+            raise denied
+
+        encode, plan = jobs.JobKind.ENCODE, jobs.JobKind.PLAN
+        for name, kinds, seams in (
+            ("decision", (encode, plan), {"decide_quality": self._raises(denied)}),
+            ("search", (encode, plan), {"search_quality": self._raises(denied)}),
+            (
+                "record after the decision",
+                (encode,),
+                {"decide_quality": self._ineligible, record: record_raises},
+            ),
+            (
+                "record after the search",
+                (encode,),
+                {"search_quality": lambda *a, **k: no_gain, record: record_raises},
+            ),
+        ):
+            for kind in kinds:
+                for watcher in (False, True):
+                    with self.subTest(name, kind=kind, watcher=watcher):
+                        paths = [self.movie] if watcher else [self.root]
+                        self.assertEqual(self._run(kind, paths, watcher=watcher, **seams), "failed")
+                        error = "PermissionError: [Errno 13] Permission denied"
+                        self.assertEqual(self._open(), [("A/S01E01.mkv", error)])
+                        self._run(plan, [self.movie])
+                        self.assertEqual(self._open(), [])
+
+    def test_an_error_between_two_files_is_no_files_failure(self) -> None:
+        """The run fails, and its row says so."""
+        name = "shrinkray.config.refresh_config"
+        for kind in (jobs.JobKind.ENCODE, jobs.JobKind.PLAN):
+            with self.subTest(kind):
+                answers = iter([load_config(), OSError("the config cannot be read")])
+
+                def second_raises(answers=answers):
+                    answer = next(answers)
+                    if isinstance(answer, OSError):
+                        raise answer
+                    return answer
+
+                self.assertEqual(self._run(kind, [self.root], **{name: second_raises}), "failed")
+                self.assertEqual(self._open(), [])
+
+    def test_an_error_after_the_encode_is_no_files_failure(self) -> None:
+        """The report of the encode, or the removal of the staging folder."""
+
+        def report_raises(queue, job, data):
+            if str(data.get("detail", "")).endswith(": encoded"):
+                raise sqlite3.OperationalError("disk I/O error")
+
+        with patch.object(jobs.JobQueue, "report_progress", report_raises):
+            self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.movie]), "failed")
+        self.assertEqual(self._open(), [])
+
+        remove = tempfile.TemporaryDirectory.cleanup
+
+        def cleanup_raises(folder):
+            remove(folder)
+            raise OSError("the folder is not empty")
+
+        with patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup_raises):
+            state = self._run(jobs.JobKind.ENCODE, [self.twin], decide_quality=self._ineligible)
+        self.assertEqual(state, "failed")
+        self.assertEqual(self._open(), [])
+
+    def test_a_leftover_that_cannot_be_removed_is_a_failure(self) -> None:
+        """Not a file that is kept: nothing was there to keep."""
+        out = Path(self.tmp.name) / "out"
+        partial = jobs.partial_output_path(out / "A" / "S01E01.mkv")
+        partial.mkdir(parents=True)  # `unlink` refuses a folder
+        self.assertEqual(self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out), "done")
+        ((path, error),) = self._open()
+        self.assertEqual(path, "A/S01E01.mkv")
+        self.assertIn("cannot be removed", error)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), [(path, error)])
+        partial.rmdir()
         self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
         self.assertEqual(self._open(), [])
 
@@ -518,11 +631,6 @@ class TestTheJobs(FailuresCase):
     def test_every_stage_of_a_plan_run_records_its_failure(self) -> None:
         bad = RuntimeError("ffprobe could not read the file")
 
-        def ineligible(movie, *args, **kwargs):
-            decision = _eligible_decision(movie)
-            decision.eligible, decision.skipped_reason = False, "too short"
-            return decision
-
         def unstable(movie):
             raise OSError("the mount went away")
 
@@ -535,7 +643,11 @@ class TestTheJobs(FailuresCase):
             ("decision", {"decide_quality": self._raises(bad)}, str(bad)),
             ("search", {"search_quality": self._raises(bad)}, str(bad)),
             ("record", {record: record_fails}, str(bad)),
-            ("record of a skip", {"decide_quality": ineligible, record: record_fails}, str(bad)),
+            (
+                "record of a skip",
+                {"decide_quality": self._ineligible, record: record_fails},
+                str(bad),
+            ),
         ):
             with self.subTest(name):
                 self.assertEqual(self._run(jobs.JobKind.PLAN, [self.movie], **seams), "done")

@@ -2761,7 +2761,7 @@ class TestJobs(unittest.TestCase):
             release_gate.wait(timeout=5.0)
             return real_take_next()
 
-        def slow_encode(job, connection, cancel, progress=None, queue=None):
+        def slow_encode(job, connection, cancel, progress=None, queue=None, at_work=None):
             started.set()
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -2818,7 +2818,7 @@ class TestJobs(unittest.TestCase):
         started = threading.Event()
         observed: dict = {}
 
-        def slow_encode(job, connection, cancel, progress=None, queue=None):
+        def slow_encode(job, connection, cancel, progress=None, queue=None, at_work=None):
             started.set()
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:

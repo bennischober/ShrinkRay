@@ -251,7 +251,7 @@ def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
                 path = Path(row["path"])
                 if _is_gone(path, watched):
                     log(f"'{path.name}' is gone: its failure is no longer open.")
-                    db.clear_failure(connection, path)
+                    db.drop_failure(connection, row["id"])
         finally:
             connection.close()
     except (OSError, sqlite3.Error) as e:
@@ -265,7 +265,8 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
     above the file that still exists must hold something, apart from the
     watcher's own staging folder. A file with its original or a staging copy
     beside it is not gone either: a swap that failed halfway leaves its path
-    empty.
+    empty. A path that leads elsewhere, because a folder in it was replaced by
+    a link, is gone: what fails there now is recorded under its own path.
 
     Args:
         path (Path): The file.
@@ -276,13 +277,15 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
     """
     try:
         path.lstat()
-        return False
+        return path.resolve() != path
     except (FileNotFoundError, NotADirectoryError):
         pass
     except OSError:
         return False
     if swap_leftover(path):
         return False
+    if path.resolve() != path:
+        return True
     for folder in path.parents:
         if not any(folder.is_relative_to(root) for root in roots):
             return False

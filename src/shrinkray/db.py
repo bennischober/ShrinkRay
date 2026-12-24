@@ -1238,6 +1238,18 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
     connection.commit()
 
 
+def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
+    """Drops one open failure, because its file is gone.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        failure_id (int): The failure's id. Not the file's path, which can lead
+            elsewhere by now.
+    """
+    connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
+    connection.commit()
+
+
 def open_failures(
     connection: sqlite3.Connection, limit: int
 ) -> tuple[list[int], list[sqlite3.Row]]:
