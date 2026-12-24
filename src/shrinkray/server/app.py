@@ -60,7 +60,7 @@ from shrinkray.server.jobs import (
     utc_timestamp,
 )
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
-from shrinkray.service import library_root_of
+from shrinkray.service import library_root_of, retained_states
 from shrinkray.tools.process import apply_config, apply_reloaded_config
 
 app = FastAPI(title="ShrinkRay", version=__version__)
@@ -969,7 +969,10 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
         "watcher": 1 if _watcher_running(s) else 0,
         "paused": 1 if pause_reason(s.db_file.resolve().parent) else 0,
     }
-    body = s.with_lock(lambda c: render_metrics(c, root, liveness))
+    # one stat per retained original: on a slow share that must not hold the
+    # lock /api/status needs, or a scrape fails the container's healthcheck
+    retained = retained_states(s.with_lock(db.list_retained))
+    body = s.with_lock(lambda c: render_metrics(c, root, liveness, retained))
     return Response(content=body, media_type=CONTENT_TYPE)
 
 

@@ -2861,6 +2861,185 @@ class TestDb(unittest.TestCase):
             self.assertEqual(findings[0].issue, "dead path")
             self.assertIn("missing_scans=3", findings[0].detail or "")
 
+    def _swapped(self, movie: Path, catalog_size: int) -> None:
+        """Catalogues `movie` at a size and records its swap (1000 -> 400 bytes)."""
+        from shrinkray import replace
+
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(path=movie, mtime=1.0, size=catalog_size, name="m", category="M"),
+        )
+        db.add_retained(
+            self.connection,
+            movie,
+            replace.retained_path_for(movie),
+            encode_id=None,
+            size_before=1000,
+            size_after=400,
+        )
+
+    def test_doctor_reports_a_restored_original_until_the_catalog_is_corrected(self):
+        """Issue #790: the original is back at the path while the catalog row
+        still holds the encode's size. Once a scan has corrected the row, the
+        swap is history and doctor is silent (issue #706)."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 1000)
+            self._swapped(movie, catalog_size=400)
+            findings = service.doctor(self.connection)
+            self.assertEqual([f.movie for f in findings], [str(movie)])
+            self.assertIn("original restored", findings[0].issue)
+            self.assertIn("next scan", findings[0].detail or "")
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=2.0, size=1000, name="m", category="M"),
+            )
+            self.assertEqual(service.doctor(self.connection), [])
+
+    def test_doctor_does_not_call_another_file_a_restored_original(self):
+        """A new release at the path is not the original: the finding says the
+        file changed, and ends with the scan like the restored one."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"n" * 777)
+            self._swapped(movie, catalog_size=400)
+            findings = service.doctor(self.connection)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].issue, "file changed since its encode was cataloged")
+
+    def test_doctor_stays_silent_on_a_reclaimed_original(self):
+        """The documented reclaim: the operator deletes the retained file, the
+        encode stays in place and the catalog describes it."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 400)
+            self._swapped(movie, catalog_size=400)
+            self.assertEqual(service.doctor(self.connection), [])
+
+    def test_doctor_reports_a_restore_after_the_encode_was_edited(self):
+        """A tag edit changes the encode by a few bytes and a scan records it:
+        the catalog no longer holds the swap's size, but the original put back
+        is still not what the catalog describes."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 405)
+            self._swapped(movie, catalog_size=405)
+            self.assertEqual(service.doctor(self.connection), [])
+            movie.write_bytes(b"x" * 1000)
+            findings = service.doctor(self.connection)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("original restored", findings[0].issue)
+        self.assertIn("catalog: 405 B, on disk: 1000 B", findings[0].detail or "")
+
+    def test_doctor_prints_sizes_that_tell_an_edited_encode_apart(self):
+        """A tag edit changes a few bytes: rounded, both sizes read the same."""
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 4101)
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=1.0, size=4096, name="m", category="M"),
+            )
+            db.add_retained(
+                self.connection,
+                movie,
+                replace.retained_path_for(movie),
+                encode_id=None,
+                size_before=9000,
+                size_after=4096,
+            )
+            findings = service.doctor(self.connection)
+        self.assertEqual(
+            [finding.issue for finding in findings], ["file changed since its encode was cataloged"]
+        )
+        self.assertIn("catalog: 4096 bytes, on disk: 4101 bytes", findings[0].detail or "")
+
+    def test_doctor_reports_only_the_original_once_the_catalog_left_the_encode(self):
+        """With a new release cataloged, its own later edits are the next
+        scan's business; the original put back is still named."""
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 780)
+            self._swapped(movie, catalog_size=777)
+            self.assertEqual(service.doctor(self.connection), [])
+            movie.write_bytes(b"x" * 1000)
+            findings = service.doctor(self.connection)
+        self.assertEqual(
+            [finding.issue for finding in findings], ["original restored, catalog not updated yet"]
+        )
+
+    def test_doctor_leaves_a_swap_without_a_catalog_row_alone(self):
+        """The ledger keeps its row when the catalog has dropped the file."""
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 1000)
+            db.add_retained(
+                self.connection,
+                movie,
+                replace.retained_path_for(movie),
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+            self.assertEqual(service.doctor(self.connection), [])
+
+    def test_an_original_whose_folder_became_a_file_is_gone(self):
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "film"
+            self._swapped(folder / "movie.mkv", catalog_size=400)
+            folder.write_bytes(b"a file")
+            states = service.retained_states(db.list_retained(self.connection))
+        self.assertEqual([state.status for state in states], ["gone"])
+
+    def test_doctor_reports_a_missing_swapped_source_once(self):
+        from shrinkray import service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._swapped(Path(tmp).resolve() / "gone.mkv", catalog_size=400)
+            findings = service.doctor(self.connection)
+        self.assertEqual([finding.issue for finding in findings], ["dead path"])
+
+    def test_doctor_judges_a_twice_encoded_file_by_its_newest_swap(self):
+        """A re-encode leaves an older ledger row behind: the newest one says
+        whether the file holds its encode or was restored, exactly once."""
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 400)
+            self._swapped(movie, catalog_size=400)
+            db.add_retained(
+                self.connection,
+                movie,
+                replace.retained_path_for(movie),
+                encode_id=None,
+                size_before=900,
+                size_after=400,
+            )
+            self.assertEqual(service.doctor(self.connection), [])
+            movie.write_bytes(b"x" * 900)  # the second original, put back
+            findings = service.doctor(self.connection)
+            self.assertEqual(
+                [finding.issue for finding in findings],
+                ["original restored, catalog not updated yet"],
+            )
+
     def test_doctor_points_at_the_recover_command_for_an_interrupted_swap(self):
         """Issue #774: a source missing between the swap's two renames has
         its original retained beside it and the staging copy on disk -

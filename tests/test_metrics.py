@@ -2,9 +2,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from shrinkray import db
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
+from shrinkray.service import retained_states
 
 
 class TestMetrics(unittest.TestCase):
@@ -26,7 +28,8 @@ class TestMetrics(unittest.TestCase):
         self.tmp.cleanup()
 
     def _render(self, root: Path | None = None) -> str:
-        return render_metrics(self.connection, root)
+        retained = retained_states(db.list_retained(self.connection))
+        return render_metrics(self.connection, root, retained=retained)
 
     def _sample(self, body: str, name: str) -> str:
         for line in body.splitlines():
@@ -217,10 +220,16 @@ class TestMetrics(unittest.TestCase):
             "shrinkray_encodes_stalled_total 1",
         )
 
-    def test_retained_totals_come_from_the_ledger(self) -> None:
+    def test_retained_gauges_count_only_files_on_disk(self) -> None:
+        """Issue #790: the retained gauges agree with `retained list`'s total -
+        only ledger rows whose retained_path still exists count, so a removed
+        original stops being reported as held space."""
+        existing = Path(self.tmp.name) / "a.orig"
+        existing.write_bytes(b"x" * 800)
         self.connection.execute(
             "INSERT INTO retained (source_path, retained_path, size_before, size_after)"
-            " VALUES ('a', 'a.orig', 800, 200)"
+            " VALUES ('a', ?, 800, 200)",
+            (str(existing),),
         )
         self.connection.execute(
             "INSERT INTO retained (source_path, retained_path, size_before, size_after)"
@@ -229,11 +238,37 @@ class TestMetrics(unittest.TestCase):
         self.connection.commit()
         body = self._render()
         self.assertEqual(
-            self._sample(body, "shrinkray_retained_originals"), "shrinkray_retained_originals 2"
+            self._sample(body, "shrinkray_retained_originals"), "shrinkray_retained_originals 1"
         )
         self.assertEqual(
-            self._sample(body, "shrinkray_retained_bytes"), "shrinkray_retained_bytes 1200"
+            self._sample(body, "shrinkray_retained_bytes"), "shrinkray_retained_bytes 800"
         )
+
+    def test_retained_gauges_are_omitted_when_the_mount_is_unreadable(self) -> None:
+        """Issue #790: an unreadable media mount (a stat that fails with an
+        error other than a missing file) makes every row read as missing -
+        reporting 0/0 then would claim the operator reclaimed everything.
+        The gauges are omitted instead, the disk-free gauge's own rule."""
+        existing = Path(self.tmp.name) / "a.orig"
+        existing.write_bytes(b"x" * 800)
+        self.connection.execute(
+            "INSERT INTO retained (source_path, retained_path, size_before, size_after)"
+            " VALUES ('a', ?, 800, 200)",
+            (str(existing),),
+        )
+        self.connection.commit()
+        import errno
+
+        with patch(
+            "shrinkray.service.os.stat",
+            side_effect=OSError(errno.EACCES, "permission denied"),
+        ):
+            body = self._render()
+        # the families stay with the reason, the samples go
+        self.assertNotIn("\nshrinkray_retained_originals ", body)
+        self.assertNotIn("\nshrinkray_retained_bytes ", body)
+        self.assertIn("# TYPE shrinkray_retained_originals gauge", body)
+        self.assertIn("1 ledger row(s) could not be checked (permission denied)", body)
 
     def test_the_disk_gauge_is_absent_without_a_root(self) -> None:
         body = self._render(None)

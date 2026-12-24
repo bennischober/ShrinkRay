@@ -203,6 +203,34 @@ class TestDoctorCli(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn("healthy", result.output)
 
+    def test_doctor_reports_a_restored_original_and_exits_one(self) -> None:
+        """Issue #790: a restored original whose catalog row still describes
+        the encode reaches the CLI: exit 1, the finding in the table."""
+        from typer.testing import CliRunner
+
+        from shrinkray import replace
+        from shrinkray.__main__ import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            movie = Path(tmp).resolve() / "movie.mkv"
+            movie.write_bytes(b"x" * 1000)
+            db.upsert_file(
+                self.connection,
+                db.MovieRecord(path=movie, mtime=1.0, size=400, name="movie", category="M"),
+            )
+            db.add_retained(
+                self.connection,
+                movie,
+                replace.retained_path_for(movie),
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+            with patch("shrinkray.service.all_problems", return_value=[]):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("original restored", result.output)
+
     def test_doctor_prints_a_bracketed_folder_and_its_command_verbatim(self):
         """Issue #774 round 14: doctor's cells are plain text. A lowercase
         bracket segment in a folder name ("[director cut]") was parsed as
@@ -2078,6 +2106,208 @@ class TestRetainedCommand(unittest.TestCase):
         )
         self.assertNotIn("scan", text, "the CLI defines no scan command (issue #524)")
 
+    def test_the_total_counts_only_originals_that_exist(self) -> None:
+        """Issue #790: the total and the count cover only originals still on
+        disk; the rows without their file are stated separately, and the
+        per-row "(already removed)" suffix stays."""
+        import io
+
+        from rich.console import Console
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "meta.db"
+            connection = db.connect(db_file)
+            try:
+                kept = root / "kept.mkv.shrinkray-original"
+                kept.write_bytes(b"K" * 3072)
+                db.add_retained(
+                    connection,
+                    root / "kept.mkv",
+                    kept,
+                    encode_id=None,
+                    size_before=3072,
+                    size_after=1024,
+                )
+                removed = root / "gone.mkv.shrinkray-original"  # never created
+                db.add_retained(
+                    connection,
+                    root / "gone.mkv",
+                    removed,
+                    encode_id=None,
+                    size_before=1024**3,
+                    size_after=512 * 1024**2,
+                )
+            finally:
+                connection.close()
+            out = io.StringIO()
+            with patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ):
+                result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            text = out.getvalue()
+            self.assertIn("1 of 2 ledger rows have no file on disk", text)
+            self.assertIn("1 retained original(s), 3.00 KB reclaimable", text)
+            self.assertNotIn("2 retained original(s)", text)
+            self.assertIn("(already removed)", text)
+
+    def _list(self, db_file: Path) -> str:
+        """Runs `retained list` and returns what it printed."""
+        import io
+
+        from rich.console import Console
+
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)):
+            result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        return out.getvalue()
+
+    def test_two_swaps_without_an_original_are_two_rows_without_a_file(self) -> None:
+        """Issue #790: with nothing at the path, neither swap has a file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            connection = db.connect(root / "meta.db")
+            try:
+                for _ in range(2):
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        root / "film.mkv.shrinkray-original",
+                        encode_id=None,
+                        size_before=900,
+                        size_after=300,
+                    )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("2 of 2 ledger rows have no file on disk", text)
+        self.assertNotIn("an earlier swap", text)
+
+    def test_two_swaps_of_one_file_count_its_one_original_once(self) -> None:
+        """Issue #790: encoded, restored by hand, encoded again leaves two
+        ledger rows for one retained name; the disk holds one original."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            kept.write_bytes(b"K" * 2048)
+            connection = db.connect(root / "meta.db")
+            try:
+                for size_before in (3072, 2048):
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        kept,
+                        encode_id=None,
+                        size_before=size_before,
+                        size_after=1024,
+                    )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("1 retained original(s), 2.00 KB reclaimable", text)
+        # the path is on disk, so the older row is not called removed
+        self.assertIn("(an earlier swap of the same file)", text)
+        self.assertNotIn("already removed", text)
+        self.assertNotIn("no file on disk", text)
+
+    def test_the_total_is_the_size_on_disk(self) -> None:
+        """Issue #790: a run without a database leaves no ledger row, so the
+        file at the retained name can be another original than the recorded
+        one. What the operator gets back is the file that is there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            kept.write_bytes(b"K" * 2048)
+            connection = db.connect(root / "meta.db")
+            try:
+                db.add_retained(
+                    connection,
+                    root / "film.mkv",
+                    kept,
+                    encode_id=None,
+                    size_before=5120,
+                    size_after=1024,
+                )
+            finally:
+                connection.close()
+            text = self._list(root / "meta.db")
+        self.assertIn("1 retained original(s), 2.00 KB reclaimable", text)
+
+    def test_an_original_that_cannot_be_checked_is_not_called_removed(self) -> None:
+        """Issue #790: a folder the system refuses to read says nothing about
+        the original, so no row of it is "already removed" or totalled."""
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "film.mkv.shrinkray-original"
+            connection = db.connect(root / "meta.db")
+            try:
+                for _ in range(2):  # an earlier swap of the file is as unknown
+                    db.add_retained(
+                        connection,
+                        root / "film.mkv",
+                        kept,
+                        encode_id=None,
+                        size_before=1024**3,
+                        size_after=512 * 1024**2,
+                    )
+            finally:
+                connection.close()
+            real_stat = os.stat
+
+            def refuse(path, *args, **kwargs):
+                if str(path) == str(kept):
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_stat(path, *args, **kwargs)
+
+            with patch("shrinkray.service.os.stat", side_effect=refuse):
+                text = self._list(root / "meta.db")
+        # both swaps of the file name the reason, the older one too
+        self.assertEqual(text.count("(could not be checked: Permission denied)"), 2, text)
+        self.assertNotIn("already removed", text)
+        self.assertNotIn("have no file on disk", text)
+        self.assertIn("2 of 2 ledger rows could not be checked and are not in the total", text)
+
+    def test_sizes_use_a_unit_that_fits_the_value(self) -> None:
+        """Issue #790: a sub-5 MB original prints in a fitting unit, not
+        "0.00 GB"."""
+        import io
+
+        from rich.console import Console
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "meta.db"
+            connection = db.connect(db_file)
+            try:
+                small = root / "small.mkv.shrinkray-original"
+                small.write_bytes(b"S" * 2 * 1024 * 1024)
+                db.add_retained(
+                    connection,
+                    root / "small.mkv",
+                    small,
+                    encode_id=None,
+                    size_before=2 * 1024 * 1024,
+                    size_after=1024 * 1024,
+                )
+            finally:
+                connection.close()
+            out = io.StringIO()
+            with patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ):
+                result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            text = out.getvalue()
+            self.assertIn("2.00 MB -> 1.00 MB", text)
+            self.assertIn("2.00 MB reclaimable", text)
+            self.assertNotIn("0.00 GB", text)
+
     def test_a_bracketed_retained_path_prints_verbatim(self) -> None:
         """Issue #838: retained list rows are whole-data lines - markup tags
         and emoji codes in a retained path must survive verbatim."""
@@ -2130,7 +2360,7 @@ class TestRetainedCommand(unittest.TestCase):
                 result = CliRunner().invoke(app, ["retained", "list", "--db", str(db_file)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn(str(retained), out.getvalue())
-            self.assertIn("1.00 GB -> 0.50 GB", out.getvalue())
+            self.assertIn("1.00 GB -> 512.00 MB", out.getvalue())
             self.assertIn(str(emoji_retained), out.getvalue())
             self.assertIn(str(closing_retained), out.getvalue())
 
@@ -2192,6 +2422,8 @@ class TestInstanceDatabaseResolution(unittest.TestCase):
 
         source = self.data / "movies" / "film.mkv"
         original = self.data / "movies" / "film.mkv.shrinkray-original"
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(b"O")  # on disk: the row counts (issue #790)
         connection = db.connect(self.data / "metadata.db")
         try:
             db.add_retained(
