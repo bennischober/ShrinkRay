@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   failedOutcomeNote,
+  failedRuns,
   isFailedOutcome,
   humanizeError,
   isAuthFailure,
@@ -40,13 +41,71 @@ describe('jobPaths (issue #100 regression)', () => {
     expect(jobPaths(j)).toEqual(['/m/a'])
   })
 
-  it('deduplicates case- and separator-insensitively', () => {
+  it('deduplicates by separator, and by case where it does not matter', () => {
     const j = job({ payload: { path: 'D:\\Movies\\A', paths: ['d:/movies/a/'] } })
     expect(jobPaths(j)).toEqual(['D:\\Movies\\A'])
+    const linux = job({ payload: { paths: ['/m/TV', '/m/TV/', '/m/tv'] } })
+    expect(jobPaths(linux)).toEqual(['/m/TV', '/m/tv'])
   })
 
   it('returns empty for a payload without targets', () => {
     expect(jobPaths(job({ payload: {} }))).toEqual([])
+  })
+})
+
+describe('failedRuns (issue #799)', () => {
+  const over = (...paths: string[]) => ({ payload: { paths } })
+  const watching = (roots: string[], ...jobs: Partial<Job>[]) =>
+    failedRuns(
+      jobs.map((j, i) => job({ id: 9 - i, state: 'failed', ...over('/m', '/n'), ...j })),
+      roots,
+    ).map((j) => j.id)
+  const ids = (...jobs: Partial<Job>[]) => watching(['/'], ...jobs)
+
+  it('the newest run of a kind over the same folders decides', () => {
+    expect(ids({}, {})).toEqual([9])
+    expect(ids({ state: 'done' }, {})).toEqual([])
+    expect(ids({ payload: { paths: ['/n/', '/m'] }, state: 'done' }, {})).toEqual([])
+    // a run that has not ended says nothing yet, and a stopped one never will
+    for (const state of ['queued', 'running', 'cancelled', 'interrupted'] as const) {
+      expect(ids({ state }, {})).toEqual([8])
+    }
+    // another kind, and another set of folders
+    expect(ids({ state: 'done', kind: 'scan' }, {})).toEqual([8])
+    expect(ids({ state: 'done', payload: { paths: ['/m'] } }, {})).toEqual([8])
+    expect(ids({ kind: 'scan' }, {})).toEqual([9, 8])
+  })
+
+  it('a newer run settles the folders it covers', () => {
+    const done = (...paths: string[]) => ({ state: 'done' as const, ...over(...paths) })
+    // the operator added a folder, or watches the one above
+    expect(ids(done('/m', '/n', '/new'), {})).toEqual([])
+    expect(ids(done('/'), {})).toEqual([])
+    expect(ids(done('/m'), over('/m/Show/x.mkv'))).toEqual([])
+    // one after the other
+    expect(ids(done('/n'), done('/m'), {})).toEqual([])
+    expect(ids(done('/n'), done('/new'), {})).toEqual([7])
+    // a part of the folder, and a neighbour whose name starts the same
+    expect(ids(done('/m/Show'), over('/m'))).toEqual([8])
+    expect(ids(done('/m'), over('/m2'))).toEqual([8])
+    // a newer run that failed has its own row
+    expect(ids(over('/m', '/n', '/new'), {})).toEqual([9])
+    // an older run settles nothing
+    expect(ids({}, done('/m', '/n'))).toEqual([9])
+    expect(ids(done('D:\\movies'), over('d:/Movies/Show'))).toEqual([])
+  })
+
+  it('a folder that is not watched any more needs nobody', () => {
+    expect(watching(['/new'], {})).toEqual([])
+    expect(watching(['/n'], {})).toEqual([9])
+    expect(watching(['/n'], { state: 'done', ...over('/n') }, {})).toEqual([])
+    expect(watching(['/m/Show'], over('/m'))).toEqual([])
+    expect(watching(['/m'], over('/m/Show/x.mkv'))).toEqual([9])
+  })
+
+  it('leaves out the jobs whose file has a failure of its own', () => {
+    expect(ids({ payload: { paths: ['/m/a.mkv'], watcher: true } })).toEqual([])
+    expect(ids({ kind: 'decision', payload: { paths: ['/m/a.mkv'], pipeline: 'encode' } })).toEqual([])
   })
 })
 
@@ -113,6 +172,15 @@ describe('failedOutcomeNote', () => {
     })
     expect(failedOutcomeNote(j)).toContain('1 of 2')
     expect(failedOutcomeNote(j)).toContain('/m/b')
+  })
+
+  it('names the first files only, so a run with many failures stays one line', () => {
+    const outcomes = Array.from({ length: 5000 }, (_, i) => ({ movie: `File ${i}.mkv`, state: 'failed' }))
+    const note = failedOutcomeNote(job({ kind: 'encode', result: { outcomes } }))
+    expect(note).toContain('5000 of 5000 failed: File 0.mkv, File 1.mkv, File 2.mkv and 4997 more')
+    expect(note.length).toBeLessThan(120)
+    const three = failedOutcomeNote(job({ kind: 'encode', result: { outcomes: outcomes.slice(0, 3) } }))
+    expect(three).toMatch(/3 of 3 failed: File 0.mkv, File 1.mkv, File 2.mkv$/)
   })
 
   it('names the failed movies of a partially-done encode', () => {

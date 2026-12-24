@@ -20,7 +20,8 @@ product-rule violation, not a feature.
 
 - `/api/snapshot` is the only STATE channel: status + jobs + library in one round
   trip, each collection ETag-fingerprinted, an unchanged collection comes back as
-  `null` so the client keeps its copy (`app.py`).
+  `null` so the client keeps its copy (`app.py`). The open failures (`failures`, #799)
+  travel with the jobs and under their ETag.
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
   seeding the latest progress per job on every connect, one `data:` frame per engine
   tick, a `: ping` every 15 s (`app.py`). Mailboxes are bounded

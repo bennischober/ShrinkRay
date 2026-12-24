@@ -43,7 +43,7 @@ from shrinkray.engine.samples import ProgressCallback
 from shrinkray.engine.scan import process_movie
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path
+from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, swap_leftover
 from shrinkray.tools.ffprobe import probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.process import Cancelled
@@ -103,6 +103,8 @@ def _duration_env(var: str, default: float) -> float:
     return value
 
 
+# `decide`'s verdict for a file below MIN_ENCODE_SECONDS
+TOO_SHORT = "too short"
 STABLE_CHECK_INTERVAL = _duration_env("SHRINKRAY_STABLE_CHECK_INTERVAL", 30.0)
 STABLE_MIN_AGE = _duration_env("SHRINKRAY_STABLE_MIN_AGE", 60.0)
 # below this share of its size allocated on disk, a file is sparse: a download
@@ -179,10 +181,10 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
         # the scan's own filesystem reads (getsize/stat) raise on a file
         # that vanished or a mount that dropped (issue #427): a per-file
         # failure, retried when the file changes - never a thread kill
-        log_error(f"Scanning '{movie.name}' failed: {e} => retried when the file changes.")
-        return False
+        data, error = None, str(e)
     if data is None:
         log_error(f"Scanning '{movie.name}' failed: {error} => retried when the file changes.")
+        _set_failure(movie, error or "the file cannot be read", db_file)
         return False
     # record the scan's result (issue #574): the row is the catalog's memory
     # of the watchdog's scan. It also preempts the encode path's minimal row
@@ -203,6 +205,31 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
             f"Recording '{movie.name}'s scan failed ({e}); the encode path's own recording writes the row."
         )
     return True
+
+
+def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
+    """Records what the watcher decides about a file without a job (issue #799).
+
+    Args:
+        movie (Path): The file.
+        error (str | None): Why it failed; None drops its open failure.
+        db_file (Path | None): The database file; None records nothing.
+    """
+    if db_file is None:
+        return
+    from shrinkray import db
+
+    try:
+        connection = db.connect(db_file)
+        try:
+            if error is None:
+                db.clear_failure(connection, movie)
+            else:
+                db.record_failure(connection, movie, error)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Recording the state of '{movie.name}' failed: {e}")
 
 
 def _known_identities_from_db(db_file: Path) -> set[str]:
@@ -229,6 +256,80 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     finally:
         connection.close()
     return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+
+
+def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
+    """Drops the open failures of files that are gone, or back (issue #799).
+
+    A deleted or renamed file is never decided again, and a scan, which drops
+    the failure with the file's row, only runs at a start with the backlog on.
+    Nor is a file that an interrupted swap had taken from its path: whoever put
+    it back, it is the file the library knows.
+
+    Args:
+        roots (list[Path]): The watched folders.
+        db_file (Path): The sqlite database file.
+    """
+    from shrinkray import db
+
+    watched = [root.resolve() for root in roots]
+    try:
+        connection = db.connect(db_file)
+        try:
+            for row in db.open_failures(connection, limit=-1)[1]:
+                path = Path(row["path"])
+                back = row["path_empty"] and not row["encode_failed"] and os.path.exists(path)
+                if back:
+                    log(f"'{path.name}' is back at its path: its failure is no longer open.")
+                    db.drop_failure(connection, row["id"])
+                elif _is_gone(path, watched):
+                    log(f"'{path.name}' is gone: its failure is no longer open.")
+                    db.drop_failure(connection, row["id"])
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Looking for failed files that are gone failed: {e} => retried next pass.")
+
+
+def _is_gone(path: Path, roots: list[Path]) -> bool:
+    """Whether a file was removed, and not only the folder it is in unmounted.
+
+    The folder of a mount that is not there stands empty. So the closest folder
+    above the file that still exists must hold something, apart from the
+    watcher's own staging folder. A file with its original or a staging copy
+    beside it is not gone either: a swap that failed halfway leaves its path
+    empty. A path that leads elsewhere, because a folder in it was replaced by
+    a link, is gone: what fails there now is recorded under its own path.
+
+    Args:
+        path (Path): The file.
+        roots (list[Path]): The watched folders; outside them nothing is gone.
+
+    Returns:
+        bool: True when the file is gone for certain.
+    """
+    try:
+        path.lstat()
+        return path.resolve() != path
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except (OSError, RuntimeError):
+        # RuntimeError: a link that leads to itself, before Python 3.13
+        return False
+    if swap_leftover(path):
+        return False
+    if path.resolve() != path:
+        return True
+    for folder in path.parents:
+        if not any(folder.is_relative_to(root) for root in roots):
+            return False
+        try:
+            return any(not name.startswith(STAGING_DIR_PREFIX) for name in os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+    return False
 
 
 def find_new_movies(inbox: Path, extensions: list[str], known: set[str]) -> list[Path]:
@@ -496,7 +597,7 @@ def decide(movie: Path, target_vmaf: float, encoder: str) -> str:
         # decide => it reports the error properly instead of looping forever
         return "encode"
     if duration < MIN_ENCODE_SECONDS:
-        return "too short"
+        return TOO_SHORT
 
     handbrake = find_handbrake()
     if handbrake is None:
@@ -1045,6 +1146,8 @@ def watch(
                 # and reports it (issue #247)
                 if settings is not None:
                     current = settings()
+                if db_file is not None:
+                    _drop_failures_of_gone_files(roots, db_file)
                 # paused (by the operator, or for a manual encode, issue #250):
                 # nothing enters `known`, so every file stays eligible, and the
                 # base interval (not the idle backoff) notices a resume promptly
@@ -1150,6 +1253,8 @@ def watch(
                     decision = decide(movie, current.target_vmaf, encoder)
                     if decision != "encode":
                         log(f"Skipping '{movie.name}': {decision}.")
+                        if decision == TOO_SHORT:
+                            _set_failure(movie, None, db_file)
                         continue
                     if submit is not None:
                         # the queue owns the work (issue #231): the watcher is a

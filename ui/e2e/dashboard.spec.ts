@@ -374,6 +374,19 @@ test('the last-plan table is a card stack on a phone (issue #636)', async ({ pag
   expect(await planRow.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
 })
 
+/** A release name is long enough to push everything beside it out of the row:
+ * the error had no width left, and on a phone its letters stood in a column a
+ * whole screen high. */
+test('a failure shows its error however long the file name is (issue #799)', async ({ page }) => {
+  await page.goto('/?fixture=failures', { waitUntil: 'load' })
+  const errors = page.locator('.fail-text .err')
+  await expect(errors).toHaveCount(3)
+  for (const box of await errors.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()))) {
+    expect(box.width).toBeGreaterThan(100)
+    expect(box.height).toBeLessThan(100)
+  }
+})
+
 /** The overlap check's firing proof (issue #628, review round 5 B3): the real
  * Jobs row #4 overlap is NOT reproducible on any fixture — #632 fixed its
  * cause before this harness existed — so the check's sensitivity is proven

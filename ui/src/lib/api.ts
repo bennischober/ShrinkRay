@@ -13,6 +13,16 @@ export interface Job {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
+  /** the job list left `result` out of an older run (issue #799): `api.job`
+   * has it. Until it is loaded, nothing says whether the run is clean */
+  result_omitted?: boolean
+}
+
+/** One spelling per path of a library: two on Linux may differ in case only, a
+ * drive's or a share's do not, and the root of either ends in a slash. */
+export function pathKey(path: string): string {
+  const key = path.replace(/[\\/]+/g, '/').replace(/\/$/, '')
+  return /^([a-z]:|[\\/]{2})/i.test(path) ? key.toLowerCase() : key
 }
 
 /** Extract the movie targets a job operated on (multi-directory aware).
@@ -26,7 +36,7 @@ export function jobPaths(job: Job): string[] {
   const seen = new Set<string>()
   for (const value of [payload.path, ...(payload.paths ?? [])]) {
     if (!value) continue
-    const key = value.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+    const key = pathKey(value)
     if (seen.has(key)) continue
     seen.add(key)
     resolved.push(value)
@@ -52,6 +62,36 @@ export interface JobOutcome {
   reason?: string
 }
 
+/** Whether a path or a folder above it is in the set (both as `pathKey`). */
+function isCovered(path: string, folders: ReadonlySet<string>): boolean {
+  let folder = path
+  while (folder !== '' && !folders.has(folder)) {
+    folder = folder.slice(0, Math.max(folder.lastIndexOf('/'), 0))
+  }
+  return folders.has(folder)
+}
+
+/** The runs that failed as a whole and still need attention (issue #799): a
+ * newer run of the same kind that finished or failed settles every folder it
+ * covers (one that was stopped does not), and a folder the server does not watch
+ * any more needs nobody. A stage row and a watcher's job name one file, whose
+ * failure the server lists itself (`Snapshot.failures`). The jobs are newest
+ * first. */
+export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[] {
+  const watched = new Set(roots.map(pathKey))
+  const settled = new Map<JobKind, Set<string>>()
+  return jobs.filter((job) => {
+    if (isStageRow(job) || job.payload.watcher != null) return false
+    if (job.state !== 'failed' && job.state !== 'done') return false
+    const newer = settled.get(job.kind) ?? new Set<string>()
+    const folders = jobPaths(job).map(pathKey)
+    const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
+    for (const folder of folders) newer.add(folder)
+    settled.set(job.kind, newer)
+    return job.state === 'failed' && open
+  })
+}
+
 /** The movie's own entry in a job's per-movie result list (null when the
  * job didn't touch this movie individually — scans, legacy rows). */
 export function movieOutcome(job: Job, movieName: string): JobOutcome | null {
@@ -63,7 +103,7 @@ export function movieOutcome(job: Job, movieName: string): JobOutcome | null {
   return list.find((o) => o.movie === movieName) ?? null
 }
 
-import { isFailedOutcome } from './format'
+import { isFailedOutcome, isStageRow } from './format'
 
 /** Re-exported so a page keeps importing the vocabulary from one module;
  * the definition lives in `format.ts` beside the rest of it. */
@@ -72,7 +112,9 @@ export { isFailedOutcome }
 /** A DONE job whose per-movie outcomes failed is not a clean done: the
  * lifecycle completed, but the work did not. An encode writes `outcomes`, a
  * plan `plans` (`jobs.py`); both are read by kind. Shared by the jobs page
- * and the detail trail — two audit trails must speak one language. */
+ * and the detail trail — two audit trails must speak one language. It names
+ * the first files only: DETAIL lists them all, and with thousands of failures
+ * the closed row would fill the page. */
 export function failedOutcomeNote(job: Job): string {
   if (job.state !== 'done' || (job.kind !== 'encode' && job.kind !== 'plan')) return ''
   const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
@@ -80,9 +122,9 @@ export function failedOutcomeNote(job: Job): string {
   if (!list) return ''
   const failed = list.filter(isFailedOutcome)
   if (failed.length === 0) return ''
-  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${failed
-    .map((o) => o.movie)
-    .join(', ')}`
+  const named = failed.slice(0, 3).map((o) => o.movie).join(', ')
+  const more = failed.length > 3 ? ` and ${failed.length - 3} more` : ''
+  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${named}${more}`
 }
 
 /** The stage enum of the structured progress event (issue #631): kept in
@@ -206,6 +248,9 @@ export interface EncodeInfo {
    * A discarded attempt keeps its measurements but reclaimed nothing. */
   outcome?: string
   outcome_reason?: string | null
+  /** when the record was written, in the clock and format of a job's
+   * `finished_at` */
+  encoded_at?: string | null
 }
 
 /** One historical encode of a movie (GET /api/movie history entry).
@@ -331,6 +376,8 @@ export interface Status {
    * #773). The dashboard does not show it yet (issue #840) */
   starting?: boolean
   database: string
+  /** the folders the server was started with */
+  roots: string[]
   /** the resident app's own memory (MiB), self-measured every 5 min —
    * staying lean is a measured fact (4534e07); null when unmeasurable */
   rss_mib?: number | null
@@ -526,10 +573,27 @@ export function rawErrorText(raw: string): string {
 let libraryEtag: string | null = null
 let jobsEtag: string | null = null
 
+/** A file whose last failure nothing has settled (issue #799). A new failure of
+ * the file gets a new id. */
+export interface FileFailure {
+  id: number
+  path: string
+  error: string
+}
+
+/** The files with an open failure: the ids of all of them, the newest first,
+ * and the newest ones by name. */
+export interface FileFailures {
+  ids: number[]
+  newest: FileFailure[]
+}
+
 export interface Snapshot {
   status: Status
   /** null when unchanged since the last poll (client keeps its copy). */
   jobs: Job[] | null
+  /** null together with `jobs`. */
+  failures: FileFailures | null
   jobs_etag: string
   /** null when the library is unchanged (client keeps its copy). */
   library: Movie[] | null

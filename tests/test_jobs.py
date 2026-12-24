@@ -1,5 +1,6 @@
 """Job queue and API path validation tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
+import json
 import os
 import sys
 import tempfile
@@ -1665,6 +1666,314 @@ class TestJobs(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(oldest, total - JOB_RETENTION + 1)
 
+    def _write_stage_rows(self, count: int) -> None:
+        """Writes ``count`` terminated per-file stage rows the way a folder
+        job does (issue #602): through stage() and finish_stage(), one commit
+        each, so the retention and window code sees its real input."""
+        for i in range(count):
+            row = self.queue.stage(
+                jobs.JobKind.CRF_SEARCH, {"paths": [f"/m/file-{i}.mkv"], "pipeline": "encode"}
+            )
+            self.queue.finish_stage(row, {"n": i})
+
+    def test_stage_rows_carry_the_discriminator_and_real_jobs_do_not(self):
+        """Issue #799: the stage rows get a real column, not only the payload
+        marker the UI and the resume path read — the retention cap and the
+        history window must be able to tell the two apart in SQL."""
+        job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
+        row = self.queue.stage(jobs.JobKind.DECISION, {"paths": ["/m/a.mkv"], "pipeline": "plan"})
+        stages = {
+            row["id"]: row["stage"]
+            for row in self.connection.execute("SELECT id, stage FROM jobs").fetchall()
+        }
+        self.assertEqual(stages[job.id], 0)
+        self.assertEqual(stages[row.id], 1)
+
+    def test_stage_rows_do_not_push_live_rows_out_of_the_window(self):
+        """Issue #799, the snapshot's idle mechanism: 300 terminated stage
+        rows newer than the running folder job must not push it (or a queued
+        job behind them) out of the history window — every running and queued
+        row rides along whatever the LIMIT holds, and the newest stage rows
+        are still served, within a limit of their own."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        running = self.queue.take_next()
+        self.assertEqual(running.id, folder.id)
+        self._write_stage_rows(300)
+        listed = self.queue.all_jobs(limit=100)
+        ids = [j.id for j in listed]
+        self.assertIn(folder.id, ids)
+        # a queued row behind the stage rows is live work, never history
+        queued = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "next"}))
+        ids = [j.id for j in self.queue.all_jobs(limit=100)]
+        self.assertIn(queued.id, ids)
+        # the stage rows are still served, the newest ones up to the limit:
+        # served without a bound, the payload grew with the library (one pass
+        # over 5000 files made every snapshot carry 5000 rows)
+        stage_rows = [j for j in self.queue.all_jobs(limit=100) if j.payload.get("pipeline")]
+        newest = [
+            row["id"]
+            for row in self.connection.execute(
+                "SELECT id FROM jobs WHERE stage = 1 ORDER BY id DESC LIMIT 100"
+            )
+        ]
+        self.assertEqual([j.id for j in stage_rows], newest)
+
+    def test_a_deep_queue_does_not_push_finished_jobs_out_of_the_window(self):
+        """Issue #799: queued rows are returned on top of the window, so they
+        must not use up its limit - a finished run behind 120 queued jobs
+        would vanish with the failure it reports."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        self.queue.take_next()
+        for i in range(120):
+            self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": i}))
+        self.queue.finish(folder, {"outcomes": [{"movie": "a.mkv", "state": "failed"}]})
+        listed = {j.id: j for j in self.queue.all_jobs(limit=100)}
+        self.assertEqual(len(listed), 121)
+        self.assertEqual(listed[folder.id].result["outcomes"][0]["state"], "failed")
+
+    def test_the_watchers_one_file_jobs_do_not_push_a_folder_run_out(self):
+        """Issue #799: on a first start the watcher queues one job per file
+        behind the boot backlog's folder run (#780). A hundred of them must
+        not delete the only record of what the folder run did."""
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        files = [
+            self.queue.enqueue(
+                jobs.Job(
+                    kind=jobs.JobKind.ENCODE,
+                    payload={"paths": [f"/media/{i}.mkv"], "watcher": True},
+                )
+            )
+            for i in range(150)
+        ]
+        outcomes = {"outcomes": [{"movie": "a.mkv", "state": "failed"}]}
+        for job, result in [(folder, outcomes), *((job, {}) for job in files)]:
+            self.assertEqual(self.queue.take_next().id, job.id)
+            self.queue.finish(job, result)
+        listed = {job.id: job for job in self.queue.all_jobs(limit=100)}
+        self.assertEqual(listed[folder.id].result, outcomes)
+        # the one-file jobs keep a limit of their own: the newest hundred
+        self.assertEqual(sorted(listed)[1:], [job.id for job in files[50:]])
+        stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        self.assertEqual(stored, 101)
+
+    def _insert(self, state: str, count: int = 1, *, stage: int = 0, hours: int = 0) -> list[int]:
+        """Writes rows that ended `hours` ago and returns their ids."""
+        added = [
+            self.connection.execute(
+                "INSERT INTO jobs (kind, payload, state, stage, finished_at) "
+                "VALUES ('encode', '{}', ?, ?, datetime('now', ?))",
+                (state, stage, f"-{hours} hours"),
+            ).lastrowid
+            for _ in range(count)
+        ]
+        self.connection.commit()
+        return [row_id for row_id in added if row_id is not None]
+
+    def test_each_limit_counts_its_own_rows_only(self):
+        """Issue #799: the runs and the stage rows each have the limit for
+        themselves, however many of the others are newer, and whichever way a
+        row ended."""
+        with mock.patch.object(jobs, "JOB_RETENTION", 2):
+            for state in ("done", "failed", "cancelled", "interrupted"):
+                with self.subTest(state=state):
+                    self.connection.execute("DELETE FROM jobs")
+                    run = self._insert(state)
+                    stages = self._insert(state, 3, stage=1, hours=23)
+                    live = self._insert("running", 3, stage=1)
+                    expected = {*run, *stages[1:], *live}
+                    self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
+                    runs = self._insert("failed", 2)
+                    expected = {*runs, *stages[1:], *live}
+                    self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
+                    # the retention deletes stage rows by their age only
+                    self.queue._prune_history()
+                    kept = {row["id"] for row in self.connection.execute("SELECT id FROM jobs")}
+                    self.assertEqual(kept, {*expected, stages[0]})
+                    self.connection.execute(
+                        "UPDATE jobs SET finished_at = datetime('now', '-25 hours')"
+                    )
+                    self.queue._prune_history()
+                    kept = {row["id"] for row in self.connection.execute("SELECT id FROM jobs")}
+                    self.assertEqual(kept, {*runs, *live})
+
+    def test_a_stage_row_never_takes_the_results_of_a_run(self):
+        """The stage rows are newer than the run they belong to, and a run
+        without results has none to leave out."""
+        run = self._finished(jobs.JobKind.ENCODE, {"outcomes": ["x" * 400]}, n=0)
+        cancelled = self._insert("cancelled")
+        stage = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        self.queue.finish_stage(stage, {"encoded": True})
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 0):
+            self.assertFalse(self.queue.all_jobs()[-2].result_omitted)
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 1):
+            listed = {job.id: job for job in self.queue.all_jobs()}
+        self.assertEqual(sorted(listed), [run, *cancelled, stage.id])
+        self.assertEqual(listed[run].result, {"outcomes": ["x" * 400]})
+
+    def _finished(self, kind: jobs.JobKind, result: dict, **payload) -> int:
+        """Runs one job to its end and returns its id."""
+        run = self.queue.enqueue(jobs.Job(kind=kind, payload=payload))
+        self.queue.take_next()
+        self.queue.finish(run, result)
+        return run.id
+
+    def test_every_run_is_listed_and_only_the_newest_results_of_a_kind_are_sent(self):
+        """Issue #799: a run over a large library stores an entry per file. A
+        hundred kept runs would put tens of megabytes into every snapshot, so
+        an older run comes without them and says so."""
+        big = ["x" * 400]
+        scan = self._finished(jobs.JobKind.SCAN, {"movies": 1}, n=0)
+        plans = [self._finished(jobs.JobKind.PLAN, {"plans": big}, n=n) for n in range(4)]
+        encodes = [self._finished(jobs.JobKind.ENCODE, {"outcomes": big}, n=n) for n in range(4)]
+        one_file = self._finished(jobs.JobKind.ENCODE, {"outcomes": []}, watcher=True)
+        failed = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"n": 9}))
+        self.queue.take_next()
+        self.queue.fail(failed, "the mount went away")
+        runs = [scan, *plans, *encodes, one_file, failed.id]
+        for budget, sent in ((10_000, 4), (600, 2), (1, 1)):
+            with (
+                self.subTest(budget=budget),
+                mock.patch.object(jobs, "SERVED_RESULT_BYTES", budget),
+            ):
+                listed = {job.id: job for job in self.queue.all_jobs()}
+                self.assertEqual(sorted(listed), runs)
+                omitted = [i for i, job in listed.items() if job.to_dict()["result_omitted"]]
+                self.assertEqual(sorted(omitted), [*plans[: 4 - sent], *encodes[: 4 - sent]])
+                for run in runs:
+                    stored = self.queue.get(run)
+                    self.assertFalse(stored.result_omitted)
+                    self.assertEqual(listed[run].result, None if run in omitted else stored.result)
+
+    def test_a_stopped_run_never_takes_the_results_of_the_last_finished_one(self):
+        """A stopped run stores a "cancelled" entry for every file it did not
+        reach, and keeps them when it is resumed. The overview reads the last
+        finished run, so its results stay in the list."""
+        done = self._finished(jobs.JobKind.ENCODE, {"outcomes": [{"state": "failed"}]}, n=0)
+        unreached = json.dumps({"outcomes": ["x" * 400]})
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 1):
+            for state in ("cancelled", "interrupted", "queued", "running"):
+                with self.subTest(state=state):
+                    self.connection.execute(
+                        "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', ?, ?)",
+                        (state, unreached),
+                    )
+                    self.connection.commit()
+                    listed = {job.id: job for job in self.queue.all_jobs()}
+                    self.assertFalse(listed[done].result_omitted)
+                    self.assertEqual(listed[done].result, {"outcomes": [{"state": "failed"}]})
+
+    def test_the_queue_carries_no_results(self):
+        """A resumed run still holds an entry per file from before the stop.
+        The queue is sent with every poll, also when nothing has changed."""
+        fresh = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'running', ?)",
+            (json.dumps({"outcomes": ["x" * 400]}),),
+        )
+        self.connection.commit()
+        waiting, resumed = self.queue.queued_jobs()
+        self.assertEqual((waiting.id, waiting.result_omitted), (fresh.id, False))
+        self.assertEqual((resumed.result, resumed.result_omitted), (None, True))
+        self.assertEqual(self.queue.get(resumed.id).result, {"outcomes": ["x" * 400]})
+
+    def test_a_stage_row_past_the_age_window_is_not_served(self):
+        """The window ends at the same age as the retention, also when no
+        terminal write has pruned the row yet."""
+        row = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        self.queue.finish_stage(row, {"encoded": True})
+        self.assertEqual([job.id for job in self.queue.all_jobs()], [row.id])
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (old, row.id))
+        self.connection.commit()
+        self.assertEqual(self.queue.all_jobs(), [])
+
+    def test_a_limit_below_one_returns_live_rows_only(self):
+        """SQLite reads a negative LIMIT as none, so -1 returned the table."""
+        self._write_stage_rows(3)
+        done = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
+        self.queue.take_next()
+        self.queue.finish(done, {})
+        live = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 2}))
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                self.assertEqual([j.id for j in self.queue.all_jobs(limit=limit)], [live.id])
+
+    def test_a_stage_row_that_ran_past_the_age_window_keeps_its_outcome(self):
+        """The age counts from the end: a stage that ran for 25 hours must not
+        be deleted by the very write that records what it did."""
+        row = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute(
+            "UPDATE jobs SET created_at = ?, started_at = ? WHERE id = ?", (old, old, row.id)
+        )
+        self.connection.commit()
+        self.queue.finish_stage(row, {"encoded": True})
+        self.assertEqual([j.id for j in self.queue.all_jobs()], [row.id])
+        self.assertEqual(self.queue.get(row.id).result, {"encoded": True})
+
+    def test_retention_cap_ignores_stage_rows_and_prunes_them_by_age(self):
+        """Issue #799: the 100-row retention cap counts real jobs only — a
+        finished folder job's row (the only place its per-file outcomes live)
+        survives its own 300 stage rows — while the stage rows are pruned by
+        age instead: once finished more than 24 h ago they go, younger ones
+        remain. The clock is the rows' own finished_at, seeded 25 h back;
+        nothing sleeps."""
+        for i in range(150):
+            self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": i}))
+            taken = self.queue.take_next()
+            self.queue.finish(taken, {"n": i})
+        folder = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+        )
+        taken = self.queue.take_next()
+        self._write_stage_rows(300)
+        self.queue.finish(taken, {"movies": 300})
+
+        def real_terminated() -> int:
+            return self.connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE stage = 0 AND state = 'done'"
+            ).fetchone()[0]
+
+        # the newest 100 REAL terminated rows survive, the folder job among
+        # them: its row is newer than every scan and older than its stages
+        self.assertEqual(real_terminated(), 100)
+        stored = self.queue.get(folder.id)
+        self.assertEqual((stored.state.value, stored.result), ("done", {"movies": 300}))
+        # every stage row is younger than the age window and still there
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM jobs WHERE stage = 1").fetchone()[0],
+            300,
+        )
+
+        # 25 hours ago, seeded on the rows themselves: the next terminal
+        # write prunes them by age, the 1 h young ones stay
+        old = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 25 * 3600))
+        self.connection.execute(
+            "UPDATE jobs SET finished_at = ? WHERE stage = 1 AND id <= ?",
+            (old, folder.id + 50),
+        )
+        # however they ended
+        for remainder, state in enumerate(("cancelled", "interrupted", "failed")):
+            self.connection.execute(
+                "UPDATE jobs SET state = ? WHERE stage = 1 AND id % 4 = ?", (state, remainder)
+            )
+        self.connection.commit()
+        self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "tail"}))
+        taken = self.queue.take_next()
+        self.queue.finish(taken, {"n": "tail"})
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM jobs WHERE stage = 1").fetchone()[0],
+            250,
+        )
+        # the age prune never touches the real rows' cap
+        self.assertEqual(real_terminated(), 100)
+
     def test_cancel_queued_job(self):
         job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={}))
         self.assertTrue(self.queue.cancel(job.id))
@@ -2452,7 +2761,7 @@ class TestJobs(unittest.TestCase):
             release_gate.wait(timeout=5.0)
             return real_take_next()
 
-        def slow_encode(job, connection, cancel, progress=None, queue=None):
+        def slow_encode(job, connection, cancel, progress=None, queue=None, at_work=None):
             started.set()
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -2509,7 +2818,7 @@ class TestJobs(unittest.TestCase):
         started = threading.Event()
         observed: dict = {}
 
-        def slow_encode(job, connection, cancel, progress=None, queue=None):
+        def slow_encode(job, connection, cancel, progress=None, queue=None, at_work=None):
             started.set()
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:

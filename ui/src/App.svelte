@@ -3,8 +3,8 @@
   import { onMount } from 'svelte'
   import {
     api,
+    failedRuns,
     isAuthFailure,
-    isFailedOutcome,
     jobPaths,
     storeToken,
     storedToken,
@@ -12,9 +12,9 @@
     type RetainedFile,
     type Status,
     type Job,
-    type JobOutcome,
+    type FileFailures,
   } from './lib/api'
-  import OverviewPage from './lib/pages/OverviewPage.svelte'
+  import OverviewPage, { type OpenFailure } from './lib/pages/OverviewPage.svelte'
   import LibraryPage from './lib/pages/LibraryPage.svelte'
   import JobsPage from './lib/pages/JobsPage.svelte'
   import ConfigPage from './lib/pages/ConfigPage.svelte'
@@ -26,10 +26,11 @@
 
   type Page = 'overview' | 'library' | 'jobs' | 'retained' | 'config'
 
-  let status: Status | null = $state(null)
+  let status = $state<Status | null>(null)
   let movies: Movie[] = $state([])
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
+  let fileFailures: FileFailures = $state.raw({ ids: [], newest: [] })
   // SC 4.1.3 (issue #636): job milestones announce through ONE polite live
   // region — a file finished, a job failed, a job cancelled; per-second
   // progress ticks never reach it (only a state transition writes text)
@@ -319,6 +320,7 @@
   // update, so nothing shown changes.
   const NO_MOVIES: Movie[] = []
   const NO_JOBS: Job[] = []
+  const NO_FAILURES: OpenFailure[] = []
   const NO_RETAINED: RetainedFile[] = []
   const NO_PATHS: string[] = []
 
@@ -328,6 +330,7 @@
       const snap = await api.snapshot()
       status = snap.status
       if (snap.jobs !== null) history = snap.jobs // unchanged: keep the current array
+      if (snap.failures !== null) fileFailures = snap.failures
       if (snap.library !== null) movies = snap.library // unchanged: keep the current array
       error = null
       needsToken = false
@@ -469,23 +472,29 @@
         !isStageRow(j),
     ),
   )
-  // failed work: jobs that FAILED, and DONE jobs whose per-movie outcomes
-  // failed (the engine completed but the work did not — a green DONE must
-  // not hide them)
-  const failedJobs = $derived(
-    history.filter((j) => {
-      if (j.id === null || dismissed.has(j.id)) return false
-      if (j.state === 'failed') return true
-      if (j.state === 'done' && j.kind === 'encode') {
-        const outcomes = (j.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
-        return outcomes.some(isFailedOutcome)
-      }
-      return false
-    })
+  // failed work: the runs that failed as a whole, and every file whose last
+  // failure nothing has settled (the server's list: a run that ends DONE does
+  // not say that a file in it failed)
+  let dismissedFiles = $state<Set<number>>(new Set())
+  const failures = $derived<OpenFailure[]>([
+    ...failedRuns(history, status?.roots ?? [])
+      .filter((job) => job.id !== null && !dismissed.has(job.id))
+      .map((run) => ({ key: `run ${run.id}`, run, error: run.error ?? '' })),
+    ...fileFailures.newest
+      .filter((file) => !dismissedFiles.has(file.id))
+      .map((file) => ({ key: `file ${file.id}`, file, error: file.error })),
+  ])
+  /** Also the files the server does not name: only the newest have a row. */
+  const failureCount = $derived(
+    failures.filter((failure) => failure.run).length +
+      fileFailures.ids.filter((id) => !dismissedFiles.has(id)).length
   )
-  function dismissFailed(id: number | null) {
-    if (id === null) return
-    dismissed = new Set([...dismissed, id])
+  /** Hides one failure, or all of them, until it fails again. */
+  function dismissFailure(failure: OpenFailure | 'all') {
+    const gone = failure === 'all' ? failures : [failure]
+    const files = failure === 'all' ? fileFailures.ids : gone.flatMap((f) => f.file?.id ?? [])
+    dismissed = new Set([...dismissed, ...gone.flatMap((f) => f.run?.id ?? [])])
+    dismissedFiles = new Set([...dismissedFiles, ...files])
   }
   const runningJob = $derived(runningJobs.find((j) => j.state === 'running') ?? null)
   const runningProgress = $derived(runningJob !== null ? fileProgressFor(runningJob.id) : null)
@@ -537,7 +546,7 @@
         >
           <svg class="rail-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">{@html PAGE_ICONS[p]}</svg>
           <span class="rail-label">{PAGE_LABELS[p]}</span>
-          {#if p === 'overview' && showCounts && failedJobs.length > 0}<span class="rail-badge bad mono">{failedJobs.length}</span>{/if}
+          {#if p === 'overview' && showCounts && failureCount > 0}<span class="rail-badge bad mono">{failureCount}</span>{/if}
           {#if p === 'library' && showCounts}<span class="rail-badge mono">{movies.length}</span>{/if}
           {#if p === 'jobs' && showCounts && runningJobs.length > 0}<span class="rail-badge warn mono" title={queueLabel(runningJobs.length)} aria-label={queueLabel(runningJobs.length)}>{runningJobs.length}</span>{/if}
           {#if p === 'retained' && showCounts && retainedFiles.filter((f) => f.present).length > 0}<span class="rail-badge warn mono">
@@ -670,12 +679,13 @@
           missingMovies={page === 'overview' ? missingMovies : NO_MOVIES}
           runningJobs={page === 'overview' ? runningJobs : NO_JOBS}
           runningProgress={page === 'overview' ? runningProgress : null}
-          failedJobs={page === 'overview' ? failedJobs : NO_JOBS}
+          failures={page === 'overview' ? failures : NO_FAILURES}
+          {failureCount}
           scanPaths={page === 'overview' ? scanPaths : NO_PATHS}
           outputDir={page === 'overview' ? outputDir : ''}
           retainedFiles={page === 'overview' ? retainedFiles : NO_RETAINED}
           stale={connectionState === 'stale'}
-          ondismiss={dismissFailed}
+          ondismiss={dismissFailure}
           ongoto={goto}
           onopenmovie={(m) => openDetail(m, 'overview')}
         />

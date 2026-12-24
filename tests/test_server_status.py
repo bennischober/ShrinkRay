@@ -243,6 +243,19 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
             self.assertEqual((body["worker"], body["watcher"]), ("stopped", "stopped"))
             self.assertIs(body["starting"], True)
 
+    def test_the_watched_folders_are_reported(self) -> None:
+        """Issue #799: a run that failed over a folder that is not watched any
+        more needs nobody, and only the server knows the folders. A name that is
+        not valid UTF-8 is escaped, as in a job's payload."""
+        client = TestClient(fast_app)
+        roots = [Path("/films"), Path("/caf\udce9")]
+        with mock.patch.object(app_module, "_allowed_roots", roots):
+            for body in (
+                client.get("/api/status").json(),
+                client.get("/api/snapshot").json()["status"],
+            ):
+                self.assertEqual(body["roots"], [str(roots[0]), str(Path("/caf\\udce9"))])
+
     def test_the_boot_window_is_read_before_the_threads(self) -> None:
         """Round 5, finding 2: the window closes right after both first
         starts. A request straddling that moment must not read the threads
@@ -373,6 +386,10 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.previous_roots = app_module.allowed_roots()
         app_module.allow_roots([self.root])
+        # no app: another test can have left one with a closed database
+        app = mock.patch.object(app_module, "state", None)
+        app.start()
+        self.addCleanup(app.stop)
 
     def tearDown(self) -> None:
         app_module.allow_roots(self.previous_roots)

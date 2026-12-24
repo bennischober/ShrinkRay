@@ -1,5 +1,6 @@
 """Database layer tests. Split from tests/test_shrinkray.py (2026-10-23)."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -488,6 +489,123 @@ class TestDb(unittest.TestCase):
             # nothing (the round-3 finding - the old rule misclassified it)
             self.assertEqual(rows[3]["outcome"], "applied")
             migrated.close()
+
+    def test_migration_v22_to_v23_marks_stage_rows(self):
+        """Issue #799: the stage discriminator arrives with a backfill from
+        the payload's ``pipeline`` marker, so a database that already holds
+        stage rows migrates in place and the retention cap and the history
+        window can trust the column — pre-migration stage rows do not count
+        as real jobs afterwards."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v22.db"
+            connection = sqlite3.connect(db_path)
+            connection.executescript(
+                """
+                CREATE TABLE schema_version (version INTEGER NOT NULL);
+                INSERT INTO schema_version (version) VALUES (22);
+                CREATE TABLE jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                -- a real job: no pipeline marker in its payload
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('scan', '{"paths": ["/m"]}', 'done');
+                -- the per-file stage rows (#602): the marker the readers use
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('decision', '{"paths": ["/m/a.mkv"], "pipeline": "encode"}', 'done');
+                INSERT INTO jobs (kind, payload, state)
+                VALUES ('crf-search', '{"paths": ["/m/b.mkv"], "pipeline": "plan"}', 'running');
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            migrated = db.connect(db_path)
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            self.assertEqual(version["version"], db.SCHEMA_VERSION)
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            self.assertIn("stage", columns)
+            rows = migrated.execute("SELECT id, kind, stage FROM jobs ORDER BY id").fetchall()
+            self.assertEqual(rows[0]["stage"], 0)
+            self.assertEqual(rows[1]["stage"], 1)
+            self.assertEqual(rows[2]["stage"], 1)
+            # the job history is no source for the open failures
+            self.assertEqual(db.open_failures(migrated, 1), ([], []))
+            migrated.close()
+
+    def test_migration_to_v23_marks_the_watchers_older_jobs(self):
+        """Issue #799: without the mark a one-file job from before the upgrade
+        would count as a run, for 100 runs."""
+        stored = ("/m/a.mkv", "/m/tv.2024/b.mkv", "D:\\c.mkv", "D:\\tv.2024\\d.mkv")
+        self.connection.executemany(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES (?, 1, 1, 'x', 'C')",
+            [(path,) for path in stored],
+        )
+        # the last two: the library has lost the file since
+        files = (*stored, "/m/gone.MKV", "\\\\nas\\tv\\gone.ts")
+        folders = (
+            "/m",
+            "/m/tv.2024",
+            "D:\\",
+            "D:\\tv.2024",
+            "/",
+            # not in the table: an empty folder, a share, or a link to the library
+            "/link",
+            "/mnt/v1.0/link",
+            "\\\\nas\\media\\",
+            "\\\\nas\\films.4k\\",
+        )
+        jobs = (
+            *(("encode", {"paths": [path], "quality": True}, True) for path in files),
+            *(("encode", {"paths": [path], "quality": True}, False) for path in folders),
+            ("encode", {"paths": ["/m/a.mkv", "/m2/b.mkv"], "quality": True}, False),
+            ("plan", {"paths": ["/m/a.mkv"], "quality": True}, False),
+            ("encode", {"paths": ["/m/a.mkv"], "pipeline": "encode"}, False),
+            ("encode", {}, False),
+        )
+        self.connection.executemany(
+            "INSERT INTO jobs (kind, payload, state) VALUES (?, ?, 'failed')",
+            [(kind, json.dumps(payload)) for kind, payload, _ in jobs],
+        )
+        self.connection.execute("UPDATE schema_version SET version = 22")
+        self.connection.commit()
+        with contextlib.closing(db.connect(Path(self.tmp.name) / "test.db")) as migrated:
+            rows = migrated.execute("SELECT payload FROM jobs ORDER BY id").fetchall()
+        self.assertEqual(
+            [json.loads(row["payload"]) for row in rows],
+            [{**payload, "watcher": True} if marked else payload for _, payload, marked in jobs],
+        )
+
+    def test_migration_to_v23_completes_after_a_kill_behind_the_new_column(self):
+        """Issue #799: SQLite commits the ALTER on its own, so a kill can leave
+        the stage column without its backfill. The next open finishes it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "killed.db"
+            connection = db.connect(db_path)
+            connection.execute(
+                "INSERT INTO jobs (kind, payload, state) VALUES"
+                """ ('encode', '{"paths": ["/m"]}', 'done'),"""
+                """ ('decision', '{"paths": ["/m/a.mkv"], "pipeline": "encode"}', 'done')"""
+            )
+            connection.execute("UPDATE schema_version SET version = 22")
+            connection.commit()
+            connection.close()
+
+            reopened = db.connect(db_path)
+            rows = reopened.execute("SELECT stage FROM jobs ORDER BY id").fetchall()
+            version = reopened.execute("SELECT version FROM schema_version").fetchone()
+            reopened.close()
+        self.assertEqual([row["stage"] for row in rows], [0, 1])
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
 
     def test_migration_v2_to_v3_absolute_paths(self):
         # v2 database with a relative path => migrated to absolute (or dropped)
@@ -1073,6 +1191,11 @@ class TestDb(unittest.TestCase):
             self.assertEqual(encode["probe_count"], 3)
             self.assertAlmostEqual(encode["probe_seconds"], 30.0)
             self.assertEqual(encode["tool_versions"], "hb=1.9 libvmaf=2.3.1")
+            # the dashboard compares it with the end of the last plan (issue
+            # #799); it reads the snapshot's rows
+            (stored,) = self.connection.execute("SELECT encoded_at FROM encodes").fetchone()
+            (row,) = client.get("/api/snapshot").json()["library"]
+            self.assertEqual((encode["encoded_at"], row["encode"]["encoded_at"]), (stored, stored))
         finally:
             app_module.state.shutdown()
             app_module.state = None
@@ -2261,6 +2384,82 @@ class TestDb(unittest.TestCase):
             body3 = third.json()
             self.assertIsInstance(body3["library"], list)
             self.assertNotEqual(body3["library_etag"], body["library_etag"])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
+    def test_snapshot_and_status_report_running_work_beyond_stage_rows(self):
+        """Issue #799: 300 terminated stage rows crowd every history window,
+        but the running folder job at a low id must still be reported —
+        /api/snapshot's running list and /api/status's queue derive from the
+        queue's live rows, not from the newest-N slice, and the snapshot's
+        jobs window carries the live rows alongside the history."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            queue = app_module.state.queue
+            folder = queue.enqueue(
+                jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/media"]})
+            )
+            running = queue.take_next()
+            self.assertEqual(running.id, folder.id)
+            for i in range(300):
+                row = queue.stage(
+                    jobs.JobKind.CRF_SEARCH,
+                    {"paths": [f"/m/file-{i}.mkv"], "pipeline": "encode"},
+                )
+                queue.finish_stage(row, {"n": i})
+
+            client = TestClient(fast_app)
+            body = client.get("/api/snapshot").json()
+            # the snapshot's running list is its status.queue (read() derives
+            # it from the queue's live rows); the jobs window is top-level
+            running_ids = [j["id"] for j in body["status"]["queue"]]
+            self.assertIn(folder.id, running_ids)
+            # the snapshot's jobs window itself keeps the live rows visible
+            self.assertIn(folder.id, [j["id"] for j in body["jobs"]])
+            status = client.get("/api/status").json()
+            self.assertIn(folder.id, [j["id"] for j in status["queue"]])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
+    def test_a_poll_without_a_change_does_not_read_the_job_results(self):
+        """Issue #799: the kept runs of a large library store many megabytes
+        of results, and the dashboard polls every second while work runs."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            queue = app_module.state.queue
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/m"]}))
+            queue.finish(queue.take_next(), {"outcomes": []})
+            client = TestClient(fast_app)
+            first = client.get("/api/snapshot").json()
+            self.assertEqual([j["result"] for j in first["jobs"]], [{"outcomes": []}])
+            known = {"If-None-Match": first["jobs_etag"]}
+            with patch.object(queue, "all_jobs", side_effect=AssertionError("results read")):
+                again = client.get("/api/snapshot", headers=known).json()
+            self.assertIsNone(again["jobs"])
+            self.assertEqual(again["jobs_etag"], first["jobs_etag"])
+            # a finished job changes the tag, and the list comes again
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"paths": ["/m"]}))
+            queue.finish(queue.take_next(), {})
+            changed = client.get("/api/snapshot", headers=known).json()
+            self.assertEqual(len(changed["jobs"]), 2)
+            # a shorter list is another list
+            known = {"If-None-Match": changed["jobs_etag"]}
+            newest = client.get("/api/snapshot?jobs_limit=1", headers=known).json()
+            self.assertEqual([j["kind"] for j in newest["jobs"]], ["scan"])
         finally:
             app_module.state.shutdown()
             app_module.state = None

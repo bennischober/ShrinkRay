@@ -57,6 +57,7 @@ from shrinkray.server.jobs import (
     JobWorker,
     ProgressBus,
     merge_job_result,
+    servable,
     utc_timestamp,
 )
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
@@ -88,6 +89,10 @@ WATCH_OUTPUT_ENV = "SHRINKRAY_WATCH_OUTPUT"
 # how many times one row may be re-queued after an interruption (issue #622):
 # a crash loop must not repeat forever
 MAX_RESUME_ATTEMPTS = 3
+
+# how many of the open failures the snapshot names, the newest ones (issue #799):
+# in a library that cannot be read, every file fails
+LISTED_FAILURES = 100
 
 _T = TypeVar("_T")
 
@@ -467,8 +472,8 @@ class AppState:
                 check (issue #775 round 29).
         """
         self.db_file = db_file
-        self.db_lock = threading.RLock()
         self.connection = db.connect(db_file)
+        self.db_lock = self.connection.lock
         try:
             self.bus = ProgressBus()
             self.queue = JobQueue(self.connection, bus=self.bus, connection_lock=self.db_lock)
@@ -1098,9 +1103,9 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # it). Applying a change stays at file boundaries: a running encode keeps
     # the settings it started with.
     config_module.refresh_config()
-    running = s.with_lock(
-        lambda c: [j for j in s.queue.all_jobs(limit=10) if j.state.value in ("running", "queued")]
-    )
+    # the queue's live rows, never a filter over the job history (issue #799):
+    # queued_jobs() returns exactly the running and queued ones, oldest first
+    running = s.with_lock(lambda c: s.queue.queued_jobs())
 
     recent_encodes = s.with_lock(_recent_encodes)
     rss = rss_mib()
@@ -1131,6 +1136,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # watcher back; false once both have had their first start
         "starting": starting,
         "database": str(s.db_file),
+        "roots": servable([str(root) for root in _allowed_roots]),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
         # time (issue #631): /api/library is ordered by category/name, so the
@@ -1157,7 +1163,9 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
     """Returns the recent job history, newest first.
 
     Args:
-        limit (int): Maximum number of jobs.
+        limit (int): Maximum number of finished runs, of the watcher's finished
+            one-file jobs, and of finished per-file stage rows; every running
+            and queued row is returned on top (JobQueue.history_window).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1185,6 +1193,20 @@ def get_job(job_id: int, conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return job.to_dict()
 
 
+def _open_failures(connection: sqlite3.Connection) -> dict:
+    """Returns the files whose last failure nothing has settled.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        dict: The ids of all of them, because the dashboard counts those that
+        were not dismissed, and the newest `LISTED_FAILURES` of them.
+    """
+    ids, newest = db.open_failures(connection, LISTED_FAILURES)
+    return {"ids": ids, "newest": [{k: row[k] for k in ("id", "path", "error")} for row in newest]}
+
+
 # response_model=None: the handler returns either a dict payload or a 304
 # Response, which is not a valid Pydantic field type. FastAPI would otherwise
 # try to infer a model from the annotation and refuse to start.
@@ -1203,16 +1225,23 @@ def snapshot(
     while status stays fresh. The jobs fingerprint covers (id, state) of
     the returned window: a job row never mutates except on a state
     transition (result/error are written with the final state), so the
-    pair is a sound change signal. The three individual endpoints remain
+    pair is a sound change signal; and the number and the newest id of the
+    open failures, whose rows are only added and deleted. An older run comes
+    without its per-file results (`result_omitted`, see `JobQueue.all_jobs`);
+    `/api/jobs/{id}` returns them. The three individual endpoints remain
     available (curl, scripts, tests).
 
     Args:
-        jobs_limit (int): Maximum number of jobs in the history.
+        jobs_limit (int): Maximum number of finished runs, of the watcher's
+            finished one-file jobs, and of finished per-file stage rows, in the
+            history; running and queued rows come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:
-        dict: {"status": ..., "jobs": [...] | None, "jobs_etag": str,
-        "library": [...] | None, "library_etag": str}
+        dict: {"status": ..., "jobs": [...] | None, "failures": {...} | None,
+        "jobs_etag": str, "library": [...] | None, "library_etag": str}; the
+        open failures come with the jobs: {"ids": [int], "newest": [{"id",
+        "path", "error"}]}
     """
     import hashlib
 
@@ -1228,10 +1257,27 @@ def snapshot(
 
     s = get_state()
 
+    def tag(prefix: str, value: object) -> str:
+        return '"' + prefix + hashlib.md5(str(value).encode()).hexdigest()[:16] + '"'
+
+    # If-None-Match may carry a list: '"lib-x", "jobs-y"'
+    sent = {t.strip() for t in (if_none_match or "").split(",") if t.strip()}
+
     def read(c: sqlite3.Connection) -> dict:
         """Reads jobs, status and both fingerprints in one pass."""
-        jobs = s.queue.all_jobs(limit=jobs_limit)
-        running = [j for j in jobs if j.state.value in ("running", "queued")]
+        # (id, state) is a sound change signal: a running row never
+        # mutates (live progress is flow on /api/events, the row keeps
+        # result = NULL), and a terminated row is written exactly once
+        # by the state transition itself. The jobs are read only when it
+        # moved, because that reads the results of every listed run. The open
+        # failures are sent with them: a run on the command line can settle one
+        failures = tuple(c.execute("SELECT COUNT(*), MAX(id) FROM failures").fetchone())
+        etag_jobs = tag("jobs-", (s.queue.history_window(limit=jobs_limit), failures))
+        jobs = None if etag_jobs in sent else s.queue.all_jobs(limit=jobs_limit)
+        # the queue's live rows, never a filter over the job history (issue
+        # #799): queued_jobs() returns exactly the running and queued ones,
+        # oldest first
+        running = s.queue.queued_jobs()
         fingerprint = c.execute(
             """
             SELECT COUNT(*), COALESCE(MAX(f.rowid), 0),
@@ -1254,13 +1300,10 @@ def snapshot(
         ).fetchone()
         return {
             "jobs": jobs,
+            "failures": None if jobs is None else _open_failures(c),
+            "jobs_etag": etag_jobs,
             "running": running,
             "fingerprint": tuple(fingerprint),
-            # (id, state) is a sound change signal: a running row never
-            # mutates (live progress is flow on /api/events, the row keeps
-            # result = NULL), and a terminated row is written exactly once
-            # by the state transition itself.
-            "jobs_fp": tuple((j.id, j.state.value) for j in jobs),
             "rss_mib": rss_mib(),
             # the queue outlook's measured pace is the NEWEST encodes by
             # recency, not the library's category/name order (issue #631)
@@ -1269,15 +1312,8 @@ def snapshot(
 
     data = s.with_lock(read)
 
-    def tag(prefix: str, value: object) -> str:
-        return '"' + prefix + hashlib.md5(str(value).encode()).hexdigest()[:16] + '"'
-
     etag_lib = tag("lib-", data["fingerprint"])
-    etag_jobs = tag("jobs-", data["jobs_fp"])
-    # If-None-Match may carry a list: '"lib-x", "jobs-y"'
-    sent = {t.strip() for t in (if_none_match or "").split(",") if t.strip()}
     library_unchanged = etag_lib in sent
-    jobs_unchanged = etag_jobs in sent
     library = None
     if not library_unchanged:
         library = s.with_lock(
@@ -1315,6 +1351,7 @@ def snapshot(
                         # but no surface may count it as an applied encode
                         "outcome": r["outcome"],
                         "outcome_reason": r["outcome_reason"],
+                        "encoded_at": r["encoded_at"],
                     }
                     # the identity rule (issue #647): the LATEST row is the
                     # one judged - an applied row claiming this path whose
@@ -1339,7 +1376,7 @@ def snapshot(
                            e.encode_seconds,
                            e.probe_count, e.probe_seconds, e.tool_versions,
                            e.generation, e.input_bitrate, e.output_bitrate,
-                           e.outcome, e.outcome_reason, e.output_file,
+                           e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                            {_RECLAIMED_COLUMN}
                     {_LIBRARY_FROM}
                     ORDER BY f.category, f.name
@@ -1370,6 +1407,7 @@ def snapshot(
             "worker_error": fatal,
             "starting": starting,
             "database": str(s.db_file),
+            "roots": servable([str(root) for root in _allowed_roots]),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue
             # #631): the library list is category/name-ordered, not recent
@@ -1384,8 +1422,9 @@ def snapshot(
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
         },
-        "jobs": None if jobs_unchanged else [j.to_dict() for j in data["jobs"]],
-        "jobs_etag": etag_jobs,
+        "jobs": None if data["jobs"] is None else [j.to_dict() for j in data["jobs"]],
+        "failures": data["failures"],
+        "jobs_etag": data["jobs_etag"],
         "library": library,
         "library_etag": etag_lib,
     }
@@ -1533,7 +1572,7 @@ def library(
                    f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
-                   e.encode_seconds, e.outcome, e.outcome_reason, e.output_file,
+                   e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                    e.probe_count, e.probe_seconds, e.tool_versions,
                    p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                    p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
@@ -1576,6 +1615,7 @@ def library(
                 # snapshot's library and /api/movie's history carry
                 "outcome": r["outcome"],
                 "outcome_reason": r["outcome_reason"],
+                "encoded_at": r["encoded_at"],
             }
             # the identity rule (issue #647): the LATEST row is the one
             # judged - an applied row claiming this path whose recorded
@@ -1987,11 +2027,32 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
         log(f"swap recovery: '{source}' {outcome}")
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
+        _record_empty_path(Path(source), reason)
     for path, reason in report.unreadable.items():
         log_warning(f"swap recovery skipped '{path}': {reason}")
     for folder, reason in report.held.items():
         log_warning(f"swap recovery left '{folder}' alone: {reason}")
         held.append(Path(folder))
+
+
+def _record_empty_path(source: Path, reason: str) -> None:
+    """Records a file that recovery could not put back as failed (issue #799).
+
+    No run lists a file whose path stands empty, so no job can record it. A
+    file that is there only has a leftover beside it, which the log names.
+
+    Args:
+        source (Path): The library file.
+        reason (str): What stopped the recovery.
+    """
+    if state is None or os.path.lexists(source):
+        return
+    error = f"interrupted swap not recovered: {reason}"
+    try:
+        state.with_lock(lambda c: db.record_failure(c, source, error, path_empty=True))
+    except sqlite3.Error as e:
+        # the walk goes on: the other files still need it
+        log_error(f"swap recovery: the failure of '{source}' could not be recorded: {e}")
 
 
 def _recover_interrupted_swaps(
@@ -2455,6 +2516,8 @@ def run_app(
     # phase 2): loading config.py no longer mutates process state as a side
     # effect
     apply_config(load_config(config_file=config_file))
+    # the watched folders only change with a start
+    state.with_lock(lambda c: db.drop_unwatched_failures(c, _allowed_roots))
     # the resume runs before the worker and before the backlog (issue #622):
     # an interrupted row is re-queued as the first work of this start, with no
     # dependence on app.auto_backlog. It runs before the recovery thread starts,
@@ -2679,7 +2742,8 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         it below the roots' common folder and refuses a target inside any
         of them (issue #775).
         """
-        payload: dict = {"paths": [str(movie)], "quality": True}
+        # `watcher` marks the one-file job for the job history (issue #799)
+        payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
             payload["roots"] = [str(root) for root in roots]

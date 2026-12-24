@@ -997,6 +997,8 @@ def _record_encodes(
                                     ).replaced
                                 bytes_before += result.input_size
                                 if swapped:
+                                    if connection is not None:
+                                        db.clear_failure(connection, movie)
                                     encoded_count += 1
                                     bytes_after += result.output_size
                                 elif (

@@ -434,9 +434,8 @@ export function titleBuckets(
  * what is waiting — never the poll mode, the database path or a count of
  * sources. The operator reads one sentence and knows whether to act.
  *
- * `needYou` counts the jobs holding lost work (a failure, or a swap the
- * operator declined — issue #665); `failed` counts those that failed outright.
- * A failure is named in both the working and the idle branch, and
+ * `needYou` counts the open failures, a declined swap among them (issue #665).
+ * They are named in both the working and the idle branch, and
  * `snapshotPresent: false` (loading or stale) makes no claim about the queue
  * or the watcher — an all-clear is only drawn from a snapshot that is here. */
 export function statusAnswer(input: {
@@ -444,16 +443,10 @@ export function statusAnswer(input: {
   etaSeconds: number | null
   queued: number
   needYou: number
-  failed: number
   watching: boolean
   snapshotPresent: boolean
 }): string {
-  const failure =
-    input.needYou > 0
-      ? input.failed > 0
-        ? `${input.needYou} need you — ${input.failed} failed`
-        : `${input.needYou} need you`
-      : ''
+  const failure = input.needYou > 0 ? `${input.needYou} need you` : ''
   if (input.running) {
     const parts = [`encoding ${input.running.movie ?? 'a file'}`]
     const left = eta(input.etaSeconds)

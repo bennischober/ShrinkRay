@@ -3,6 +3,82 @@ import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { busy, busyCached, busyHistory, huge } from './fixtures/generated.js'
 import { FIXTURES, type Fixture } from './src/lib/fixtures.js'
+import { isStageRow } from './src/lib/format.js'
+
+/** The server's stage-row age window (issue #799): a terminated per-file
+ * stage row is served for this many hours, then it is gone — the same
+ * boundary `STAGE_RETENTION_HOURS` draws in `src/shrinkray/server/jobs.py`.
+ * A literal here, because the mock cannot import the Python constant. */
+const STAGE_RETENTION_HOURS = 24
+
+/** The server's SERVED_RESULT_BYTES, a literal for the same reason. */
+const SERVED_RESULT_BYTES = 512 * 1024
+
+/** The server's `all_jobs` window rule (issue #799), mirrored for the dev
+ * fixtures: finished runs, the watcher's finished one-file jobs and the
+ * finished stage rows inside the age window each get the limit for themselves,
+ * and every running or queued row comes on top — so the running folder job can
+ * never drop out of a page the way it dropped out of the resident app's 100-row
+ * window. A naive first-N slice would reproduce
+ * exactly that crowd-out inside the fixture. An older run comes without its
+ * results once the newer ones of its kind and state hold enough of them. The input is
+ * the fixture's jobs array in any order; the output is newest-id first, every
+ * row once. */
+export function jobsWindow<
+  T extends {
+    id: number | null
+    kind: string
+    state: string
+    payload: Record<string, unknown>
+    finished_at?: string | null
+    result?: unknown
+  },
+>(jobs: readonly T[], limit: number, now: Date = new Date()): (T & { result_omitted: boolean })[] {
+  /** The server writes UTC without a zone (`YYYY-MM-DD HH:MM:SS`); the
+   * fixtures carry ISO. Both are the same instant once the T/Z form parses. */
+  const finishedMs = (job: T): number | null => {
+    const raw = job.finished_at
+    if (!raw) return null
+    const iso = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`
+    const parsed = Date.parse(iso)
+    return Number.isNaN(parsed) ? null : parsed
+  }
+  const cutoff = now.getTime() - STAGE_RETENTION_HOURS * 3600 * 1000
+  const live = (job: T) => job.state === 'running' || job.state === 'queued'
+  const youngStage = (job: T) => {
+    const finished = finishedMs(job)
+    return isStageRow(job) && finished !== null && finished >= cutoff
+  }
+  const fromWatcher = (job: T) => job.payload.watcher != null
+  // the newest `limit` rows of a kind, ranked by id like the server's
+  // ORDER BY id DESC; a non-positive limit is an empty window
+  const newest = (rows: T[]) =>
+    limit > 0 ? rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-limit) : []
+  const windowIds = new Set(
+    [
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && !fromWatcher(job))),
+      ...newest(jobs.filter((job) => !live(job) && !isStageRow(job) && fromWatcher(job))),
+      ...newest(jobs.filter((job) => !live(job) && youngStage(job))),
+    ].map((job) => job.id),
+  )
+  const kept = new Map<number, T>()
+  for (const job of jobs) {
+    const inWindow = job.id !== null && windowIds.has(job.id)
+    if (!live(job) && !inWindow) continue
+    if (job.id !== null) kept.set(job.id, job)
+  }
+  const newerBytes = new Map<string, number>()
+  return [...kept.values()]
+    .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))
+    .map((job) => {
+      const like = `${job.kind} ${job.state} ${isStageRow(job)} ${fromWatcher(job)}`
+      const newer = newerBytes.get(like) ?? 0
+      const size = job.result ? JSON.stringify(job.result).length : 0
+      newerBytes.set(like, newer + size)
+      const omitted = size > 0 && newer >= SERVED_RESULT_BYTES
+      return { ...job, result: omitted ? null : job.result, result_omitted: omitted }
+    })
+}
 
 /** Which fixture key answers which GET route. */
 const ROUTES: Record<string, keyof Fixture> = {
@@ -210,13 +286,18 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         res.setHeader('ETag', libraryTag)
         if (url.pathname === '/api/snapshot') {
           const sent = sentTags(req)
-          res.end(JSON.stringify({
-            status: fixture.status,
-            jobs: sent.has(jobsTag) ? null : fixture.jobs,
-            jobs_etag: jobsTag,
-            library: sent.has(libraryTag) ? null : library,
-            library_etag: libraryTag,
-          }))
+          res.end(
+            JSON.stringify({
+              status: fixture.status,
+              jobs: sent.has(jobsTag)
+                ? null
+                : jobsWindow(fixture.jobs, Number(url.searchParams.get('jobs_limit') ?? 100)),
+              failures: sent.has(jobsTag) ? null : fixture.failures,
+              jobs_etag: jobsTag,
+              library: sent.has(libraryTag) ? null : library,
+              library_etag: libraryTag,
+            }),
+          )
           return
         }
         if (url.pathname === '/api/events') {
@@ -253,6 +334,12 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
             res.end()
             return
           }
+        }
+        // the jobs route answers through the same window rule the resident
+        // app's /api/jobs gets from all_jobs (issue #799)
+        if (url.pathname === '/api/jobs') {
+          res.end(JSON.stringify(jobsWindow(fixture.jobs, Number(url.searchParams.get('limit') ?? 50))))
+          return
         }
         res.end(JSON.stringify(url.pathname === '/api/library' ? library : fixture[key]))
       })

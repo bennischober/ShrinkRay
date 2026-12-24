@@ -277,6 +277,18 @@ def swap_interrupted(source: Path) -> bool:
     )
 
 
+def swap_leftover(source: Path) -> bool:
+    """Tells whether a kept original or a staging copy stands beside a source.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when a source whose path is empty may still be put back.
+    """
+    return os.path.lexists(retained_path_for(source)) or os.path.lexists(staging_path_for(source))
+
+
 def staging_only(source: Path) -> bool:
     """Tells whether a source's path is empty with only its staging copy left.
 

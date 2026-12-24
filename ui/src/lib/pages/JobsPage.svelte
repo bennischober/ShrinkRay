@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { humanizeError, failedOutcomeNote, type Job, type JobOutcome, type Movie } from '../api'
+  import { api, humanizeError, failedOutcomeNote, type Job, type JobOutcome, type Movie } from '../api'
   import { bytes, crf, duration, eta, groupJobs, isStageRow, kindWord, reasonText, relative, resultSummary, span, stateWord, timeColumns, vmaf } from '../format'
   import { fileProgressFor, progressEta } from '../progress.svelte'
   import EmptyState from '../components/EmptyState.svelte'
@@ -49,6 +49,28 @@
     const el = document.querySelector<HTMLElement>(`.entry[data-job-id="${id}"]`)
     el?.scrollIntoView({ block: 'center' })
   })
+
+  // the per-file results of older runs, which the list leaves out: loaded while
+  // the row is open, and kept per end of a run, because a run that was stopped
+  // and resumed ends again with other results
+  let loadedResults = $state<Record<string, Job['result']>>({})
+  let loadErrors = $state<Record<string, string>>({})
+  const loading = new Set<string>()
+  const endOf = (j: Job) => `${j.id} ${j.finished_at}`
+  const entries = $derived(
+    history.map((j) => (endOf(j) in loadedResults ? { ...j, result: loadedResults[endOf(j)] } : j)),
+  )
+  const unloaded = (j: Job) => j.result_omitted === true && j.result === null
+  async function loadResult(id: number, end: string) {
+    loading.add(end)
+    try {
+      loadedResults[end] = (await api.job(id)).result
+    } catch (e) {
+      loadErrors[end] = e instanceof Error ? e.message : String(e)
+    } finally {
+      loading.delete(end)
+    }
+  }
 
   const progress = (job: Job) => fileProgressFor(job.id)
 
@@ -109,6 +131,8 @@
    * control, so the dashboard renders no RETRY). The helper
    * lives in api.ts (shared with the detail trail). */
   function stateClass(job: Job): string {
+    // failed work may be in the results that are not loaded yet
+    if (job.state === 'done' && unloaded(job)) return 'dim'
     if (job.state === 'done') {
       // a DONE with failed outcomes is a warning, not a confirmation —
       // teal would say "clean" while the row says PARTIAL
@@ -120,13 +144,24 @@
 
   // expandable detail (payload + result JSON)
   let expanded = $state<Set<number>>(new Set())
-  function toggleExpand(id: number | null) {
-    if (id === null) return
+  function toggleExpand(job: Job) {
+    if (job.id === null) return
     const next = new Set(expanded)
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
+    if (next.has(job.id)) next.delete(job.id)
+    else {
+      next.add(job.id)
+      delete loadErrors[endOf(job)] // opening the row again tries again
+    }
     expanded = next
   }
+  // not in toggleExpand: a run can become an older one while its row is open
+  $effect(() => {
+    for (const j of entries) {
+      if (j.id === null || !unloaded(j) || !expanded.has(j.id)) continue
+      const end = endOf(j)
+      if (!loading.has(end) && !(end in loadErrors)) void loadResult(j.id, end)
+    }
+  })
   const expandedJobs = $derived(history.filter((j) => j.id !== null && expanded.has(j.id)))
 
   // kind/state filter: 19 entries and 6 failures made the scan manual
@@ -164,8 +199,11 @@
     ((j.result as { errors?: string[] } | null)?.errors ?? [])
 
   const filteredHistory = $derived(
-    history.filter((j) => {
+    entries.filter((j) => {
       if (kindFilter !== 'all' && j.kind !== kindFilter) return false
+      // a run listed without its results can be either, so both filters keep
+      // it, also once they are loaded: an opened row must not vanish
+      if (j.state === 'done' && j.result_omitted && ['partial', 'done'].includes(stateFilter)) return true
       if (stateFilter === 'partial') return isPartial(j)
       // "done" means clean-done: a DONE with failed outcomes is its own
       // partial state (round-6: the done filter hid the failures it held)
@@ -184,14 +222,19 @@
   const groups = $derived(groupJobs(filteredHistory.filter((j) => !isStageRow(j))))
   const activeRows = $derived([...groups.running, ...groups.queued])
   const pastRows = $derived(groups.history)
+  // the header and the empty states go by what the page renders (issue #799),
+  // never by the payload: it carries stage rows too, and counting those read
+  // "55 of 55 entries" above twelve visible rows
+  const shownRows = $derived(activeRows.length + pastRows.length)
+  const totalRows = $derived(history.filter((j) => !isStageRow(j)).length)
 </script>
 
 <div class="page page-in">
   <PageHeader
     title="Jobs"
-    description={`${filteredHistory.length} of ${history.length} entries · the full audit trail${history.length !== filteredHistory.length ? ` · stage rows are the running job's own work, not jobs` : ''}`}
+    description={`${shownRows} of ${totalRows} entries · the full audit trail`}
   >
-    {#if history.length > 0}
+    {#if totalRows > 0}
       <div class="filters">
         <select class="mono" bind:value={kindFilter} aria-label="Filter by kind">
           <option value="all">all kinds</option>
@@ -216,9 +259,9 @@
     {/if}
   </PageHeader>
 
-  {#if history.length === 0}
+  {#if totalRows === 0}
     <EmptyState title="No jobs yet" hint="the resident app fills this page as it works" />
-  {:else if filteredHistory.length === 0}
+  {:else if shownRows === 0}
     <EmptyState title="No entries match this filter" hint="clear a filter to see the rest of the trail" />
   {:else}
     {#snippet jobRow(job: Job)}
@@ -247,7 +290,7 @@
             <span class="when" title={job.started_at ?? 'not started yet'}>{cols.started ? relative(job.started_at) : ''}</span>
             <span class="dur" data-work-duration title={job.state === 'running' ? 'the shared running-work ETA, same words as the summary' : undefined}>{cols.duration ? span(job.started_at, job.finished_at) : job.state === 'running' ? (eta(progressEta(progress(job))) || '…') : ''}</span>
             <span class="ops">
-              <button class="mini" onclick={() => toggleExpand(job.id)} aria-expanded={job.id !== null && expanded.has(job.id)}>
+              <button class="mini" onclick={() => toggleExpand(job)} aria-expanded={job.id !== null && expanded.has(job.id)}>
                 {job.id !== null && expanded.has(job.id) ? 'HIDE' : 'DETAIL'}
               </button>
             </span>
@@ -273,6 +316,8 @@
             <WorkProgress progress={p} {stale} detail {targetVmaf} sourceBytes={movies.find((m) => m.path === p?.path)?.size ?? null} />
           {:else if job.state === 'queued' && queuedNote(job)}
             <div class="mono dim note">{queuedNote(job)}</div>
+          {:else if unloaded(job) && !job.error}
+            <div class="mono dim note">per-file results are not in this list; DETAIL loads them</div>
           {:else if job.state === 'done' && failedOutcomeNote(job)}
             {@const note = failedOutcomeNote(job)}
             <div class="mono error">
@@ -288,11 +333,22 @@
 
           {#if job.id !== null && expanded.has(job.id)}
             <div class="detail">
+              {#if unloaded(job)}
+                <div class="d-block">
+                  <span class="legend">WHAT IT DID</span>
+                  {#if loadErrors[endOf(job)]}
+                    <div class="mono error">the per-file results could not be loaded: {loadErrors[endOf(job)]}</div>
+                  {:else}
+                    <div class="mono dim">loading the per-file results…</div>
+                  {/if}
+                </div>
+              {/if}
               {#if outcomesOf(job).length > 0}
                 <div class="d-block">
                   <span class="legend">WHAT IT DID</span>
                   <div class="d-table">
-                    {#each outcomesOf(job) as o (o.movie)}
+                    <!-- no key: files in different folders can share a name -->
+                    {#each outcomesOf(job) as o}
                       <div class="d-row mono">
                         <span class="d-file" title={o.movie}>{o.movie}</span>
                         <span class="d-state">{stateWord(o.state)}</span>
@@ -340,7 +396,7 @@
                    a disclosure, for bug reports, not in the operator's way -->
               <details class="d-block">
                 <summary class="legend">TECHNICAL DETAILS</summary>
-                <pre class="mono">{JSON.stringify({ payload: job.payload, result: job.result }, null, 2)}</pre>
+                <pre class="mono">{JSON.stringify({ payload: job.payload, result: unloaded(job) ? 'not loaded' : job.result }, null, 2)}</pre>
               </details>
             </div>
           {/if}

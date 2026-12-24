@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import stat
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,6 +139,7 @@ def swap_encode_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
+    on_placed: Callable[[], None] | None = None,
 ) -> SwapOutcome:
     """Swaps a verified encode into the source's path, retaining the original.
 
@@ -174,6 +175,9 @@ def swap_encode_into_place(
             Compared strictly, like `engine.identity.ensure_unchanged`; the
             1 s tolerance in `db.py` belongs to the plan cache's fingerprint,
             a different mechanism.
+        on_placed: Called once the output stands in the source's path. What
+            follows can still raise (the ledger write), which says nothing
+            about the encode any more.
 
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
@@ -199,6 +203,8 @@ def swap_encode_into_place(
         log_error(f"Not replacing '{source.name}': {error}")
         _encode_discarded(connection, encode_id, str(error))
         return SwapOutcome(replaced=False, reason=str(error))
+    if on_placed is not None:
+        on_placed()
     if connection is not None:
         db.add_retained(
             connection,
@@ -345,6 +351,7 @@ def record_plan(
     """
     row = db.get_file_by_path(connection, movie)
     if row is None:
+        db.clear_failure(connection, movie, planned=True)
         return None
     stat = movie.stat()
     run_mtime = getattr(result, "input_mtime", None)
@@ -380,7 +387,7 @@ def record_plan(
         # a duck-typed result without the #436 field (the tests' SimpleNamespace
         # fakes): the commit-time stat is the only identity available
         run_mtime = stat.st_mtime
-    return db.save_plan(
+    plan_id = db.save_plan(
         connection,
         row["id"],
         result.chosen_crf,
@@ -408,6 +415,9 @@ def record_plan(
         result.vmaf_recipe or "",
         result.min_saving_percent,
     )
+    # the record first: a kill in between leaves the failure listed
+    db.clear_failure(connection, movie, planned=True)
+    return plan_id
 
 
 def save_encode(
@@ -543,6 +553,7 @@ def save_skip(
     """
     file_id = ensure_file_row(connection, movie)
     db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
+    db.clear_failure(connection, movie)
 
 
 def library_root_of(roots: list[Path]) -> Path:
@@ -850,6 +861,10 @@ class TargetOccupied(Exception):
     """The mirrored output path holds a file this job must not write over."""
 
 
+class PartialStuck(TargetOccupied):
+    """What an interrupted run left in the output's place cannot be removed."""
+
+
 def _source_change(encode: sqlite3.Row, movie: Path) -> str | None:
     """How the source differs from the one an encode was made from.
 
@@ -1154,8 +1169,8 @@ def claim_target(
         overwrite (bool): The explicit opt-in to replace an earlier output.
 
     Raises:
-        TargetOccupied: `target` holds a file this job must not replace, or
-            the stale partial cannot be removed.
+        TargetOccupied: `target` holds a file this job must not replace.
+        PartialStuck: The stale partial cannot be removed.
     """
     reason = (_overwrite_refusal if overwrite else occupied_reason)(connection, movie, target)
     if reason is not None:
@@ -1174,7 +1189,8 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
         target (Path): The mirrored output path.
 
     Raises:
-        TargetOccupied: The stale partial cannot be removed, or must not be.
+        TargetOccupied: The source is gone, so the partial stays.
+        PartialStuck: The stale partial cannot be removed.
     """
     partial = partial_output_path(target)
     if os.path.lexists(partial):
@@ -1186,7 +1202,7 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
         try:
             partial.unlink()
         except OSError as e:
-            raise TargetOccupied(
+            raise PartialStuck(
                 f"the interrupted partial output '{partial}' cannot be removed: {e}"
             ) from e
         log(f"Removed the interrupted partial output '{partial}'")
@@ -1239,6 +1255,7 @@ def publish_output(
     error: str | None,
     input_size: int | None,
     input_mtime: float | None,
+    on_placed: Callable[[], None] | None = None,
 ) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
@@ -1273,6 +1290,9 @@ def publish_output(
         error (str | None): The verification finding of the encode.
         input_size (int | None): The source's size in the run identity.
         input_mtime (float | None): The source's mtime in the run identity.
+        on_placed (Callable[[], None] | None): Called once the output stands at
+            `target`. The record that follows can still raise, which says
+            nothing about the encode any more.
 
     Returns:
         str | None: None once the output stands at `target`; otherwise which
@@ -1286,6 +1306,8 @@ def publish_output(
     """
 
     def complete() -> None:
+        if on_placed is not None:
+            on_placed()
         if connection is not None and encode_id is not None:
             db.complete_encode(connection, encode_id, str(target.resolve()))
 

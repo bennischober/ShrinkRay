@@ -1,15 +1,20 @@
+<script module lang="ts">
+  /** A row of the failures panel: a run that failed as a whole, or a file. */
+  export interface OpenFailure {
+    key: string
+    run?: Job
+    file?: FileFailure
+    error: string
+  }
+</script>
+
 <script lang="ts">
-  import { humanizeError, isFailedOutcome, jobPaths, type Movie, type Status, type Job, type RetainedFile } from '../api'
+  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type FileFailure, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
   import WorkProgress from '../components/WorkProgress.svelte'
   import { progressEta, type FileProgressView } from '../progress.svelte'
-
-  /** Path equality that survives separator and case differences. */
-  function pathEq(a: string, b: string): boolean {
-    return a.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase() === b.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
-  }
 
   let {
     movies,
@@ -21,7 +26,8 @@
     missingMovies,
     runningJobs,
     runningProgress = null,
-    failedJobs,
+    failures,
+    failureCount,
     scanPaths,
     outputDir,
     retainedFiles = [],
@@ -40,7 +46,9 @@
     runningJobs: Job[]
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
-    failedJobs: Job[]
+    failures: OpenFailure[]
+    /** how many there are: the server names the newest files only */
+    failureCount: number
     scanPaths: string[]
     outputDir: string
     /** the retention ledger's rows (App.svelte) — the panel totals the
@@ -49,7 +57,7 @@
     /** The shell's data is no longer current, so no time is derived from the
      * clock and nothing that moves keeps moving (issue #629). */
     stale?: boolean
-    ondismiss: (id: number | null) => void
+    ondismiss: (failure: OpenFailure | 'all') => void
     ongoto: (page: 'overview' | 'library' | 'jobs' | 'config' | 'retained') => void
     onopenmovie: (movie: Movie) => void
   } = $props()
@@ -160,6 +168,7 @@
   // reveals the rest inline — a "more →" that jumps to the library left
   // the chart literally cut off (round-6, user report)
   let showAllCats = $state(false)
+  let showAllFailures = $state(false)
   // issue #633: a category that holds one title is that title's own file
   // size, not a category — the panel only earns its place where a category
   // actually groups several titles
@@ -188,40 +197,55 @@
   const planTargetVmaf = $derived(
     typeof lastPlan?.payload?.target_vmaf === 'number' ? lastPlan.payload.target_vmaf : targetVmaf
   )
-  /** A plan entry whose movie has an encode row is history, not a queue:
-   * the prediction was overtaken by a measurement (the console must not
-   * present "1 to encode" for titles that already encoded). */
-  const alreadyEncoded = (movie: string) =>
-    movies.some(
-      (m) =>
-        m.path.replace(/[\\/]/g, '').toLowerCase().endsWith(movie.replace(/[\\/]/g, '').toLowerCase()) &&
-        m.encode != null &&
-        // a discarded attempt is not an encode (issue #625): the title is
-        // still open, the prediction was never realised; neither is a skip
-        // record, whose preset says skipped (…) because nothing was written
-        // (issue #630, case 6)
-        m.encode.outcome !== 'discarded' &&
-        !(m.encode.preset ?? '').startsWith('skipped')
-    )
-  /** The library record for a plan entry (path-suffix join, plan entries
-   * store bare filenames) — the measured truth an ENCODED row shows. */
-  const movieFor = (movie: string) =>
-    movies.find(
-      (m) =>
-        m.path.replace(/[\\/]/g, '').toLowerCase().endsWith(movie.replace(/[\\/]/g, '').toLowerCase())
-    )
+  /** A discarded attempt is not an encode (issue #625): the title is still
+   * open, the prediction was never realised; neither is a skip record, whose
+   * preset says skipped (…) because nothing was written (issue #630, case 6). */
+  const isEncoded = (m: Movie) =>
+    m.encode != null &&
+    m.encode.outcome !== 'discarded' &&
+    !(m.encode.preset ?? '').startsWith('skipped')
+  const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
+  /** One pass over the library, not one for every failure. */
+  const byPath = $derived(new Map(movies.map((m) => [pathKey(m.path), m])))
+  /** The library by file name, all a plan entry stores: titles that share one
+   * count as one here. Built once per library, because a search per entry
+   * blocks the tab for seconds on thousands of titles (issue #799). */
+  const byFile = $derived.by(() => {
+    const files = new Map<string, { first: Movie; encoded?: Movie }>()
+    for (const m of movies) {
+      const key = fileKey(m.path)
+      const known = files.get(key) ?? { first: m }
+      // the newest encode, when titles share the name
+      if (isEncoded(m) && (m.encode?.encoded_at ?? '') >= (known.encoded?.encode?.encoded_at ?? '')) {
+        known.encoded = m
+      }
+      files.set(key, known)
+    }
+    return files
+  })
+  /** The encoded title of a plan entry. The entry is history then, not a
+   * queue: the prediction was overtaken by a measurement (the console must not
+   * present "1 to encode" for titles that already encoded). A planned skip is
+   * overtaken only by an encode that came after the plan: an earlier one in
+   * place is the reason for the skip. */
+  const encodedFor = (entry: PlanEntry) => {
+    const title = byFile.get(fileKey(entry.movie))?.encoded
+    const planned = lastPlan?.finished_at ?? ''
+    if (entry.state === 'skip' && (title?.encode?.encoded_at ?? planned) < planned) return undefined
+    return title
+  }
   /** Plan age in honest units — a stale plan must say so. */
   const planAge = $derived.by(() => {
     if (!lastPlan?.finished_at) return ''
     return `finished ${relative(lastPlan.finished_at)}`
   })
-  /** Head summary in real terms: what happened SINCE the plan ran. */
+  /** Head summary in real terms: what has become of the plan. */
   const planSummary = $derived.by(() => {
-    const encoded = planEntries.filter((p) => alreadyEncoded(p.movie)).length
-    const open = planEntries.filter((p) => p.state === 'encode' && !alreadyEncoded(p.movie)).length
-    const skipped = planEntries.filter((p) => p.state === 'skip' && !alreadyEncoded(p.movie)).length
+    const encoded = planEntries.filter((p) => encodedFor(p)).length
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p)).length
+    const skipped = planEntries.filter((p) => p.state === 'skip' && !encodedFor(p)).length
     const parts: string[] = []
-    if (encoded > 0) parts.push(`${encoded} encoded since`)
+    if (encoded > 0) parts.push(`${encoded} encoded`)
     if (open > 0) parts.push(`${open} to encode`)
     if (skipped > 0) parts.push(`${skipped} skipped`)
     return parts.join(' · ')
@@ -239,7 +263,7 @@
   const reclaimable = $derived.by(() => {
     if (planEntries.length === 0) return null
     // open titles = plan said "encode" and reality has not overtaken it
-    const open = planEntries.filter((p) => p.state === 'encode' && !alreadyEncoded(p.movie))
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p))
     if (open.length === 0) return null
     // predicted savings per open title: saved_percent × its library size.
     // When the library join fails (suffix collisions) or size is unknown,
@@ -254,7 +278,7 @@
         unmeasured += 1
         return sum
       }
-      const m = movieFor(p.movie)
+      const m = byFile.get(fileKey(p.movie))?.first
       const sizeGb = m?.size != null && m.size > 0 ? m.size / 1024 ** 3 : p.estimated_size != null && pct < 100 ? p.estimated_size / (1 - pct / 100) / 1024 ** 3 : 0
       if (sizeGb === 0) {
         unmeasured += 1
@@ -269,7 +293,7 @@
   // ── resident-memory sparkline: the app watching itself ──
 
   /** The fail-row error currently expanded (one at a time). */
-  let expandedErr = $state<number | null>(null)</script>
+  let expandedErr = $state<string | null>(null)</script>
 
 <div class="page page-in">
   <PageHeader title="Overview" description={`The library at a glance · VMAF target ${targetVmaf}`} />
@@ -281,8 +305,7 @@
       running: runningJob ? { movie: runningProgress?.movie ?? null } : null,
       etaSeconds: progressEta(runningProgress),
       queued: status?.queue?.filter((j) => j.state === 'queued').length ?? 0,
-      needYou: failedJobs.length,
-      failed: failedJobs.filter((j) => j.state === 'failed').length,
+      needYou: failureCount,
       watching: status?.watcher === 'running',
       // stale data is not a snapshot of the queue's current state (issue #633)
       snapshotPresent: status != null && !stale,
@@ -362,42 +385,51 @@
       <div class="panel-head">
         <span class="legend">ATTENTION — FAILURES</span>
         <span class="head-tools">
-          {#if failedJobs.length > 1}<button class="link legend" onclick={() => failedJobs.forEach((j) => ondismiss(j.id))} aria-label="Dismiss all {failedJobs.length} failed jobs from the overview">DISMISS ALL</button>{/if}
-          {#if failedJobs.length > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
+          {#if failureCount > 1}<button class="link legend" onclick={() => ondismiss('all')} aria-label="Dismiss all {failureCount} failures from the overview">DISMISS ALL</button>{/if}
+          {#if failureCount > 0}<button class="nav-link" onclick={() => ongoto('jobs')}>JOBS →</button>{/if}
         </span>
       </div>
-      {#if failedJobs.length === 0}
-        <div class="dim pad">nothing failed — the last runs are clean</div>
+      {#if failureCount === 0}
+        <div class="dim pad">no open failures</div>
       {:else}
-        {#each failedJobs.slice(0, 4) as job, i (job.id)}
-          {@const failedOutcome = (job.result as { outcomes?: { state: string; error?: string }[] } | null)?.outcomes?.find((o) => o.state === 'failed')}
-          {@const rawErr = job.error ?? failedOutcome?.error ?? ''}
-          {@const errText = rawErr ? humanizeError(null, rawErr) : ''}
-          {@const target = movies.find((m) => jobPaths(job).some((jp) => pathEq(m.path, jp)))}
+        {#each showAllFailures ? failures : failures.slice(0, 4) as failure (failure.key)}
+          {@const { run, file } = failure}
+          {@const name = file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
+          {@const errText = failure.error ? humanizeError(null, failure.error) : ''}
+          {@const target = file && byPath.get(pathKey(file.path))}
           <div class="fail-row">
-            <span class="mono bad">#{job.id} {kindWord(job.kind)}</span>
-            <!-- the error is the diagnosis: a long one becomes a button that
-                 expands inline, so keyboard users can actually read it -->
-            {#if errText.length > 60}
-              <button
-                class="mono dim err err-expandable"
-                onclick={() => (expandedErr = expandedErr === job.id ? null : job.id)}
-                aria-expanded={expandedErr === job.id}
-                title={errText}
-              >
-                {errText}
-              </button>
-            {:else}
-              <span class="mono dim err">{errText}</span>
-            {/if}
+            <div class="fail-text">
+              <!-- files in different folders can share a name -->
+              <span class="mono bad" title={file?.path}>{name}</span>
+              <!-- the error is the diagnosis: a long one becomes a button that
+                   expands inline, so keyboard users can actually read it -->
+              {#if errText.length > 60}
+                <button
+                  class="mono dim err err-expandable"
+                  onclick={() => (expandedErr = expandedErr === failure.key ? null : failure.key)}
+                  aria-expanded={expandedErr === failure.key}
+                  title={errText}
+                >
+                  {errText}
+                </button>
+              {:else}
+                <span class="mono dim err">{errText}</span>
+              {/if}
+            </div>
             {#if target}
               <button class="link mono" onclick={() => onopenmovie(target)} aria-label="Open details for {target.name}">DETAILS</button>
             {/if}
-            <button class="link mono" onclick={() => ondismiss(job.id)} aria-label="Dismiss failed job #{job.id} from the overview">DISMISS</button>
+            <button class="link mono" onclick={() => ondismiss(failure)} aria-label="Dismiss the failure of {name} from the overview">DISMISS</button>
           </div>
         {/each}
-        {#if failedJobs.length > 4}
-          <button class="link legend more" onclick={() => ongoto('jobs')}>{failedJobs.length - 4} more →</button>
+        <!-- in the panel, not on the Jobs page: a failure outlives its job -->
+        {#if failures.length > 4}
+          <button class="link legend more" onclick={() => (showAllFailures = !showAllFailures)} aria-expanded={showAllFailures}>
+            {showAllFailures ? 'SHOW LESS' : `SHOW ${failures.length - 4} MORE`}
+          </button>
+        {/if}
+        {#if failureCount > failures.length}
+          <div class="dim pad">not named here: {failureCount - failures.length} older</div>
         {/if}
       {/if}
     </section>
@@ -549,9 +581,10 @@
           <span class="p-num">SAVED</span>
           <span class="p-reason"></span>
         </div>
-        {#each planEntries.slice(0, 8) as entry (entry.movie)}
-          {@const done = alreadyEncoded(entry.movie)}
-          {@const rec = done ? movieFor(entry.movie)?.encode : null}
+        <!-- no key: files in different folders can share a name -->
+        {#each planEntries.slice(0, 8) as entry}
+          {@const rec = encodedFor(entry)?.encode}
+          {@const done = rec != null}
           {@const plannedCrf = entry.crf ?? null}
           {@const crfDelta = rec?.crf != null && plannedCrf != null ? rec.crf - plannedCrf : null}
           {@const plannedSaved = entry.saved_percent ?? null}
@@ -836,6 +869,11 @@
     font-size: var(--fs-data);
   }
   .fail-row:last-of-type { border-bottom: none; }
+  /* the error below the name: a file name is long enough to leave it no room
+     beside it */
+  .fail-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .fail-text .bad { overflow-wrap: anywhere; }
+  .fail-text .err { flex: none; }
   .err { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   /* long diagnoses must wrap when the grid collapses to one column — the
      nowrap ellipsis only works above the 640px breakpoint (round-6 P1) */

@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import sqlite3
 import stat
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
-SCHEMA_VERSION = 22
+from shrinkray.logger import log_error
+from shrinkray.replace import swap_leftover
+
+SCHEMA_VERSION = 23
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -51,6 +58,19 @@ CREATE TABLE IF NOT EXISTS files (
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
+
+CREATE TABLE IF NOT EXISTS failures (
+    -- a new failure of the file replaces its row and gets a new id
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    error TEXT NOT NULL,
+    -- an encode of the file has failed, which a plan does not settle
+    encode_failed INTEGER NOT NULL,
+    -- the failure is that the file's path stands empty, until it is filled again
+    path_empty INTEGER NOT NULL,
+    -- the scans in a row that did not find the file (prune_missing)
+    missing_scans INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS encodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,7 +184,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     started_at TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    stage INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS probe_cache (
@@ -466,6 +487,52 @@ MIGRATIONS = {
         "UPDATE encodes SET outcome = 'discarded' "
         "WHERE output_file IS NULL AND source_file IS NOT NULL AND outcome = 'applied'",
     ],
+    23: [
+        # the per-file stage rows (#602) need a real discriminator (issue
+        # #799): the payload's ``pipeline`` marker is how the UI and the
+        # resume path tell a stage row from a job, but the retention cap and
+        # the history window must not count stage rows against real jobs.
+        # Old rows are backfilled from the same marker the readers use today,
+        # so pre-migration stage rows are excluded from both limits too. The
+        # column is appended at the end, exactly where ALTER TABLE puts it.
+        "ALTER TABLE jobs ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
+        "UPDATE jobs SET stage = 1 WHERE json_extract(payload, '$.pipeline') IS NOT NULL",
+        # the watcher marks its one-file jobs from now on. The older ones are the
+        # encode jobs whose one path ends in a file extension and has no file of
+        # the library below it. Asked of the name first, because the library can
+        # be a link: its files are stored under their real paths. ('0' and ']'
+        # follow '/' and '\\', so the ranges hold what is below the path.)
+        """
+        UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true'))
+        WHERE kind = 'encode' AND stage = 0 AND json_array_length(payload, '$.paths') = 1
+        AND rtrim(
+            lower(json_extract(payload, '$.paths[0]')), 'abcdefghijklmnopqrstuvwxyz0123456789'
+        ) LIKE '%.'
+        AND NOT EXISTS (
+            SELECT 1 FROM files
+            WHERE path > json_extract(payload, '$.paths[0]') || '/'
+              AND path < json_extract(payload, '$.paths[0]') || '0'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM files
+            WHERE path > json_extract(payload, '$.paths[0]') || '\\'
+              AND path < json_extract(payload, '$.paths[0]') || ']'
+        )
+        """,
+        # the dashboard's open failures: the job history cannot say them,
+        # because it is pruned and names files without their folder. For the
+        # same reason the table starts empty
+        """
+        CREATE TABLE IF NOT EXISTS failures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            error TEXT NOT NULL,
+            encode_failed INTEGER NOT NULL,
+            path_empty INTEGER NOT NULL,
+            missing_scans INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+    ],
 }
 
 
@@ -625,7 +692,20 @@ class PruneResult:
     mass: bool = False
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+class SharedConnection(sqlite3.Connection):
+    """A connection with the lock that its threads hold while they use it.
+
+    In the resident app the routes, the queue and the worker share one
+    connection, and without the lock their transactions mix (issue #649).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Opens the connection, with the arguments of `sqlite3.connect`."""
+        super().__init__(*args, **kwargs)
+        self.lock = threading.RLock()
+
+
+def connect(db_path: Path) -> SharedConnection:
     """Opens a connection to the database and ensures the schema.
 
     The connection is usable from any thread (check_same_thread=False) and
@@ -637,9 +717,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
         db_path (Path): Path of the sqlite database file.
 
     Returns:
-        sqlite3.Connection: The connection (row_factory set to sqlite3.Row).
+        SharedConnection: The connection (row_factory set to sqlite3.Row).
     """
-    connection = sqlite3.connect(db_path, check_same_thread=False)
+    connection = sqlite3.connect(db_path, check_same_thread=False, factory=SharedConnection)
     # the caller only owns the connection once it is returned: a schema or
     # migration failure must not leave it to the garbage collector (issue #480)
     try:
@@ -1132,6 +1212,154 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
     return {row["path"]: row for row in rows}
 
 
+@contextlib.contextmanager
+def _failure_write(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commits a write to the failure table, or rolls it back.
+
+    The worker writes here while the routes and the watcher's enqueue use the
+    same connection, so the write holds their lock. A refused write must not
+    leave its transaction open: it would keep the next read's snapshot, and every
+    later write on the connection would fail at once, for as long as the server
+    runs (issue #660).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+    """
+    lock = connection.lock if isinstance(connection, SharedConnection) else contextlib.nullcontext()
+    with lock, connection:
+        yield
+
+
+def _storable(path: str) -> str | None:
+    """The path, or None when its name is not valid UTF-8: sqlite takes no such text."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return path
+
+
+def record_failure(
+    connection: sqlite3.Connection,
+    path: Path,
+    error: str,
+    *,
+    encode_failed: bool = False,
+    path_empty: bool = False,
+) -> None:
+    """Records that a file failed, in place of its earlier failure (issue #799).
+
+    It stays open until something is decided about the file (`clear_failure`)
+    or the file is gone (`prune_missing`, and the watcher's passes). A file
+    whose name is not valid UTF-8 has no place in the database, so its failure
+    is only logged: it must not end the run that reports it.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+        error (str): What went wrong.
+        encode_failed (bool): An encode of the file failed, not a decision
+            about it. That stays so when a decision fails afterwards.
+        path_empty (bool): An interrupted swap left the path empty. The failure
+            is over once something puts the file back, unless an encode of the
+            file had failed before.
+    """
+    # not Path.resolve: it raises for a link to itself before Python 3.13
+    resolved = os.path.realpath(path)
+    if _storable(resolved) is None:
+        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        return
+    with _failure_write(connection):
+        connection.execute(
+            "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
+            "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
+            (
+                resolved,
+                # it can name another file, whose name is not valid UTF-8
+                error.encode("utf-8", "backslashreplace").decode(),
+                encode_failed,
+                resolved,
+                path_empty,
+            ),
+        )
+
+
+def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
+    """Drops a file's open failure, because something was decided about it.
+
+    The failure of a linked file stands under its target, or under the link's
+    own path when that was empty at the time (an interrupted swap).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file. A swap puts a file in the place of a link,
+            so afterwards this must be the path as it resolved before.
+        planned (bool): Only a plan was made, which says nothing about an
+            encode that failed.
+    """
+    paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
+    with _failure_write(connection):
+        settled = connection.execute(
+            "SELECT id FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
+            (*map(_storable, paths), planned),
+        ).fetchall()
+        # mostly none: a run over a finished library asks for every file, and a
+        # DELETE takes the write lock for nothing
+        for row in settled:
+            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
+
+
+def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
+    """Drops one open failure, because its file is gone, or back.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        failure_id (int): The failure's id. Not the file's path, which can lead
+            elsewhere by now.
+    """
+    with _failure_write(connection):
+        connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
+
+
+def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -> None:
+    """Drops the open failures of files outside the watched folders (issue #799).
+
+    Nothing decides about such a file again, and its path can lead nowhere: the
+    operator moved the library, or watches other folders now. A link in the
+    library can lead out of it, too; the failure of such a file is back when the
+    file fails again.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        roots (list[Path]): The watched folders, resolved.
+    """
+    with _failure_write(connection):
+        for row in connection.execute("SELECT id, path FROM failures").fetchall():
+            if not any(_is_below(row["path"], str(root)) for root in roots):
+                connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
+
+
+def open_failures(
+    connection: sqlite3.Connection, limit: int
+) -> tuple[list[int], list[sqlite3.Row]]:
+    """Returns the files whose last failure nothing has settled.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        limit (int): How many of them to return, the newest first; -1 for all.
+
+    Returns:
+        tuple[list[int], list[sqlite3.Row]]: The ids of all of them, and the
+        rows (id, path, error, encode_failed, path_empty).
+    """
+    ids = [row["id"] for row in connection.execute("SELECT id FROM failures ORDER BY id DESC")]
+    rows = connection.execute(
+        "SELECT id, path, error, encode_failed, path_empty FROM failures ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return ids, rows
+
+
 def add_encode(
     connection: sqlite3.Connection,
     file_id: int,
@@ -1587,6 +1815,20 @@ def _is_below(path: str, directory: str) -> bool:
     return path.startswith(prefix) and len(path) > len(prefix) and path[len(prefix)] in "/\\"
 
 
+def _is_missing(path: Path) -> bool:
+    """Whether nothing stands at a path.
+
+    The disk says so: a scan's list misses a file that has arrived since.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass  # a folder that cannot be read hides its files
+    return False
+
+
 def prune_missing(
     connection: sqlite3.Connection,
     existing_paths: set[str],
@@ -1602,7 +1844,8 @@ def prune_missing(
     MISSING_GRACE consecutive scans still do not see them. Files that
     reappear while flagged are reset to normal. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
-    of wiping the whole scope).
+    of wiping the whole scope). The open failure of a file
+    goes with its row, or after as many scans when the file has none.
 
     With a scope, only rows inside the given scope directory are
     considered: a scan of one folder must never touch the history of files
@@ -1646,7 +1889,25 @@ def prune_missing(
     except_normalized = (
         {str(Path(p).resolve()) for p in except_paths} if except_paths is not None else None
     )
+    # the disk is asked before the first write: it can take long for thousands of
+    # files, and no other process could write meanwhile
+    failures = []
+    gone: set[str] = set()
+    set_aside: set[str] = set()
+    for failure in connection.execute("SELECT id, path, missing_scans FROM failures").fetchall():
+        path = failure["path"]
+        if only_normalized is not None:
+            if path not in only_normalized:
+                continue
+        elif scope_normalized is not None and not _is_below(path, scope_normalized):
+            continue
+        failures.append(failure)
+        if path not in existing_paths and _is_missing(Path(path)):
+            # a swap that failed halfway leaves the path empty, and only the
+            # failure says so
+            (set_aside if swap_leftover(Path(path)) else gone).add(path)
     result = PruneResult()
+    pruned: set[str] = set()
     in_scope = 0
     for row in rows:
         path = row["path"]
@@ -1672,6 +1933,7 @@ def prune_missing(
         if scans >= MISSING_GRACE:
             connection.execute("DELETE FROM encodes WHERE file_id = ?", (row["id"],))
             connection.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+            pruned.add(path)
             result.pruned += 1
         else:
             connection.execute(
@@ -1684,6 +1946,17 @@ def prune_missing(
                 (scans, row["id"]),
             )
             result.flagged += 1
+    for failure in failures:
+        path = failure["path"]
+        # a file that could not be read has no row that goes, so its failure has
+        # the same grace of its own
+        scans = failure["missing_scans"] + 1 if path in gone else 0
+        if scans >= MISSING_GRACE or (path in pruned and path not in set_aside):
+            connection.execute("DELETE FROM failures WHERE id = ?", (failure["id"],))
+        elif scans != failure["missing_scans"]:
+            connection.execute(
+                "UPDATE failures SET missing_scans = ? WHERE id = ?", (scans, failure["id"])
+            )
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]
     )

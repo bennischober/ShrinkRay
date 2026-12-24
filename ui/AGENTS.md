@@ -7,10 +7,11 @@ commit, how to work) live in the root `AGENTS.md`, and the issue-to-`main` proce
 
 ## OVERVIEW
 A read-only status window over the resident app: one `/api/snapshot` poll carries
-status + jobs + library, `/api/events` streams progress, `/api/movie` fetches one
-title's full history. It starts nothing — configuration and control live in the
-terminal (`shrinkray setup`, issue #244), so a settings form or a pause button here is
-a product-rule violation. `npm run build` writes `ui/dist`, served by
+status + jobs + open failures + library, `/api/events` streams progress, `/api/movie` fetches one
+title's full history, and `/api/jobs/{id}` the per-file results the snapshot leaves out of
+an older run. It starts nothing — configuration and control live in the terminal
+(`shrinkray setup`, issue #244), so a settings form or a pause button here is a
+product-rule violation. `npm run build` writes `ui/dist`, served by
 `src/shrinkray/server/app.py` (`_ui_dist()`; `/` no-cache, `/assets/*` immutable).
 
 ## STRUCTURE
@@ -116,9 +117,9 @@ ui/
 - Refetching what the snapshot already delivered: the detail page filters `allJobs` in memory.
 
 ## NOTES
-- `api` declares `status`, `library`, `libraryChanged`, `jobs`, `job` with no caller; the
-  live methods are `snapshot`, `retained`, `movie`, `config`, `reveal`. Adding a caller is
-  fine; changing a shape without the server is not.
+- `api` declares `status`, `library`, `libraryChanged`, `jobs` with no caller; the live
+  methods are `snapshot`, `retained`, `movie`, `job`, `config`, `reveal`. Adding a caller
+  is fine; changing a shape without the server is not.
 - `App.svelte` hardcodes Windows defaults (`D:\Movies`, `D:\Encoded`) and VMAF 96;
   `SHORTCUT_LEGEND` says `1–4: pages` and the map binds exactly those keys (the
   agreement is pinned in `App.test.ts`, issue #636).

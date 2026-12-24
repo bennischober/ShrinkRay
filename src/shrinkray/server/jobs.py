@@ -19,12 +19,15 @@ import sqlite3
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from shrinkray import db
 from shrinkray.config import Conf, encode_window_open, refresh_config
 from shrinkray.engine.pause import read_pending_cancel_requests, remove_cancel_request
 from shrinkray.engine.pipeline import cap_threads
@@ -33,7 +36,7 @@ from shrinkray.engine.progress import file_state, with_run
 from shrinkray.engine.progress import merge as merge_progress
 from shrinkray.engine.progress import provenance as progress_provenance
 from shrinkray.logger import file_scope, log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX
+from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
 
 if TYPE_CHECKING:
@@ -43,10 +46,28 @@ if TYPE_CHECKING:
 # Terminated rows are the job trail (outcomes, errors, retry affordances);
 # anything beyond the cap is hard-deleted on the next terminal write. The
 # library's own history lives in files/encodes and is NOT affected.
+# Stage rows (#602) never count against this cap — a folder job writes up to
+# three per file, so a long run would push its own row out with them — they
+# are pruned by age instead (issue #799). The watcher's one-file jobs are
+# counted on their own.
+JOB_RETENTION = 100
+
+# how much result data the job list carries of one kind and state of run. A run
+# stores an entry per file: with 5000 files, a list of 100 kept runs was 62 MiB,
+# too much to load again at every job change. Once the newer runs like it hold
+# this much, a run is listed without its results; `JobQueue.get` still returns
+# them.
+SERVED_RESULT_BYTES = 512 * 1024
+
 # the engine's live-progress callback: stage detail and counters, never persisted
 ProgressCallback = Callable[[dict], None]
 
-JOB_RETENTION = 100
+# how long a terminated per-file stage row stays (issue #799): stage rows are
+# the folder job's own work, so they are kept by AGE, not by the retention
+# cap — this many hours after they ended the next terminal write deletes them,
+# and the history window stops serving them too. What failed in them stays known
+# without them (db.record_failure).
+STAGE_RETENTION_HOURS = 24
 
 # how often the cancel-request poller looks at the data folder. It is its own
 # thread because the worker's idle loop does not turn during a running encode:
@@ -65,6 +86,25 @@ MAILBOX_SIZE = 64
 def utc_timestamp() -> str:
     """Returns the current UTC time in the jobs table's ``datetime('now')`` shape."""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def stage_cutoff() -> str:
+    """Returns the timestamp a finished stage row must be younger than to be kept.
+
+    The age window's edge (issue #799): ``STAGE_RETENTION_HOURS`` back, in
+    the jobs table's timestamp shape, so the retention prune and the history
+    window agree on one boundary. It is compared with ``finished_at``: a
+    stage can run longer than the window, and measured from its creation it
+    would be deleted by the write that records its outcome. Computed per call
+    from the wall clock; tests control the ages through the rows' own
+    ``finished_at`` values, never through a sleep.
+
+    Returns:
+        str: The cutoff timestamp (UTC, ``YYYY-MM-DD HH:MM:SS``).
+    """
+    return time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - STAGE_RETENTION_HOURS * 3600)
+    )
 
 
 def merge_job_result(result: dict | None, extra: dict) -> dict:
@@ -130,6 +170,9 @@ class Job:
         state (JobState): The current lifecycle state.
         result (dict | None): The engine summary after completion.
         error (str | None): The failure message if the job failed.
+        result_omitted (bool): True when `result` was left out of the list the
+            job comes from (`JobQueue.all_jobs`, `queued_jobs`);
+            `JobQueue.get` has it.
     """
 
     kind: JobKind
@@ -141,6 +184,7 @@ class Job:
     created_at: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
+    result_omitted: bool = False
 
     def to_dict(self) -> dict:
         """Returns the job as a JSON-able dictionary (for the API/UI).
@@ -151,14 +195,30 @@ class Job:
         return {
             "id": self.id,
             "kind": self.kind.value,
-            "payload": self.payload,
+            "payload": servable(self.payload),
             "state": self.state.value,
-            "result": self.result,
+            "result": servable(self.result),
             "error": self.error,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "result_omitted": self.result_omitted,
         }
+
+
+def servable(value: Any) -> Any:
+    """Data for a response with the odd bytes of a file name escaped.
+
+    A name that is not valid UTF-8 can stand in a job's payload or result, but
+    not in a response: one such job in the list would fail every poll of it.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode()
+    if isinstance(value, list):
+        return [servable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: servable(item) for key, item in value.items()}
+    return value
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:
@@ -425,7 +485,8 @@ class JobQueue:
         job = Job(kind=kind, payload=payload, state=JobState.RUNNING)
         with self._conn_gate():
             cursor = self._connection.execute(
-                "INSERT INTO jobs (kind, payload, state, started_at) VALUES (?, ?, ?, datetime('now'))",
+                "INSERT INTO jobs (kind, payload, state, started_at, stage) "
+                "VALUES (?, ?, ?, datetime('now'), 1)",
                 (kind.value, json.dumps(payload), JobState.RUNNING.value),
             )
             self._connection.commit()
@@ -530,11 +591,12 @@ class JobQueue:
         attempted BEFORE the in-memory state changes: on failure the transaction
         is rolled back, the job is restored to its pre-transition state (still
         re-transitionable), and the error propagates to the caller. The row stays
-        running; the next start's stale-row recovery marks it interrupted.
-        A folder row is re-queued, and the re-run skips the file as AV1 output
-        instead of re-encoding it (#650); a per-file stage row stays history.
-        A caller may also retry this write. If no caller does, the row's outcome
-        is lost; the artifact is still the truth.
+        running until the worker repeats the write before its next job (`_end`).
+        If the app ends before that, the outcome is lost, the artifact is still
+        the truth, and the next start's stale-row recovery marks the row
+        interrupted: a folder row is re-queued, and the re-run skips the file as
+        AV1 output instead of re-encoding it (#650); a per-file stage row stays
+        history.
 
         Args:
             job (Job): The finished job.
@@ -566,29 +628,70 @@ class JobQueue:
         if self._bus is not None and job.id is not None:
             self._bus.forget(job.id)
 
+    def _newest_finished(self, limit: int) -> list[int]:
+        """Returns the finished jobs the history keeps, stage rows aside.
+
+        The runs and the watcher's one-file jobs each have the limit for
+        themselves, because a first start queues hundreds of the latter behind
+        the boot backlog's folder run (#780).
+
+        Args:
+            limit (int): How many of each to return, the newest ones.
+
+        Returns:
+            list[int]: Their ids, in no particular order.
+        """
+        with self._conn_gate():
+            rows = self._connection.execute(
+                """
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                               PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
+                               ORDER BY id DESC
+                           ) AS position
+                      FROM jobs
+                     WHERE stage = 0 AND state NOT IN ('queued', 'running')
+                ) WHERE position <= ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [int(row["id"]) for row in rows]
+
     def _prune_history(self) -> None:
-        """Hard-deletes terminated jobs beyond the retention cap.
+        """Hard-deletes terminated jobs beyond the retention cap, and stage
+        rows beyond the age window.
 
         Called on every terminal write, so the table stays bounded without
-        a background sweeper: the newest ``JOB_RETENTION`` rows survive,
-        older terminated ones go. The table's whole content is the UI's
-        job trail (the DETAIL expansions, retry affordances, run outcomes)
-        — nothing outside the app reads it, and the library's own history
-        lives in ``encodes``/``files``, not here.
+        a background sweeper. Of the finished runs and the watcher's one-file
+        jobs those of `_newest_finished` survive, older ones go; ``all_jobs``
+        serves by the same rule. Stage rows (#602) never count
+        against the cap, or a long folder run would delete its own row,
+        the only place its per-file outcomes live, in the same step that ends
+        it (issue #799). Stage rows instead age out:
+        ``STAGE_RETENTION_HOURS`` after they ended they are deleted here and
+        stop being served by ``all_jobs``. The table's whole content is the
+        UI's job trail (the DETAIL expansions, retry affordances, run
+        outcomes) — nothing outside the app reads it, and the library's own
+        history lives in ``encodes``/``files``, not here.
         """
         with self._conn_gate():
             self._connection.execute(
                 """
                 DELETE FROM jobs
                  WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
-                   AND id NOT IN (
-                       SELECT id FROM jobs
-                        WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
-                        ORDER BY id DESC
-                        LIMIT ?
-                   )
+                   AND stage = 0
+                   AND id NOT IN (SELECT value FROM json_each(?))
                 """,
-                (JOB_RETENTION,),
+                (json.dumps(self._newest_finished(JOB_RETENTION)),),
+            )
+            self._connection.execute(
+                """
+                DELETE FROM jobs
+                 WHERE stage = 1
+                   AND state IN ('done', 'failed', 'cancelled', 'interrupted')
+                   AND finished_at < ?
+                """,
+                (stage_cutoff(),),
             )
 
     def fail(self, job: Job, error: str) -> None:
@@ -602,6 +705,8 @@ class JobQueue:
             job (Job): The failed job.
             error (str): The failure message.
         """
+        # it can name a file whose name is not valid UTF-8
+        error = error.encode("utf-8", "backslashreplace").decode()
         previous_state = job.state
         previous_error = job.error
         with self._conn_gate():
@@ -877,20 +982,29 @@ class JobQueue:
         This is a database read, not the in-memory `_pending` snapshot, so it
         also returns a job the worker has already taken (`take_next` removed it
         from `_pending`) while the database still says `running` (issue #626).
-        Its one caller, the boot backlog's dedupe, now reads the queue before
-        the worker starts (issue #774 round 11), so at boot no row is running
-        yet; the running rows still count, so a read made while the worker
-        runs cannot miss the job in progress.
+        The boot backlog's dedupe reads it before the worker starts (issue
+        #774 round 11), so at boot no row is running yet; `/api/status` and
+        `/api/snapshot` read it while the worker runs (issue #799), so the
+        running rows count and the job in progress is never missed.
+
+        A resumed run holds the results from before the stop, an entry per
+        file. They are left out (`Job.result_omitted`): the dashboard gets
+        these rows with every poll, also when nothing has changed.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
         """
         with self._conn_gate():
             rows = self._connection.execute(
-                "SELECT * FROM jobs WHERE state IN (?, ?) ORDER BY id",
+                "SELECT id, kind, payload, state, NULL AS result, error, created_at, "
+                "started_at, finished_at, result IS NOT NULL AS has_result "
+                "FROM jobs WHERE state IN (?, ?) ORDER BY id",
                 (JobState.QUEUED.value, JobState.RUNNING.value),
             ).fetchall()
-        return [_row_to_job(row) for row in rows]
+        waiting = [_row_to_job(row) for row in rows]
+        for job, row in zip(waiting, rows, strict=True):
+            job.result_omitted = bool(row["has_result"])
+        return waiting
 
     def interrupted_jobs(self) -> list[Job]:
         """Returns the jobs an interruption left behind, oldest first.
@@ -909,20 +1023,97 @@ class JobQueue:
             ).fetchall()
         return [_row_to_job(row) for row in rows]
 
+    def history_window(self, limit: int = 100) -> list[tuple[int, str]]:
+        """Returns which jobs `all_jobs` lists, newest first, with their state.
+
+        Every running and queued row is returned: live work is never history,
+        so it neither falls out of the window nor uses up its limit (issue
+        #799). Of the terminated rows, runs, the watcher's one-file jobs and
+        the per-file stage rows (#602) each get the limit for themselves, so
+        only newer runs push a run out. The stage rows are the newest ones
+        inside the age window the retention prune deletes them at; they are
+        bounded too, because a folder run writes them per file: unbounded, one
+        pass over a large library would put thousands of rows into every
+        snapshot.
+
+        It reads no run's results: the dashboard's poll asks here first, and
+        those of the kept runs are many megabytes on a large library.
+
+        Args:
+            limit (int): Maximum number of terminated runs, of the watcher's
+                terminated one-file jobs, and of terminated stage rows, to
+                return; below 1 none are.
+
+        Returns:
+            list[tuple[int, str]]: The id and state of each job, live rows
+                always included.
+        """
+        limit = max(limit, 0)  # SQLite reads a negative LIMIT as no limit
+        with self._conn_gate():
+            rows = self._connection.execute(
+                """
+                SELECT id, state
+                  FROM jobs
+                 WHERE state IN ('queued', 'running')
+                    OR id IN (SELECT value FROM json_each(?))
+                    OR id IN (
+                        SELECT id FROM jobs
+                         WHERE stage = 1 AND state NOT IN ('queued', 'running')
+                           AND finished_at >= ?
+                         ORDER BY id DESC LIMIT ?
+                    )
+                 ORDER BY id DESC
+                """,
+                (json.dumps(self._newest_finished(limit)), stage_cutoff(), limit),
+            ).fetchall()
+        return [(int(row["id"]), str(row["state"])) for row in rows]
+
     def all_jobs(self, limit: int = 100) -> list[Job]:
         """Returns the recent jobs (history), newest first.
 
+        Every run in the window (`history_window`) is listed, an older one
+        without its results (``SERVED_RESULT_BYTES``, `Job.result_omitted`).
+        The newest run of a kind and state always has them.
+
         Args:
-            limit (int): Maximum number of jobs to return.
+            limit (int): The window's limit, see `history_window`.
 
         Returns:
-            list[Job]: The recent jobs.
+            list[Job]: The recent jobs, live rows always included.
         """
         with self._conn_gate():
             rows = self._connection.execute(
-                "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)
+                """
+                SELECT id, kind, payload, state, NULL AS result, error, created_at,
+                       started_at, finished_at, stage,
+                       LENGTH(COALESCE(result, '')) AS result_size
+                  FROM jobs
+                 WHERE id IN (SELECT value FROM json_each(?))
+                 ORDER BY id DESC
+                """,
+                (json.dumps([job_id for job_id, _state in self.history_window(limit)]),),
             ).fetchall()
-        return [_row_to_job(row) for row in rows]
+            served = [_row_to_job(row) for row in rows]
+            # per state: a stopped run holds an entry for every file it did not
+            # reach, and must not take the results of the last finished one
+            newer_bytes: Counter[tuple[str, str, int, bool]] = Counter()
+            for job, row in zip(served, rows, strict=True):
+                like = (row["kind"], row["state"], row["stage"], "watcher" in job.payload)
+                job.result_omitted = (
+                    row["result_size"] > 0 and newer_bytes[like] >= SERVED_RESULT_BYTES
+                )
+                newer_bytes[like] += row["result_size"]
+            results = dict(
+                self._connection.execute(
+                    "SELECT id, result FROM jobs "
+                    "WHERE result IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([job.id for job in served if not job.result_omitted]),),
+                ).fetchall()
+            )
+        for job in served:
+            if job.id in results:
+                job.result = json.loads(results[job.id])
+        return served
 
     def get(self, job_id: int) -> Job | None:
         """Returns one job by id.
@@ -1198,12 +1389,42 @@ def execute_scan(
     }
 
 
+@dataclass
+class _AtWork:
+    """The file a run is working on: an error that ends the run is its failure.
+
+    Attributes:
+        file (Path | None): The file, or None between two files.
+        encoding (bool): Its encode has begun, so a good plan does not settle
+            the error.
+        stage (Job | None): The row of the stage it is in, which ends with the
+            run.
+        placed (Path | None): The file whose encode stands where it belongs.
+            Its open failure is over, also when an error ends the run before
+            the run has said so.
+    """
+
+    file: Path | None = None
+    encoding: bool = False
+    stage: Job | None = None
+    placed: Path | None = None
+
+    def move_to(self, file: Path | None) -> None:
+        """Goes to the next file, or to none."""
+        self.file, self.encoding, self.stage, self.placed = file, False, None, None
+
+    def place(self) -> None:
+        """The encode is where it belongs: an error is no longer its file's."""
+        self.placed, self.file, self.encoding = self.file, None, False
+
+
 def execute_plan(
     job: Job,
     connection: sqlite3.Connection,
     cancel: threading.Event,
     progress: ProgressCallback | None = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Executes a plan job (probing only, no encodes).
 
@@ -1214,6 +1435,7 @@ def execute_plan(
         progress (callable | None): Callback progress(dict) for live updates.
         queue (JobQueue | None): The queue that records the per-file stage
             rows (issue #602); None for a direct executor call.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie plan summary.
@@ -1233,8 +1455,15 @@ def execute_plan(
     movies = resolve_movies(payload, config, connection=connection, db_file=_db_file_of(connection))
 
     plans: list[dict] = []
+    at_work = at_work or _AtWork()
+
+    def failed(movie: Path, error: Exception) -> None:
+        db.record_failure(connection, movie, str(error))
+        plans.append({"movie": movie.name, "state": "error", "error": str(error)})
+
     total = len(movies)
     for index, movie in enumerate(movies):
+        at_work.move_to(None)
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -1246,6 +1475,7 @@ def execute_plan(
         # (issue #247)
         config = refresh_config()
         apply_reloaded_config(config)
+        at_work.move_to(movie)
         # the completeness witness (issues #437, #479, #586): the boot
         # backlog's jobs run on whatever the boot scan catalogued - a copy
         # a container restart interrupted, or a stalled sparse download,
@@ -1254,7 +1484,7 @@ def execute_plan(
         try:
             stability = check_stability(movie)
         except OSError as e:
-            plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+            failed(movie, e)
             continue
         if not stability.settled:
             # the reason comes from the witness itself (#587's review): the
@@ -1287,7 +1517,7 @@ def execute_plan(
         # their runner; a direct executor call (the CLI, tests) has no queue
         # and keeps the single-call shape.
         if queue is not None:
-            decision_row = queue.stage(
+            decision_row = at_work.stage = queue.stage(
                 JobKind.DECISION, {"paths": [str(movie)], "pipeline": "plan"}
             )
             if progress:
@@ -1317,7 +1547,7 @@ def execute_plan(
                     )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, e)
                 continue
             queue.finish_stage(
                 decision_row,
@@ -1341,7 +1571,7 @@ def execute_plan(
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
-                    plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                    failed(movie, e)
                     continue
                 plans.append(
                     {
@@ -1355,7 +1585,7 @@ def execute_plan(
                     }
                 )
                 continue
-            search_row = queue.stage(
+            search_row = at_work.stage = queue.stage(
                 JobKind.CRF_SEARCH, {"paths": [str(movie)], "pipeline": "plan"}
             )
             # the plan path's search row shows the same live progress as the
@@ -1402,7 +1632,7 @@ def execute_plan(
                 raise
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(search_row, str(e))
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, e)
                 continue
             stage_source, stage_measured_at = progress_provenance(
                 result.probes,
@@ -1457,7 +1687,7 @@ def execute_plan(
                         sample_seconds=sample_seconds,
                     )
             except (RuntimeError, FileNotFoundError) as e:
-                plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+                failed(movie, e)
                 continue
         # persist the decision for later encodes ("quicksave"): chosen CRF
         # AND skip verdicts short-circuit a future encode's probing when
@@ -1472,7 +1702,7 @@ def execute_plan(
         try:
             record_plan(connection, movie, result, config)
         except (RuntimeError, FileNotFoundError) as e:
-            plans.append({"movie": movie.name, "state": "error", "error": str(e)})
+            failed(movie, e)
             continue
         entry = {
             "movie": movie.name,
@@ -1533,6 +1763,7 @@ def execute_encode(
     cancel: threading.Event,
     progress: ProgressCallback | None = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Executes an encode job (the measured quality path - the only mode).
 
@@ -1544,6 +1775,7 @@ def execute_encode(
         progress (callable | None): Callback progress(dict) for live updates.
         queue (JobQueue | None): The queue that records the per-file stage
             rows (issue #602); None for a direct executor call.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -1630,6 +1862,7 @@ def execute_encode(
             in_place=output_dir is None,
             layout=layout,
             queue=queue,
+            at_work=at_work,
         )
     return outcomes
 
@@ -1645,6 +1878,7 @@ def _encode_measured(
     in_place: bool,
     layout: "MirroredLayout | None" = None,
     queue: "JobQueue | None" = None,
+    at_work: _AtWork | None = None,
 ) -> dict:
     """Runs one encode job's body (the measured quality path) against write_dir.
 
@@ -1666,6 +1900,8 @@ def _encode_measured(
             folder (issue #775); None in place, where the per-run staging
             directory takes the bare name and the swap moves it into the
             library.
+        queue (JobQueue | None): The queue that records the stage rows.
+        at_work (_AtWork | None): Kept at the file the run is working on.
 
     Returns:
         dict: The per-movie outcome summary.
@@ -1673,6 +1909,7 @@ def _encode_measured(
     from shrinkray.config import refresh_config
     from shrinkray.engine.lock import (
         EncodeBusyError,
+        EncodeSlotUnavailableError,
         guard_encodes,
         restore_interrupted_source,
     )
@@ -1685,7 +1922,9 @@ def _encode_measured(
     )
     from shrinkray.engine.watch import check_stability
     from shrinkray.service import (
+        PartialStuck,
         TargetOccupied,
+        TargetUnreadable,
         claim_target,
         clear_interrupted,
         finished_movies,
@@ -1710,6 +1949,7 @@ def _encode_measured(
     # a single movie FILE (per-movie action from the UI) — scanning it as a
     # directory finds nothing and the job reported done with 0 outcomes
     outcomes: list[dict] = []
+    at_work = at_work or _AtWork()
     # a named file whose swap a crash interrupted is put back first, through
     # the folder's slot (issue #774 round 6): resolve_movies drops a path that
     # does not exist, so a resumed or watcher-submitted job for that file would
@@ -1717,13 +1957,9 @@ def _encode_measured(
     for path in payload_paths(payload):
         refused = restore_interrupted_source(path, "encode-job")
         if refused is not None:
-            outcomes.append(
-                {
-                    "movie": path.name,
-                    "state": "skipped",
-                    "error": f"interrupted swap not recovered: {refused}",
-                }
-            )
+            refused = f"interrupted swap not recovered: {refused}"
+            db.record_failure(connection, path, refused, path_empty=True)
+            outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
     )
@@ -1735,6 +1971,7 @@ def _encode_measured(
         else finished_movies(connection, movies, output_dir, layout)
     )
     for index, movie in enumerate(movies):
+        at_work.move_to(None)
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -1746,9 +1983,14 @@ def _encode_measured(
         # (issue #247); the running encode keeps the settings it started with
         config = refresh_config()
         apply_reloaded_config(config)
+        # the target of a link, whose place an encode takes: the file's failure
+        # is kept under it (not Path.resolve: db.record_failure)
+        source = Path(os.path.realpath(movie))
+        at_work.move_to(source)
         if layout is not None:
             clear_interrupted(connection, output_dir, layout, movie)
         if str(movie) in encoded_paths:
+            db.clear_failure(connection, movie)
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
             continue
         # the completeness witness (issues #437, #479, #586): the boot
@@ -1760,6 +2002,7 @@ def _encode_measured(
         try:
             stability = check_stability(movie)
         except OSError as e:
+            db.record_failure(connection, movie, str(e))
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         if not stability.settled:
@@ -1784,6 +2027,8 @@ def _encode_measured(
             try:
                 target = layout.target(movie)
             except ValueError as e:
+                if isinstance(e, TargetUnreadable):
+                    db.record_failure(connection, movie, str(e), encode_failed=True)
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             partial_output = partial_output_path(target)
@@ -1823,7 +2068,7 @@ def _encode_measured(
 
         sample_every, sample_count, sample_seconds = config.probe_settings()
         if queue is not None:
-            decision_row = queue.stage(
+            decision_row = at_work.stage = queue.stage(
                 JobKind.DECISION, {"paths": [str(movie)], "pipeline": "encode"}
             )
             active_row[0] = decision_row
@@ -1847,6 +2092,7 @@ def _encode_measured(
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
+                db.record_failure(connection, movie, str(e))
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
             queue.finish_stage(
@@ -1869,7 +2115,7 @@ def _encode_measured(
                 )
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": skipped.error})
                 continue
-            search_row = queue.stage(
+            search_row = at_work.stage = queue.stage(
                 JobKind.CRF_SEARCH, {"paths": [str(movie)], "pipeline": "encode"}
             )
             active_row[0] = search_row
@@ -1922,6 +2168,7 @@ def _encode_measured(
                     raise
                 except (RuntimeError, FileNotFoundError) as e:
                     queue.fail_stage(search_row, str(e))
+                    db.record_failure(connection, movie, str(e))
                     outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                     continue
                 stage_source, stage_measured_at = progress_provenance(
@@ -1965,7 +2212,9 @@ def _encode_measured(
                         {"movie": movie.name, "state": "skipped", "error": skipped.error}
                     )
                     continue
-            encode_row = queue.stage(JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"})
+            encode_row = at_work.stage = queue.stage(
+                JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"}
+            )
             active_row[0] = encode_row
         if layout is not None:
             # the mirrored subfolder is made only for a file that passed the
@@ -1975,8 +2224,10 @@ def _encode_measured(
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+                db.record_failure(connection, movie, str(e), encode_failed=True)
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
+        at_work.encoding = True
         try:
             # hold the encode slot on the MOVIE'S OWN DIRECTORY (in place): that
             # is where the staging copy and the swap's two renames happen, so it
@@ -2051,6 +2302,7 @@ def _encode_measured(
                     unmoved=partial_output is not None,
                 )
                 declined_error: str | None = None
+                move_failed = False
                 if partial_output is not None and outcome.encoded:
                     try:
                         reason = publish_output(
@@ -2063,9 +2315,10 @@ def _encode_measured(
                             error=result.error,
                             input_size=result.input_size,
                             input_mtime=getattr(result, "input_mtime", None),
+                            on_placed=at_work.place,
                         )
                     except OSError as e:
-                        reason = str(e)
+                        reason, move_failed = str(e), True
                     if reason is not None:
                         log_error(f"'{movie.name}': {reason}")
                         # without its source the encode is kept (settle_partial)
@@ -2092,6 +2345,7 @@ def _encode_measured(
                         # last comparison before the library
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
+                        on_placed=at_work.place,
                     )
                     declined = not swap.replaced
                     if declined:
@@ -2111,14 +2365,22 @@ def _encode_measured(
                     )
                 else:
                     declined = declined_error is not None
+                if outcome.encoded and not declined:
+                    db.clear_failure(connection, source)
+                    db.clear_failure(connection, movie)
         except TargetOccupied as e:
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+            if isinstance(e, PartialStuck):
+                db.record_failure(connection, source, str(e), encode_failed=True)
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         except EncodeBusyError as e:
             # a busy slot is routine contention, not a failure (issue #602):
-            # the row reads done with the skip, like the folder outcome
+            # the row reads done with the skip, like the folder outcome. A
+            # folder without a slot to take (no permission, a full disk) is one
+            if isinstance(e, EncodeSlotUnavailableError):
+                db.record_failure(connection, source, str(e), encode_failed=True)
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
@@ -2162,6 +2424,12 @@ def _encode_measured(
             "error": (declined_error if declined else result.error),
         }
         outcomes.append(entry)
+        # lost work; a file that is kept at the output name is none
+        lost = declined and (in_place or move_failed or not os.path.lexists(target))
+        if entry["state"] == "failed" or lost:
+            reason = declined_error or result.error or "the encode failed"
+            db.record_failure(connection, source, reason, encode_failed=True)
+        at_work.move_to(None)
         if progress:
             progress(
                 progress_event(
@@ -2171,6 +2439,8 @@ def _encode_measured(
                     detail=f"{movie.name}: {entry['state']}",
                 )
             )
+    # what the caller still does (the staging folder goes) is no file's failure
+    at_work.move_to(None)
     return {"outcomes": outcomes, "cancelled": cancel.is_set()}
 
 
@@ -2223,6 +2493,8 @@ class JobWorker:
         # reason after it ended itself on repeated failed iterations -
         # /api/status carries it so a dead worker is never a silent one
         self.fatal_error: str | None = None
+        # how the last run ended, while that is not written yet (`_end`)
+        self._owed: Callable[[], None] | None = None
 
     def start(self) -> None:
         """Starts the worker thread."""
@@ -2414,6 +2686,8 @@ class JobWorker:
 
     def _run_one(self) -> None:
         """Runs one consume iteration (take a job, or wait for work)."""
+        if self._owed is not None:
+            self._end(self._owed)
         # the cancel event exists before the job is taken (review round 3,
         # finding 3): a stop landing between take_next and _execute's
         # publish would otherwise miss a multi-hour job entirely
@@ -2434,6 +2708,23 @@ class JobWorker:
             self.queue.wait_for_work(timeout=1.0)
             return
         self._execute(job, cancel)
+
+    def _end(self, write: Callable[[], None]) -> None:
+        """Writes how a run ended; a write the database refuses is repeated before the next job.
+
+        The run's row stays running until then, and every running row is served
+        as live work (issue #799). No other error is worth a repetition: it
+        would come back and end the worker.
+
+        Args:
+            write (Callable[[], None]): The writes. They can run twice.
+        """
+        self._owed = None
+        try:
+            write()
+        except (sqlite3.Error, SystemError):  # sqlite3's commit raised one (#649)
+            self._owed = write
+            raise
 
     def _execute(self, job: Job, cancel: threading.Event | None = None) -> None:
         """Runs one job and records its outcome.
@@ -2462,20 +2753,15 @@ class JobWorker:
         cancelled = False
         interrupted = False
 
-        def record_cancel(partial: dict | None) -> bool:
-            """Writes the cancel outcome and returns whether a shutdown caused it.
+        def shutdown_caused_it() -> bool:
+            """Whether a shutdown, not the operator, cancelled the job.
 
             The operator mark is read BEFORE the stop flag (issue #622): an
             operator cancel whose unwind is still running when a shutdown lands
             is still the operator's cancel, never an interruption.
             """
             operator_cancelled = self.queue.take_operator_cancel(job_id)
-            shutdown = self._stop.is_set() and not operator_cancelled
-            if shutdown:
-                self.queue.mark_interrupted(job, partial)
-            else:
-                self.queue.mark_cancelled(job, partial)
-            return shutdown
+            return self._stop.is_set() and not operator_cancelled
 
         def progress(data: dict) -> None:
             """Persists live progress for the API/UI (worker thread only)."""
@@ -2483,24 +2769,70 @@ class JobWorker:
                 self.queue.report_progress(job, data)
 
         unknown_kind = job.kind not in (JobKind.SCAN, JobKind.PLAN, JobKind.ENCODE)
+        one_file: Path | None = None
+        at_work = _AtWork()
+
+        def record_end(error: str) -> None:
+            """Records the error that ends the run for the file it is about.
+
+            A one-file job's error is that file's, also when it never got to
+            the file. Before the job's own end: the next start runs a job
+            again that has not ended.
+            """
+            if at_work.placed is not None:
+                db.clear_failure(self.connection, at_work.placed)
+            file = at_work.file or one_file
+            if file is not None:
+                db.record_failure(
+                    self.connection,
+                    file,
+                    error,
+                    encode_failed=at_work.encoding,
+                    path_empty=not os.path.exists(file) and swap_leftover(file),
+                )
+
         try:
+            if job.payload.get("watcher"):
+                one_file = Path(job.payload["paths"][0])
             if unknown_kind:
                 result = {}
             elif job.kind == JobKind.SCAN:
                 result = execute_scan(job, self.connection, cancel, progress=progress)
             elif job.kind == JobKind.PLAN:
                 result = execute_plan(
-                    job, self.connection, cancel, progress=progress, queue=self.queue
+                    job,
+                    self.connection,
+                    cancel,
+                    progress=progress,
+                    queue=self.queue,
+                    at_work=at_work,
                 )
             else:
                 result = execute_encode(
-                    job, self.connection, cancel, progress=progress, queue=self.queue
+                    job,
+                    self.connection,
+                    cancel,
+                    progress=progress,
+                    queue=self.queue,
+                    at_work=at_work,
                 )
-        except Cancelled:
+        except Cancelled as e:
             # the engine raised between checkpoints (subprocess terminated);
-            # partial probe/output artifacts are cleaned by the engine
-            interrupted = record_cancel(None)
+            # partial probe/output artifacts are cleaned by the engine.
+            # Without a request it is the disk that is full
+            unasked = None if cancel.is_set() else str(e)
+            interrupted = shutdown_caused_it()
             cancelled = not interrupted
+            mark = self.queue.mark_interrupted if interrupted else self.queue.mark_cancelled
+
+            def end_cancelled() -> None:
+                if unasked is not None:
+                    record_end(unasked)
+                if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                    self.queue.mark_cancelled(at_work.stage)
+                mark(job, None)
+
+            self._end(end_cancelled)
         except Exception as e:
             from shrinkray.telemetry import save_failure
 
@@ -2509,22 +2841,33 @@ class JobWorker:
                 kind=f"job-{job.kind.value}",
                 context={"job_id": job.id, "payload": job.payload},
             )
-            failure = f"{type(e).__name__}: {e}"
-            self.queue.fail(job, failure)
+            failure = reason = f"{type(e).__name__}: {e}"
+
+            def end_failed() -> None:
+                record_end(reason)
+                if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                    # a stage closes its row only for the errors it expects, and
+                    # a row left running would count as live work
+                    self.queue.fail_stage(at_work.stage, reason)
+                self.queue.fail(job, reason)
+
+            self._end(end_failed)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary
             # (issue #681): a failed commit restores the job and re-raises, so
             # it must surface as the iteration's failure, never be re-recorded
             # as a job failure by the except above
             if unknown_kind:
-                self.queue.fail(job, f"unknown job kind: {job.kind}")
+                self._end(partial(self.queue.fail, job, f"unknown job kind: {job.kind}"))
             elif result.get("cancelled"):
                 # a graceful cancel carries the engine's partial result —
                 # the UI renders outcomes on cancelled encode rows
-                interrupted = record_cancel(result)
+                interrupted = shutdown_caused_it()
                 cancelled = not interrupted
+                mark = self.queue.mark_interrupted if interrupted else self.queue.mark_cancelled
+                self._end(partial(mark, job, result))
             else:
-                self.queue.finish(job, result)
+                self._end(partial(self.queue.finish, job, result))
         finally:
             self._running_cancel = None
             self.queue.unregister_cancel_event(job.id)

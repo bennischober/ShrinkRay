@@ -3,6 +3,7 @@
     "queue": [],
     "watcher": "running",
     "database": "/data/metadata.db",
+    "roots": ["/media", "D:\\Movies", "\\\\ZERBERUS\\Media"],
     "rss_mib": 51.4,
     "config_error": null,
     "paused": null,
@@ -282,7 +283,8 @@
       "payload": {
         "paths": [
           "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv"
-        ]
+        ],
+        "watcher": true
       },
       "result": null,
       "error": "HandBrakeCLI exited with code 1"
@@ -303,6 +305,9 @@
       "error": null
     }
   ],
+  "failures": { "ids": [1], "newest": [
+      {"id": 1, "path": "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv", "error": "HandBrakeCLI exited with code 1"}
+    ] },
   "retained": [],
   "config": {
     "quality": {

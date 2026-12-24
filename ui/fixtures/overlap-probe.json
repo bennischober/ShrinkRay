@@ -26,6 +26,7 @@
     ],
     "watcher": "running",
     "database": "/data/metadata.db",
+    "roots": ["/media"],
     "rss_mib": 49.1,
     "config_error": null,
     "paused": null,
@@ -110,11 +111,14 @@
       "created_at": "2026-11-14T11:00:00Z",
       "started_at": "2026-11-14T11:00:00Z",
       "finished_at": "2026-11-14T11:10:00Z",
-      "payload": { "paths": ["/media/Filme/Anderer Probe Titel (2021).mkv"] },
+      "payload": { "paths": ["/media/Filme/Anderer Probe Titel (2021).mkv"], "watcher": true },
       "result": null,
       "error": "HandBrakeCLI exited with code 1"
     }
   ],
+  "failures": { "ids": [1], "newest": [
+      {"id": 1, "path": "/media/Filme/Anderer Probe Titel (2021).mkv", "error": "HandBrakeCLI exited with code 1"}
+    ] },
   "retained": [],
   "config": { "quality": { "target_vmaf": 96 } },
   "movie": null,

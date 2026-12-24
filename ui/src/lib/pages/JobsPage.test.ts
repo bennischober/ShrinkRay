@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/svelte'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
 import JobsPage from './JobsPage.svelte'
 
 // the running row's stage comes from the live progress store: a mutable stub
@@ -13,7 +13,7 @@ vi.mock('../progress.svelte', async (importOriginal) => {
     progressEta: (view: { etaSeconds?: number | null } | null) => view?.etaSeconds ?? null,
   }
 })
-import type { Job, Movie } from '../api'
+import { api, type Job, type Movie } from '../api'
 
 /** The jobs page is the audit trail — the render test pins the contract a
  * reader depends on: the legend count, the absence of steering controls, the
@@ -51,6 +51,172 @@ function job(overrides: Partial<Job> = {}): Job {
 }
 
 describe('JobsPage render', () => {
+  afterEach(() => {
+    cleanup()
+    sessionStorage.clear() // the page remembers its filter for the session
+  })
+
+  // an older run of a large library comes without its per-file results
+  const listed = { result: null, result_omitted: true }
+
+  it('a run without its results is not shown as a clean done, and DETAIL loads them', async () => {
+    const full = { result: { outcomes: [{ movie: 'broken.mkv', state: 'failed', error: 'boom' }] } }
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job(full))
+    const { container } = render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    expect(screen.getByText('per-file results are not in this list; DETAIL loads them')).toBeTruthy()
+    expect(container.querySelector('.state .badge.ok')).toBeNull()
+    expect(load).not.toHaveBeenCalled()
+
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledExactlyOnceWith(1)
+    await vi.waitFor(() => expect(container.querySelector('.entry.partial')).not.toBeNull())
+    expect(screen.getByText(/1 of 1 failed: broken.mkv/)).toBeTruthy()
+    await fireEvent.click(screen.getByText('HIDE'))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(1)
+    load.mockRestore()
+  })
+
+  it('a resumed run that ends again does not keep the results from before its stop', async () => {
+    const ended = (state: Job['state'], at: string | null, movie: string) =>
+      job({ state, finished_at: at, result: { outcomes: [{ movie, state: 'encoded' }] } as unknown as Job['result'] })
+    const stopped = ended('interrupted', '2026-10-24T10:05:00Z', 'before.mkv')
+    const done = ended('done', '2026-10-24T12:00:00Z', 'after.mkv')
+    const load = vi.spyOn(api, 'job').mockResolvedValueOnce(stopped).mockResolvedValueOnce(done)
+    const onopenMovie = vi.fn()
+    const { rerender } = render(JobsPage, { props: { history: [{ ...stopped, ...listed }], onopenMovie } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(await screen.findByText('before.mkv')).toBeTruthy()
+
+    await rerender({ history: [done], onopenMovie })
+    expect(screen.getByText('after.mkv')).toBeTruthy()
+    await rerender({ history: [{ ...done, ...listed }], onopenMovie })
+    expect(await screen.findByText('after.mkv')).toBeTruthy()
+    expect(screen.queryByText('before.mkv')).toBeNull()
+    load.mockRestore()
+  })
+
+  it('DETAIL of a run that has no results yet asks for none', async () => {
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job())
+    render(JobsPage, { props: { history: [job({ state: 'running', result: null })], onopenMovie: vi.fn() } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(screen.queryByText(/per-file results/)).toBeNull()
+    expect(load).not.toHaveBeenCalled()
+    load.mockRestore()
+  })
+
+  it('DETAIL lists two files with the same name', async () => {
+    const outcomes = [
+      { movie: 'S01E01.mkv', state: 'done' },
+      { movie: 'S01E01.mkv', state: 'skipped', reason: 'resolution too low' },
+    ]
+    render(JobsPage, {
+      props: { history: [job({ result: { outcomes } as unknown as Job['result'] })], onopenMovie: vi.fn() },
+    })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(screen.getAllByText('S01E01.mkv')).toHaveLength(2)
+  })
+
+  it('tries again after a load that failed while the row was closed', async () => {
+    let fail: (e: Error) => void = () => {}
+    const load = vi.spyOn(api, 'job').mockImplementation(() => new Promise((_, reject) => (fail = reject)))
+    render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    await fireEvent.click(screen.getByText('HIDE'))
+    fail(new Error('server is gone'))
+    await new Promise((resolve) => setTimeout(resolve))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/could not be loaded/)).toBeNull()
+    load.mockRestore()
+  })
+
+  it('asks once for the results, also when the list changes meanwhile', async () => {
+    let answer: (full: Job) => void = () => {}
+    const load = vi.spyOn(api, 'job').mockImplementation(() => new Promise((resolve) => (answer = resolve)))
+    const onopenMovie = vi.fn()
+    const { container, rerender } = render(JobsPage, { props: { history: [job(listed)], onopenMovie } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    await rerender({ history: [job({ id: 2 }), job(listed)], onopenMovie })
+    answer(job())
+    await vi.waitFor(() => expect(container.querySelectorAll('.d-row')).toHaveLength(1))
+    expect(load).toHaveBeenCalledExactlyOnceWith(1)
+    load.mockRestore()
+  })
+
+  it('an open DETAIL loads the results when its run becomes an older one', async () => {
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job())
+    const onopenMovie = vi.fn()
+    const { container, rerender } = render(JobsPage, { props: { history: [job()], onopenMovie } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(container.querySelectorAll('.d-row')).toHaveLength(1)
+    expect(load).not.toHaveBeenCalled()
+
+    await rerender({ history: [job(listed)], onopenMovie })
+    await vi.waitFor(() => expect(container.querySelectorAll('.d-row')).toHaveLength(1))
+    await rerender({ history: [job(listed)], onopenMovie })
+    expect(load).toHaveBeenCalledExactlyOnceWith(1)
+    load.mockRestore()
+  })
+
+  it.each(['partial', 'done'])('the %s filter keeps a run it cannot judge, also once loaded', async (state) => {
+    const failed = { result: { outcomes: [{ movie: 'broken.mkv', state: state === 'done' ? 'failed' : 'encoded' }] } }
+    const load = vi.spyOn(api, 'job').mockResolvedValue(job(failed))
+    sessionStorage.setItem('ms.jobsState', state)
+    const { container } = render(JobsPage, { props: { history: [job(listed)], onopenMovie: vi.fn() } })
+    expect(container.querySelectorAll('.entry')).toHaveLength(1)
+    await fireEvent.click(screen.getByText('DETAIL'))
+    await vi.waitFor(() => expect(container.querySelectorAll('.d-row')).toHaveLength(1))
+    expect(container.querySelectorAll('.entry')).toHaveLength(1)
+    load.mockRestore()
+  })
+
+  it('the filters by outcome judge every other run', () => {
+    const broken = { outcomes: [{ movie: 'broken.mkv', state: 'failed', error: 'boom' }] }
+    const history = [
+      job({ id: 1, ...listed }),
+      job({ id: 2, ...listed, state: 'interrupted' }),
+      job({ id: 3 }),
+      job({ id: 4, result: broken }),
+      job({ id: 5, state: 'failed', result: null }),
+    ]
+    for (const [state, ids] of [['done', ['1', '3']], ['partial', ['1', '4']], ['failed', ['5']]] as const) {
+      sessionStorage.setItem('ms.jobsState', state)
+      const { container } = render(JobsPage, { props: { history, onopenMovie: vi.fn() } })
+      const shown = [...container.querySelectorAll<HTMLElement>('.entry')].map((row) => row.dataset.jobId)
+      expect(shown.sort(), state).toEqual(ids)
+      cleanup()
+    }
+  })
+
+  it('an older run that failed or was stopped still says so', () => {
+    const failed = { ...listed, state: 'failed', error: 'the disk is full' } as const
+    const stopped = { ...listed, id: 2, state: 'interrupted' } as const
+    const { container } = render(JobsPage, {
+      props: { history: [job(failed), job(stopped)], onopenMovie: vi.fn() },
+    })
+    expect(screen.getByText(/disk is full/)).toBeTruthy()
+    const tones = [...container.querySelectorAll('.state .badge')].map((badge) => badge.className)
+    expect(tones.map((tone) => /\b(fail|work|dim|ok)\b/.exec(tone)?.[0])).toEqual(['fail', 'work'])
+  })
+
+  it('says when the results of an older run cannot be loaded, and tries again', async () => {
+    const load = vi.spyOn(api, 'job').mockRejectedValue(new Error('server is gone'))
+    const onopenMovie = vi.fn()
+    const { container, rerender } = render(JobsPage, { props: { history: [job(listed)], onopenMovie } })
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(await screen.findByText(/could not be loaded: server is gone/)).toBeTruthy()
+    expect(container.querySelector('.detail')?.textContent).toContain('"result": "not loaded"')
+    // a new list is no reason to ask again: it comes every second
+    await rerender({ history: [job({ id: 2 }), job(listed)], onopenMovie })
+    expect(load).toHaveBeenCalledTimes(1)
+    await rerender({ history: [job(listed)], onopenMovie })
+    await fireEvent.click(screen.getByText('HIDE'))
+    await fireEvent.click(screen.getByText('DETAIL'))
+    expect(load).toHaveBeenCalledTimes(2)
+    load.mockRestore()
+  })
+
   it('renders the audit-trail legend and every history row', () => {
     render(JobsPage, {
       history: [job(), job({ id: 2, kind: 'scan', state: 'running', result: null })],
@@ -61,6 +227,50 @@ describe('JobsPage render', () => {
     expect(screen.queryByText('CANCEL')).toBeNull()
     expect(screen.getAllByText('DETAIL').length).toBeGreaterThan(0)
     expect(screen.getAllByText('DETAIL').length).toBe(2)
+  })
+
+  it('the header counts the rows the page renders, not the stage rows (issue #799)', () => {
+    // #602's stage rows ride the history payload, the page never renders
+    // them; the header that counted history.length read "55 of 55 entries"
+    // above twelve visible rows
+    const stage = job({
+      id: 17,
+      kind: 'crf-search',
+      state: 'done',
+      payload: { paths: ['/m/a.mkv'], pipeline: 'encode' },
+      result: { skipped: true },
+    })
+    const rows = [job(), job({ id: 2, kind: 'scan' }), job({ id: 3 }), job({ id: 4 })]
+    render(JobsPage, { history: [stage, ...rows], onopenMovie: () => {} })
+    expect(screen.getByText(/4 of 4 entries/)).toBeTruthy()
+    expect(screen.queryByText(/5 of 5 entries/)).toBeNull()
+    cleanup()
+    render(JobsPage, { history: [stage], onopenMovie: () => {} })
+    expect(screen.getByText('No jobs yet')).toBeTruthy()
+    expect(screen.queryByLabelText('Filter by kind')).toBeNull()
+  })
+
+  it('says that nothing matches when a filter leaves only stage rows (issue #799)', async () => {
+    // the page used to say "nothing running" here, in the middle of a run
+    const stage = job({
+      id: 17,
+      kind: 'decision',
+      payload: { paths: ['/m/a.mkv'], pipeline: 'encode' },
+      result: null,
+    })
+    render(JobsPage, {
+      history: [stage, job({ state: 'running', result: null })],
+      onopenMovie: () => {},
+    })
+    // Svelte reads the choice through `:checked`, which happy-dom does not
+    // resolve for an option
+    const select = screen.getByLabelText('Filter by kind') as HTMLSelectElement
+    const choice = select.querySelector('option[value="decision"]')
+    vi.spyOn(select, 'querySelector').mockReturnValue(choice)
+    await fireEvent.change(select)
+    expect(screen.getByText('No entries match this filter')).toBeTruthy()
+    expect(screen.queryByText(/nothing running/)).toBeNull()
+    expect(screen.getByText(/0 of 1 entries/)).toBeTruthy()
   })
 
   it('marks a done job with failed outcomes as PARTIAL; the dashboard renders no RETRY', () => {
