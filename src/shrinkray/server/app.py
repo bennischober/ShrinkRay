@@ -2017,11 +2017,32 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
         log(f"swap recovery: '{source}' {outcome}")
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
+        _record_empty_path(Path(source), reason)
     for path, reason in report.unreadable.items():
         log_warning(f"swap recovery skipped '{path}': {reason}")
     for folder, reason in report.held.items():
         log_warning(f"swap recovery left '{folder}' alone: {reason}")
         held.append(Path(folder))
+
+
+def _record_empty_path(source: Path, reason: str) -> None:
+    """Records a file that recovery could not put back as failed (issue #799).
+
+    No run lists a file whose path stands empty, so no job can record it. A
+    file that is there only has a leftover beside it, which the log names.
+
+    Args:
+        source (Path): The library file.
+        reason (str): What stopped the recovery.
+    """
+    if state is None or os.path.lexists(source):
+        return
+    error = f"interrupted swap not recovered: {reason}"
+    try:
+        state.with_lock(lambda c: db.record_failure(c, source, error, path_empty=True))
+    except sqlite3.Error as e:
+        # the walk goes on: the other files still need it
+        log_error(f"swap recovery: the failure of '{source}' could not be recorded: {e}")
 
 
 def _recover_interrupted_swaps(

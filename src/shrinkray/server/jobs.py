@@ -24,6 +24,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,7 +37,7 @@ from shrinkray.engine.progress import file_state, with_run
 from shrinkray.engine.progress import merge as merge_progress
 from shrinkray.engine.progress import provenance as progress_provenance
 from shrinkray.logger import file_scope, log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX
+from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
 
 if TYPE_CHECKING:
@@ -601,11 +602,12 @@ class JobQueue:
         attempted BEFORE the in-memory state changes: on failure the transaction
         is rolled back, the job is restored to its pre-transition state (still
         re-transitionable), and the error propagates to the caller. The row stays
-        running; the next start's stale-row recovery marks it interrupted.
-        A folder row is re-queued, and the re-run skips the file as AV1 output
-        instead of re-encoding it (#650); a per-file stage row stays history.
-        A caller may also retry this write. If no caller does, the row's outcome
-        is lost; the artifact is still the truth.
+        running until the worker repeats the write before its next job (`_end`).
+        If the app ends before that, the outcome is lost, the artifact is still
+        the truth, and the next start's stale-row recovery marks the row
+        interrupted: a folder row is re-queued, and the re-run skips the file as
+        AV1 output instead of re-encoding it (#650); a per-file stage row stays
+        history.
 
         Args:
             job (Job): The finished job.
@@ -714,6 +716,8 @@ class JobQueue:
             job (Job): The failed job.
             error (str): The failure message.
         """
+        # it can name a file whose name is not valid UTF-8
+        error = error.encode("utf-8", "backslashreplace").decode()
         previous_state = job.state
         previous_error = job.error
         with self._conn_gate():
@@ -2687,6 +2691,8 @@ class JobWorker:
         # reason after it ended itself on repeated failed iterations -
         # /api/status carries it so a dead worker is never a silent one
         self.fatal_error: str | None = None
+        # how the last run ended, while that is not written yet (`_end`)
+        self._owed: Callable[[], None] | None = None
 
     def start(self) -> None:
         """Starts the worker thread."""
@@ -2878,6 +2884,8 @@ class JobWorker:
 
     def _run_one(self) -> None:
         """Runs one consume iteration (take a job, or wait for work)."""
+        if self._owed is not None:
+            self._end(self._owed)
         # the cancel event exists before the job is taken (review round 3,
         # finding 3): a stop landing between take_next and _execute's
         # publish would otherwise miss a multi-hour job entirely
@@ -2898,6 +2906,23 @@ class JobWorker:
             self.queue.wait_for_work(timeout=1.0)
             return
         self._execute(job, cancel)
+
+    def _end(self, write: Callable[[], None]) -> None:
+        """Writes how a run ended; a write the database refuses is repeated before the next job.
+
+        The run's row stays running until then, and every running row is served
+        as live work (issue #799). No other error is worth a repetition: it
+        would come back and end the worker.
+
+        Args:
+            write (Callable[[], None]): The writes. They can run twice.
+        """
+        self._owed = None
+        try:
+            write()
+        except (sqlite3.Error, SystemError):  # sqlite3's commit raised one (#649)
+            self._owed = write
+            raise
 
     def _execute(self, job: Job, cancel: threading.Event | None = None) -> None:
         """Runs one job and records its outcome.
@@ -2926,20 +2951,15 @@ class JobWorker:
         cancelled = False
         interrupted = False
 
-        def record_cancel(partial: dict | None) -> bool:
-            """Writes the cancel outcome and returns whether a shutdown caused it.
+        def shutdown_caused_it() -> bool:
+            """Whether a shutdown, not the operator, cancelled the job.
 
             The operator mark is read BEFORE the stop flag (issue #622): an
             operator cancel whose unwind is still running when a shutdown lands
             is still the operator's cancel, never an interruption.
             """
             operator_cancelled = self.queue.take_operator_cancel(job_id)
-            shutdown = self._stop.is_set() and not operator_cancelled
-            if shutdown:
-                self.queue.mark_interrupted(job, partial)
-            else:
-                self.queue.mark_cancelled(job, partial)
-            return shutdown
+            return self._stop.is_set() and not operator_cancelled
 
         def progress(data: dict) -> None:
             """Persists live progress for the API/UI (worker thread only)."""
@@ -2959,7 +2979,13 @@ class JobWorker:
             """
             file = at_work.file or one_file
             if file is not None:
-                db.record_failure(self.connection, file, error, encode_failed=at_work.encoding)
+                db.record_failure(
+                    self.connection,
+                    file,
+                    error,
+                    encode_failed=at_work.encoding,
+                    path_empty=not os.path.exists(file) and swap_leftover(file),
+                )
 
         try:
             if job.payload.get("watcher"):
@@ -2989,14 +3015,21 @@ class JobWorker:
                 )
         except Cancelled as e:
             # the engine raised between checkpoints (subprocess terminated);
-            # partial probe/output artifacts are cleaned by the engine
-            if not cancel.is_set():
-                # nobody asked for it: the disk is full
-                record_end(str(e))
-            if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
-                self.queue.mark_cancelled(at_work.stage)
-            interrupted = record_cancel(None)
+            # partial probe/output artifacts are cleaned by the engine.
+            # Without a request it is the disk that is full
+            unasked = None if cancel.is_set() else str(e)
+            interrupted = shutdown_caused_it()
             cancelled = not interrupted
+            mark = self.queue.mark_interrupted if interrupted else self.queue.mark_cancelled
+
+            def end_cancelled() -> None:
+                if unasked is not None:
+                    record_end(unasked)
+                if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                    self.queue.mark_cancelled(at_work.stage)
+                mark(job, None)
+
+            self._end(end_cancelled)
         except Exception as e:
             from shrinkray.telemetry import save_failure
 
@@ -3005,27 +3038,33 @@ class JobWorker:
                 kind=f"job-{job.kind.value}",
                 context={"job_id": job.id, "payload": job.payload},
             )
-            failure = f"{type(e).__name__}: {e}"
-            record_end(failure)
-            if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
-                # a stage closes its row only for the errors it expects, and a
-                # row left running would count as live work
-                self.queue.fail_stage(at_work.stage, failure)
-            self.queue.fail(job, failure)
+            failure = reason = f"{type(e).__name__}: {e}"
+
+            def end_failed() -> None:
+                record_end(reason)
+                if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
+                    # a stage closes its row only for the errors it expects, and
+                    # a row left running would count as live work
+                    self.queue.fail_stage(at_work.stage, reason)
+                self.queue.fail(job, reason)
+
+            self._end(end_failed)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary
             # (issue #681): a failed commit restores the job and re-raises, so
             # it must surface as the iteration's failure, never be re-recorded
             # as a job failure by the except above
             if unknown_kind:
-                self.queue.fail(job, f"unknown job kind: {job.kind}")
+                self._end(partial(self.queue.fail, job, f"unknown job kind: {job.kind}"))
             elif result.get("cancelled"):
                 # a graceful cancel carries the engine's partial result —
                 # the UI renders outcomes on cancelled encode rows
-                interrupted = record_cancel(result)
+                interrupted = shutdown_caused_it()
                 cancelled = not interrupted
+                mark = self.queue.mark_interrupted if interrupted else self.queue.mark_cancelled
+                self._end(partial(mark, job, result))
             else:
-                self.queue.finish(job, result)
+                self._end(partial(self.queue.finish, job, result))
         finally:
             self._running_cancel = None
             self.queue.unregister_cancel_event(job.id)

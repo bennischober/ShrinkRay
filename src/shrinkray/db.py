@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -1216,7 +1217,8 @@ def record_failure(
             is over once something puts the file back, unless an encode of the
             file had failed before.
     """
-    resolved = str(path.resolve())
+    # not Path.resolve: it raises for a link to itself before Python 3.13
+    resolved = os.path.realpath(path)
     try:
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
@@ -1244,7 +1246,7 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
     """
     connection.execute(
         "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
-        (str(path.resolve()), str(path.parent.resolve() / path.name), planned),
+        (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name), planned),
     )
     connection.commit()
 

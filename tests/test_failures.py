@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from shrinkray import db, service
+from shrinkray import db, service, telemetry
 from shrinkray.__main__ import _record_encodes
 from shrinkray.config import load_config
 from shrinkray.engine import watch
@@ -688,6 +688,50 @@ class TestTheJobs(FailuresCase):
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), [])
 
+    def test_a_swap_that_the_start_cannot_recover_is_a_failure(self) -> None:
+        """A folder run cannot see the file: its path stands empty."""
+        original = retained_path_for(self.movie)
+        self.movie.rename(original)
+        staging_path_for(self.movie).write_bytes(b"x")
+        # a leftover beside a file that is there is no failure of the file
+        staging_path_for(self.twin).write_bytes(b"x")
+        state = SimpleNamespace(with_lock=lambda fn: fn(self.connection))
+        refused = PermissionError(13, "Permission denied")
+        for walk in (app_module._recover_swaps_under, app_module._retry_held_folders):
+            with (
+                self.subTest(walk.__name__),
+                patch.object(app_module, "state", state),
+                patch("shrinkray.replace.os.rename", side_effect=refused),
+                patch("shrinkray.replace._discard", return_value=False),
+            ):
+                self.connection.execute("DELETE FROM failures")
+                walk([self.movie.parent, self.twin.parent])
+                ((path, error),) = self._open()
+                self.assertEqual(path, "A/S01E01.mkv")
+                self.assertIn("interrupted swap not recovered", error)
+        # a job for the file fails earlier than its own look at the swap
+        with patch("tempfile.TemporaryDirectory", side_effect=refused):
+            self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+        self.assertEqual(
+            self._open(), [("A/S01E01.mkv", "PermissionError: [Errno 13] Permission denied")]
+        )
+        (row,) = db.open_failures(self.connection, 1)[1]
+        self.assertTrue(row["path_empty"])
+
+    def test_a_recovery_goes_on_when_the_failure_cannot_be_recorded(self) -> None:
+        for movie in (self.movie, self.twin):
+            movie.rename(retained_path_for(movie))
+            staging_path_for(movie).write_bytes(b"x")
+        state = SimpleNamespace(with_lock=lambda fn: fn(self.connection))
+        locked = sqlite3.OperationalError("database is locked")
+        with (
+            patch.object(app_module, "state", state),
+            patch("shrinkray.replace.os.rename", side_effect=PermissionError(13, "denied")),
+            patch("shrinkray.db.record_failure", side_effect=locked) as record,
+        ):
+            app_module._recover_swaps_under([self.root])
+        self.assertEqual(record.call_count, 2)
+
     def test_a_declined_swap_is_a_failure(self) -> None:
         """Although the encode itself worked."""
         retained_path_for(self.movie).write_bytes(b"older")
@@ -879,6 +923,104 @@ class TestTheJobs(FailuresCase):
         self.assertEqual(self._open(), disk_full)
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), disk_full)
+
+
+class TestAnEndThatCannotBeWritten(FailuresCase):
+    """The run's row stays running, which the dashboard shows as live work."""
+
+    def test_the_worker_repeats_the_write_before_the_next_job(self) -> None:
+        def ended(*args, **kwargs):
+            return {"plans": [], "outcomes": []}
+
+        def raised(*args, **kwargs):
+            raise RuntimeError("bad")
+
+        def stopped(*args, **kwargs):
+            raise Cancelled("stopped")
+
+        def gave_up(*args, **kwargs):
+            return {"plans": [], "cancelled": True}
+
+        for run, state in (
+            (ended, "done"),
+            (raised, "failed"),
+            (stopped, "cancelled"),
+            (gave_up, "cancelled"),
+        ):
+            with self.subTest(run.__name__):
+                queue = jobs.JobQueue(self.connection)
+                worker = jobs.JobWorker(self.connection, queue)
+                first, second = (
+                    queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []}))
+                    for _ in range(2)
+                )
+                full = sqlite3.OperationalError("database or disk is full")
+                with patch("shrinkray.server.jobs.execute_plan", run):
+                    with patch.object(queue, "_prune_history", side_effect=full):
+                        for _ in range(2):  # the disk is still full
+                            with self.assertRaises(sqlite3.OperationalError):
+                                worker._run_one()
+                    states = [queue.get(job.id).state.value for job in (first, second)]
+                    self.assertEqual(states, ["running", "queued"])
+                    worker._run_one()
+                states = [queue.get(job.id).state.value for job in (first, second)]
+                self.assertEqual(states, [state, state])
+                self.assertEqual(queue.queued_jobs(), [])
+
+    def test_an_error_that_would_come_back_does_not_end_the_worker(self) -> None:
+        """Only the database gets a second chance."""
+        queue = jobs.JobQueue(self.connection)
+        worker = jobs.JobWorker(self.connection, queue)
+        for _ in range(2):
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []}))
+        with (
+            patch("shrinkray.server.jobs.execute_plan", return_value={"plans": []}),
+            patch.object(queue, "finish", side_effect=[TypeError("bad"), SystemError("bad"), None]),
+        ):
+            with self.assertRaises(TypeError):
+                worker._run_one()
+            with self.assertRaises(SystemError):  # the second job
+                worker._run_one()
+            worker._run_one()
+        self.assertEqual(queue.queued_jobs()[0].state.value, "running")
+
+    def test_a_run_ends_whatever_its_error_names(self) -> None:
+        """A name that is not UTF-8, a folder that cannot be read, a link to
+        itself: before Python 3.14 the last two raise when they are looked at."""
+        queue = jobs.JobQueue(self.connection)
+        worker = jobs.JobWorker(self.connection, queue)
+
+        def plan(job, connection, cancel, progress, queue, at_work):
+            at_work.move_to(self.movie)
+            raise RuntimeError("cannot read 'caf\udce9.mkv'")
+
+        for name, error in (
+            ("exists", PermissionError(13, "Permission denied")),
+            ("resolve", RuntimeError("Symlink loop")),
+        ):
+            with self.subTest(name):
+                job = queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []}))
+                with (
+                    patch("shrinkray.server.jobs.execute_plan", plan),
+                    patch.object(Path, name, side_effect=error),
+                ):
+                    worker._execute(queue.take_next())
+                stored = queue.get(job.id)
+                self.assertEqual(stored.state.value, "failed")
+                self.assertEqual(stored.error, "RuntimeError: cannot read 'caf\\udce9.mkv'")
+
+    def test_the_failure_log_takes_a_name_that_is_not_utf8(self) -> None:
+        name = "caf\udce9.mkv"
+        try:
+            raise RuntimeError(name)
+        except RuntimeError:
+            db_file = Path(self.tmp.name) / "test.db"
+            bundle = telemetry.save_failure(
+                db_file, "encode", command=["ffmpeg", name], stderr=name
+            )
+        assert bundle is not None
+        for file in ("traceback.txt", "command.txt", "stderr.txt"):
+            self.assertIn("caf\\udce9.mkv", (bundle / file).read_text(encoding="utf-8"))
 
 
 class TestTheSnapshot(FailuresCase):

@@ -77,9 +77,12 @@ def save_failure(
         bundle.mkdir(parents=True)
 
         if command is not None:
-            (bundle / "command.txt").write_text("\n".join(command) + "\n", encoding="utf-8")
+            # each text can name a file whose name is not valid UTF-8
+            (bundle / "command.txt").write_text(
+                "\n".join(command) + "\n", encoding="utf-8", errors="backslashreplace"
+            )
         if stderr:
-            (bundle / "stderr.txt").write_text(stderr, encoding="utf-8")
+            (bundle / "stderr.txt").write_text(stderr, encoding="utf-8", errors="backslashreplace")
         else:
             # an EMPTY stderr is itself the evidence (2026-10-21: the failure
             # message was 'libvmaf failed: ' with nothing after the colon)
@@ -88,7 +91,9 @@ def save_failure(
             (bundle / "context.json").write_text(
                 json.dumps(context, indent=2, default=str), encoding="utf-8"
             )
-        (bundle / "traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        (bundle / "traceback.txt").write_text(
+            traceback.format_exc(), encoding="utf-8", errors="backslashreplace"
+        )
         if workdir is not None and artifacts:
             for name in artifacts:
                 candidate = workdir / name

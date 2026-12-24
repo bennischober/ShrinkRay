@@ -373,6 +373,10 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.previous_roots = app_module.allowed_roots()
         app_module.allow_roots([self.root])
+        # no app: another test can have left one with a closed database
+        app = mock.patch.object(app_module, "state", None)
+        app.start()
+        self.addCleanup(app.stop)
 
     def tearDown(self) -> None:
         app_module.allow_roots(self.previous_roots)
