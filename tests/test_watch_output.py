@@ -1454,6 +1454,19 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(self._run(job)["outcomes"][0]["state"], "encoded")
         self.assertEqual(left[0].read_bytes(), b"AA")
 
+        # an encode that is shorter than its source was is no copy of it
+        left[0].unlink()
+        (self.out / "A" / self.movies[0].name).unlink()
+        self.movies[0].write_bytes(b"A" * 32)
+        os.utime(self.movies[0], (0, 0))
+        with (
+            patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
+            patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=50.0),
+            self.assertRaises(FileNotFoundError),
+        ):
+            self._run(job, encode=losing)
+        self.assertEqual([path for path in self.out.rglob("*") if path.is_file()], [])
+
     def test_a_job_says_that_an_encode_is_discarded_only_if_it_is(self) -> None:
         job = self._watcher_jobs()[0]
         movie = self.movies[0]

@@ -877,7 +877,7 @@ def _record_encodes(
                             if layout is not None:
                                 try:
                                     if replace:
-                                        clear_stale_partial(target)
+                                        clear_stale_partial(movie, target)
                                     else:
                                         claim_target(connection, movie, target, overwrite=overwrite)
                                 except TargetOccupied as e:

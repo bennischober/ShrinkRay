@@ -2817,18 +2817,24 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                         self.assertIn(f"its encode is kept as '{kept}'", messages)
                         self.assertIn("No such file or directory", messages)
 
-    def test_two_folder_only_a_whole_encode_is_a_last_copy(self) -> None:
+    def test_two_folder_only_a_cut_off_encode_is_no_last_copy(self) -> None:
         """The source went away and took the end of the encode with it: the
-        length that was read before the encode says so."""
+        length that was read before the encode says so. A length that cannot be
+        read says nothing."""
         command = ["encode", str(self.movie_a), str(self.out), "--quality"]
         source = self.movie_a.read_bytes()
-        for seconds in (1800.0, None):
+        kept = self.out / "x.mkv.shrinkray-kept"
+        for seconds, left, said in (
+            (1800.0, [], "its encode is cut off and is removed"),
+            (None, [kept], f"kept as '{kept}', but nothing could tell whether it is whole"),
+        ):
             with self.subTest(seconds=seconds):
                 self.movie_a.write_bytes(source)
                 engine = self._removing_engine(seconds=seconds)
                 result, _calls = self._encode(*command, fake=engine)
                 self.assertEqual(result.exit_code, 1, result.output)
-                self.assertEqual(self._files_in_out(), [])
+                self.assertEqual(self._files_in_out(), left)
+                self.assertIn(said, "\n".join(self.messages))
 
     def test_two_folder_a_whole_encode_of_a_source_that_is_there_goes(self) -> None:
         """The swap was declined, because the source changed: no last copy."""
@@ -2849,16 +2855,55 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(self.movie_a.read_bytes(), source)
         self.assertEqual(self._files_in_out(), [])
 
-    def test_two_folder_a_source_of_unknown_length_leaves_nothing(self) -> None:
-        """Nothing tells whether that encode is whole."""
+    def test_two_folder_the_encode_of_a_source_of_unknown_length_is_kept(self) -> None:
+        """Nothing tells whether it is whole. An empty file is no encode."""
         from shrinkray import service
 
         self.out.mkdir()
-        partial = service.partial_output_path(self.out / "x.mkv")
-        partial.write_bytes(b"encode")
-        with patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=None):
-            service.settle_partial(self.root / "gone.mkv", partial, self.out / "x.mkv", None)
-        self.assertEqual(self._files_in_out(), [])
+        target = self.out / "x.mkv"
+        partial = service.partial_output_path(target)
+        for encode, left in ((b"", []), (b"encode", ["x.mkv.shrinkray-kept"])):
+            with (
+                self.subTest(encode=encode),
+                patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=3600.0),
+            ):
+                partial.write_bytes(encode)
+                service.settle_partial(self.root / "gone.mkv", partial, target, None)
+                self.assertEqual([path.name for path in self._files_in_out()], left)
+
+    def test_two_folder_a_killed_runs_encode_outlives_its_source(self) -> None:
+        """A run lists its files at the start and can come to one hours later.
+        When the source has gone since, what a killed run left can be a whole
+        encode, and the last copy."""
+        from shrinkray import service
+
+        def removing(movie, output, **kwargs):
+            self.movie_b.unlink()
+            return self._default_fake(movie, output)
+
+        films = {movie: movie.read_bytes() for movie in (self.movie_a, self.movie_b)}
+        partial = service.partial_output_path(self.out / "B" / "x.mkv")
+        command = ["encode", str(self.library), str(self.out), "--quality"]
+        # the run sees that the file has gone while it waits for it, or later
+        for seen in ("could not be read", None):
+            for extra in ([], ["--overwrite"], ["--replace"], ["--db", str(self.root / "m.db")]):
+                with self.subTest(seen=seen, extra=extra):
+                    shutil.rmtree(self.out, ignore_errors=True)
+                    partial.parent.mkdir(parents=True)
+                    partial.write_bytes(b"a killed run's encode")
+                    for movie, source in films.items():
+                        movie.write_bytes(source)
+                    self.movie_a.with_name("x.mkv.shrinkray-original").unlink(missing_ok=True)
+                    with (
+                        patch(
+                            "shrinkray.engine.watch.wait_until_settled", side_effect=[None, seen]
+                        ),
+                        patch("shrinkray.engine.pipeline.durations_match", return_value=True),
+                    ):
+                        result, _calls = self._encode(*command, *extra, fake=removing)
+                    self.assertIn("skipped 1, failed 0", result.output)
+                    self.assertEqual(partial.read_bytes(), b"a killed run's encode")
+                    self.assertIn(f"so '{partial}', which an", "\n".join(self.messages))
 
     def test_two_folder_a_source_that_vanishes_during_the_swap(self) -> None:
         """The copy beside the source takes minutes for a large file. The swap
@@ -3099,12 +3144,13 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             patch("shrinkray.service.os.link", side_effect=refusal),
             patch("shrinkray.service.os.rename", side_effect=refusal),
         ):
-            self._encode(*command, fake=self._removing_engine())
+            self._encode(*command, fake=self._removing_engine(seconds=None))
         partial = service.partial_output_path(self.out / "x.mkv")
         self.assertEqual(self._files_in_out(), [partial])
         self.assertEqual(partial.read_bytes(), b"encode")
         messages = "\n".join(self.messages)
         self.assertIn(f"its encode stays at '{partial}'", messages)
+        self.assertIn("but nothing could tell whether it is whole", messages)
         self.assertIn(f"the next run that comes to '{self.out / 'x.mkv'}' deletes it", messages)
 
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:

@@ -173,10 +173,11 @@ the killed run's encode lock left to its heartbeat.
    file is skipped with the reason. A file encodes under a name of ShrinkRay's own,
    `.shrinkray-partial-<hash><ext>` beside its output, and is moved onto the output name
    only once recorded, never over a file that appeared there meanwhile: a failed
-   encode removes its partial. If the source is gone by then, a complete encode can be
-   its last copy: it is renamed to `<name>.shrinkray-kept` beside the output name
-   (`<16 hex digits>.shrinkray-kept` if that name is too long for the disk), and the log
-   says so. ShrinkRay never deletes that file or takes it for an output: a file
+   encode removes its partial. If the source is gone by then, the encode can be
+   its last copy. Unless its length shows that it is cut off, it is renamed to
+   `<name>.shrinkray-kept` beside the output name (`<16 hex digits>.shrinkray-kept` if
+   that name is too long for the disk), and the log says so, also when the length could
+   not be read. ShrinkRay never deletes that file or takes it for an output: a file
    that comes back at the source's path is encoded like any other. Rename it to use it, or
    delete it. (If the disk refuses the rename, it keeps the partial name, the log says so,
    and the next run that comes to that output name deletes it, also when it then skips the

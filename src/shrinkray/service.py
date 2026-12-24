@@ -1160,20 +1160,29 @@ def claim_target(
     reason = (_overwrite_refusal if overwrite else occupied_reason)(connection, movie, target)
     if reason is not None:
         raise TargetOccupied(reason)
-    clear_stale_partial(target)
+    clear_stale_partial(movie, target)
 
 
-def clear_stale_partial(target: Path) -> None:
+def clear_stale_partial(movie: Path, target: Path) -> None:
     """Removes the partial an interrupted run left for `target`, under the slot.
 
+    The source can have gone since the run listed its files. Then the partial
+    can be a whole encode, and the last copy: it stays.
+
     Args:
+        movie (Path): The source file.
         target (Path): The mirrored output path.
 
     Raises:
-        TargetOccupied: The stale partial cannot be removed.
+        TargetOccupied: The stale partial cannot be removed, or must not be.
     """
     partial = partial_output_path(target)
     if os.path.lexists(partial):
+        if not os.path.exists(movie):
+            raise TargetOccupied(
+                f"the source is gone or cannot be read any more, so '{partial}', which an "
+                "interrupted run left, can be its last copy"
+            )
         try:
             partial.unlink()
         except OSError as e:
@@ -1214,7 +1223,7 @@ def clear_interrupted(
         with contextlib.ExitStack() as slots:
             for folder in output_slots(output_dir, target):
                 slots.enter_context(guard_encodes(folder, holder="cleanup"))
-            clear_stale_partial(target)
+            clear_stale_partial(movie, target)
     except (EncodeBusyError, TargetOccupied) as e:
         log(f"The unfinished output of '{movie.name}' stays for now: {e}")
 
@@ -1386,39 +1395,40 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
     """Ends an encode's partial name, whatever became of the encode (issue #837).
 
     What still stands there was not moved to its place, and goes. But if the
-    source is gone by now, a whole encode can be the last copy. It is renamed to
-    `<name>.shrinkray-kept`, for the operator to use or delete: no run clears
-    that name, as each does with a partial one, or takes it for the output of a
-    file that comes back. No other place deletes a finished encode for the
-    output folder but the engine, if it is not smaller than a source it has just
-    seen: the source can vanish at any moment of the run, and most of them end
-    it with an error.
+    source is gone by now, the encode can be the last copy, unless it is
+    measured as cut off. It is renamed to `<name>.shrinkray-kept`, for the
+    operator to use or delete: no run clears that name, as each does with a
+    partial one, or takes it for the output of a file that comes back. No other
+    place deletes the finished encode of a source that is gone but the engine,
+    if it is not smaller than a source it has just seen: the source can vanish
+    at any moment of the run, and most of them end it with an error.
 
     Args:
         movie (Path): The source file.
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path.
         input_seconds (float | None): The source's duration as read before the
-            encode. Without it nothing tells a whole encode from a cut-off one.
+            encode.
     """
-    from shrinkray.engine.pipeline import durations_match
+    from shrinkray.engine.pipeline import is_whole
 
-    if (
-        not os.path.exists(movie)
-        and input_seconds is not None
-        and durations_match(movie, partial, input_seconds)
-    ):
+    if not os.path.exists(movie) and os.path.exists(partial) and os.path.getsize(partial):
         lost = f"'{movie}' is gone or cannot be read any more"
-        try:
-            _flush(partial)
-            kept = _take_kept_name(partial, target)
-        except OSError as e:
-            log_error(
-                f"{lost}; its encode stays at '{partial}', because it could not be renamed "
-                f"({e}): move it away, the next run that comes to '{target}' deletes it"
-            )
-            return
-        log_error(f"{lost}; its encode is kept as '{kept}'")
+        whole = is_whole(partial, input_seconds)
+        if whole is False:
+            log_error(f"{lost}; its encode is cut off and is removed")
+        else:
+            doubt = "" if whole else ", but nothing could tell whether it is whole"
+            try:
+                _flush(partial)
+                kept = _take_kept_name(partial, target)
+            except OSError as e:
+                log_error(
+                    f"{lost}; its encode stays at '{partial}', because it could not be renamed "
+                    f"({e}){doubt}: move it away, the next run that comes to '{target}' deletes it"
+                )
+                return
+            log_error(f"{lost}; its encode is kept as '{kept}'{doubt}")
     try:
         partial.unlink(missing_ok=True)
     except OSError as e:
