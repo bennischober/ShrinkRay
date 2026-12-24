@@ -2910,6 +2910,67 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                     f"its encode is kept as '{kept[number - 1]}'", "\n".join(self.messages)
                 )
 
+    def test_two_folder_an_encode_without_its_source_can_have_a_long_name(self) -> None:
+        """The output name just fits, and nothing longer does."""
+        source = self.movie_a.with_name("\u00d6" * 125 + ".mkv")
+        self.movie_a.rename(source)
+        command = ["encode", str(source), str(self.out), "--quality"]
+        for number in ("", "-2"):
+            source.write_bytes(b"a" * 100)
+            self._encode(*command, fake=self._removing_engine(b"encode" + number.encode()))
+            (kept,) = [path for path in self._files_in_out() if path.name.endswith("kept" + number)]
+            self.assertRegex(kept.name, f"^[0-9a-f]{{16}}\\.shrinkray-kept{number}$")
+            self.assertEqual(kept.read_bytes(), b"encode" + number.encode())
+            messages = "\n".join(self.messages)
+            self.assertIn(source.name, messages)
+            self.assertIn(f"its encode is kept as '{kept}'", messages)
+        # a run that comes to the path clears neither
+        source.write_bytes(b"another release" * 99)
+        result, _calls = self._encode(*command)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(self._files_in_out()), 3)
+
+    def test_two_folder_an_encode_that_the_failed_swap_left_staged_is_kept(self) -> None:
+        """The disk refused to put the earlier file back too, so its recovery
+        needs the staging name, and deletes the encode there."""
+        from shrinkray import service
+        from shrinkray.replace import staging_path_for
+
+        target = self.out / "x.mkv"
+        partial, staged = service.partial_output_path(target), staging_path_for(target)
+        broken = OSError(errno.EIO, "Input/output error")
+        rename = os.rename
+
+        def only_aside(source, destination):
+            if str(destination).endswith(".shrinkray-original"):
+                return rename(source, destination)
+            raise broken
+
+        for refused in (False, True):
+            with self.subTest(link_refused=refused):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.out.mkdir()
+                target.write_bytes(b"earlier")
+                partial.write_bytes(b"encode")
+                with (
+                    patch("shrinkray.replace.os.rename", side_effect=only_aside),
+                    patch(
+                        "shrinkray.service.os.link",
+                        side_effect=broken if refused else None,
+                        wraps=os.link,
+                    ),
+                    patch("shrinkray.service.log_error") as logged,
+                    self.assertRaises(service.SwapError),
+                ):
+                    service._replace_output(None, self.movie_a, partial, target)
+                self.assertEqual(staged.read_bytes(), b"encode")
+                self.assertEqual(partial.exists(), not refused)
+                said = "".join(call.args[0] for call in logged.call_args_list)
+                self.assertEqual(f"stays at '{staged}'" in said, refused)
+                self.assertEqual(
+                    "the next run that comes to this folder deletes it" in said, refused
+                )
+
     def test_two_folder_a_file_that_comes_back_is_encoded(self) -> None:
         """The kept encode is not its output: the file can be another one."""
         db_file = self.root / "metadata.db"
@@ -3030,7 +3091,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(partial.read_bytes(), b"encode")
         messages = "\n".join(self.messages)
         self.assertIn(f"its encode stays at '{partial}'", messages)
-        self.assertIn("the next run that writes to", messages)
+        self.assertIn(f"the next run that comes to '{self.out / 'x.mkv'}' deletes it", messages)
 
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
         """An AV1 file with a similar running time is most likely an earlier

@@ -745,8 +745,12 @@ def partial_output_path(target: Path) -> Path:
     Returns:
         Path: `.shrinkray-partial-<16 hex digits><suffix>` beside `target`.
     """
-    digest = hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
-    return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{digest}{target.suffix}")
+    return target.with_name(f"{PARTIAL_OUTPUT_PREFIX}{_name_digest(target)}{target.suffix}")
+
+
+def _name_digest(target: Path) -> str:
+    """16 hex digits that stand for an output name of any length."""
+    return hashlib.sha256(os.fsencode(target.name)).hexdigest()[:16]
 
 
 def _is_half_published(target: Path, entry: os.stat_result) -> bool:
@@ -1113,7 +1117,7 @@ def _replace_output(
             except OSError as e:
                 log_error(
                     f"The encode of '{movie.name}' stays at '{staged}' ({e}): "
-                    "the next run that writes to this folder deletes it"
+                    "move it away, the next run that comes to this folder deletes it"
                 )
         raise
     log(
@@ -1350,24 +1354,30 @@ def _take_free_name(partial: Path, target: Path) -> None:
 def _take_kept_name(partial: Path, target: Path) -> Path:
     """Gives an encode the first free `<name>.shrinkray-kept` beside `target`.
 
+    An output name can fit the filesystem's limit where the longer one does
+    not. The digest of the partial name then stands for it.
+
     Args:
         partial (Path): The encode's partial name.
         target (Path): The mirrored output path.
 
     Returns:
-        Path: The name. An earlier one of the same output gets no number, the
-        next one `-2` and so on.
+        Path: The name; `-2` and so on is added when it is taken.
 
     Raises:
-        OSError: The filesystem refused the name.
+        OSError: The filesystem refused both names.
     """
-    number = 1
+    name, short, number = target.name, _name_digest(target), 1
     while True:
-        kept = target.with_name(target.name + KEPT_SUFFIX + (f"-{number}" if number > 1 else ""))
+        kept = target.with_name(name + KEPT_SUFFIX + (f"-{number}" if number > 1 else ""))
         try:
             _take_free_name(partial, kept)
         except FileExistsError:
             number += 1
+        except OSError:
+            if name == short:
+                raise
+            name = short
         else:
             return kept
 
@@ -1405,7 +1415,7 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
         except OSError as e:
             log_error(
                 f"{lost}; its encode stays at '{partial}', because it could not be renamed "
-                f"({e}): move it away, the next run that writes to '{target}' deletes it"
+                f"({e}): move it away, the next run that comes to '{target}' deletes it"
             )
             return
         log_error(f"{lost}; its encode is kept as '{kept}'")

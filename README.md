@@ -63,8 +63,10 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > file is replaced then. An AV1 file with the source's running time is most likely an earlier
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
-> source is skipped. An encode that lost a track, or whose source changed while it ran, never
-> takes the place of a file that is there.
+> source is skipped. An encode that lost a track never takes the place of a file that is
+> there, and one whose source changed while it ran is discarded. If something removed the
+> source meanwhile, the encode can be the last copy: it is kept in the output directory as
+> `<name>.shrinkray-kept`, for you to rename or delete.
 > The output directory must lie outside the folder you encode: inside it, every file is
 > refused, because an output could land on another source. For a pattern, that folder is the
 > part before the first wildcard: `lib` for `lib/*/x.mkv`, and `/mnt` for `/mnt/Mov*/*.mkv`.
@@ -290,7 +292,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--target-vmaf N` | quality floor, at most one decimal (default: `96`) |
 | `--probe-encoder-preset N` | the PROBES' encoder speed preset (default: the `handbrake.probe_encoder_preset` config value, shipped as `5`; SVT-AV1 speed -1 to 10, higher = faster (a lower preset is slower and compresses better); a measurement setting — changing it invalidates stored plans) |
 | `--encoder-preset N` | the FINAL encode's speed preset (default: the `handbrake.encoder_preset` config value, shipped as `5`; an output setting — the probes run `--probe-encoder-preset`) |
-| `--replace` | with an output directory: encode there, then swap the verified output into the path of the source, renaming the original aside (never deleted); no copy stays in the output directory, unless something else removed the source meanwhile: then the complete encode is kept there as `<name>.shrinkray-kept`, and the run says so. Implied when no output directory is given |
+| `--replace` | with an output directory: encode there, then swap the verified output into the path of the source, renaming the original aside (never deleted); no copy stays in the output directory, unless something else removed the source meanwhile: then the complete encode is kept there as `<name>.shrinkray-kept`. Implied when no output directory is given |
 | `--crop-samples N` | cropdetect windows for the sampled fallback detector (more samples can only shrink the crop) |
 | `--sample-count N` | the number of probe windows (default: unset — density from `quality.sample_every` applies; set `quality.sample_count` to pin a fixed number; plans stored under the old encode-mode fingerprint re-probe once) |
 | `--sample-every S` | seconds of runtime per probe window — the default (`quality.sample_every`, 240 s, i.e. one per 4 minutes); a configured `quality.sample_count` overrides it ([#526](https://github.com/bennischober/ShrinkRay/issues/526)) |
