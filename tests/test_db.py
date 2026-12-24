@@ -2383,6 +2383,37 @@ class TestDb(unittest.TestCase):
             app_module.state.shutdown()
             app_module.state = None
 
+    def test_a_poll_without_a_change_does_not_read_the_job_results(self):
+        """Issue #799: the kept runs of a large library store many megabytes
+        of results, and the dashboard polls every second while work runs."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            queue = app_module.state.queue
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/m"]}))
+            queue.finish(queue.take_next(), {"outcomes": []})
+            client = TestClient(fast_app)
+            first = client.get("/api/snapshot").json()
+            self.assertEqual([j["result"] for j in first["jobs"]], [{"outcomes": []}])
+            known = {"If-None-Match": first["jobs_etag"]}
+            with patch.object(queue, "all_jobs", side_effect=AssertionError("results read")):
+                again = client.get("/api/snapshot", headers=known).json()
+            self.assertIsNone(again["jobs"])
+            self.assertEqual(again["jobs_etag"], first["jobs_etag"])
+            # a finished job changes the tag, and the list comes again
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"paths": ["/m"]}))
+            queue.finish(queue.take_next(), {})
+            changed = client.get("/api/snapshot", headers=known).json()
+            self.assertEqual(len(changed["jobs"]), 2)
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
     def test_events_stream_frames_and_unsubscribe(self):
         """The SSE frame generator seeds a hello on connect, streams
         published progress as data frames, pings when idle, and

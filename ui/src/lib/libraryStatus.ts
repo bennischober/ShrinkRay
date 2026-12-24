@@ -199,7 +199,8 @@ function decidingRuns(jobs: readonly Job[]): { kind: string; started: string; ro
  * search that failed, a plan or an encode run does. Without such a run, an
  * encode record from after the failure settles it; a discarded encode is lost
  * work itself and settles nothing. Of the open failures of one file only the
- * newest counts. A stage row names its file by path, an outcome by file name:
+ * newest counts, and of the runs that failed as a whole the newest of its kind
+ * over a folder. A stage row names its file by path, an outcome by file name:
  * titles that share the name count as one there, settled when all are. */
 export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): OpenFailure[] {
   const titles = new Map<string, { id: string; settled: string }>()
@@ -230,13 +231,15 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
   const open: OpenFailure[] = []
   for (const job of jobs) {
     if (decidedAgain(job)) continue
-    if (job.state === 'failed' && !isStageRow(job)) {
-      open.push({ job, error: job.error ?? '' })
-      continue
-    }
     let failed: { file: string; error: string }[] = []
     if (job.state === 'failed') {
-      failed = jobPaths(job).map((path) => ({ file: normPath(path), error: job.error ?? '' }))
+      // an encode that raised ends its run, whose row carries the same error
+      if (isStageRow(job) && job.kind === 'encode') continue
+      const paths = jobPaths(job)
+      failed = (paths.length > 0 ? paths : ['']).map((path) => ({
+        file: normPath(path),
+        error: job.error ?? '',
+      }))
     } else if (job.state === 'done' && job.kind === 'encode') {
       const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
       failed = outcomes
@@ -245,7 +248,11 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     }
     let error: string | null = null
     for (const f of failed) {
-      const title = titles.get(f.file) ?? { id: f.file, settled: '' }
+      // a run over a folder is one failure per kind of run
+      const title = titles.get(f.file) ?? {
+        id: job.state === 'failed' && !isStageRow(job) ? `${job.kind} ${f.file}` : f.file,
+        settled: '',
+      }
       if (job.finished_at != null && title.settled >= job.finished_at) continue
       if (reported.has(title.id)) continue
       reported.add(title.id)

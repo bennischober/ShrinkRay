@@ -113,7 +113,8 @@ def utc_timestamp() -> str:
 
 
 def stage_cutoff() -> str:
-    """Returns the timestamp a stage row must be younger than to be kept.
+    """Returns the timestamp a stage row that did not fail must be younger than
+    to be kept.
 
     The age window's edge (issue #799): ``STAGE_RETENTION_HOURS`` back, in
     the jobs table's timestamp shape, so the retention prune and the history
@@ -1017,8 +1018,8 @@ class JobQueue:
             ).fetchall()
         return [_row_to_job(row) for row in rows]
 
-    def all_jobs(self, limit: int = 100) -> list[Job]:
-        """Returns the recent jobs (history), newest first.
+    def history_window(self, limit: int = 100) -> list[tuple[int, str]]:
+        """Returns which jobs `all_jobs` lists, newest first, with their state.
 
         Every running and queued row is returned: live work is never history,
         so it neither falls out of the window nor uses up its limit (issue
@@ -1028,10 +1029,10 @@ class JobQueue:
         The stage rows that did not fail are the newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
-        large library would put thousands of rows into every snapshot. Every
-        run in the window is listed, an older one without its results
-        (``SERVED_RESULT_BYTES``, `Job.result_omitted`). The newest run of a
-        kind and state always has them.
+        large library would put thousands of rows into every snapshot.
+
+        It reads no results: the dashboard's poll asks here first, and the
+        results of the kept runs are many megabytes on a large library.
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
@@ -1039,15 +1040,14 @@ class JobQueue:
                 other terminated stage rows, to return; below 1 none are.
 
         Returns:
-            list[Job]: The recent jobs, live rows always included.
+            list[tuple[int, str]]: The id and state of each job, live rows
+                always included.
         """
         limit = max(limit, 0)  # SQLite reads a negative LIMIT as no limit
         with self._conn_gate():
             rows = self._connection.execute(
                 """
-                SELECT id, kind, payload, state, NULL AS result, error, created_at,
-                       started_at, finished_at, stage,
-                       LENGTH(COALESCE(result, '')) AS result_size
+                SELECT id, state
                   FROM jobs
                  WHERE state IN ('queued', 'running')
                     OR id IN (
@@ -1073,6 +1073,33 @@ class JobQueue:
                  ORDER BY id DESC
                 """,
                 (limit, stage_cutoff(), limit, limit),
+            ).fetchall()
+        return [(int(row["id"]), str(row["state"])) for row in rows]
+
+    def all_jobs(self, limit: int = 100) -> list[Job]:
+        """Returns the recent jobs (history), newest first.
+
+        Every run in the window (`history_window`) is listed, an older one
+        without its results (``SERVED_RESULT_BYTES``, `Job.result_omitted`).
+        The newest run of a kind and state always has them.
+
+        Args:
+            limit (int): The window's limit, see `history_window`.
+
+        Returns:
+            list[Job]: The recent jobs, live rows always included.
+        """
+        with self._conn_gate():
+            rows = self._connection.execute(
+                """
+                SELECT id, kind, payload, state, NULL AS result, error, created_at,
+                       started_at, finished_at, stage,
+                       LENGTH(COALESCE(result, '')) AS result_size
+                  FROM jobs
+                 WHERE id IN (SELECT value FROM json_each(?))
+                 ORDER BY id DESC
+                """,
+                (json.dumps([job_id for job_id, _state in self.history_window(limit)]),),
             ).fetchall()
             served = [_row_to_job(row) for row in rows]
             # per state: a stopped run holds an entry for every file it did not

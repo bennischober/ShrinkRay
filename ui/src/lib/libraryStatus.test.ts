@@ -341,6 +341,33 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([ran(3, 12), both], title('A', null))).toEqual(['run 3', 'only here'])
   })
 
+  it('a run that fails as a whole at every start counts once', () => {
+    const crash = (id: number, hour: number, over: Record<string, unknown> = {}) =>
+      ran(id, hour, { state: 'failed', error: `crash ${id}`, result: null, ...over })
+    expect(open([crash(5, 14), crash(3, 12), crash(1, 10)])).toEqual(['crash 5'])
+    // another folder, another kind of run and a job without a path are other failures
+    const other = [
+      crash(5, 14),
+      crash(4, 13, { payload: { paths: ['/n'] } }),
+      crash(3, 12, { kind: 'scan' }),
+      crash(2, 11, { payload: {} }),
+    ]
+    expect(open(other)).toEqual(['crash 5', 'crash 4', 'crash 3', 'crash 2'])
+  })
+
+  it('an encode that raised is one failure, although its run fails with it', () => {
+    const file = { paths: ['/m/A/S01E01.mkv'] }
+    const run = ran(1, 10, { state: 'failed', payload: file, error: 'changed', result: null })
+    const row = stage(2, 10, 'A')
+    const encodeStage = { ...row, kind: 'encode', error: 'changed' } as Job
+    expect(open([encodeStage, run], title('A', null))).toEqual(['changed'])
+    // and the file's own record settles it, as it would the stage row's
+    expect(open([encodeStage, run], title('A', LATER))).toEqual([])
+    // a folder run stopped there, so the file's record does not settle it
+    const folder = { ...run, payload: { paths: ['/m'] } } as Job
+    expect(open([encodeStage, folder], title('A', LATER))).toEqual(['changed'])
+  })
+
   it('a settled failure does not hide one that ended after the record', () => {
     // the long run started first and ended last
     expect(open([ran(2, 10), ran(1, 12)], title('A', LATER))).toEqual(['run 1'])

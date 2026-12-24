@@ -15,9 +15,9 @@ const STAGE_RETENTION_HOURS = 24
 const SERVED_RESULT_BYTES = 512 * 1024
 
 /** The server's `all_jobs` window rule (issue #799), mirrored for the dev
- * fixtures: finished runs, the watcher's finished one-file jobs and the
- * finished stage rows inside the age window each get the limit for
- * themselves, and every running or queued row comes on top — so the running
+ * fixtures: finished runs, the watcher's finished one-file jobs, failed stage
+ * rows and the other finished stage rows inside the age window each get the
+ * limit for themselves, and every running or queued row comes on top — so the running
  * folder job can never drop out of a page the way it dropped out of the
  * resident app's 100-row window. A naive first-N slice would reproduce
  * exactly that crowd-out inside the fixture. An older run comes without its

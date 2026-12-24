@@ -1158,8 +1158,9 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
 
     Args:
         limit (int): Maximum number of finished runs, of the watcher's finished
-            one-file jobs, and of finished per-file stage rows; every running
-            and queued row is returned on top (JobQueue.all_jobs).
+            one-file jobs, of failed per-file stage rows, and of the other
+            finished stage rows; every running and queued row is returned on
+            top (JobQueue.history_window).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1212,8 +1213,9 @@ def snapshot(
 
     Args:
         jobs_limit (int): Maximum number of finished runs, of the watcher's
-            finished one-file jobs, and of finished per-file stage rows, in
-            the history; running and queued rows come on top.
+            finished one-file jobs, of failed per-file stage rows, and of the
+            other finished stage rows, in the history; running and queued rows
+            come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:
@@ -1234,9 +1236,21 @@ def snapshot(
 
     s = get_state()
 
+    def tag(prefix: str, value: object) -> str:
+        return '"' + prefix + hashlib.md5(str(value).encode()).hexdigest()[:16] + '"'
+
+    # If-None-Match may carry a list: '"lib-x", "jobs-y"'
+    sent = {t.strip() for t in (if_none_match or "").split(",") if t.strip()}
+
     def read(c: sqlite3.Connection) -> dict:
         """Reads jobs, status and both fingerprints in one pass."""
-        jobs = s.queue.all_jobs(limit=jobs_limit)
+        # (id, state) is a sound change signal: a running row never
+        # mutates (live progress is flow on /api/events, the row keeps
+        # result = NULL), and a terminated row is written exactly once
+        # by the state transition itself. The jobs are read only when it
+        # moved, because that reads the results of every listed run
+        etag_jobs = tag("jobs-", s.queue.history_window(limit=jobs_limit))
+        jobs = None if etag_jobs in sent else s.queue.all_jobs(limit=jobs_limit)
         # the queue's live rows, never a filter over the job history (issue
         # #799): queued_jobs() returns exactly the running and queued ones,
         # oldest first
@@ -1260,13 +1274,9 @@ def snapshot(
         ).fetchone()
         return {
             "jobs": jobs,
+            "jobs_etag": etag_jobs,
             "running": running,
             "fingerprint": tuple(fingerprint),
-            # (id, state) is a sound change signal: a running row never
-            # mutates (live progress is flow on /api/events, the row keeps
-            # result = NULL), and a terminated row is written exactly once
-            # by the state transition itself.
-            "jobs_fp": tuple((j.id, j.state.value) for j in jobs),
             "rss_mib": rss_mib(),
             # the queue outlook's measured pace is the NEWEST encodes by
             # recency, not the library's category/name order (issue #631)
@@ -1275,15 +1285,8 @@ def snapshot(
 
     data = s.with_lock(read)
 
-    def tag(prefix: str, value: object) -> str:
-        return '"' + prefix + hashlib.md5(str(value).encode()).hexdigest()[:16] + '"'
-
     etag_lib = tag("lib-", data["fingerprint"])
-    etag_jobs = tag("jobs-", data["jobs_fp"])
-    # If-None-Match may carry a list: '"lib-x", "jobs-y"'
-    sent = {t.strip() for t in (if_none_match or "").split(",") if t.strip()}
     library_unchanged = etag_lib in sent
-    jobs_unchanged = etag_jobs in sent
     library = None
     if not library_unchanged:
         library = s.with_lock(
@@ -1391,8 +1394,8 @@ def snapshot(
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
         },
-        "jobs": None if jobs_unchanged else [j.to_dict() for j in data["jobs"]],
-        "jobs_etag": etag_jobs,
+        "jobs": None if data["jobs"] is None else [j.to_dict() for j in data["jobs"]],
+        "jobs_etag": data["jobs_etag"],
         "library": library,
         "library_etag": etag_lib,
     }
