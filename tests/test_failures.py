@@ -245,6 +245,50 @@ class TestTheRecord(FailuresCase):
         self.assertFalse(self.connection.in_transaction)
         self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
 
+    def test_every_write_holds_the_lock_of_the_connection(self) -> None:
+        """The routes and the watcher's enqueue use the connection meanwhile, and
+        without the lock their transactions mix (issue #649)."""
+
+        class Lock:
+            held = False
+
+            def __enter__(self) -> None:
+                self.held = True
+
+            def __exit__(self, *_: object) -> None:
+                self.held = False
+
+        self.connection.lock = lock = Lock()
+        statements: list[tuple[str, bool]] = []
+        for write, arguments in (
+            (db.record_failure, (self.movie, "bad")),
+            (db.clear_failure, (self.movie,)),
+            (db.drop_failure, (2,)),
+            (db.drop_unwatched_failures, ([self.root / "B"],)),
+        ):
+            with self.subTest(write.__name__):
+                db.record_failure(self.connection, self.movie, "bad")
+                statements.clear()
+                self.connection.set_trace_callback(
+                    lambda sql: statements.append((sql.split()[0], lock.held))
+                )
+                write(self.connection, *arguments)
+                self.connection.set_trace_callback(None)
+                self.assertIn(("COMMIT", True), statements)
+                self.assertEqual({held for _, held in statements}, {True})
+
+    def test_a_file_without_a_failure_costs_no_write(self) -> None:
+        """A run over a finished library asks for every file. Another process
+        that writes for long must not fail it."""
+        db.record_failure(self.connection, self.movie, "bad", encode_failed=True)
+        self.connection.execute("PRAGMA busy_timeout = 0")
+        other = sqlite3.connect(Path(self.tmp.name) / "test.db", isolation_level=None)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        db.clear_failure(self.connection, self.twin)
+        db.clear_failure(self.connection, self.movie, planned=True)
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
+
     def test_an_error_can_name_a_file_whose_name_is_not_utf8(self) -> None:
         """Only the file's own name can keep its failure from being recorded."""
         db.record_failure(self.connection, self.movie, "cannot search 'out\udcff'")
@@ -1457,6 +1501,11 @@ class TestTheSnapshot(FailuresCase):
         assert app_module.state is not None
         app_module.state.shutdown()
         app_module.state = None
+
+    def test_the_routes_and_the_queue_hold_the_lock_of_the_failure_writes(self) -> None:
+        lock = app_module.state.connection.lock
+        self.assertIs(app_module.state.db_lock, lock)
+        self.assertIs(app_module.state.queue._connection_lock, lock)
 
     def test_a_job_over_a_name_that_is_not_utf8_is_served(self) -> None:
         """Its row stays for a hundred newer runs, and with it every poll of the

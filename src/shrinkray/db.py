@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import sqlite3
 import stat
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
@@ -689,7 +692,20 @@ class PruneResult:
     mass: bool = False
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+class SharedConnection(sqlite3.Connection):
+    """A connection with the lock that its threads hold while they use it.
+
+    In the resident app the routes, the queue and the worker share one
+    connection, and without the lock their transactions mix (issue #649).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Opens the connection, with the arguments of `sqlite3.connect`."""
+        super().__init__(*args, **kwargs)
+        self.lock = threading.RLock()
+
+
+def connect(db_path: Path) -> SharedConnection:
     """Opens a connection to the database and ensures the schema.
 
     The connection is usable from any thread (check_same_thread=False) and
@@ -701,9 +717,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
         db_path (Path): Path of the sqlite database file.
 
     Returns:
-        sqlite3.Connection: The connection (row_factory set to sqlite3.Row).
+        SharedConnection: The connection (row_factory set to sqlite3.Row).
     """
-    connection = sqlite3.connect(db_path, check_same_thread=False)
+    connection = sqlite3.connect(db_path, check_same_thread=False, factory=SharedConnection)
     # the caller only owns the connection once it is returned: a schema or
     # migration failure must not leave it to the garbage collector (issue #480)
     try:
@@ -1196,10 +1212,22 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
     return {row["path"]: row for row in rows}
 
 
-# The writes below run on the server's shared connection. `with connection` rolls
-# a refused one back: left open, its transaction would keep the next read's
-# snapshot, and every later write on the connection would fail at once, for as
-# long as the server runs (issue #660).
+@contextlib.contextmanager
+def _failure_write(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commits a write to the failure table, or rolls it back.
+
+    The worker writes here while the routes and the watcher's enqueue use the
+    same connection, so the write holds their lock. A refused write must not
+    leave its transaction open: it would keep the next read's snapshot, and every
+    later write on the connection would fail at once, for as long as the server
+    runs (issue #660).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+    """
+    lock = connection.lock if isinstance(connection, SharedConnection) else contextlib.nullcontext()
+    with lock, connection:
+        yield
 
 
 def _storable(path: str) -> str | None:
@@ -1241,7 +1269,7 @@ def record_failure(
     if _storable(resolved) is None:
         log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
         return
-    with connection:
+    with _failure_write(connection):
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
             "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
@@ -1270,11 +1298,15 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
             encode that failed.
     """
     paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
-    with connection:
-        connection.execute(
-            "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
+    with _failure_write(connection):
+        settled = connection.execute(
+            "SELECT id FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
             (*map(_storable, paths), planned),
-        )
+        ).fetchall()
+        # mostly none: a run over a finished library asks for every file, and a
+        # DELETE takes the write lock for nothing
+        for row in settled:
+            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
 
 
 def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
@@ -1285,7 +1317,7 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
         failure_id (int): The failure's id. Not the file's path, which can lead
             elsewhere by now.
     """
-    with connection:
+    with _failure_write(connection):
         connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
 
 
@@ -1301,7 +1333,7 @@ def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -
         connection (sqlite3.Connection): The database connection.
         roots (list[Path]): The watched folders, resolved.
     """
-    with connection:
+    with _failure_write(connection):
         for row in connection.execute("SELECT id, path FROM failures").fetchall():
             if not any(_is_below(row["path"], str(root)) for root in roots):
                 connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))

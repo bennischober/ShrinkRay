@@ -472,8 +472,8 @@ class AppState:
                 check (issue #775 round 29).
         """
         self.db_file = db_file
-        self.db_lock = threading.RLock()
         self.connection = db.connect(db_file)
+        self.db_lock = self.connection.lock
         try:
             self.bus = ProgressBus()
             self.queue = JobQueue(self.connection, bus=self.bus, connection_lock=self.db_lock)
