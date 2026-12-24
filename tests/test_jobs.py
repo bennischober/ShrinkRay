@@ -1765,6 +1765,52 @@ class TestJobs(unittest.TestCase):
         stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         self.assertEqual(stored, 101)
 
+    def test_a_file_that_failed_outlasts_the_watchers_jobs_that_worked(self):
+        """Issue #799: a failed encode ends its one-file job as done, and so
+        does its stage row. That job is the only record of the failure, so a
+        hundred new files that worked must not delete it."""
+
+        def outcome(state, error=None):
+            return {"outcomes": [{"movie": "a.mkv", "state": state, "error": error}]}
+
+        def one_file(result):
+            job = self.queue.enqueue(
+                jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": ["/m/a"], "watcher": True})
+            )
+            self.assertEqual(self.queue.take_next().id, job.id)
+            if result is None:
+                self.queue.fail(job, "OSError: the mount went away")
+            else:
+                self.queue.finish(job, result)
+            return job.id
+
+        with mock.patch.object(jobs, "JOB_RETENTION", 3):
+            # the failures do not push a run out either
+            run = self._finished(jobs.JobKind.ENCODE, outcome("encoded"), paths=["/m"])
+            failures = [
+                one_file(outcome("failed", "HandBrakeCLI exited with 3")),
+                one_file(outcome("skipped", "the swap was declined: the source changed")),
+                one_file(None),
+            ]
+            worked = [
+                one_file(result)
+                for result in (
+                    *(outcome("encoded") for _ in range(4)),
+                    outcome("skipped", "already efficient"),
+                    {},
+                )
+            ]
+            expected = [run, *failures, *worked[-3:]]
+            self.assertEqual(sorted(job.id for job in self.queue.all_jobs(limit=3)), expected)
+            stored = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
+            self.assertEqual(sorted(stored), expected)
+            # they have a limit too, and a newer failure leaves the others alone
+            newest = one_file(outcome("failed", "HandBrakeCLI exited with 3"))
+            expected = [run, *failures[1:], *worked[-3:], newest]
+            self.assertEqual(sorted(job.id for job in self.queue.all_jobs(limit=3)), expected)
+            stored = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
+            self.assertEqual(sorted(stored), expected)
+
     def _insert(self, state: str, count: int = 1, *, stage: int = 0, hours: int = 0) -> list[int]:
         """Writes rows that ended `hours` ago and returns their ids."""
         added = [

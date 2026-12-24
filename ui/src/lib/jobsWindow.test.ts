@@ -3,7 +3,7 @@ import type { ViteDevServer } from 'vite'
 import { fixtureMock, jobsWindow } from '../../fixtureMock.js'
 import { busy } from '../../fixtures/generated.js'
 import type { Job, Movie } from './api'
-import { jobStatusContexts, libraryStatus } from './libraryStatus'
+import { jobStatusContexts, libraryStatus, openFailures } from './libraryStatus'
 
 /** The fixture mock's jobs window (issue #799): the mock must answer the
  * way the resident app's `all_jobs` does after the fix — real (non-stage)
@@ -120,6 +120,28 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
     const ids = jobsWindow(jobs, 100, new Date(NOW)).map((j) => j.id)
     expect(ids).toHaveLength(101)
     expect(ids).toContain(1)
+  })
+
+  it('a file that failed outlasts the one-file jobs that worked', () => {
+    const file = (id: number, state: string, error?: string): Job => ({
+      ...job(id, 'done', 'encode', 1),
+      payload: { path: `/m/${id}.mkv`, watcher: true },
+      result: { outcomes: [{ movie: `${id}.mkv`, state, error }] },
+    })
+    const raised = { ...file(3, ''), state: 'failed', result: null, error: 'gone' } as Job
+    const jobs = [
+      job(0, 'done', 'encode', 2),
+      file(1, 'failed', 'HandBrakeCLI exited with 3'),
+      file(2, 'skipped', 'the swap was declined: the source changed'),
+      raised,
+      ...Array.from({ length: 100 }, (_, i) => file(4 + i, i % 2 ? 'encoded' : 'skipped')),
+    ]
+    const window = jobsWindow(jobs, 100, new Date(NOW))
+    expect(window).toHaveLength(104)
+    expect(openFailures(window, []).map((f) => f.job.id)).toEqual([3, 2, 1])
+    expect(jobsWindow(jobs, 2, new Date(NOW)).map((j) => j.id)).toEqual([103, 102, 3, 2, 0])
+    const later = [...jobs, file(104, 'failed', 'HandBrakeCLI exited with 3')]
+    expect(jobsWindow(later, 2, new Date(NOW)).map((j) => j.id)).toEqual([104, 103, 102, 3, 0])
   })
 
   it('lists every run and sends only the newest results of a kind', () => {

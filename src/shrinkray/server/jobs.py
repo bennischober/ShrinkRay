@@ -73,7 +73,7 @@ def partial_output_path(target: Path) -> Path:
 # Stage rows (#602) never count against this cap — a folder job writes up to
 # three per file, so a long run would push its own row out with them — they
 # are pruned by age instead (issue #799). The watcher's one-file jobs are
-# counted on their own.
+# counted on their own, and those whose file failed on their own again.
 JOB_RETENTION = 100
 
 # how much result data the job list carries of one kind and state of run. A run
@@ -637,16 +637,53 @@ class JobQueue:
         if self._bus is not None and job.id is not None:
             self._bus.forget(job.id)
 
+    def _newest_finished(self, limit: int) -> list[int]:
+        """Returns the finished jobs the history keeps, stage rows aside.
+
+        The runs, the watcher's one-file jobs, and those of them whose file
+        failed (`isFailedOutcome` in the dashboard) each have the limit for
+        themselves. A first start queues hundreds of one-file jobs behind the
+        boot backlog's folder run (#780), and a failed encode ends its job as
+        done, with nothing else that says so.
+
+        Args:
+            limit (int): How many of each to return, the newest ones.
+
+        Returns:
+            list[int]: Their ids, in no particular order.
+        """
+        with self._conn_gate():
+            rows = self._connection.execute(
+                """
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                               PARTITION BY CASE
+                                   WHEN json_extract(payload, '$.watcher') IS NULL THEN 'run'
+                                   WHEN state = 'failed'
+                                     OR json_extract(result, '$.outcomes[0].state') = 'failed'
+                                     OR instr(json_extract(result, '$.outcomes[0].error'),
+                                              'declined')
+                                   THEN 'failed file'
+                                   ELSE 'file'
+                               END
+                               ORDER BY id DESC
+                           ) AS position
+                      FROM jobs
+                     WHERE stage = 0 AND state NOT IN ('queued', 'running')
+                ) WHERE position <= ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [int(row["id"]) for row in rows]
+
     def _prune_history(self) -> None:
         """Hard-deletes terminated jobs beyond the retention cap, and stage
         rows beyond the age window.
 
         Called on every terminal write, so the table stays bounded without
-        a background sweeper. The newest ``JOB_RETENTION`` finished runs and
-        as many finished one-file jobs of the watcher survive, older ones go;
-        ``all_jobs`` serves by the same rule. The watcher's have a cap of
-        their own because a first start queues hundreds of them behind the
-        boot backlog's folder run (#780). Stage rows (#602) never count
+        a background sweeper. Of the finished runs and the watcher's one-file
+        jobs those of `_newest_finished` survive, older ones go; ``all_jobs``
+        serves by the same rule. Stage rows (#602) never count
         against the cap, or a long folder run would delete its own row,
         the only place its per-file outcomes live, in the same step that ends
         it (issue #799). Stage rows instead age out:
@@ -663,18 +700,9 @@ class JobQueue:
                 DELETE FROM jobs
                  WHERE state IN ('done', 'failed', 'cancelled', 'interrupted')
                    AND stage = 0
-                   AND id NOT IN (
-                       SELECT id FROM (
-                           SELECT id, ROW_NUMBER() OVER (
-                                      PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
-                                      ORDER BY id DESC
-                                  ) AS position
-                             FROM jobs
-                            WHERE stage = 0 AND state NOT IN ('queued', 'running')
-                       ) WHERE position <= ?
-                   )
+                   AND id NOT IN (SELECT value FROM json_each(?))
                 """,
-                (JOB_RETENTION,),
+                (json.dumps(self._newest_finished(JOB_RETENTION)),),
             )
             self._connection.execute(
                 """
@@ -1024,20 +1052,22 @@ class JobQueue:
         Every running and queued row is returned: live work is never history,
         so it neither falls out of the window nor uses up its limit (issue
         #799). Of the terminated rows, runs, the watcher's one-file jobs, the
-        per-file stage rows (#602) and the failed ones among these each get
-        the limit for themselves, so nothing pushes a run or a failure out.
+        per-file stage rows (#602) and the failed ones among these two each
+        get the limit for themselves, so only newer runs push a run out, and
+        only newer failures one of these.
         The stage rows that did not fail are the newest ones inside the age
         window the retention prune deletes them at; they are bounded too,
         because a folder run writes them per file: unbounded, one pass over a
         large library would put thousands of rows into every snapshot.
 
-        It reads no results: the dashboard's poll asks here first, and the
-        results of the kept runs are many megabytes on a large library.
+        It reads no run's results: the dashboard's poll asks here first, and
+        those of the kept runs are many megabytes on a large library.
 
         Args:
             limit (int): Maximum number of terminated runs, of the watcher's
-                terminated one-file jobs, of failed stage rows, and of the
-                other terminated stage rows, to return; below 1 none are.
+                one-file jobs that failed, of its other terminated ones, of
+                failed stage rows, and of the other terminated stage rows, to
+                return; below 1 none are.
 
         Returns:
             list[tuple[int, str]]: The id and state of each job, live rows
@@ -1050,16 +1080,7 @@ class JobQueue:
                 SELECT id, state
                   FROM jobs
                  WHERE state IN ('queued', 'running')
-                    OR id IN (
-                        SELECT id FROM (
-                            SELECT id, ROW_NUMBER() OVER (
-                                       PARTITION BY json_extract(payload, '$.watcher') IS NOT NULL
-                                       ORDER BY id DESC
-                                   ) AS position
-                              FROM jobs
-                             WHERE stage = 0 AND state NOT IN ('queued', 'running')
-                        ) WHERE position <= ?
-                    )
+                    OR id IN (SELECT value FROM json_each(?))
                     OR id IN (
                         SELECT id FROM jobs
                          WHERE stage = 1 AND state NOT IN ('queued', 'running', 'failed')
@@ -1072,7 +1093,7 @@ class JobQueue:
                     )
                  ORDER BY id DESC
                 """,
-                (limit, stage_cutoff(), limit, limit),
+                (json.dumps(self._newest_finished(limit)), stage_cutoff(), limit, limit),
             ).fetchall()
         return [(int(row["id"]), str(row["state"])) for row in rows]
 

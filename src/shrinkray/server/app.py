@@ -1157,10 +1157,10 @@ def list_jobs(limit: int = 50, conn: sqlite3.Connection = Depends(db_access)) ->
     """Returns the recent job history, newest first.
 
     Args:
-        limit (int): Maximum number of finished runs, of the watcher's finished
-            one-file jobs, of failed per-file stage rows, and of the other
-            finished stage rows; every running and queued row is returned on
-            top (JobQueue.history_window).
+        limit (int): Maximum number of finished runs, of the watcher's one-file
+            jobs that failed, of its other finished ones, of failed per-file
+            stage rows, and of the other finished stage rows; every running and
+            queued row is returned on top (JobQueue.history_window).
         conn: The database connection (db_access dependency).
 
     Returns:
@@ -1213,9 +1213,9 @@ def snapshot(
 
     Args:
         jobs_limit (int): Maximum number of finished runs, of the watcher's
-            finished one-file jobs, of failed per-file stage rows, and of the
-            other finished stage rows, in the history; running and queued rows
-            come on top.
+            one-file jobs that failed, of its other finished ones, of failed
+            per-file stage rows, and of the other finished stage rows, in the
+            history; running and queued rows come on top.
         if_none_match (str | None): The client's known ETags.
 
     Returns:
