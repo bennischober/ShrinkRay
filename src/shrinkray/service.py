@@ -94,7 +94,7 @@ class SwapOutcome:
 def _why_unfit(
     source: Path, error: str | None, input_size: int | None, input_mtime: float | None
 ) -> str | None:
-    """Returns why an encode must not take the place of a file, if it must not.
+    """Returns why an encode must not go to its final path, if it must not.
 
     Args:
         source (Path): The source file.
@@ -1215,12 +1215,14 @@ def publish_output(
 ) -> str | None:
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
-    Runs under the encode slot, right after the record. With `overwrite` the
-    move takes the place of an earlier output (_replace_output), if it still
-    may (_overwrite_refusal, asked again because the encode took hours) and the
-    encode is fit to: one that lost a track, or whose source changed meanwhile,
-    never costs a file that is there. At a free name such an encode stands, as
-    the engine's own report of the finding says.
+    Runs under the encode slot, right after the record. An encode of bytes the
+    source no longer has is discarded: the next run would keep it as finished.
+    If the source is gone, it stands at a free name, because it can be the last
+    copy. With `overwrite` the move takes the place of an earlier output
+    (_replace_output), if it still may (_overwrite_refusal, asked again because
+    the encode took hours) and the encode is fit to: one that lost a track never
+    costs a file that is there. At a free name it stands, and the engine has
+    reported the finding.
     Without it the move never replaces a file: a hard link fails when `target`
     exists, and where the filesystem has no hard links, the name is checked
     and the file renamed (no other ShrinkRay encoder writes this name
@@ -1269,7 +1271,12 @@ def publish_output(
         # writable, because Windows flushes no other handle
         with partial.open("r+b") as encode:
             os.fsync(encode.fileno())
-        if overwrite and os.path.lexists(target):
+        if not os.path.lexists(target):
+            if os.path.exists(movie):
+                unfit = _why_unfit(movie, None, input_size, input_mtime)
+                if unfit is not None:
+                    return give_up(unfit)
+        elif overwrite:
             unfit = _why_unfit(movie, error, input_size, input_mtime)
             if unfit is not None:
                 return give_up(f"{unfit}; the file at '{target}' is kept")

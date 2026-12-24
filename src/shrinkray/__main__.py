@@ -803,7 +803,7 @@ def _record_encodes(
                                 bytes_after += size
                                 continue
                             # the engine writes a partial name that is moved
-                            # onto the target once the encode is verified: a
+                            # onto the target once the encode is complete: a
                             # failed or killed encode never stands at a name
                             # the next run keeps as a finished output
                             written = partial_output_path(target)

@@ -1102,7 +1102,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertFalse(partial.exists(), "the encode moved onto the output name")
 
-    def _run_recorded(self, job, publish=None, encode_seconds=60.0):
+    def _run_recorded(self, job, publish=None, encode_seconds=60.0, error=None):
         """Runs a job with the real record of its encode."""
         from shrinkray.engine.plan import QualityResult
 
@@ -1115,8 +1115,10 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 chosen_crf=21,
                 achieved_vmaf=95.4,
                 input_size=movie.stat().st_size,
+                input_mtime=movie.stat().st_mtime,
                 output_size=output.stat().st_size,
                 encode_seconds=encode_seconds,
+                error=error,
             )
 
         real = service.record_quality_results
@@ -1159,6 +1161,34 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(before_the_move, [(None, "discarded", ended)])
         self.assertEqual(target.read_bytes(), b"AA")
         self.assertEqual(self._rows(), [(str(target.resolve()), "applied", None)])
+
+    def test_the_move_hears_what_speaks_against_the_encode(self) -> None:
+        """A source that changed while it was encoded, and a lost track."""
+        movie = self.movies[0]
+        target = self.out / "A" / movie.name
+        real = service.publish_output
+
+        def changed(*args, **kwargs):
+            movie.write_bytes(movie.read_bytes() + b" and more")
+            return real(*args, **kwargs)
+
+        def occupied(*args, **kwargs):
+            target.write_bytes(b"THEIRS")
+            return real(*args, **kwargs)
+
+        lost = "output lost 1 audio track(s)"
+        job = self._watcher_jobs()[0]
+        job.payload["overwrite"] = True
+        for publish, error, reason, left in (
+            (changed, None, "the source changed during the encode", []),
+            (occupied, lost, f"the encode failed verification: {lost}", [target]),
+        ):
+            with self.subTest(reason):
+                os.utime(movie, (0, 0))  # old enough to be complete
+                (entry,) = self._run_recorded(job, publish, error=error)["outcomes"]
+                self.assertEqual(entry["state"], "skipped")
+                self.assertIn(reason, entry["error"])
+                self.assertEqual(list(target.parent.iterdir()), left)
 
     def test_an_open_dashboard_sees_why_the_move_was_refused(self) -> None:
         """A poll can fall between the record and the refusal, which changes

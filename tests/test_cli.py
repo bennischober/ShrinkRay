@@ -2654,8 +2654,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
     def test_two_folder_overwrite_keeps_an_output_the_new_encode_is_no_match_for(self) -> None:
         """An encode that lost a track, or that was made from bytes the source
         no longer has, never costs an earlier output, as it never costs a
-        source with --replace. At a free path it stands, and the engine has
-        reported the finding."""
+        source with --replace."""
         target = self.out / "x.mkv"
         db_file = self.root / "metadata.db"
         source = self.movie_a.read_bytes()
@@ -2701,10 +2700,46 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             outcomes = [tuple(row) for row in rows]
         self.assertEqual([outcome for outcome, _ in outcomes], ["applied", "discarded"] * 2)
         self.assertIn(lost, outcomes[1][1])
-        target.unlink()
-        result, _calls = self._encode(*command, fake=lost_track)
+        # at a free path the lost track is reported (by the engine), and the
+        # encode stands. One of older bytes does not: every later run would
+        # keep it as finished
+        for extra in (["--db", str(db_file)], []):
+            for fake, encoded in ((lost_track, 1), (changed_source, 0), (lost_track, 1)):
+                with self.subTest(free=True, extra=extra, fake=fake.__name__):
+                    self.messages.clear()
+                    self.movie_a.write_bytes(source)
+                    target.unlink(missing_ok=True)
+                    result, _calls = self._encode(*command, *extra, fake=fake)
+                    self.assertIn(f"Encoded {encoded} file(s)", result.output)
+                    self.assertEqual(len(list(self.out.iterdir())), encoded)
+                    if not encoded:
+                        reason = "the source changed during the encode"
+                        self.assertIn(reason, "\n".join(self.messages))
+
+    def test_two_folder_an_encode_outlives_its_source(self) -> None:
+        """A source removed while it is encoded leaves the encode as the last
+        copy. An earlier output at its path still is one."""
+
+        def removed(movie, output, **kwargs):
+            before = movie.stat()
+            result = self._default_fake(movie, output)
+            result.input_size, result.input_mtime = before.st_size, before.st_mtime
+            movie.unlink()
+            return result
+
+        target = self.out / "x.mkv"
+        source = self.movie_a.read_bytes()
+        command = ["encode", str(self.movie_a), str(self.out), "--quality", "--overwrite"]
+        result, _calls = self._encode(*command, fake=removed)
         self.assertIn("Encoded 1 file(s)", result.output)
-        self.assertTrue(target.exists())
+        encode = target.read_bytes()
+        self.assertNotEqual(encode, b"")
+        self.movie_a.write_bytes(source)
+        target.write_bytes(b"an earlier output")
+        with self._probed_as("av1", {target: 100.9}):
+            result, _calls = self._encode(*command, fake=removed)
+        self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+        self.assertEqual(target.read_bytes(), b"an earlier output")
 
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
         """An AV1 file with a similar running time is most likely an earlier
