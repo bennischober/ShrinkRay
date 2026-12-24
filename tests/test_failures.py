@@ -203,6 +203,36 @@ class TestTheRecord(FailuresCase):
         with patch.object(Path, "lstat", side_effect=PermissionError(13, "Permission denied")):
             self.assertEqual(self._scan(db.MISSING_GRACE), ["A/S01E01.mkv"])
 
+    def test_a_write_that_is_refused_leaves_no_transaction_open(self) -> None:
+        """The connection is the server's: every later write would fail."""
+        db.record_failure(self.connection, self.movie, "bad")
+        self.connection.execute("PRAGMA busy_timeout = 0")
+        other = sqlite3.connect(Path(self.tmp.name) / "test.db", isolation_level=None)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        for write, arguments in (
+            (db.record_failure, (self.twin, "bad")),
+            (db.clear_failure, (self.movie,)),
+            (db.drop_failure, (1,)),
+            (db.drop_unwatched_failures, ([self.root / "B"],)),
+        ):
+            with self.subTest(write.__name__):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    write(self.connection, *arguments)
+                self.assertFalse(self.connection.in_transaction)
+        other.execute("COMMIT")
+        # a name that the database cannot hold is not even tried
+        odd = self.movie.with_name("caf\udce9.mkv")
+        db.record_failure(self.connection, odd, "bad")
+        db.clear_failure(self.connection, odd)
+        self.assertFalse(self.connection.in_transaction)
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "bad")])
+
+    def test_an_error_can_name_a_file_whose_name_is_not_utf8(self) -> None:
+        """Only the file's own name can keep its failure from being recorded."""
+        db.record_failure(self.connection, self.movie, "cannot search 'out\udcff'")
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "cannot search 'out\\udcff'")])
+
     def test_a_scan_asks_the_disk_before_it_writes(self) -> None:
         """Its answer can take long, and another process must be able to write
         meanwhile. A file that the scan has listed is not asked for."""
@@ -1234,6 +1264,38 @@ class TestAnEndThatCannotBeWritten(FailuresCase):
                 states = [queue.get(job.id).state.value for job in (first, second)]
                 self.assertEqual(states, [state, state])
                 self.assertEqual(queue.queued_jobs(), [])
+
+    def test_a_run_ends_once_another_process_releases_the_database(self) -> None:
+        """The dashboard reads on the worker's connection meanwhile. With the
+        refused write's transaction still open, that read would keep an old
+        snapshot, and no later write would work until a restart."""
+        queue = jobs.JobQueue(self.connection)
+        worker = jobs.JobWorker(self.connection, queue)
+        self.connection.execute("PRAGMA busy_timeout = 0")
+        other = sqlite3.connect(Path(self.tmp.name) / "test.db", isolation_level=None)
+        self.addCleanup(other.close)
+        first, second = (
+            queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": []})) for _ in range(2)
+        )
+
+        def raising(job, *args, at_work, **kwargs):
+            if job.id == first.id:
+                at_work.move_to(self.movie)
+                other.execute("BEGIN IMMEDIATE")
+                raise RuntimeError("bad")
+            return {"plans": []}
+
+        with patch("shrinkray.server.jobs.execute_plan", raising):
+            for _ in range(2):  # the other process is still writing
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    worker._run_one()
+                self.assertEqual(len(queue.all_jobs()), 2)
+            other.execute("UPDATE jobs SET created_at = '2026-01-01 00:00:00'")
+            other.execute("COMMIT")
+            worker._run_one()
+        states = [queue.get(job.id).state.value for job in (first, second)]
+        self.assertEqual(states, ["failed", "done"])
+        self.assertEqual(self._open(), [("A/S01E01.mkv", "RuntimeError: bad")])
 
     def test_an_error_that_would_come_back_does_not_end_the_worker(self) -> None:
         """Only the database gets a second chance."""

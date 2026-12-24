@@ -1195,6 +1195,21 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
     return {row["path"]: row for row in rows}
 
 
+# The writes below run on the server's shared connection. `with connection` rolls
+# a refused one back: left open, its transaction would keep the next read's
+# snapshot, and every later write on the connection would fail at once, for as
+# long as the server runs (issue #660).
+
+
+def _storable(path: str) -> str | None:
+    """The path, or None when its name is not valid UTF-8: sqlite takes no such text."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return path
+
+
 def record_failure(
     connection: sqlite3.Connection,
     path: Path,
@@ -1222,16 +1237,22 @@ def record_failure(
     """
     # not Path.resolve: it raises for a link to itself before Python 3.13
     resolved = os.path.realpath(path)
-    try:
+    if _storable(resolved) is None:
+        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        return
+    with connection:
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
             "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
-            (resolved, error, encode_failed, resolved, path_empty),
+            (
+                resolved,
+                # it can name another file, whose name is not valid UTF-8
+                error.encode("utf-8", "backslashreplace").decode(),
+                encode_failed,
+                resolved,
+                path_empty,
+            ),
         )
-    except UnicodeEncodeError:
-        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
-        return
-    connection.commit()
 
 
 def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
@@ -1248,14 +1269,11 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
             encode that failed.
     """
     paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
-    try:
+    with connection:
         connection.execute(
             "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
-            (*paths, planned),
+            (*map(_storable, paths), planned),
         )
-    except UnicodeEncodeError:
-        return  # nothing is recorded under such a name (record_failure)
-    connection.commit()
 
 
 def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
@@ -1266,8 +1284,8 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
         failure_id (int): The failure's id. Not the file's path, which can lead
             elsewhere by now.
     """
-    connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
-    connection.commit()
+    with connection:
+        connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
 
 
 def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -> None:
@@ -1282,10 +1300,10 @@ def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -
         connection (sqlite3.Connection): The database connection.
         roots (list[Path]): The watched folders, resolved.
     """
-    for row in connection.execute("SELECT id, path FROM failures").fetchall():
-        if not any(_is_below(row["path"], str(root)) for root in roots):
-            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
-    connection.commit()
+    with connection:
+        for row in connection.execute("SELECT id, path FROM failures").fetchall():
+            if not any(_is_below(row["path"], str(root)) for root in roots):
+                connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
 
 
 def open_failures(
