@@ -421,6 +421,49 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     expect(screen.getAllByText(/to encode/).length).toBeGreaterThan(0)
   })
 
+  // a plan over the whole library: since #799 a large one reaches this page
+  const planOver = (files: string[]): Job =>
+    job({
+      kind: 'plan',
+      state: 'done',
+      finished_at: '2026-10-25T11:00:00Z',
+      result: {
+        plans: files.map((file) => ({ movie: file, state: 'encode', crf: 30, vmaf: 96.1, saved_percent: 50 })),
+      },
+    })
+
+  it('shows a plan in which two files share a name', () => {
+    const paths = ['/m/Show 1/S01E01.mkv', '/m/Show 2/S01E01.mkv']
+    renderOverview(
+      [],
+      [
+        movie({ path: paths[0] }),
+        movie({ path: paths[1], encode: { preset: 'av1', outcome: 'applied', crf: 27, vmaf: 96.4 } as never }),
+      ],
+      [planOver(['S01E01.mkv', 'S01E01.mkv'])],
+    )
+    expect(screen.getAllByText('S01E01.mkv')).toHaveLength(2)
+    // the plan knows only the name, so both rows show the measured values
+    expect(screen.getAllByText('27')).toHaveLength(2)
+  })
+
+  it('reads the library a few times for a plan, not once per planned file', () => {
+    const count = 300
+    let reads = 0
+    const titles = Array.from({ length: count }, (_, i) =>
+      Object.defineProperty(movie(), 'path', {
+        enumerable: true,
+        get: () => {
+          reads += 1
+          return `/m/File ${i}.mkv`
+        },
+      }),
+    )
+    renderOverview([], titles, [planOver(titles.map((_, i) => `File ${i}.mkv`))])
+    expect(screen.getAllByText(/300 to encode/).length).toBeGreaterThan(0)
+    expect(reads).toBeLessThan(20 * count)
+  })
+
   it('reads a plan score against the target its job was run with', () => {
     // 95.04 rounds onto 95.0 under the job's 95 target: the display must
     // step up to 95.1, which only the payload target can produce (the live

@@ -188,28 +188,31 @@
   const planTargetVmaf = $derived(
     typeof lastPlan?.payload?.target_vmaf === 'number' ? lastPlan.payload.target_vmaf : targetVmaf
   )
-  /** A plan entry whose movie has an encode row is history, not a queue:
-   * the prediction was overtaken by a measurement (the console must not
+  /** A discarded attempt is not an encode (issue #625): the title is still
+   * open, the prediction was never realised; neither is a skip record, whose
+   * preset says skipped (…) because nothing was written (issue #630, case 6). */
+  const isEncoded = (m: Movie) =>
+    m.encode != null &&
+    m.encode.outcome !== 'discarded' &&
+    !(m.encode.preset ?? '').startsWith('skipped')
+  const fileKey = (path: string) => path.split(/[\\/]/).at(-1)!.toLowerCase()
+  /** The library by file name, all a plan entry stores: titles that share one
+   * count as one here. Built once per library, because a search per entry
+   * blocks the tab for seconds on thousands of titles (issue #799). */
+  const byFile = $derived.by(() => {
+    const files = new Map<string, { first: Movie; encoded?: Movie }>()
+    for (const m of movies) {
+      const key = fileKey(m.path)
+      const known = files.get(key) ?? { first: m }
+      if (known.encoded === undefined && isEncoded(m)) known.encoded = m
+      files.set(key, known)
+    }
+    return files
+  })
+  /** The encoded title of a plan entry. The entry is history then, not a
+   * queue: the prediction was overtaken by a measurement (the console must not
    * present "1 to encode" for titles that already encoded). */
-  const alreadyEncoded = (movie: string) =>
-    movies.some(
-      (m) =>
-        m.path.replace(/[\\/]/g, '').toLowerCase().endsWith(movie.replace(/[\\/]/g, '').toLowerCase()) &&
-        m.encode != null &&
-        // a discarded attempt is not an encode (issue #625): the title is
-        // still open, the prediction was never realised; neither is a skip
-        // record, whose preset says skipped (…) because nothing was written
-        // (issue #630, case 6)
-        m.encode.outcome !== 'discarded' &&
-        !(m.encode.preset ?? '').startsWith('skipped')
-    )
-  /** The library record for a plan entry (path-suffix join, plan entries
-   * store bare filenames) — the measured truth an ENCODED row shows. */
-  const movieFor = (movie: string) =>
-    movies.find(
-      (m) =>
-        m.path.replace(/[\\/]/g, '').toLowerCase().endsWith(movie.replace(/[\\/]/g, '').toLowerCase())
-    )
+  const encodedFor = (movie: string) => byFile.get(fileKey(movie))?.encoded
   /** Plan age in honest units — a stale plan must say so. */
   const planAge = $derived.by(() => {
     if (!lastPlan?.finished_at) return ''
@@ -217,9 +220,9 @@
   })
   /** Head summary in real terms: what happened SINCE the plan ran. */
   const planSummary = $derived.by(() => {
-    const encoded = planEntries.filter((p) => alreadyEncoded(p.movie)).length
-    const open = planEntries.filter((p) => p.state === 'encode' && !alreadyEncoded(p.movie)).length
-    const skipped = planEntries.filter((p) => p.state === 'skip' && !alreadyEncoded(p.movie)).length
+    const encoded = planEntries.filter((p) => encodedFor(p.movie)).length
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p.movie)).length
+    const skipped = planEntries.filter((p) => p.state === 'skip' && !encodedFor(p.movie)).length
     const parts: string[] = []
     if (encoded > 0) parts.push(`${encoded} encoded since`)
     if (open > 0) parts.push(`${open} to encode`)
@@ -239,7 +242,7 @@
   const reclaimable = $derived.by(() => {
     if (planEntries.length === 0) return null
     // open titles = plan said "encode" and reality has not overtaken it
-    const open = planEntries.filter((p) => p.state === 'encode' && !alreadyEncoded(p.movie))
+    const open = planEntries.filter((p) => p.state === 'encode' && !encodedFor(p.movie))
     if (open.length === 0) return null
     // predicted savings per open title: saved_percent × its library size.
     // When the library join fails (suffix collisions) or size is unknown,
@@ -254,7 +257,7 @@
         unmeasured += 1
         return sum
       }
-      const m = movieFor(p.movie)
+      const m = byFile.get(fileKey(p.movie))?.first
       const sizeGb = m?.size != null && m.size > 0 ? m.size / 1024 ** 3 : p.estimated_size != null && pct < 100 ? p.estimated_size / (1 - pct / 100) / 1024 ** 3 : 0
       if (sizeGb === 0) {
         unmeasured += 1
@@ -549,9 +552,10 @@
           <span class="p-num">SAVED</span>
           <span class="p-reason"></span>
         </div>
-        {#each planEntries.slice(0, 8) as entry (entry.movie)}
-          {@const done = alreadyEncoded(entry.movie)}
-          {@const rec = done ? movieFor(entry.movie)?.encode : null}
+        <!-- no key: files in different folders can share a name -->
+        {#each planEntries.slice(0, 8) as entry}
+          {@const rec = encodedFor(entry.movie)?.encode}
+          {@const done = rec != null}
           {@const plannedCrf = entry.crf ?? null}
           {@const crfDelta = rec?.crf != null && plannedCrf != null ? rec.crf - plannedCrf : null}
           {@const plannedSaved = entry.saved_percent ?? null}
