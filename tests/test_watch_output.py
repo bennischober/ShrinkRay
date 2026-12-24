@@ -1394,7 +1394,10 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
         taken.write_bytes(b"THEIRS")
         for target in (free, taken):
             service.partial_output_path(target).write_bytes(b"OURS")
-        with patch("shrinkray.server.jobs.os.link", side_effect=PermissionError("no links")):
+        with (
+            patch("shrinkray.server.jobs.os.link", side_effect=PermissionError("no links")),
+            patch("shrinkray.service.log_error") as log_error,
+        ):
             self.assertIsNone(
                 service.publish_output(
                     None,
@@ -1406,6 +1409,7 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                     **FIT,
                 )
             )
+            log_error.assert_not_called()
             reason = service.publish_output(
                 None,
                 taken,

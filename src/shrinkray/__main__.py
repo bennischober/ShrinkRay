@@ -6,7 +6,6 @@ options and the console presentation.
 """
 
 import contextlib
-import os
 import signal
 import sys
 import tempfile
@@ -79,7 +78,6 @@ from shrinkray.service import (
     claim_target,
     clear_interrupted,
     clear_stale_partial,
-    discard_partial,
     finished_movies,
     occupied_reason,
     output_slots,
@@ -89,6 +87,7 @@ from shrinkray.service import (
     record_quality_results,
     removing_empty_folders,
     retained_states,
+    settle_partial,
 )
 
 app = typer.Typer(
@@ -695,6 +694,7 @@ def _record_encodes(
         sample_every, sample_count, None
     )
     from shrinkray.engine.pipeline import encode_with_quality
+    from shrinkray.tools.ffprobe import probe_duration_seconds
 
     # already encoded AND output still present? (unless --overwrite)
     # => batch resume: an interrupted run skips everything it finished before
@@ -711,10 +711,6 @@ def _record_encodes(
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing = 0
-        # all sources that are not at their path after their encode: without a
-        # failed swap, something else removed them
-        gone = 0
-        replaced_count = 0
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -894,7 +890,13 @@ def _record_encodes(
                                 # before the slot is released, however the
                                 # encode ends; a published output is gone from
                                 # this name already
-                                slots.callback(discard_partial, written)
+                                slots.callback(
+                                    settle_partial,
+                                    movie,
+                                    written,
+                                    target,
+                                    probe_duration_seconds(movie),
+                                )
                             result = encode_with_quality(
                                 movie,
                                 written,
@@ -935,10 +937,6 @@ def _record_encodes(
                                 # refuses a grown output, issue #130), so this cannot
                                 # read as a gain; assert it rather than print a lie
                                 assert saved >= 0, f"success with saved={saved}%: {result.error}"
-                                # a source that is gone cannot be replaced, and
-                                # the encode can be its last copy: it goes to the
-                                # output folder, as without --replace
-                                swapping = replace and (layout is None or os.path.exists(movie))
                                 # NO per-file green line here (issue #471 round 1,
                                 # finding 1): the engine's outcome line says the same
                                 # thing on stderr; two lines per event in docker logs
@@ -955,13 +953,13 @@ def _record_encodes(
                                         # a DECLINED swap clears it, because the encode
                                         # is then discarded with its staging directory
                                         final_output=movie if replace else None,
-                                        unmoved=layout is not None and not swapping,
+                                        unmoved=layout is not None and not replace,
                                     )
                                 else:
                                     outcome = None
                                 swapped = True
                                 unmoved = False
-                                if layout is not None and not swapping:
+                                if layout is not None and not replace:
                                     try:
                                         reason = publish_output(
                                             connection,
@@ -983,7 +981,7 @@ def _record_encodes(
                                     if reason is not None:
                                         log_error(f"'{movie.name}': {reason}")
                                         swapped = False
-                                if swapping:
+                                if replace:
                                     # straight from the partial name: an encode
                                     # whose swap is declined or killed must not
                                     # stand at the output name, where the next
@@ -998,18 +996,10 @@ def _record_encodes(
                                         input_mtime=getattr(result, "input_mtime", None),
                                     ).replaced
                                 bytes_before += result.input_size
-                                missing = not movie.exists()
-                                gone += missing
                                 if swapped:
                                     encoded_count += 1
-                                    replaced_count += swapping
                                     bytes_after += result.output_size
-                                    if replace and not swapping and connection is not None:
-                                        log(
-                                            f"'{movie.name}' counts as encoded: should its source "
-                                            "come back, only --overwrite replaces it."
-                                        )
-                                elif missing and retained_path_for(movie).exists():
+                                elif not movie.exists() and retained_path_for(movie).exists():
                                     # a swap whose move into place AND restore
                                     # both failed left the source's path empty
                                     # (the original survives only under its
@@ -1075,12 +1065,6 @@ def _record_encodes(
                 f"{left_missing} source path(s) left empty by a failed swap; "
                 f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
             )
-        elif gone:
-            clause = f"{gone} source(s) disappeared during their encode (see the errors above)."
-            if replaced_count:
-                clause += f" Originals of replaced files are kept as '<name>{RETAINED_SUFFIX}'."
-            elif encoded_count:
-                clause += f" Outputs are in '{output_dir}'."
         elif encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:

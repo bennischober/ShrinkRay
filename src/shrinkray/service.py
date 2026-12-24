@@ -91,9 +91,6 @@ class SwapOutcome:
     size_after: int | None = None
 
 
-SOURCE_GONE = "the source was removed or renamed during the encode"
-
-
 def _why_unfit(
     source: Path, error: str | None, input_size: int | None, input_mtime: float | None
 ) -> str | None:
@@ -120,8 +117,6 @@ def _why_unfit(
         # boundary (#438's case).
         try:
             current = source.stat()
-        except FileNotFoundError:
-            return SOURCE_GONE
         except OSError:
             current = None
         if current is None or current.st_size != input_size or current.st_mtime != input_mtime:
@@ -268,20 +263,12 @@ def _latest_encode_id(connection: sqlite3.Connection, source: Path) -> int | Non
     return int(latest["id"]) if latest is not None else None
 
 
-def ensure_file_row(
-    connection: sqlite3.Connection,
-    movie: Path,
-    size: int | None = None,
-    mtime: float | None = None,
-) -> int:
+def ensure_file_row(connection: sqlite3.Connection, movie: Path) -> int:
     """Returns the file id for the movie, storing a minimal row if needed.
 
     Args:
         connection: The database connection.
         movie (Path): The movie file.
-        size (int | None): The file's size as the run read it, for a file that
-            is gone by now.
-        mtime (float | None): Its mtime, likewise.
 
     Returns:
         int: The file id.
@@ -290,16 +277,10 @@ def ensure_file_row(
     file_row = db.get_file_by_path(connection, movie)
     if file_row is not None:
         return int(file_row["id"])
-    try:
-        stat = movie.stat()
-        size, mtime = stat.st_size, stat.st_mtime
-    except OSError:
-        if size is None or mtime is None:
-            raise
     record = MovieRecord(
         path=movie,
-        mtime=mtime,
-        size=size,
+        mtime=movie.stat().st_mtime,
+        size=movie.stat().st_size,
         name=movie.stem,
         category=movie.parent.name,
     )
@@ -459,7 +440,6 @@ def save_encode(
     plan_created_at: str | None = None,
     outcome: str = "applied",
     outcome_reason: str | None = None,
-    input_mtime: float | None = None,
 ) -> int:
     """Stores an encode record for the given movie in the database.
 
@@ -497,10 +477,8 @@ def save_encode(
             ('plan' provenance only).
         outcome (str): What the artifact became (see db.add_encode).
         outcome_reason (str | None): Why, unless it was applied.
-        input_mtime (float | None): The source's mtime as the run read it, for
-            a source that is gone by now.
     """
-    file_id = ensure_file_row(connection, movie, input_size, input_mtime)
+    file_id = ensure_file_row(connection, movie)
     saved_percent = round((1 - output_size / input_size) * 100, 2) if input_size else 0.0
     if generation is None:
         # the identity input is the size the encode actually READ (the run
@@ -1282,8 +1260,6 @@ def publish_output(
     def complete() -> None:
         if connection is not None and encode_id is not None:
             db.complete_encode(connection, encode_id, str(target.resolve()))
-        if not os.path.exists(movie):
-            log_error(f"The source '{movie}' is gone; its encode is kept at '{target}'")
 
     def give_up(reason: str) -> str:
         if connection is not None and encode_id is not None:
@@ -1310,20 +1286,8 @@ def publish_output(
             _replace_output(connection, movie, partial, target)
             complete()
             return None
-        try:
-            os.link(partial, target)
-        except FileExistsError:
-            raise
-        except OSError:
-            if os.path.lexists(target):
-                raise FileExistsError(target) from None
-            os.rename(partial, target)
-            complete()
-            return None
+        _take_free_name(partial, target)
     except FileExistsError:
-        if not os.path.exists(movie):
-            # with --replace the file can have stood there before the encode
-            return give_up(f"{SOURCE_GONE}; the file at '{target}' is kept")
         return give_up(
             f"a file appeared at the output path '{target}' during the encode; "
             "it is kept, never overwritten"
@@ -1335,13 +1299,34 @@ def publish_output(
         # failure to drop the partial name never discards the encode
         complete()
         try:
-            partial.unlink()
+            partial.unlink(missing_ok=True)
         except OSError as e:
             log_error(
                 f"The output '{target}' is in place, but its partial name "
                 f"'{partial}' could not be removed ({e}); remove it by hand"
             )
         return None
+
+
+def _take_free_name(partial: Path, target: Path) -> None:
+    """Gives an encode the name `target`, and never replaces a file there.
+
+    The partial name can still stand afterwards, as a second link.
+
+    Args:
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+
+    Raises:
+        FileExistsError: A file stands at `target`.
+        OSError: The filesystem refused the move.
+    """
+    try:
+        os.link(partial, target)
+    except OSError:
+        if os.path.lexists(target):
+            raise FileExistsError(target) from None
+        os.rename(partial, target)
 
 
 def discard_partial(partial: Path) -> None:
@@ -1358,6 +1343,47 @@ def discard_partial(partial: Path) -> None:
         partial.unlink(missing_ok=True)
     except OSError as e:
         log_error(f"Could not remove the partial output '{partial}': {e}")
+
+
+def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: float | None) -> None:
+    """Ends an encode's partial name, whatever became of the encode (issue #837).
+
+    What is still there was not moved to its place, and goes. But if the source
+    is gone by now, a whole encode can be the last copy, so it is moved to the
+    output path. This is asked here, where the file would be deleted, and not
+    where an encode ends: the source can vanish at any moment of the run, and
+    most of them end it with an error.
+
+    Args:
+        movie (Path): The source file.
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+        input_seconds (float | None): The source's duration as read before the
+            encode. Without it nothing tells a whole encode from a cut-off one.
+    """
+    from shrinkray.engine.pipeline import durations_match
+
+    if (
+        os.path.exists(movie)
+        or input_seconds is None
+        or not durations_match(movie, partial, input_seconds)
+    ):
+        discard_partial(partial)
+        return
+    lost = f"'{movie}' is gone or cannot be read any more"
+    try:
+        # writable, because Windows flushes no other handle
+        with partial.open("r+b") as encode:
+            os.fsync(encode.fileno())
+        _take_free_name(partial, target)
+    except FileExistsError:
+        log_error(f"{lost}; its encode is discarded, because a file stands at '{target}'")
+    except OSError as e:
+        log_error(f"{lost}; its encode stays at '{partial}', because it could not be moved: {e}")
+        return
+    else:
+        log_error(f"{lost}; its encode is kept at '{target}'")
+    discard_partial(partial)
 
 
 def finished_movies(
@@ -1529,7 +1555,6 @@ def record_quality_results(
             plan_created_at=result.plan_created_at,
             outcome="discarded" if unmoved else "applied",
             outcome_reason=ENDED_BEFORE_OUTPUT if unmoved else None,
-            input_mtime=getattr(result, "input_mtime", None),
         )
         return EncodeOutcome(movie=str(movie), encoded=True, encode_id=encode_id)
     if result.skipped_reason is not None:

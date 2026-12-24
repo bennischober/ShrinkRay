@@ -1798,7 +1798,6 @@ class TestEncodeLock(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
             self.assertNotIn(".shrinkray-original", result.output)
-            self.assertIn("1 source(s) disappeared during their encode", result.output)
             self.assertEqual(list(lib.iterdir()), [], "a file was left in the library")
 
     def test_encode_summary_is_absent_on_a_dry_run(self):
