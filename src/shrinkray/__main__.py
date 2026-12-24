@@ -999,7 +999,11 @@ def _record_encodes(
                                 if swapped:
                                     encoded_count += 1
                                     bytes_after += result.output_size
-                                elif not movie.exists() and retained_path_for(movie).exists():
+                                elif (
+                                    replace
+                                    and not movie.exists()
+                                    and retained_path_for(movie).exists()
+                                ):
                                     # a swap whose move into place AND restore
                                     # both failed left the source's path empty
                                     # (the original survives only under its

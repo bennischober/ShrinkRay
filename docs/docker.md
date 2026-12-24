@@ -183,8 +183,9 @@ the killed run's encode lock left to its heartbeat.
    file.) A killed encode's partial (a crash or power loss) is
    removed when a run next comes to that file, also when it then skips the file, once
    the dead run's encode lock has been silent for five minutes; until then the file
-   counts as busy. When the source is gone, it stays as a hidden `.shrinkray-partial-*` file that may be
-   deleted by hand. A file
+   counts as busy. When the source is gone, or the output path itself is refused
+   (it is a link now, for example), it stays as a hidden `.shrinkray-partial-*` file
+   that may be deleted by hand. A file
    matching that file's recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at; when the source was replaced

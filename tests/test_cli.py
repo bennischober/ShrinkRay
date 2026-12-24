@@ -2746,6 +2746,20 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertEqual(kept.read_bytes(), b"enc:A/x.mkv")
                 self.assertEqual(target.read_bytes() if target.exists() else None, earlier)
 
+        # an original that an older swap has left there is not this source's
+        shutil.rmtree(self.out)
+        self.movie_a.write_bytes(source)
+        self.movie_a.with_name("x.mkv.shrinkray-original").write_bytes(b"older")
+        with (
+            self._probed_as("av1"),
+            patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
+        ):
+            result, _calls = self._encode(*command, fake=removed)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
+        self.assertNotIn("failed swap", result.output)
+        self.assertEqual((self.out / "x.mkv.shrinkray-kept").read_bytes(), b"enc:A/x.mkv")
+
     def _removing_engine(self, encode: bytes = b"encode", seconds: float | None = 3600.0):
         """The real engine, with an encoder that removes its source at the end."""
         from shrinkray.engine import pipeline
