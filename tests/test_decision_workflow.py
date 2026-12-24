@@ -506,6 +506,20 @@ class TestDecisionWorkflow(unittest.TestCase):
             "(clean)", {call["opts"]["label"]: call["prompt"] for call in calls}["synthesize #12"]
         )
 
+    def test_headings_inside_a_nested_code_block_are_not_sections(self) -> None:
+        block = "````text\n```sh\n# a comment\n```\n# another\n````\n"
+        brief = VALID_BRIEF.replace("- (measured)", block + "- (measured)", 1)
+        self.assertNotEqual(brief, VALID_BRIEF)
+        result, _ = run(**{"synthesize #12": {"brief_markdown": brief}})
+        self.assertEqual(result["outcome"], "brief_posted", result["note"])
+
+    def test_the_label_is_added_before_the_comment_that_can_report_it(self) -> None:
+        _, calls = run()
+        prompt = next(
+            c["prompt"] for c in calls if c["opts"]["label"].startswith("synthesize")
+        ).split("Rules:")[-1]
+        self.assertLess(prompt.index("--add-label"), prompt.index("gh issue comment"))
+
     def test_a_section_may_have_deeper_headings(self) -> None:
         brief = VALID_BRIEF.replace("- (measured)", "#### Option A\n- (measured)", 1).replace(
             "- (read)", "#### Option B\n- (read)", 1

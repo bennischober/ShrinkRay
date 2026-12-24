@@ -295,6 +295,7 @@ ${debateBlock}
 Rules:
 - Change nothing except posting ONE comment on issue #${iid} and, only if it is missing, adding the label \`${LABELS.decision}\`: never remove the \`${LABELS.decision}\` label, never close or reopen the issue, never implement the change, never edit tracked files, never create a branch, commit, push, open or change a pull request, never merge. Leave the decision open and ask the maintainer to decide.
 - Before posting, read the issue state (\`${F.issueState(iid)}\`); if it is closed return status closed without posting; if its comments already record the decision return status already_decided without posting.
+- Still before posting, check that the \`${LABELS.decision}\` label is on the issue; if it is missing, add it with \`${F.issueLabel(iid, LABELS.decision)}\`. If the account lacks permission, say in the comment and the note that the label is missing and a maintainer has to add it. Never remove the label.
 - Write the comment as one PR-style Markdown comment to a scratch file outside the repository (for example under <scratch>), search it for local absolute paths and replace each with <main checkout>, <scratch> or a short <name>, and post it with \`${F.issueComment(iid)}\` (write "<file>" as that scratch file path). The posted comment contains no local absolute paths, no secrets and no personal data. Verify the posted comment is on the issue and note its URL.
 - The comment must contain exactly these sections, in this order (inside a section, use only \`####\` or deeper headings):
 ## Decision brief
@@ -306,9 +307,9 @@ Rules:
 ### Open questions and not measured
 ### Recommendation
 ### What the maintainer must decide
-- In the evidence section give evidence for AND against every option, and label every claim \`measured\`, \`read\` or \`assumed\` (state the three labels in a short legend; if a category is empty, say so). Measured claims carry the exact command, environment, numbers and sample size; read claims carry the source and version; assumed claims are clearly assumptions, never facts; list what is not measured and the required work. Record dissent, not only consensus. The recommendation names an option or "undecided", states its confidence and what would change it. The last section asks the maintainer to decide and says the \`${LABELS.decision}\` label stays.
+- In the evidence section give evidence for AND against every option, and label every claim \`measured\`, \`read\` or \`assumed\` (state the three labels in a short legend; if a category is empty, say so). Measured claims carry the exact command, environment, numbers and sample size; read claims carry the source and version; assumed claims are clearly assumptions, never facts; list what is not measured and the required work. Record dissent, not only consensus. The recommendation names an option or "undecided", states its confidence and what would change it. The last section asks the maintainer to decide and says the \`${LABELS.decision}\` label stays (or that it is missing, if it could not be added).
 - Every claim is backed by a pointer (command, source, file+function or link) or is labelled assumed/not measured: no unsupported claim, no secrets, no personal data, no local absolute paths. Never quote local media file names or paths.
-- Check that the \`${LABELS.decision}\` label is on the issue after posting; if it is missing, add it with \`${F.issueLabel(iid, LABELS.decision)}\`. If the account lacks permission, say so in the comment and the note; never remove the label.
+- After posting, only verify whether the \`${LABELS.decision}\` label is on the issue and return that as label_present.
 - Finally verify that this run changed no tracked file: compare \`git status --porcelain\` in the current checkout with its output at the start of the run, given below. Entries that were there at the start belong to someone else: leave them alone and do not report them as changed_tracked_files. Report any other tracked change honestly, and name it in the note. Never post either output.
 At the start of the run:
 ${frame.git_status || '(clean)'}
@@ -342,11 +343,13 @@ if (!commentUrl) {
 if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown', posted)
 const briefLines = brief.split(/\r?\n/)
 const headings = []
-let fenced = false
+let fence = '' // the marker that opened the current code block; only the same or a longer one closes it
 for (let i = 0; i < briefLines.length; i++) {
-  if (/^\s*(?:```|~~~)/.test(briefLines[i])) { fenced = !fenced; continue }
+  const marker = (briefLines[i].match(/^\s*(`{3,}|~{3,})/) || [])[1]
+  if (marker && !fence) { fence = marker; continue }
+  if (marker && marker.startsWith(fence) && briefLines[i].trim() === marker) { fence = ''; continue }
   // Deeper headings only structure a section, such as one per option; they are not sections.
-  if (!fenced && /^#{1,3}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
+  if (!fence && /^#{1,3}\s/.test(briefLines[i])) headings.push({ index: i, text: briefLines[i].trim() })
 }
 const headingTexts = headings.map(h => h.text)
 const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
