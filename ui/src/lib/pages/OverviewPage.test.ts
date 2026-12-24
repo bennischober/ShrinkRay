@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
 import OverviewPage from './OverviewPage.svelte'
 
 // the running card's stage comes from the live progress store: a mutable stub
@@ -55,6 +55,8 @@ const status: Status = {
   reveal_available: false,
 }
 
+const dismissed = vi.fn()
+
 function renderOverview(
   runningJobs: Job[] = [],
   movies: Movie[] = [movie()],
@@ -77,7 +79,7 @@ function renderOverview(
     scanPaths: ['/m'],
     outputDir: '/out',
     stale,
-    ondismiss: () => {},
+    ondismiss: dismissed,
     ongoto: () => {},
     onopenmovie: () => {},
   })
@@ -420,8 +422,12 @@ describe('OverviewPage VMAF display (issue #599)', () => {
         plans: [{ movie: 'a.mkv', state: 'encode', crf: 30, vmaf: 97.04, estimated_size: 1024 ** 2, saved_percent: 50 }],
       },
     })
-    renderOverview([], [movie({ encode: { preset: 'skipped (no size gain)' } as never })], [planJob])
-    expect(screen.getByText('1 to encode')).toBeTruthy()
+    // nor does a discarded attempt (issue #625)
+    for (const encode of [{ preset: 'skipped (no size gain)' }, { preset: 'av1', outcome: 'discarded' }]) {
+      renderOverview([], [movie({ encode: encode as never })], [planJob])
+      expect(screen.getByText('1 to encode')).toBeTruthy()
+      cleanup()
+    }
   })
 
   // a plan over the whole library: since #799 a large one reaches this page
@@ -445,24 +451,63 @@ describe('OverviewPage VMAF display (issue #599)', () => {
         plans: [
           { movie: 'old.mkv', state: 'skip', reason: 'already AV1 (the output format)' },
           { movie: 'new.mkv', state: 'skip', reason: 'no size gain' },
+          // a record without its time cannot be shown to be the older one
+          { movie: 'undated.mkv', state: 'skip', reason: 'no size gain' },
           // an encode in an output folder leaves its source for the next plan
           { movie: 'copied.mkv', state: 'encode', crf: 30, vmaf: 96.1, saved_percent: 50 },
         ],
       },
     }
-    const encoded = (path: string, at: string) =>
+    const encoded = (path: string, at: string | null) =>
       movie({ path, encode: { preset: 'av1', outcome: 'applied', encoded_at: at } as never })
     renderOverview(
       [],
       [
         encoded('/m/old.mkv', '2026-10-24 11:00:00'),
-        encoded('/m/new.mkv', '2026-10-25 12:00:00'),
+        encoded('/m/new.mkv', '2026-10-25 11:00:00'),
+        encoded('/m/undated.mkv', null),
         encoded('/m/copied.mkv', '2026-10-24 11:00:00'),
       ],
       [plan],
     )
-    expect(screen.getByText('2 encoded · 1 skipped')).toBeTruthy()
-    expect(screen.getAllByText('planned skip — encoded anyway')).toHaveLength(1)
+    expect(screen.getByText('3 encoded · 1 skipped')).toBeTruthy()
+    expect(screen.getAllByText('planned skip — encoded anyway')).toHaveLength(2)
+  })
+
+  it('counts what is left from the planned titles that are not encoded', () => {
+    const encode = { preset: 'av1', outcome: 'applied' } as never
+    renderOverview(
+      [],
+      [
+        movie({ path: '/m/other.mkv', size: 100 * 1024 ** 3 }),
+        movie({ path: '/m/done.mkv', size: 40 * 1024 ** 3, encode }),
+        movie({ path: '/m/open.mkv', size: 8 * 1024 ** 3 }),
+      ],
+      [planOver(['done.mkv', 'open.mkv'])],
+    )
+    expect(screen.getByText('1 encoded · 1 to encode')).toBeTruthy()
+    const left = screen.getByTitle(/Plan-predicted savings/)
+    expect(left.querySelector('.stat-v')?.textContent).toBe('4.00 GiB')
+    expect(left.querySelector('.stat-sub')?.textContent).toMatch(/^1 planned · plan/)
+  })
+
+  it('lists four failures, counts the rest and dismisses them all', async () => {
+    const error = "[Errno 2] No such file or directory: '/m/a.mkv'"
+    const failed = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({ job: job({ id: i + 1, state: 'failed', error }), error }))
+    const { container } = renderOverview([], [], [], 0, failed(5))
+    expect(container.querySelectorAll('.fail-row')).toHaveLength(4)
+    expect(container.querySelector('.fail-row .err')?.textContent).toContain('file not found: a.mkv')
+    expect(screen.getByText('1 more →')).toBeTruthy()
+    await fireEvent.click(screen.getByText('DISMISS ALL'))
+    expect(dismissed.mock.calls.flat()).toEqual([1, 2, 3, 4, 5])
+    for (const [count, all, jobs] of [[4, 1, 1], [1, 0, 1], [0, 0, 0]]) {
+      cleanup()
+      renderOverview([], [], [], 0, failed(count))
+      expect(screen.queryByText(/more →/)).toBeNull()
+      expect(screen.queryAllByText('DISMISS ALL')).toHaveLength(all)
+      expect(screen.queryAllByText('JOBS →')).toHaveLength(jobs)
+    }
   })
 
   it('shows a plan in which two files share a name', () => {
@@ -478,6 +523,25 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     expect(screen.getAllByText('S01E01.mkv')).toHaveLength(2)
     // the plan knows only the name, so both rows show the measured values
     expect(screen.getAllByText('27')).toHaveLength(2)
+  })
+
+  it('goes by the newest encode when titles share the name of a planned file', () => {
+    const plan = {
+      ...planOver([]),
+      finished_at: '2026-10-25 11:00:00',
+      result: { plans: [{ movie: 'S01E01.mkv', state: 'skip', reason: 'no size gain' }] },
+    }
+    const encoded = (path: string, at: string) =>
+      movie({ path, encode: { preset: 'av1', outcome: 'applied', encoded_at: at } as never })
+    const titles = [
+      encoded('/m/Show 1/S01E01.mkv', '2026-10-25 12:00:00'),
+      encoded('/m/Show 2/S01E01.mkv', '2026-10-24 11:00:00'),
+    ]
+    for (const movies of [titles, [...titles].reverse()]) {
+      renderOverview([], movies, [plan])
+      expect(screen.getAllByText('planned skip — encoded anyway')).toHaveLength(1)
+      cleanup()
+    }
   })
 
   it('reads the library a few times for a plan, not once per planned file', () => {

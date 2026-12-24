@@ -167,9 +167,14 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 /** A path's file name, which is all a per-file entry of a job carries. */
 export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
 
-/** One spelling per path; a drive's or a share's root comes with a slash at the end. */
-const normPath = (path: string): string =>
-  path.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+const normPath = (path: string): string => path.replace(/[\\/]+/g, '/').toLowerCase()
+
+/** One spelling per path of a library: two on Linux may differ in case only, a
+ * drive's or a share's do not, and the root of either ends in a slash. */
+const pathKey = (path: string): string => {
+  const key = path.replace(/[\\/]+/g, '/').replace(/\/$/, '')
+  return /^([a-z]:|[\\/]{2})/i.test(path) ? key.toLowerCase() : key
+}
 
 /** A row of the job list whose failure still needs the operator, and why. */
 export interface OpenFailure {
@@ -197,8 +202,8 @@ function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
     if (job.state !== 'done' || isStageRow(job) || !job.result || !job.started_at) continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] }
     const entries = r.outcomes ?? r.plans ?? []
-    const roots = jobPaths(job).map(normPath)
-    if (entries.some((o) => o.movie === '*' || roots.includes(normPath(o.movie)))) continue
+    const roots = jobPaths(job).map(pathKey)
+    if (entries.some((o) => o.movie === '*' || roots.includes(pathKey(o.movie)))) continue
     const undecided = entries.filter((o) => o.undecided || o.state === 'skipped' || o.state === 'error')
     runs.push({
       kind: job.kind as string,
@@ -243,7 +248,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
   const titles = new Map<string, { id: string; settled: string }>()
   for (const m of movies) {
     const settled = m.encode?.outcome === 'discarded' ? '' : (m.encode?.encoded_at ?? '')
-    const own = { id: normPath(m.path), settled }
+    const own = { id: pathKey(m.path), settled }
     titles.set(own.id, own)
     const name = fileKey(m.path)
     const shared = titles.get(name)
@@ -254,7 +259,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
   }
   const runs = decidingRuns(jobs)
   const newerRunsOver = (job: Job): DecidingRun[] => {
-    const paths = jobPaths(job).map(normPath)
+    const paths = jobPaths(job).map(pathKey)
     const kinds = isStageRow(job) && job.kind !== 'encode' ? ['plan', 'encode'] : [job.kind]
     return runs.filter(
       (run) =>
@@ -275,7 +280,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
     if (job.state === 'failed') {
       const paths = jobPaths(job)
       failed = (paths.length > 0 ? paths : ['']).map((path) => ({
-        file: normPath(path),
+        file: pathKey(path),
         error: job.error ?? '',
       }))
     } else if (job.state === 'done') {

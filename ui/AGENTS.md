@@ -117,9 +117,9 @@ ui/
 - Refetching what the snapshot already delivered: the detail page filters `allJobs` in memory.
 
 ## NOTES
-- `api` declares `status`, `library`, `libraryChanged`, `jobs`, `job` with no caller; the
-  live methods are `snapshot`, `retained`, `movie`, `config`, `reveal`. Adding a caller is
-  fine; changing a shape without the server is not.
+- `api` declares `status`, `library`, `libraryChanged`, `jobs` with no caller; the live
+  methods are `snapshot`, `retained`, `movie`, `job`, `config`, `reveal`. Adding a caller
+  is fine; changing a shape without the server is not.
 - `App.svelte` hardcodes Windows defaults (`D:\Movies`, `D:\Encoded`) and VMAF 96;
   `SHORTCUT_LEGEND` says `1–4: pages` and the map binds exactly those keys (the
   agreement is pinned in `App.test.ts`, issue #636).

@@ -123,6 +123,7 @@ describe('the shell data states (issue #629)', () => {
       const failing = render(App).container
       await vi.waitFor(() => expect(failing.textContent).toContain('1 need you'))
       expect(failing.querySelectorAll('.fail-row')).toHaveLength(1)
+      expect(failing.querySelector('.rail-badge.bad')?.textContent).toBe('1')
       expect(failing.textContent).toContain('HandBrakeCLI exited with 9')
       // the older runs do not come up in place of the dismissed one
       failing.querySelector<HTMLButtonElement>('.fail-row button[aria-label^="Dismiss"]')!.click()
@@ -132,6 +133,7 @@ describe('the shell data states (issue #629)', () => {
       const settled = render(App).container
       await vi.waitFor(() => expect(settled.textContent).toContain('no open failures'))
       expect(settled.textContent).not.toContain('need you')
+      expect(settled.querySelector('.rail-badge.bad')).toBeNull()
     } finally {
       jobsPayload = []
       libraryPayload = LIBRARY

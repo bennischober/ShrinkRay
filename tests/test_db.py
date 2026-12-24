@@ -2410,6 +2410,10 @@ class TestDb(unittest.TestCase):
             queue.finish(queue.take_next(), {})
             changed = client.get("/api/snapshot", headers=known).json()
             self.assertEqual(len(changed["jobs"]), 2)
+            # a shorter list is another list
+            known = {"If-None-Match": changed["jobs_etag"]}
+            newest = client.get("/api/snapshot?jobs_limit=1", headers=known).json()
+            self.assertEqual([j["kind"] for j in newest["jobs"]], ["scan"])
         finally:
             app_module.state.shutdown()
             app_module.state = None

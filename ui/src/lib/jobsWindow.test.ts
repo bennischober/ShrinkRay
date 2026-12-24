@@ -170,6 +170,8 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
         jobStatusContexts(window).failures.get('x.mkv'),
       ).key
     expect(status(jobs[1].finished_at)).toBe('encoded')
+    // the record is written before the run ends, both in the same second
+    expect(status(jobs[0].finished_at)).toBe('encoded')
     // an encode from before the failed run takes nothing back
     expect(status(job(0, 'done', 'encode', 6).finished_at)).toBe('failed')
     expect(status(null)).toBe('failed')

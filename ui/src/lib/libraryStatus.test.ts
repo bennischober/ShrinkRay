@@ -479,8 +479,15 @@ describe('openFailures — the failures that still need the operator (issue #799
       expect(open([away, ran(1, 10, at)])).toEqual(['run 1'])
       expect(open([again(at), ran(1, 10, at)])).toEqual([])
     }
-    // Windows does not mind the case, and /media is not a folder in /m
-    expect(open([again({ payload: { paths: ['/M'] } }), ran(1, 10)])).toEqual([])
+    // Windows does not mind the case, Linux does, and /media is not a folder in /m
+    for (const [one, other, left] of [
+      ['D:\\TV', 'd:/tv/', []],
+      ['\\\\NAS\\TV', '\\\\nas\\tv', []],
+      ['/media/TV', '/media/tv', ['run 1']],
+    ] as const) {
+      const run = again({ payload: { paths: [other] } })
+      expect(open([run, ran(1, 10, { payload: { paths: [one] } })])).toEqual(left)
+    }
     expect(open([again(), ran(1, 10, { payload: { paths: ['/media'] } })])).toEqual(['run 1'])
     // a job without a path is not one over this folder
     expect(open([again(), { ...whole, payload: {} } as Job])).toEqual(['boom'])
@@ -494,6 +501,21 @@ describe('openFailures — the failures that still need the operator (issue #799
     const plan = again({ kind: 'plan', result: { plans: [] } })
     expect(open([plan, stage(1, 10, 'A')])).toEqual([])
     expect(open([plan, ran(1, 10)])).toEqual(['run 1'])
+  })
+
+  it('files whose names differ only in case are two files on Linux', () => {
+    const at = (path: string, over: Partial<EncodeInfo> | null) => movie({ path, encode: over && encode(over) })
+    const failed = (id: number, path: string) =>
+      ({ ...stage(id, 10, 'A'), payload: { paths: [path], pipeline: 'encode' } }) as Job
+    const pair = [at('/m/A/x.mkv', null), at('/m/a/x.mkv', LATER)]
+    for (const movies of [pair, [...pair].reverse()]) {
+      expect(open([failed(1, '/m/A/x.mkv')], ...movies)).toEqual(['search 1'])
+      expect(open([failed(1, '/m/a/x.mkv')], ...movies)).toEqual([])
+    }
+    const both = [failed(2, '/m/a/x.mkv'), failed(1, '/m/A/x.mkv')]
+    expect(open(both, at('/m/A/x.mkv', null), at('/m/a/x.mkv', null))).toEqual(['search 2', 'search 1'])
+    // one file on Windows, however a row spells it
+    expect(open([failed(1, 'd:/m/a/x.mkv')], at('D:\\M\\A\\x.mkv', LATER))).toEqual([])
   })
 
   it('files that share a name stay apart as far as the rows tell them apart', () => {

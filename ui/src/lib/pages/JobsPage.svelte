@@ -51,26 +51,24 @@
   })
 
   // the per-file results of older runs, which the list leaves out: loaded while
-  // the row is open, kept because a finished run never changes
-  let loadedResults = $state<Record<number, Job['result']>>({})
-  let loadErrors = $state<Record<number, string>>({})
-  const loading = new Set<number>()
+  // the row is open, and kept per end of a run, because a run that was stopped
+  // and resumed ends again with other results
+  let loadedResults = $state<Record<string, Job['result']>>({})
+  let loadErrors = $state<Record<string, string>>({})
+  const loading = new Set<string>()
+  const endOf = (j: Job) => `${j.id} ${j.finished_at}`
   const entries = $derived(
-    history.map((j) =>
-      j.id !== null && j.result_omitted && j.id in loadedResults
-        ? { ...j, result: loadedResults[j.id] }
-        : j,
-    ),
+    history.map((j) => (endOf(j) in loadedResults ? { ...j, result: loadedResults[endOf(j)] } : j)),
   )
   const unloaded = (j: Job) => j.result_omitted === true && j.result === null
-  async function loadResult(id: number) {
-    loading.add(id)
+  async function loadResult(id: number, end: string) {
+    loading.add(end)
     try {
-      loadedResults[id] = (await api.job(id)).result
+      loadedResults[end] = (await api.job(id)).result
     } catch (e) {
-      loadErrors[id] = e instanceof Error ? e.message : String(e)
+      loadErrors[end] = e instanceof Error ? e.message : String(e)
     } finally {
-      loading.delete(id)
+      loading.delete(end)
     }
   }
 
@@ -146,13 +144,13 @@
 
   // expandable detail (payload + result JSON)
   let expanded = $state<Set<number>>(new Set())
-  function toggleExpand(id: number | null) {
-    if (id === null) return
+  function toggleExpand(job: Job) {
+    if (job.id === null) return
     const next = new Set(expanded)
-    if (next.has(id)) next.delete(id)
+    if (next.has(job.id)) next.delete(job.id)
     else {
-      next.add(id)
-      delete loadErrors[id] // opening the row again tries again
+      next.add(job.id)
+      delete loadErrors[endOf(job)] // opening the row again tries again
     }
     expanded = next
   }
@@ -160,7 +158,8 @@
   $effect(() => {
     for (const j of entries) {
       if (j.id === null || !unloaded(j) || !expanded.has(j.id)) continue
-      if (!loading.has(j.id) && !(j.id in loadErrors)) void loadResult(j.id)
+      const end = endOf(j)
+      if (!loading.has(end) && !(end in loadErrors)) void loadResult(j.id, end)
     }
   })
   const expandedJobs = $derived(history.filter((j) => j.id !== null && expanded.has(j.id)))
@@ -291,7 +290,7 @@
             <span class="when" title={job.started_at ?? 'not started yet'}>{cols.started ? relative(job.started_at) : ''}</span>
             <span class="dur" data-work-duration title={job.state === 'running' ? 'the shared running-work ETA, same words as the summary' : undefined}>{cols.duration ? span(job.started_at, job.finished_at) : job.state === 'running' ? (eta(progressEta(progress(job))) || '…') : ''}</span>
             <span class="ops">
-              <button class="mini" onclick={() => toggleExpand(job.id)} aria-expanded={job.id !== null && expanded.has(job.id)}>
+              <button class="mini" onclick={() => toggleExpand(job)} aria-expanded={job.id !== null && expanded.has(job.id)}>
                 {job.id !== null && expanded.has(job.id) ? 'HIDE' : 'DETAIL'}
               </button>
             </span>
@@ -337,8 +336,8 @@
               {#if unloaded(job)}
                 <div class="d-block">
                   <span class="legend">WHAT IT DID</span>
-                  {#if loadErrors[job.id]}
-                    <div class="mono error">the per-file results could not be loaded: {loadErrors[job.id]}</div>
+                  {#if loadErrors[endOf(job)]}
+                    <div class="mono error">the per-file results could not be loaded: {loadErrors[endOf(job)]}</div>
                   {:else}
                     <div class="mono dim">loading the per-file results…</div>
                   {/if}

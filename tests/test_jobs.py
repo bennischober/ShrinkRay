@@ -1765,6 +1765,61 @@ class TestJobs(unittest.TestCase):
         stored = self.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         self.assertEqual(stored, 101)
 
+    def _insert(self, state: str, count: int = 1, *, stage: int = 0, hours: int = 0) -> list[int]:
+        """Writes rows that ended `hours` ago and returns their ids."""
+        added = [
+            self.connection.execute(
+                "INSERT INTO jobs (kind, payload, state, stage, finished_at) "
+                "VALUES ('encode', '{}', ?, ?, datetime('now', ?))",
+                (state, stage, f"-{hours} hours"),
+            ).lastrowid
+            for _ in range(count)
+        ]
+        self.connection.commit()
+        return [row_id for row_id in added if row_id is not None]
+
+    def test_each_limit_counts_its_own_rows_only(self):
+        """Issue #799: the runs, the failed stage rows and the other stage rows
+        each have the limit for themselves, however many of the others are
+        newer, and whichever way a row ended."""
+        ends = ("done", "cancelled", "interrupted")
+        with mock.patch.object(jobs, "JOB_RETENTION", 2):
+            for state in ends:
+                with self.subTest(state=state):
+                    self.connection.execute("DELETE FROM jobs")
+                    run = self._insert(state)
+                    young = self._insert(state, stage=1, hours=23)
+                    failed = self._insert("failed", 3, stage=1)
+                    live = self._insert("running", 3, stage=1)
+                    expected = {*run, *young, *failed[1:], *live}
+                    self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
+                    runs = self._insert("failed", 2)
+                    expected = {*runs, *young, *failed[1:], *live}
+                    self.assertEqual({job.id for job in self.queue.all_jobs(limit=2)}, expected)
+                    self.queue._prune_history()
+                    kept = {row["id"] for row in self.connection.execute("SELECT id FROM jobs")}
+                    self.assertEqual(kept, expected)
+            self.connection.execute("DELETE FROM jobs")
+            self._insert("failed")
+            runs = self._insert("done", 2)
+            self.queue._prune_history()
+            kept = [row["id"] for row in self.connection.execute("SELECT id FROM jobs")]
+            self.assertEqual(kept, runs)
+
+    def test_a_stage_row_never_takes_the_results_of_a_run(self):
+        """The stage rows are newer than the run they belong to, and a run
+        without results has none to leave out."""
+        run = self._finished(jobs.JobKind.ENCODE, {"outcomes": ["x" * 400]}, n=0)
+        cancelled = self._insert("cancelled")
+        stage = self.queue.stage(jobs.JobKind.ENCODE, {"paths": ["/m/a.mkv"], "pipeline": "encode"})
+        self.queue.finish_stage(stage, {"encoded": True})
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 0):
+            self.assertFalse(self.queue.all_jobs()[-2].result_omitted)
+        with mock.patch.object(jobs, "SERVED_RESULT_BYTES", 1):
+            listed = {job.id: job for job in self.queue.all_jobs()}
+        self.assertEqual(sorted(listed), [run, *cancelled, stage.id])
+        self.assertEqual(listed[run].result, {"outcomes": ["x" * 400]})
+
     def _finished(self, kind: jobs.JobKind, result: dict, **payload) -> int:
         """Runs one job to its end and returns its id."""
         run = self.queue.enqueue(jobs.Job(kind=kind, payload=payload))
@@ -1907,6 +1962,11 @@ class TestJobs(unittest.TestCase):
             "UPDATE jobs SET finished_at = ? WHERE stage = 1 AND id <= ?",
             (old, folder.id + 50),
         )
+        # however they ended, apart from a failure
+        for remainder, state in enumerate(("cancelled", "interrupted")):
+            self.connection.execute(
+                "UPDATE jobs SET state = ? WHERE stage = 1 AND id % 3 = ?", (state, remainder)
+            )
         self.connection.commit()
         self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": "tail"}))
         taken = self.queue.take_next()
