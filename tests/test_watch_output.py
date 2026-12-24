@@ -1245,6 +1245,44 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertFalse(partial.exists())
                 self.assertEqual(target.read_bytes(), before)
 
+    @unittest.skipIf(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        "needs a folder this user cannot enter",
+    )
+    def test_a_closed_output_folder_costs_only_its_own_files(self) -> None:
+        """Before Python 3.14 `Path.is_file` raises for such a folder, which
+        ended the job before its first file (issue #837)."""
+        from shrinkray import db
+        from shrinkray import service as service_module
+
+        movie_a, movie_b = self.movies
+        (self.out / "A").mkdir()
+        target = self.out / "A" / movie_a.name
+        target.write_bytes(b"AA")
+        file_id = service_module.ensure_file_row(self.state.connection, movie_a)
+        db.add_encode(
+            self.state.connection,
+            file_id,
+            "VMAF>95",
+            "svt_av1",
+            movie_a.stat().st_size,
+            2,
+            50.0,
+            output_file=str(target),
+        )
+        app_module.auto_backlog(self.state, [self.library], enabled=True, output_dir=self.out)
+        job = next(
+            j for j in self.state.queue.queued_jobs() if j.kind == jobs_module.JobKind.ENCODE
+        )
+        (self.out / "A").chmod(0)
+        try:
+            with patch.object(jobs_module, "resolve_movies", return_value=[movie_a, movie_b]):
+                outcomes = self._run(job)["outcomes"]
+        finally:
+            (self.out / "A").chmod(0o755)
+        self.assertEqual([o["state"] for o in outcomes], ["skipped", "encoded"])
+        self.assertIn("cannot be inspected", outcomes[0]["error"])
+
     def test_an_unverified_recorded_output_is_kept_with_an_honest_reason(self) -> None:
         """Rounds 13-14: this file's own recorded output that finished_movies
         rejects (its duration no longer verifies) is never deleted implicitly

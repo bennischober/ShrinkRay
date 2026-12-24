@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -1444,9 +1445,14 @@ def has_output_for_latest_encode(
     # recorded output. In-place encoding (#232) made the output path equal
     # the source path, so a restored original passes a bare existence check -
     # the record is history, not the state, and the movie must be re-decided.
-    if not (output_file.is_file() and output_file.stat().st_size > 0):
+    try:
+        found = output_file.stat()
+    except OSError:
+        # gone, or in a folder that may not be entered: this asks for a whole
+        # batch at once, so the file is left to the encode loop, which names
+        # the path it cannot read (issue #837)
         return False
-    return int(output_file.stat().st_size) == int(latest["output_size"])
+    return stat.S_ISREG(found.st_mode) and found.st_size == int(latest["output_size"])
 
 
 def output_claim_is_current(

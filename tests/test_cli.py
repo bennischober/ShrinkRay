@@ -2382,6 +2382,28 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertIn("skipped 0, failed 1", result.output)
         self.assertEqual([movie.parent.name for movie in calls], ["B"])
 
+    @unittest.skipIf(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        "needs a folder this user cannot enter",
+    )
+    def test_two_folder_a_closed_output_folder_costs_only_its_own_files(self) -> None:
+        """The resume check asks for the recorded outputs before the first
+        file. Before Python 3.14 `Path.is_file` raises for a folder that may
+        not be entered, which ended the whole run."""
+        encode = ("encode", str(self.library), str(self.out), "--db", str(self.root / "m.db"))
+        result, calls = self._encode(*encode)
+        self.assertEqual((result.exit_code, len(calls)), (0, 2), result.output)
+        (self.out / "B" / "x.mkv").unlink()
+        (self.out / "A").chmod(0)
+        try:
+            result, calls = self._encode(*encode)
+        finally:
+            (self.out / "A").chmod(0o755)
+        self.assertEqual(calls, [self.movie_b], result.output)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+        self.assertIn("cannot be inspected", "\n".join(self.messages))
+
     def test_two_folder_an_unusable_subfolder_leaves_no_parent_behind(self) -> None:
         deep = self.library / "C" / "bad"
         deep.mkdir(parents=True)
