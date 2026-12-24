@@ -72,10 +72,11 @@ function isCovered(path: string, folders: ReadonlySet<string>): boolean {
 }
 
 /** The runs that failed as a whole and still need attention (issue #799): a
- * newer run of the same kind that ended settles every folder it covers, and a
- * folder the server does not watch any more needs nobody. A stage row and a
- * watcher's job name one file, whose failure the server lists itself
- * (`Snapshot.failures`). The jobs are newest first. */
+ * newer run of the same kind that finished or failed settles every folder it
+ * covers (one that was stopped does not), and a folder the server does not watch
+ * any more needs nobody. A stage row and a watcher's job name one file, whose
+ * failure the server lists itself (`Snapshot.failures`). The jobs are newest
+ * first. */
 export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[] {
   const watched = new Set(roots.map(pathKey))
   const settled = new Map<JobKind, Set<string>>()
