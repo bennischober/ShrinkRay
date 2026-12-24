@@ -472,6 +472,40 @@ class TestDecisionWorkflow(unittest.TestCase):
                 self.assertEqual(result["comment_url"], COMMENT_URL)
                 self.assertEqual(result["brief_markdown"], brief)
 
+    def test_a_failure_after_posting_names_the_posted_brief(self) -> None:
+        cases: list[tuple[dict[str, object], str]] = [
+            ({"status": "failed", "label_present": False, "note": "no label"}, "after posting"),
+            ({"brief_markdown": ""}, "no decision brief markdown"),
+        ]
+        for override, needle in cases:
+            with self.subTest(needle=needle):
+                result, _ = run(**{"synthesize #12": override})
+                self.assertEqual(result["outcome"], "failed")
+                self.assertIn(needle, result["note"])
+                self.assertEqual(result["comment_url"], COMMENT_URL)
+                self.assertEqual("brief_markdown" in result, "brief_markdown" not in override)
+
+        result, _ = run(**{"synthesize #12": {"comment_url": ""}})
+        self.assertIn("brief_markdown", result)
+        self.assertNotIn("comment_url", result)
+
+        result, _ = run(**{"synthesize #12": None})
+        self.assertIn("check issue #12", result["note"])
+
+    def test_synthesis_compares_the_checkout_with_the_start_of_the_run(self) -> None:
+        _, calls = run()
+        prompts = {call["opts"]["label"]: call["prompt"] for call in calls}
+        self.assertIn("git status --porcelain", prompts["frame #12"])
+        self.assertIn(" M someone/elses-file", prompts["synthesize #12"])
+        for label, prompt in prompts.items():
+            if label != "synthesize #12":
+                self.assertNotIn("someone/elses-file", prompt)
+
+        _, calls = run(**{"frame #12": {"git_status": ""}})
+        self.assertIn(
+            "(clean)", {call["opts"]["label"]: call["prompt"] for call in calls}["synthesize #12"]
+        )
+
     def test_a_section_may_have_deeper_headings(self) -> None:
         brief = VALID_BRIEF.replace("- (measured)", "#### Option A\n- (measured)", 1).replace(
             "- (read)", "#### Option B\n- (read)", 1

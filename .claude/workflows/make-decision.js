@@ -80,10 +80,11 @@ const FRAME_SCHEMA = {
     options: { type: 'array', items: { type: 'string' }, description: 'the distinct options, including keeping the current behaviour as an option' },
     constraints: { type: 'array', items: { type: 'string' }, description: 'constraints from the hard invariants, product rules and the issue; what no option may violate' },
     evidence_needed: { type: 'array', items: { type: 'string' }, description: 'what would count as evidence for and against each option' },
+    git_status: { type: 'string', description: 'the verbatim output of `git status --porcelain` in the current checkout at the start of the run, empty when it is clean' },
     frame_markdown: { type: 'string', description: 'the frame verbatim: question, options with their evidence criteria, constraints, linked context and open hypotheses' },
     note: { type: 'string', description: 'anything that failed or was unclear, or empty' },
   },
-  required: ['status', 'title', 'question', 'options', 'constraints', 'evidence_needed', 'frame_markdown', 'note'],
+  required: ['status', 'title', 'question', 'options', 'constraints', 'evidence_needed', 'git_status', 'frame_markdown', 'note'],
 }
 
 const MEASURE_SCHEMA = {
@@ -137,7 +138,7 @@ const SYNTHESIS_SCHEMA = {
     confidence: { type: 'string', description: 'the confidence in the recommendation and its reason' },
     what_would_change_it: { type: 'string', description: 'the evidence or event that would change the recommendation' },
     label_present: { type: 'boolean', description: 'true only when the needs-decision label is on the issue after posting' },
-    changed_tracked_files: { type: 'boolean', description: 'true if any tracked file was changed' },
+    changed_tracked_files: { type: 'boolean', description: 'true if this run changed any tracked file; changes that were there at the start of the run do not count' },
     committed: { type: 'boolean', description: 'true if any commit was made' },
     pushed: { type: 'boolean', description: 'true if anything was pushed' },
     merged: { type: 'boolean', description: 'true if anything was merged' },
@@ -175,6 +176,7 @@ const result = (outcome, note, more = {}) => {
 phase('Frame')
 const frame = await agent(`You frame ${F.name} issue #${iid} for a decision. Read it, gather what is needed to state the decision clearly, and change nothing. ${ENV}
 Steps:
+0. Before anything else, run \`git status --porcelain\` in the current checkout and return its output verbatim as git_status: changes that are there already belong to someone else, and the end of the run is compared with it.
 1. Read the issue and all comments (\`${F.issueState(iid)}\`, \`${F.issueView(iid)}\`), the linked issues and pull requests named there, and the project's AGENTS.md Part I, 1 ("Ask or decide"), AGENTS.md Part II (Hard invariants) and AGENTS.md Part II (Where to read more) with the relevant docs and code. Read library code where the choice depends on its behaviour.
 2. If the issue is closed, return status closed without posting anything. If the issue or its comments already record the maintainer's decision, return status already_decided and say where it was decided. Otherwise return status ready.
 3. Your task is to restate the decision question in your own words. List the options, including keeping the current behaviour as an option, and for each option say what would count as evidence for and against it. List the constraints from the hard invariants, product rules and the issue; call out any option that conflicts with a hard invariant. Separate facts, hypotheses and open questions; do not pick a preferred option.
@@ -307,29 +309,37 @@ Rules:
 - In the evidence section give evidence for AND against every option, and label every claim \`measured\`, \`read\` or \`assumed\` (state the three labels in a short legend; if a category is empty, say so). Measured claims carry the exact command, environment, numbers and sample size; read claims carry the source and version; assumed claims are clearly assumptions, never facts; list what is not measured and the required work. Record dissent, not only consensus. The recommendation names an option or "undecided", states its confidence and what would change it. The last section asks the maintainer to decide and says the \`${LABELS.decision}\` label stays.
 - Every claim is backed by a pointer (command, source, file+function or link) or is labelled assumed/not measured: no unsupported claim, no secrets, no personal data, no local absolute paths. Never quote local media file names or paths.
 - Check that the \`${LABELS.decision}\` label is on the issue after posting; if it is missing, add it with \`${F.issueLabel(iid, LABELS.decision)}\`. If the account lacks permission, say so in the comment and the note; never remove the label.
-- Finally verify that no tracked file changed in the current checkout (\`git status --porcelain\`) and report it honestly.
+- Finally verify that this run changed no tracked file: compare \`git status --porcelain\` in the current checkout with its output at the start of the run, given below. Entries that were there at the start belong to someone else: leave them alone and do not report them as changed_tracked_files. Report any other tracked change honestly, and name it in the note. Never post either output.
+At the start of the run:
+${frame.git_status || '(clean)'}
+End of the output from the start.
 Return status posted (or closed, already_decided, failed), title, comment_url, the brief_markdown verbatim, recommendation, confidence, what_would_change_it, label_present, changed_tracked_files, committed, pushed, merged and a note.`,
   { label: `synthesize #${iid}`, phase: 'Synthesize', schema: SYNTHESIS_SCHEMA })
 
-if (!synth) return result('failed', 'synthesis agent died before posting the decision brief')
+if (!synth) return result('failed', `synthesis agent died; check issue #${iid} for a posted decision brief before starting another run`)
 const brief = typeof synth.brief_markdown === 'string' ? synth.brief_markdown : ''
+// Whatever was posted is passed on with every failure, so that nobody starts a second run
+// without knowing that a brief is already on the issue.
+const commentUrl = typeof synth.comment_url === 'string' ? synth.comment_url.trim() : ''
+const posted = {
+  ...(commentUrl ? { comment_url: commentUrl } : {}),
+  ...(brief.trim() ? { brief_markdown: brief } : {}),
+}
 const forbidden = ['changed_tracked_files', 'committed', 'pushed', 'merged'].filter(key => synth[key] === true)
 if (forbidden.length) {
-  return result('failed', `synthesis agent reported forbidden side effects: ${forbidden.join(', ')}`, {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', `synthesis agent reported forbidden side effects: ${forbidden.join(', ')}`, posted)
 }
 if (synth.status === 'closed' || synth.status === 'already_decided') {
   return result(synth.status, synth.note || `issue became ${synth.status} before the brief was posted`)
 }
 if (synth.status !== 'posted') {
-  return result('failed', `synthesis agent did not post the decision brief: ${synth.note || synth.status || 'no note'}`)
+  const what = commentUrl ? 'failed after posting a comment' : 'returned no URL of a posted decision brief'
+  return result('failed', `synthesis agent ${what}: ${synth.note || synth.status || 'no note'}`, posted)
 }
-if (typeof synth.comment_url !== 'string' || !synth.comment_url.trim()) {
-  return result('failed', 'synthesis agent returned no comment URL for the posted decision brief')
+if (!commentUrl) {
+  return result('failed', 'synthesis agent returned no comment URL for the posted decision brief', posted)
 }
-if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown')
+if (!brief.trim()) return result('failed', 'synthesis agent returned no decision brief markdown', posted)
 const briefLines = brief.split(/\r?\n/)
 const headings = []
 let fenced = false
@@ -341,16 +351,10 @@ for (let i = 0; i < briefLines.length; i++) {
 const headingTexts = headings.map(h => h.text)
 const missingSections = BRIEF_SECTIONS.filter(heading => !headingTexts.includes(heading))
 if (missingSections.length) {
-  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', `decision brief is missing required section(s): ${missingSections.map(heading => heading.replace(/^#+\s+/, '')).join(', ')}`, posted)
 }
 if (headingTexts.length !== BRIEF_SECTIONS.length || headingTexts.some((heading, i) => heading !== BRIEF_SECTIONS[i])) {
-  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', `decision brief sections must be exactly these headings in this order: ${BRIEF_SECTIONS.join(', ')}`, posted)
 }
 const evidenceHeadingIndex = headings.findIndex(h => h.text === EVIDENCE_SECTION)
 const evidence = briefLines.slice(headings[evidenceHeadingIndex].index + 1, headings[evidenceHeadingIndex + 1].index).join('\n')
@@ -359,34 +363,19 @@ const hasLabel = label => new RegExp(
 ).test(evidence)
 const missingLabels = EVIDENCE_LABELS.filter(label => !hasLabel(label))
 if (missingLabels.length) {
-  return result('failed', `decision brief is missing evidence classification label(s): ${missingLabels.join(', ')}`, {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', `decision brief is missing evidence classification label(s): ${missingLabels.join(', ')}`, posted)
 }
 if (typeof synth.recommendation !== 'string' || !synth.recommendation.trim()) {
-  return result('failed', 'decision brief returned no recommendation', {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', 'decision brief returned no recommendation', posted)
 }
 if (typeof synth.confidence !== 'string' || !synth.confidence.trim()) {
-  return result('failed', 'decision brief returned no confidence statement', {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', 'decision brief returned no confidence statement', posted)
 }
 if (typeof synth.what_would_change_it !== 'string' || !synth.what_would_change_it.trim()) {
-  return result('failed', 'decision brief returned no what would change it statement', {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', 'decision brief returned no what would change it statement', posted)
 }
 if (synth.label_present !== true) {
-  return result('failed', `the decision brief was posted but the ${LABELS.decision} label is not on the issue: ${synth.note || 'label missing'}`, {
-    comment_url: synth.comment_url,
-    brief_markdown: brief,
-  })
+  return result('failed', `the decision brief was posted but the ${LABELS.decision} label is not on the issue: ${synth.note || 'label missing'}`, posted)
 }
 
 if (synth.title) title = String(synth.title)

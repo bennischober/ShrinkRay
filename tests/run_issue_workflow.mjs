@@ -58,7 +58,7 @@ const answers = {
   park: { status: 'parked', note: 'parked' },
   frame: {
     status: 'ready', title: 'A decision', question: 'Which option?', options: ['Option A', 'Option B'],
-    constraints: ['A constraint'], evidence_needed: ['A measurement'], frame_markdown: 'FRAME', note: '',
+    constraints: ['A constraint'], evidence_needed: ['A measurement'], git_status: ' M someone/elses-file', frame_markdown: 'FRAME', note: '',
   },
   measure: { report_markdown: 'MEASURE', measurements: [], not_measured: [], required_work: [], note: '' },
   research: { report_markdown: 'RESEARCH', sources: [], not_researched: [], note: '' },
