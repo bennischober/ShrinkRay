@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import itertools
 import json
 import os
 import re
@@ -2718,8 +2719,8 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                         self.assertIn(reason, "\n".join(self.messages))
 
     def test_two_folder_an_encode_outlives_its_source(self) -> None:
-        """A source removed while it is encoded leaves the encode as the last
-        copy. An earlier output at its path still is one."""
+        """A source removed after the engine's last look at it leaves the encode
+        as the last copy, which never takes the name of an output."""
 
         def removed(movie, output, **kwargs):
             before = movie.stat()
@@ -2731,16 +2732,19 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         target = self.out / "x.mkv"
         source = self.movie_a.read_bytes()
         command = ["encode", str(self.movie_a), str(self.out), "--quality", "--overwrite"]
-        result, _calls = self._encode(*command, fake=removed)
-        self.assertIn("Encoded 1 file(s)", result.output)
-        encode = target.read_bytes()
-        self.assertNotEqual(encode, b"")
-        self.movie_a.write_bytes(source)
-        target.write_bytes(b"an earlier output")
-        with self._probed_as("av1", {target: 100.9}):
-            result, _calls = self._encode(*command, fake=removed)
-        self.assertIn("Encoded 0 file(s), skipped 1", result.output)
-        self.assertEqual(target.read_bytes(), b"an earlier output")
+        for earlier in (None, b"an earlier output"):
+            with self.subTest(earlier=earlier), self._probed_as("av1", {target: 100.9}):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.out.mkdir()
+                self.movie_a.write_bytes(source)
+                if earlier is not None:
+                    target.write_bytes(earlier)
+                with patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0):
+                    result, _calls = self._encode(*command, fake=removed)
+                self.assertIn("Encoded 0 file(s), skipped 1", result.output)
+                kept = self.out / "x.mkv.shrinkray-kept"
+                self.assertEqual(kept.read_bytes(), b"enc:A/x.mkv")
+                self.assertEqual(target.read_bytes() if target.exists() else None, earlier)
 
     def _removing_engine(self, encode: bytes = b"encode", seconds: float | None = 3600.0):
         """The real engine, with an encoder that removes its source at the end."""
@@ -2792,11 +2796,11 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                         engine = self._removing_engine(encode)
                         result, _calls = self._encode(*command, fake=engine)
                         self.assertEqual(result.exit_code, 1, result.output)
-                        landed = self.out / landing
-                        self.assertEqual(self._files_in_out(), [landed])
-                        self.assertEqual(landed.read_bytes(), encode)
+                        kept = self.out / f"{landing}.shrinkray-kept"
+                        self.assertEqual(self._files_in_out(), [kept])
+                        self.assertEqual(kept.read_bytes(), encode)
                         messages = "\n".join(self.messages)
-                        self.assertIn(f"its encode is kept at '{landed}'", messages)
+                        self.assertIn(f"its encode is kept as '{kept}'", messages)
                         self.assertIn("No such file or directory", messages)
 
     def test_two_folder_only_a_whole_encode_is_a_last_copy(self) -> None:
@@ -2844,7 +2848,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
 
     def test_two_folder_a_source_that_vanishes_during_the_swap(self) -> None:
         """The copy beside the source takes minutes for a large file. The swap
-        then fails, and the encode goes to the output folder."""
+        then fails, and the encode is kept in the output folder."""
         import shrinkray.replace
 
         real_copy = shutil.copyfileobj
@@ -2873,47 +2877,61 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 ):
                     result, _calls = self._encode(*command)
                 self.assertIn("Encoded 0 file(s), skipped 1, failed 0", result.output)
-                self.assertEqual(self._files_in_out(), [self.out / "A" / "x.mkv"])
-                self.assertIn("its encode is kept at", "\n".join(self.messages))
+                self.assertEqual(self._files_in_out(), [self.out / "A" / "x.mkv.shrinkray-kept"])
+                self.assertIn("its encode is kept as", "\n".join(self.messages))
 
     def test_two_folder_an_encode_without_its_source_replaces_nothing(self) -> None:
-        """A file at its path is kept, whoever put it there, and the encode
-        stays under its hidden name, which the run tells."""
-        from shrinkray import service
-
-        partial = service.partial_output_path(self.out / "x.mkv")
+        """A file at its path is kept, whoever put it there, and so is every
+        encode that was kept before."""
         target = self.out / "x.mkv"
+        names = [f"x.mkv.shrinkray-kept{number}" for number in ("", "-2", "-3", "-4")]
+        kept = [self.out / name for name in names]
         source = self.movie_a.read_bytes()
         self.out.mkdir()
-        for extra in ("--overwrite", "--replace"):
-            for link_refused in (False, True):
-                with (
-                    self.subTest(extra, link_refused=link_refused),
-                    self._probed_as("av1", {target: 100.9}),
-                ):
-                    self.movie_a.write_bytes(source)
-                    target.write_bytes(b"an earlier output")
-                    command = ["encode", str(self.movie_a), str(self.out), extra, "--quality"]
-                    engine = self._removing_engine()
-                    refusal = OSError(errno.EPERM, "no links") if link_refused else None
-                    with patch("shrinkray.service.os.link", side_effect=refusal, wraps=os.link):
-                        result, _calls = self._encode(*command, fake=engine)
-                    self.assertEqual(result.exit_code, 1, result.output)
-                    self.assertCountEqual(self._files_in_out(), [target, partial])
-                    self.assertEqual(target.read_bytes(), b"an earlier output")
-                    self.assertEqual(partial.read_bytes(), b"encode")
-                    self.assertIn(
-                        f"its encode stays at '{partial}', because it could not be moved to "
-                        f"'{target}': a file stands there",
-                        "\n".join(self.messages),
-                    )
+        runs = itertools.product(("--overwrite", "--replace"), (False, True))
+        for number, (extra, link_refused) in enumerate(runs, start=1):
+            encode = b"encode %d" % number
+            with (
+                self.subTest(extra, link_refused=link_refused),
+                self._probed_as("av1", {target: 100.9}),
+            ):
+                self.movie_a.write_bytes(source)
+                target.write_bytes(b"an earlier output")
+                command = ["encode", str(self.movie_a), str(self.out), extra, "--quality"]
+                engine = self._removing_engine(encode)
+                refusal = OSError(errno.EPERM, "no links") if link_refused else None
+                with patch("shrinkray.service.os.link", side_effect=refusal, wraps=os.link):
+                    result, _calls = self._encode(*command, fake=engine)
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertCountEqual(self._files_in_out(), [target, *kept[:number]])
+                self.assertEqual(target.read_bytes(), b"an earlier output")
+                self.assertEqual(kept[number - 1].read_bytes(), encode)
+                self.assertIn(
+                    f"its encode is kept as '{kept[number - 1]}'", "\n".join(self.messages)
+                )
+
+    def test_two_folder_a_file_that_comes_back_is_encoded(self) -> None:
+        """The kept encode is not its output: the file can be another one."""
+        db_file = self.root / "metadata.db"
+        for extra in ([], ["--db", str(db_file)]):
+            with self.subTest(extra=extra):
+                shutil.rmtree(self.out, ignore_errors=True)
+                command = ["encode", str(self.movie_a), str(self.out), "--quality", *extra]
+                self._encode(*command, fake=self._removing_engine())
+                self.movie_a.write_bytes(b"another release" * 10)
+                result, _calls = self._encode(*command)
+                self.assertIn("Encoded 1 file(s)", result.output)
+                self.assertEqual((self.out / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+                kept = self.out / "x.mkv.shrinkray-kept"
+                self.assertEqual(kept.read_bytes(), b"encode")
 
     def test_two_folder_no_moment_costs_the_source_and_its_encode(self) -> None:
         """The source is removed before each file-system call that follows the
         encode, also when the disk then refuses every move. A copy of the film
-        is always left, and so is the file that stood at the output path. Only
-        an encode that is deleted with the source still there cannot help
-        against a removal from then on."""
+        is always left, and so is the file that stood at the output path, also
+        after another film with the same output path. Only an encode that is
+        deleted with the source still there cannot help against a removal from
+        then on, and one that the disk lets nobody rename is only announced."""
         from shrinkray import service
 
         source, encode = self.movie_a.read_bytes(), b"enc:A/x.mkv"
@@ -2968,11 +2986,19 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self._encode(
                     "encode", str(self.movie_a), str(self.out), "--quality", *extra, fake=engine
                 )
-            left = contents()
-            if late != [True]:
-                self.assertTrue(source in left or encode in left, (left, calls[nth - 2 : nth]))
-            if earlier is not None:
-                self.assertIn(earlier, left)
+            for again in (False, True):
+                if again:
+                    if any("deletes it" in message for message in self.messages):
+                        break
+                    other = self.root / "other" / "x.mkv"
+                    other.parent.mkdir()
+                    other.write_bytes(b"another film" * 10)
+                    self._encode("encode", str(other), str(self.out), "--quality")
+                left = contents()
+                if late != [True]:
+                    self.assertTrue(source in left or encode in left, (left, calls[nth - 2 : nth]))
+                if earlier is not None:
+                    self.assertIn(earlier, left)
             return len(calls)
 
         for extra, earlier in (
@@ -2980,7 +3006,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             (["--overwrite"], b"an earlier output"),
             (["--replace"], None),
         ):
-            for refused in ((), ("link", "rename"), moves):
+            for refused in ((), ("rename",), ("link", "rename"), moves):
                 with self.subTest(extra=extra, refused=refused):
                     after = run(extra, earlier, refused, 0)
                     self.assertGreater(after, 2)
@@ -3002,7 +3028,9 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         partial = service.partial_output_path(self.out / "x.mkv")
         self.assertEqual(self._files_in_out(), [partial])
         self.assertEqual(partial.read_bytes(), b"encode")
-        self.assertIn(f"its encode stays at '{partial}'", "\n".join(self.messages))
+        messages = "\n".join(self.messages)
+        self.assertIn(f"its encode stays at '{partial}'", messages)
+        self.assertIn("the next run that writes to", messages)
 
     def test_two_folder_overwrite_sets_an_unproven_output_aside(self) -> None:
         """An AV1 file with a similar running time is most likely an earlier

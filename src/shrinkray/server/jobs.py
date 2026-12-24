@@ -2068,7 +2068,9 @@ def _encode_measured(
                         reason = str(e)
                     if reason is not None:
                         log_error(f"'{movie.name}': {reason}")
-                        declined_error = f"{reason} (the encode is discarded)"
+                        # without its source the encode is kept (settle_partial)
+                        discarded = " (the encode is discarded)" if os.path.exists(movie) else ""
+                        declined_error = f"{reason}{discarded}"
                 if in_place and outcome.encoded:
                     report_stage_progress(
                         progress_event(

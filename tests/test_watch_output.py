@@ -1445,8 +1445,39 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
             self._run(job, encode=losing)
         flush.assert_called_once()
         left = [path for path in self.out.rglob("*") if path.is_file()]
-        self.assertEqual(left, [self.out / "A" / self.movies[0].name])
+        self.assertEqual(left, [self.out / "A" / f"{self.movies[0].name}.shrinkray-kept"])
         self.assertEqual(left[0].read_bytes(), b"AA")
+
+        # another file takes the path: it is encoded like any other
+        self.movies[0].write_bytes(b"A" * 32)
+        os.utime(self.movies[0], (0, 0))  # old enough for the witness (#586)
+        self.assertEqual(self._run(job)["outcomes"][0]["state"], "encoded")
+        self.assertEqual(left[0].read_bytes(), b"AA")
+
+    def test_a_job_says_that_an_encode_is_discarded_only_if_it_is(self) -> None:
+        job = self._watcher_jobs()[0]
+        movie = self.movies[0]
+        source = movie.read_bytes()
+        broken = OSError(5, "Input/output error")
+        for gone in (False, True):
+            movie.write_bytes(source)
+            os.utime(movie, (0, 0))  # old enough for the witness (#586)
+
+            def flush(partial, gone=gone):
+                if gone:
+                    movie.unlink(missing_ok=True)
+                raise broken
+
+            with (
+                self.subTest(gone=gone),
+                patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
+                patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=100.0),
+                patch("shrinkray.service._flush", side_effect=flush),
+            ):
+                outcome = self._run(job)["outcomes"][0]
+                left = [path for path in self.out.rglob("*") if path.is_file()]
+                self.assertEqual("(the encode is discarded)" in str(outcome), not gone, outcome)
+                self.assertEqual(len(left), int(gone))
 
     def test_a_failed_encode_leaves_no_partial_behind(self) -> None:
         """Round 12: a failed or truncated encode writes a partial the engine

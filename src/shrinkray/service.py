@@ -726,6 +726,10 @@ class MirroredLayout:
 # a file at the output name, which is never removed
 PARTIAL_OUTPUT_PREFIX = ".shrinkray-partial-"
 
+# `<output name>.shrinkray-kept`: a finished encode whose source is gone
+# (settle_partial)
+KEPT_SUFFIX = ".shrinkray-kept"
+
 
 def partial_output_path(target: Path) -> Path:
     """The name a mirrored encode writes before its output is recorded.
@@ -1101,6 +1105,16 @@ def _replace_output(
     except SwapError:
         if os.path.lexists(target):
             os.replace(staged, partial)
+        else:
+            # the recovery needs the staging name to put the file back, and
+            # then deletes it; the encode can be the last copy (settle_partial)
+            try:
+                os.link(staged, partial)
+            except OSError as e:
+                log_error(
+                    f"The encode of '{movie.name}' stays at '{staged}' ({e}): "
+                    "the next run that writes to this folder deletes it"
+                )
         raise
     log(
         f"The earlier file at '{target}' is kept as '{retained.name}': nothing proves that "
@@ -1216,9 +1230,9 @@ def publish_output(
     """Moves a recorded encode from its partial name onto `target` (issue #775).
 
     Runs under the encode slot, right after the record. An encode of bytes the
-    source no longer has is discarded: the next run would keep it as finished.
-    If the source is gone, it stands at a free name, because it can be the last
-    copy. With `overwrite` the move takes the place of an earlier output
+    source no longer has does not get the name: the next run would keep it as
+    finished. The same goes for one whose source is gone, which another file can
+    replace. With `overwrite` the move takes the place of an earlier output
     (_replace_output), if it still may (_overwrite_refusal, asked again because
     the encode took hours) and the encode is fit to: one that lost a track never
     costs a file that is there. At a free name it stands, and the engine has
@@ -1271,8 +1285,7 @@ def publish_output(
         _flush(partial)
         if not os.path.lexists(target):
             unfit = _why_unfit(movie, None, input_size, input_mtime)
-            # looked for afterwards: a source that is gone reads as changed
-            if unfit is not None and os.path.exists(movie):
+            if unfit is not None:
                 return give_up(unfit)
         elif overwrite:
             unfit = _why_unfit(movie, error, input_size, input_mtime)
@@ -1334,16 +1347,42 @@ def _take_free_name(partial: Path, target: Path) -> None:
         os.rename(partial, target)
 
 
+def _take_kept_name(partial: Path, target: Path) -> Path:
+    """Gives an encode the first free `<name>.shrinkray-kept` beside `target`.
+
+    Args:
+        partial (Path): The encode's partial name.
+        target (Path): The mirrored output path.
+
+    Returns:
+        Path: The name. An earlier one of the same output gets no number, the
+        next one `-2` and so on.
+
+    Raises:
+        OSError: The filesystem refused the name.
+    """
+    number = 1
+    while True:
+        kept = target.with_name(target.name + KEPT_SUFFIX + (f"-{number}" if number > 1 else ""))
+        try:
+            _take_free_name(partial, kept)
+        except FileExistsError:
+            number += 1
+        else:
+            return kept
+
+
 def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: float | None) -> None:
     """Ends an encode's partial name, whatever became of the encode (issue #837).
 
     What still stands there was not moved to its place, and goes. But if the
-    source is gone by now, a whole encode can be the last copy, so it takes the
-    output path, or stays where it is if it cannot. No other place deletes an
-    encode for the output folder but the engine: the source can vanish at any
-    moment of the run, and most of them end it with an error. The engine only
-    deletes a cut-off encode, or one that is not smaller than a source it has
-    just seen.
+    source is gone by now, a whole encode can be the last copy. It is renamed to
+    `<name>.shrinkray-kept`, for the operator to use or delete: no run clears
+    that name, as each does with a partial one, or takes it for the output of a
+    file that comes back. No other place deletes a finished encode for the
+    output folder but the engine, if it is not smaller than a source it has just
+    seen: the source can vanish at any moment of the run, and most of them end
+    it with an error.
 
     Args:
         movie (Path): The source file.
@@ -1362,15 +1401,14 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
         lost = f"'{movie}' is gone or cannot be read any more"
         try:
             _flush(partial)
-            _take_free_name(partial, target)
+            kept = _take_kept_name(partial, target)
         except OSError as e:
-            reason = "a file stands there" if isinstance(e, FileExistsError) else str(e)
             log_error(
-                f"{lost}; its encode stays at '{partial}', because it could not be "
-                f"moved to '{target}': {reason}"
+                f"{lost}; its encode stays at '{partial}', because it could not be renamed "
+                f"({e}): move it away, the next run that writes to '{target}' deletes it"
             )
             return
-        log_error(f"{lost}; its encode is kept at '{target}'")
+        log_error(f"{lost}; its encode is kept as '{kept}'")
     try:
         partial.unlink(missing_ok=True)
     except OSError as e:
