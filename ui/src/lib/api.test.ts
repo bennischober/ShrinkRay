@@ -54,10 +54,13 @@ describe('jobPaths (issue #100 regression)', () => {
 })
 
 describe('failedRuns (issue #799)', () => {
-  const ids = (...jobs: Partial<Job>[]) =>
+  const over = (...paths: string[]) => ({ payload: { paths } })
+  const watching = (roots: string[], ...jobs: Partial<Job>[]) =>
     failedRuns(
-      jobs.map((j, i) => job({ id: 9 - i, state: 'failed', payload: { paths: ['/m', '/n'] }, ...j })),
+      jobs.map((j, i) => job({ id: 9 - i, state: 'failed', ...over('/m', '/n'), ...j })),
+      roots,
     ).map((j) => j.id)
+  const ids = (...jobs: Partial<Job>[]) => watching(['/'], ...jobs)
 
   it('the newest run of a kind over the same folders decides', () => {
     expect(ids({}, {})).toEqual([9])
@@ -71,6 +74,33 @@ describe('failedRuns (issue #799)', () => {
     expect(ids({ state: 'done', kind: 'scan' }, {})).toEqual([8])
     expect(ids({ state: 'done', payload: { paths: ['/m'] } }, {})).toEqual([8])
     expect(ids({ kind: 'scan' }, {})).toEqual([9, 8])
+  })
+
+  it('a newer run settles the folders it covers', () => {
+    const done = (...paths: string[]) => ({ state: 'done' as const, ...over(...paths) })
+    // the operator added a folder, or watches the one above
+    expect(ids(done('/m', '/n', '/new'), {})).toEqual([])
+    expect(ids(done('/'), {})).toEqual([])
+    expect(ids(done('/m'), over('/m/Show/x.mkv'))).toEqual([])
+    // one after the other
+    expect(ids(done('/n'), done('/m'), {})).toEqual([])
+    expect(ids(done('/n'), done('/new'), {})).toEqual([7])
+    // a part of the folder, and a neighbour whose name starts the same
+    expect(ids(done('/m/Show'), over('/m'))).toEqual([8])
+    expect(ids(done('/m'), over('/m2'))).toEqual([8])
+    // a newer run that failed has its own row
+    expect(ids(over('/m', '/n', '/new'), {})).toEqual([9])
+    // an older run settles nothing
+    expect(ids({}, done('/m', '/n'))).toEqual([9])
+    expect(ids(done('D:\\movies'), over('d:/Movies/Show'))).toEqual([])
+  })
+
+  it('a folder that is not watched any more needs nobody', () => {
+    expect(watching(['/new'], {})).toEqual([])
+    expect(watching(['/n'], {})).toEqual([9])
+    expect(watching(['/n'], { state: 'done', ...over('/n') }, {})).toEqual([])
+    expect(watching(['/m/Show'], over('/m'))).toEqual([])
+    expect(watching(['/m'], over('/m/Show/x.mkv'))).toEqual([9])
   })
 
   it('leaves out the jobs whose file has a failure of its own', () => {

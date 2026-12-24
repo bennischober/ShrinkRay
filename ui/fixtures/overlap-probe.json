@@ -26,6 +26,7 @@
     ],
     "watcher": "running",
     "database": "/data/metadata.db",
+    "roots": ["/media"],
     "rss_mib": 49.1,
     "config_error": null,
     "paused": null,

@@ -243,6 +243,18 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
             self.assertEqual((body["worker"], body["watcher"]), ("stopped", "stopped"))
             self.assertIs(body["starting"], True)
 
+    def test_the_watched_folders_are_reported(self) -> None:
+        """Issue #799: a run that failed over a folder that is not watched any
+        more needs nobody, and only the server knows the folders."""
+        client = TestClient(fast_app)
+        roots = [Path(self.tmp.name).resolve() / name for name in ("a", "b")]
+        with mock.patch.object(app_module, "_allowed_roots", roots):
+            for body in (
+                client.get("/api/status").json(),
+                client.get("/api/snapshot").json()["status"],
+            ):
+                self.assertEqual(body["roots"], [str(root) for root in roots])
+
     def test_the_boot_window_is_read_before_the_threads(self) -> None:
         """Round 5, finding 2: the window closes right after both first
         starts. A request straddling that moment must not read the threads

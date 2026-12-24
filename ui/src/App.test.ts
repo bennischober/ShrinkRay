@@ -38,7 +38,7 @@ vi.mock('./lib/api', async (importOriginal) => ({
       if (mode === 'live') {
         snapshotCalls++
         return Promise.resolve({
-          status: { watcher: 'running', worker: 'running' },
+          status: { watcher: 'running', worker: 'running', roots: ['/media'] },
           jobs: jobsPayload.length > 0 ? jobsPayload : [
             {
               id: 3,
@@ -117,6 +117,8 @@ describe('the shell data states (issue #629)', () => {
     mode = 'live'
     jobsPayload = [
       { id: 4, kind: 'scan', payload: { paths: ['/media'] }, state: 'failed', result: null, error: 'the mount went away' },
+      // over a folder that the server does not watch any more
+      { id: 3, kind: 'plan', payload: { paths: ['/old'] }, state: 'failed', result: null, error: 'boom' },
     ]
     vi.useFakeTimers()
     const files = (...ids: number[]) =>

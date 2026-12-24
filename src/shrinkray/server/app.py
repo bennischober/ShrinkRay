@@ -1135,6 +1135,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # watcher back; false once both have had their first start
         "starting": starting,
         "database": str(s.db_file),
+        "roots": [str(root) for root in _allowed_roots],
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
         # time (issue #631): /api/library is ordered by category/name, so the
@@ -1402,6 +1403,7 @@ def snapshot(
             "worker_error": fatal,
             "starting": starting,
             "database": str(s.db_file),
+            "roots": [str(root) for root in _allowed_roots],
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue
             # #631): the library list is category/name-ordered, not recent
@@ -2506,6 +2508,8 @@ def run_app(
     # phase 2): loading config.py no longer mutates process state as a side
     # effect
     apply_config(load_config(config_file=config_file))
+    # the watched folders only change with a start
+    state.with_lock(lambda c: db.drop_unwatched_failures(c, _allowed_roots))
     # the resume runs before the worker and before the backlog (issue #622):
     # an interrupted row is re-queued as the first work of this start, with no
     # dependence on app.auto_backlog. It runs before the recovery thread starts,

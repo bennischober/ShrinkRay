@@ -1283,6 +1283,32 @@ class TestAnEndThatCannotBeWritten(FailuresCase):
             self.assertIn("caf\\udce9.mkv", (bundle / file).read_text(encoding="utf-8"))
 
 
+class TestTheStart(FailuresCase):
+    def test_a_start_with_other_folders_drops_the_failures_outside_them(self) -> None:
+        """The operator moved the library, or watches less: nothing decides
+        about those files again, whether they still exist or not."""
+        neighbour = self._file("A2/S01E01.mkv")
+        gone = Path(self.tmp.name) / "old" / "S01E01.mkv"
+        previous = app_module.allowed_roots()
+        self.addCleanup(app_module.allow_roots, previous)
+        for roots, left in (
+            ([self.root], ["A/S01E01.mkv", "A2/S01E01.mkv", "B/S01E01.mkv"]),
+            ([self.root / "A", self.root / "B"], ["A/S01E01.mkv", "B/S01E01.mkv"]),
+            ([self.root / "B"], ["B/S01E01.mkv"]),
+        ):
+            for movie in (gone, self.movie, self.twin, neighbour):
+                db.record_failure(self.connection, movie, "bad")
+            with (
+                self.subTest(roots),
+                patch.object(app_module, "state", None),
+                patch.object(app_module.threading, "Thread"),
+                patch.object(app_module, "_serve_forever"),
+                patch("shrinkray.service.all_problems", return_value=[]),
+            ):
+                app_module.run_app(Path(self.tmp.name) / "test.db", allowed_roots=roots)
+                self.assertEqual(sorted(path for path, _ in self._open()), left)
+
+
 class TestTheSnapshot(FailuresCase):
     def setUp(self) -> None:
         super().setUp()
@@ -1294,6 +1320,34 @@ class TestTheSnapshot(FailuresCase):
         assert app_module.state is not None
         app_module.state.shutdown()
         app_module.state = None
+
+    def test_a_job_over_a_name_that_is_not_utf8_is_served(self) -> None:
+        """Its row stays for a hundred newer runs, and with it every poll of the
+        dashboard would fail."""
+        name = "caf\udce9.mkv"
+        queue = app_module.state.queue
+        run = queue.enqueue(jobs.Job(jobs.JobKind.PLAN, {"paths": [f"/m/{name}"]}))
+        routes = {
+            "/api/status": lambda body: body["queue"],
+            "/api/snapshot": lambda body: body["jobs"],
+            "/api/jobs": lambda body: body,
+            f"/api/jobs/{run.id}": lambda body: [body],
+        }
+        for finished in (False, True):
+            if finished:
+                queue.finish(queue.take_next(), {"plans": [{"movie": name, "state": "error"}]})
+            for route, listed in routes.items():
+                with self.subTest(route, finished=finished):
+                    answer = self.client.get(route)
+                    self.assertEqual(answer.status_code, 200)
+                    if finished and route == "/api/status":
+                        continue
+                    (job,) = listed(answer.json())
+                    self.assertEqual(job["payload"], {"paths": ["/m/caf\\udce9.mkv"]})
+                    if finished:
+                        self.assertEqual(job["result"]["plans"][0]["movie"], "caf\\udce9.mkv")
+        # the job itself keeps the name that opens the file
+        self.assertEqual(queue.get(run.id).payload, {"paths": [f"/m/{name}"]})
 
     def test_the_open_failures_come_with_the_jobs(self) -> None:
         """And again when only they have changed: a run on the command line can

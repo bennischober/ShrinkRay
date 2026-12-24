@@ -26,7 +26,7 @@
 
   type Page = 'overview' | 'library' | 'jobs' | 'retained' | 'config'
 
-  let status: Status | null = $state(null)
+  let status = $state<Status | null>(null)
   let movies: Movie[] = $state([])
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
@@ -477,7 +477,7 @@
   // not say that a file in it failed)
   let dismissedFiles = $state<Set<number>>(new Set())
   const failures = $derived<OpenFailure[]>([
-    ...failedRuns(history)
+    ...failedRuns(history, status?.roots ?? [])
       .filter((job) => job.id !== null && !dismissed.has(job.id))
       .map((run) => ({ key: `run ${run.id}`, run, error: run.error ?? '' })),
     ...fileFailures.newest

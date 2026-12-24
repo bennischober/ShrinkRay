@@ -1270,6 +1270,24 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
     connection.commit()
 
 
+def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -> None:
+    """Drops the open failures of files outside the watched folders (issue #799).
+
+    Nothing decides about such a file again, and its path can lead nowhere: the
+    operator moved the library, or watches other folders now. A link in the
+    library can lead out of it, too; the failure of such a file is back when the
+    file fails again.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        roots (list[Path]): The watched folders, resolved.
+    """
+    for row in connection.execute("SELECT id, path FROM failures").fetchall():
+        if not any(_is_below(row["path"], str(root)) for root in roots):
+            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
+    connection.commit()
+
+
 def open_failures(
     connection: sqlite3.Connection, limit: int
 ) -> tuple[list[int], list[sqlite3.Row]]:

@@ -62,19 +62,32 @@ export interface JobOutcome {
   reason?: string
 }
 
-/** The runs that failed as a whole and have not finished since: of each kind
- * of run over the same folders the newest that ended counts (issue #799). A
- * stage row and a watcher's job name one file, whose failure the server lists
- * itself (`Snapshot.failures`). The input is newest first. */
-export function failedRuns(jobs: readonly Job[]): Job[] {
-  const seen = new Set<string>()
+/** Whether a path or a folder above it is in the set (both as `pathKey`). */
+function isCovered(path: string, folders: ReadonlySet<string>): boolean {
+  let folder = path
+  while (folder !== '' && !folders.has(folder)) {
+    folder = folder.slice(0, Math.max(folder.lastIndexOf('/'), 0))
+  }
+  return folders.has(folder)
+}
+
+/** The runs that failed as a whole and still need attention (issue #799): a
+ * newer run of the same kind that ended settles every folder it covers, and a
+ * folder the server does not watch any more needs nobody. A stage row and a
+ * watcher's job name one file, whose failure the server lists itself
+ * (`Snapshot.failures`). The jobs are newest first. */
+export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[] {
+  const watched = new Set(roots.map(pathKey))
+  const settled = new Map<JobKind, Set<string>>()
   return jobs.filter((job) => {
     if (isStageRow(job) || job.payload.watcher != null) return false
     if (job.state !== 'failed' && job.state !== 'done') return false
-    const run = [job.kind, ...jobPaths(job).map(pathKey).sort()].join('\n')
-    if (seen.has(run)) return false
-    seen.add(run)
-    return job.state === 'failed'
+    const newer = settled.get(job.kind) ?? new Set<string>()
+    const folders = jobPaths(job).map(pathKey)
+    const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
+    for (const folder of folders) newer.add(folder)
+    settled.set(job.kind, newer)
+    return job.state === 'failed' && open
   })
 }
 
@@ -362,6 +375,8 @@ export interface Status {
    * #773). The dashboard does not show it yet (issue #840) */
   starting?: boolean
   database: string
+  /** the folders the server was started with */
+  roots: string[]
   /** the resident app's own memory (MiB), self-measured every 5 min —
    * staying lean is a measured fact (4534e07); null when unmeasurable */
   rss_mib?: number | null

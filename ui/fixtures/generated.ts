@@ -158,6 +158,7 @@ export function busy(): Fixture {
       queue: jobs.filter((j) => j.state === 'queued' || j.state === 'running'),
       watcher: 'running',
       database: '/data/metadata.db',
+      roots: ['/media'],
       rss_mib: 61.8,
       config_error: null,
       paused: null,

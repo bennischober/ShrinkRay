@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from shrinkray import db
 from shrinkray.config import Conf, encode_window_open, refresh_config
@@ -221,15 +221,30 @@ class Job:
         return {
             "id": self.id,
             "kind": self.kind.value,
-            "payload": self.payload,
+            "payload": _servable(self.payload),
             "state": self.state.value,
-            "result": self.result,
+            "result": _servable(self.result),
             "error": self.error,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "result_omitted": self.result_omitted,
         }
+
+
+def _servable(value: Any) -> Any:
+    """A job's data with the odd bytes of a file name escaped.
+
+    A name that is not valid UTF-8 can stand in a payload or a result, but not
+    in a response: one such job in the list would fail every poll of it.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode()
+    if isinstance(value, list):
+        return [_servable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _servable(item) for key, item in value.items()}
+    return value
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:

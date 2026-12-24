@@ -6,6 +6,7 @@
     "worker": "stopped",
     "worker_error": "the job worker gave up: HandBrakeCLI not found",
     "database": "/data/metadata.db",
+    "roots": ["/media"],
     "rss_mib": 44.9,
     "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100",
     "paused": null,

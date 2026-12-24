@@ -50,6 +50,7 @@ const status: Status = {
   queue: [],
   watcher: 'running',
   database: '/data/metadata.db',
+  roots: ['/m'],
   rss_mib: 120,
   reveal_available: false,
 }

@@ -3,6 +3,7 @@
     "queue": [],
     "watcher": "running",
     "database": "/data/metadata.db",
+    "roots": ["/media", "D:\\Movies", "\\\\ZERBERUS\\Media"],
     "rss_mib": 51.4,
     "config_error": null,
     "paused": null,
