@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -2213,6 +2214,59 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                     ):
                         self.assertEqual((self.out / output).read_bytes(), encode)
 
+    def test_two_folder_a_named_link_lands_under_its_own_name(self) -> None:
+        """All three argument shapes agree on the output's name."""
+        store = self.root / "store"
+        store.mkdir()
+        (store / "abc123.mkv").write_bytes(b"s" * 100)
+        link = self.library / "A" / "film.mkv"
+        try:
+            link.symlink_to(store / "abc123.mkv")
+        except OSError:
+            self.skipTest("this platform does not let the test create symbolic links")
+        result, _calls = self._encode("encode", str(link), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual([p.name for p in self.out.iterdir() if p.suffix != ".lock"], ["film.mkv"])
+
+    def test_two_folder_a_pattern_guards_only_the_folders_it_searches(self) -> None:
+        """An output folder beside them is fine, also once it exists and the
+        pattern matches it too; one inside them is refused, as for a folder."""
+        for pattern in ("li*/**/*.mkv", "*/**/*.mkv"):
+            for overwrite in ([], ["--overwrite"]):
+                with self.subTest(pattern=pattern, overwrite=overwrite), self._probed_as("av1"):
+                    result, calls = self._encode(
+                        "encode", pattern, str(self.out), "--quality", *overwrite
+                    )
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertNotIn("inside the library", "\n".join(self.messages))
+                    encoded = {movie.parent.name for movie in calls}
+                    self.assertLessEqual(encoded, {"A", "B"})
+        self.assertEqual((self.out / "lib" / "A" / "x.mkv").read_bytes(), b"enc:A/x.mkv")
+        self.assertEqual((self.out / "lib" / "B" / "x.mkv").read_bytes(), b"enc:B/x.mkv")
+        inside = self.library / "small"
+        for pattern in ("li*/**/*.mkv", "lib/**/*.mkv"):
+            with self.subTest(inside=pattern):
+                _result, calls = self._encode("encode", pattern, str(inside), "--quality")
+                self.assertEqual(calls, [])
+                self.assertIn("inside the library", "\n".join(self.messages))
+
+    def test_two_folder_an_output_path_that_cannot_be_read_is_a_failure(self) -> None:
+        """A name too long there, or a folder nobody may enter: no policy
+        kept the file from being encoded, so the exit code says so."""
+        target = self.out / "A" / "x.mkv"
+        real_lstat = os.lstat
+
+        def refusing(path, *args, **kwargs):
+            if Path(path) == target:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("shrinkray.service.os.lstat", side_effect=refusing):
+            result, calls = self._encode("encode", str(self.library), str(self.out), "--quality")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("skipped 0, failed 1", result.output)
+        self.assertEqual([movie.parent.name for movie in calls], ["B"])
+
     def test_two_folder_an_unusable_subfolder_leaves_no_parent_behind(self) -> None:
         deep = self.library / "C" / "bad"
         deep.mkdir(parents=True)
@@ -2557,6 +2611,21 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(target.read_bytes(), b"enc:A/x.mkv")
         self.assertEqual((self.out / "x.mkv.shrinkray-original").read_bytes(), b"other bytes")
+
+    def test_two_folder_overwrite_records_the_kept_file_by_its_full_path(self) -> None:
+        """The ledger is read from any folder."""
+        self.out.mkdir()
+        (self.out / "x.mkv").write_bytes(b"an earlier output")
+        with self._probed_as("av1"):
+            result, _calls = self._encode(
+                *("encode", str(self.movie_a), "out", "--overwrite", "--quality"),
+                *("--db", str(self.root / "metadata.db")),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        with contextlib.closing(sqlite3.connect(self.root / "metadata.db")) as connection:
+            rows = connection.execute("SELECT source_path, retained_path FROM retained").fetchall()
+        kept = self.out.resolve() / "x.mkv"
+        self.assertEqual(rows, [(str(kept), f"{kept}.shrinkray-original")])
 
     def test_two_folder_overwrite_refuses_a_name_that_cannot_be_set_aside(self) -> None:
         """The longer name does not fit: say so before hours of encoding."""

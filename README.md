@@ -64,9 +64,10 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
 > source is skipped.
-> The output directory must lie outside the folder you encode: inside it, every file is
-> refused, because an output could land on another source. When one folder below the output
-> directory cannot be used, its files are reported and the run goes on with the others.
+> The output directory must lie outside the folder you encode (for a pattern, outside the
+> folders it searches): inside it, every file is refused, because an output could land on
+> another source. When one folder below the output directory cannot be used, its files are
+> reported and the run goes on with the others.
 
 ## What does it do?
 

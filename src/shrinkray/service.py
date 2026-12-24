@@ -544,6 +544,10 @@ def library_root_of(roots: list[Path]) -> Path:
     return Path(os.path.commonpath(folders))
 
 
+class TargetUnreadable(ValueError):
+    """The system refuses to look at an output path: a failure, not a rule."""
+
+
 @dataclass(frozen=True)
 class MirroredLayout:
     """Where encodes land in an output folder (issues #775, #837).
@@ -563,7 +567,7 @@ class MirroredLayout:
             CLI's output directory).
         library_root (Path): The resolved folder the layout is relative to.
         roots (tuple[Path, ...]): The resolved scanned roots: folders, or
-            the file a single-file job names.
+            the file a single-file job names. No output may lie in one.
         linked (dict[Path, Path]): Movies whose file lies outside the library,
             mapped to the path below library_root that leads to them
             (`engine.scan.linked_sources`). Only the CLI has them: a resident
@@ -614,12 +618,12 @@ class MirroredLayout:
             Path: `output_dir / <the movie's path below library_root>`.
 
         Raises:
+            TargetUnreadable: The target cannot be inspected.
             ValueError: The movie's folder is not inside library_root (and the
-                movie is not a linked one), the
-                target folder resolves outside output_dir (a symlinked
-                subfolder would carry the write elsewhere), the target itself
-                is a symbolic link or a hard-linked file (the same, one level
-                lower), or the target
+                movie is not a linked one), the target folder resolves outside
+                output_dir (a symlinked subfolder would carry the write
+                elsewhere), the target itself is a symbolic link or a
+                hard-linked file (the same, one level lower), or the target
                 lies inside a scanned root (an output folder overlapping the
                 library).
         """
@@ -643,7 +647,9 @@ class MirroredLayout:
         except (FileNotFoundError, NotADirectoryError):
             entry = None
         except OSError as error:
-            raise ValueError(f"the output path '{target}' cannot be inspected: {error}") from error
+            raise TargetUnreadable(
+                f"the output path '{target}' cannot be inspected: {error}"
+            ) from error
         if entry is not None and stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"the output path '{target}' is a symbolic link")
         if entry is not None and stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
@@ -1006,7 +1012,10 @@ def _replace_output(
         f"it was an encode of '{movie.name}'; delete it once you do not need it"
     )
     if connection is not None:
-        db.add_retained(connection, target, retained, None, size_before, size_after)
+        # the output directory may be relative; the ledger is read from anywhere
+        db.add_retained(
+            connection, target.resolve(), retained.resolve(), None, size_before, size_after
+        )
 
 
 def claim_target(

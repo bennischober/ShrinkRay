@@ -240,7 +240,7 @@ def linked_sources(
     place in the library is only known from the path it was found at.
 
     Args:
-        argument (str): The folder or glob pattern from the CLI.
+        argument (str): The file, folder or glob pattern from the CLI.
         root (Path): Its category root (see resolve_input_paths).
         movies (list[Path]): The resolved movie files.
         extensions (list[str]): The extensions the scan used.
@@ -254,9 +254,12 @@ def linked_sources(
             appended, since the encode's container follows from it: `film.mkv`
             becomes `film.mkv.mp4`, not the `film.mp4` another file may have.
     """
-    if not any(char in argument for char in "*?") and Path(argument).is_dir():
-        base = Path(argument)
+    named = None if any(char in argument for char in "*?") else Path(argument)
+    if named is not None and named.is_dir():
+        base = named
         found = _walk_movies(base, extensions, exclude)
+    elif named is not None and named.is_file():
+        base, found = named.parent, [named]
     else:
         base = _literal_folder(argument)
         found = _pattern_files(argument, extensions, exclude)
@@ -269,6 +272,33 @@ def linked_sources(
             same = place.suffix.lower() == real.suffix.lower()
             places.setdefault(real, place if same else place.with_name(place.name + real.suffix))
     return places
+
+
+def searched_folders(argument: str, exclude: Path) -> list[Path]:
+    """The folders a folder argument or a glob pattern takes its movies from.
+
+    For a pattern, those its folder part matches up to a `**`: `/m/Mov*/**/*.mkv`
+    searches `/m/Movies` but not `/m`, so `/m/out` lies beside them.
+
+    Args:
+        argument (str): The folder or glob pattern from the CLI.
+        exclude (Path): The output directory. The scan leaves it out, also when
+            the pattern matches it.
+
+    Returns:
+        list[Path]: The folders, resolved.
+    """
+    if not any(char in argument for char in "*?") and Path(argument).is_dir():
+        return [Path(argument).resolve()]
+    parts = Path(argument).parent.parts
+    if "**" in parts:
+        parts = parts[: parts.index("**")]
+    matches = (Path(match).resolve() for match in glob.glob(str(Path(*parts))))
+    return [
+        folder
+        for folder in matches
+        if folder.is_dir() and not _is_within(folder, exclude.resolve())
+    ]
 
 
 def _is_within(path: Path, directory: Path) -> bool:
