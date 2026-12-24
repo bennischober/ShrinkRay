@@ -1742,14 +1742,14 @@ def _is_below(path: str, directory: str) -> bool:
 
 
 def _is_missing(path: Path) -> bool:
-    """Whether nothing stands at a path, and no swap that failed left it empty.
+    """Whether nothing stands at a path.
 
     The disk says so: a scan's list misses a file that has arrived since.
     """
     try:
         path.lstat()
     except (FileNotFoundError, NotADirectoryError):
-        return not swap_leftover(path)
+        return True
     except OSError:
         pass  # a folder that cannot be read hides its files
     return False
@@ -1815,7 +1815,25 @@ def prune_missing(
     except_normalized = (
         {str(Path(p).resolve()) for p in except_paths} if except_paths is not None else None
     )
+    # the disk is asked before the first write: it can take long for thousands of
+    # files, and no other process could write meanwhile
+    failures = []
+    gone: set[str] = set()
+    set_aside: set[str] = set()
+    for failure in connection.execute("SELECT id, path, missing_scans FROM failures").fetchall():
+        path = failure["path"]
+        if only_normalized is not None:
+            if path not in only_normalized:
+                continue
+        elif scope_normalized is not None and not _is_below(path, scope_normalized):
+            continue
+        failures.append(failure)
+        if path not in existing_paths and _is_missing(Path(path)):
+            # a swap that failed halfway leaves the path empty, and only the
+            # failure says so
+            (set_aside if swap_leftover(Path(path)) else gone).add(path)
     result = PruneResult()
+    pruned: set[str] = set()
     in_scope = 0
     for row in rows:
         path = row["path"]
@@ -1841,10 +1859,7 @@ def prune_missing(
         if scans >= MISSING_GRACE:
             connection.execute("DELETE FROM encodes WHERE file_id = ?", (row["id"],))
             connection.execute("DELETE FROM files WHERE id = ?", (row["id"],))
-            # a swap that failed halfway leaves the path empty, and only the
-            # failure says so
-            if not swap_leftover(Path(path)):
-                connection.execute("DELETE FROM failures WHERE path = ?", (path,))
+            pruned.add(path)
             result.pruned += 1
         else:
             connection.execute(
@@ -1857,21 +1872,16 @@ def prune_missing(
                 (scans, row["id"]),
             )
             result.flagged += 1
-    # a file that could not be read has no row that goes, so its failure has the
-    # same grace of its own
-    for row in connection.execute("SELECT id, path, missing_scans FROM failures").fetchall():
-        path = row["path"]
-        if only_normalized is not None:
-            if path not in only_normalized:
-                continue
-        elif scope_normalized is not None and not _is_below(path, scope_normalized):
-            continue
-        scans = int(row["missing_scans"]) + 1 if _is_missing(Path(path)) else 0
-        if scans >= MISSING_GRACE:
-            connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
-        else:
+    for failure in failures:
+        path = failure["path"]
+        # a file that could not be read has no row that goes, so its failure has
+        # the same grace of its own
+        scans = failure["missing_scans"] + 1 if path in gone else 0
+        if scans >= MISSING_GRACE or (path in pruned and path not in set_aside):
+            connection.execute("DELETE FROM failures WHERE id = ?", (failure["id"],))
+        elif scans != failure["missing_scans"]:
             connection.execute(
-                "UPDATE failures SET missing_scans = ? WHERE id = ?", (scans, row["id"])
+                "UPDATE failures SET missing_scans = ? WHERE id = ?", (scans, failure["id"])
             )
     result.missing_now = int(
         connection.execute("SELECT COUNT(*) FROM files WHERE missing_scans > 0").fetchone()[0]

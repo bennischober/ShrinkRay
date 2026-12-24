@@ -203,6 +203,32 @@ class TestTheRecord(FailuresCase):
         with patch.object(Path, "lstat", side_effect=PermissionError(13, "Permission denied")):
             self.assertEqual(self._scan(db.MISSING_GRACE), ["A/S01E01.mkv"])
 
+    def test_a_scan_asks_the_disk_before_it_writes(self) -> None:
+        """Its answer can take long, and another process must be able to write
+        meanwhile. A file that the scan has listed is not asked for."""
+        for movie in (self.movie, self.twin):
+            service.ensure_file_row(self.connection, movie)
+            db.record_failure(self.connection, movie, "bad")
+        self.movie.unlink()
+        other = sqlite3.connect(Path(self.tmp.name) / "test.db", timeout=0)
+        self.addCleanup(other.close)
+        asked = []
+
+        def asking(check):
+            def answer(path):
+                asked.append(path)
+                other.execute("UPDATE jobs SET error = NULL")
+                other.commit()
+                return check(path)
+
+            return patch.object(db, check.__name__, side_effect=answer)
+
+        for _ in range(db.MISSING_GRACE):
+            with asking(db._is_missing), asking(db.swap_leftover):
+                db.prune_missing(self.connection, {str(self.twin)}, scope=str(self.root))
+        self.assertEqual([path for path, _ in self._open()], ["B/S01E01.mkv"])
+        self.assertEqual(asked, [self.movie, self.movie] * db.MISSING_GRACE)
+
     def test_a_scan_says_nothing_about_a_file_it_did_not_look_for(self) -> None:
         neighbour = self.root / "A2" / "S01E01.mkv"
         db.record_failure(self.connection, neighbour, "bad")

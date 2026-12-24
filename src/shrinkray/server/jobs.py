@@ -221,9 +221,9 @@ class Job:
         return {
             "id": self.id,
             "kind": self.kind.value,
-            "payload": _servable(self.payload),
+            "payload": servable(self.payload),
             "state": self.state.value,
-            "result": _servable(self.result),
+            "result": servable(self.result),
             "error": self.error,
             "created_at": self.created_at,
             "started_at": self.started_at,
@@ -232,18 +232,18 @@ class Job:
         }
 
 
-def _servable(value: Any) -> Any:
-    """A job's data with the odd bytes of a file name escaped.
+def servable(value: Any) -> Any:
+    """Data for a response with the odd bytes of a file name escaped.
 
-    A name that is not valid UTF-8 can stand in a payload or a result, but not
-    in a response: one such job in the list would fail every poll of it.
+    A name that is not valid UTF-8 can stand in a job's payload or result, but
+    not in a response: one such job in the list would fail every poll of it.
     """
     if isinstance(value, str):
         return value.encode("utf-8", "backslashreplace").decode()
     if isinstance(value, list):
-        return [_servable(item) for item in value]
+        return [servable(item) for item in value]
     if isinstance(value, dict):
-        return {key: _servable(item) for key, item in value.items()}
+        return {key: servable(item) for key, item in value.items()}
     return value
 
 
