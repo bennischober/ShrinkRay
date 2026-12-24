@@ -1771,6 +1771,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
             achieved_vmaf=96.0,
             input_size=source.stat().st_size,
             output_size=target.stat().st_size,
+            encode_seconds=60.0,
         )
 
     def _encode(self, *argv: str, fake=None) -> "object":
@@ -2842,6 +2843,7 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 elif standing == "unrecorded":
                     self.out.mkdir()
                     target.write_bytes(b"other bytes")
+                    os.utime(target, (time.time() - 3600,) * 2)
                 earlier = target.read_bytes() if standing != "nothing" else None
                 with self._killed_around_the_move(point, target, links=links):
                     self._encode(*command, "--overwrite", fake=encode)
@@ -2868,6 +2870,67 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 if standing == "unrecorded":
                     self.assertEqual(aside.read_bytes(), b"other bytes")
             shutil.rmtree(self.out, ignore_errors=True)
+
+    def test_two_folder_a_row_never_claims_what_a_run_without_it_left(self) -> None:
+        """A run that does not know this database cleans up after the killed
+        one too, so a missing partial does not say that the encode was moved.
+        Its output has the same size when the settings are the same."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        stateless = ["encode", str(self.movie_a), str(self.out), "--quality"]
+
+        def same_size(content):
+            def encode(movie, output, **kwargs):
+                result = self._default_fake(movie, output)
+                Path(output).write_bytes(content)
+                return result
+
+            return encode
+
+        cases = [(True, "before", -3600), (True, "between", -3600), (False, "before", 3600)]
+        for number, (standing, point, age) in enumerate(cases):
+            for other in ([], ["--db", str(self.root / f"other{number}.db")]):
+                command = [*stateless, "--db", str(self.root / f"metadata{number}{len(other)}.db")]
+                with self.subTest(point=point, other=other), self._probed_as("av1"):
+                    if standing:
+                        self._encode(*stateless, fake=same_size(b"other bytes"))
+                        os.utime(target, (time.time() + age,) * 2)
+                    with self._killed_around_the_move(point, target, links=True):
+                        self._encode(*command, "--overwrite", fake=same_size(b"ENCODE BYTE"))
+                    self._encode(*stateless, *other, fake=same_size(b"other bytes"))
+                    if not standing:
+                        os.utime(target, (time.time() + age,) * 2)
+                    self.assertEqual({p.name for p in self.out.glob("*.mkv")}, {target.name})
+                    self.assertEqual(target.read_bytes(), b"other bytes")
+
+                    result, _calls = self._encode(
+                        *command, "--overwrite", fake=same_size(b"ENCODE BYTE")
+                    )
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual(target.read_bytes(), b"ENCODE BYTE")
+                    self.assertEqual(aside.read_bytes(), b"other bytes")
+                shutil.rmtree(self.out)
+
+    def test_two_folder_a_killed_swap_counts_without_the_file_it_kept(self) -> None:
+        """The README says to delete the kept file once it is not needed."""
+        target = self.out / "x.mkv"
+        aside = self.out / "x.mkv.shrinkray-original"
+        command = ["encode", str(self.movie_a), str(self.out), "--quality"]
+        command += ["--db", str(self.root / "metadata.db")]
+        self.out.mkdir()
+        target.write_bytes(b"other bytes")
+        with self._probed_as("av1"):
+            with self._killed_around_the_move("after", target, links=True):
+                self._encode(*command, "--overwrite")
+            aside.unlink()
+            # the row comes some time after the encode's last write
+            os.utime(target, (time.time() - 30,) * 2)
+            result, calls = self._encode(*command)
+            self.assertEqual((result.exit_code, calls), (0, []), result.output)
+            self.assertIn("already encoded", "\n".join(self.messages))
+            # its own output now: replaced, not set aside
+            self._encode(*command, "--overwrite")
+        self.assertFalse(aside.exists())
 
     def test_two_folder_a_killed_runs_row_never_claims_another_file(self) -> None:
         """Somebody put another file at the output path before the next run."""

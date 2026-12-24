@@ -18,6 +18,7 @@ import stat
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -744,32 +745,34 @@ def _is_half_published(target: Path, entry: os.stat_result) -> bool:
     return entry.st_nlink == 2 and os.path.samestat(partial, entry)
 
 
-def _reached_output(target: Path, recorded: Path, size: int) -> bool:
+def _reached_output(target: Path, row: sqlite3.Row) -> bool:
     """Whether the encode of a run killed around its move stands at `target`.
 
     Its row names the partial until then, or the staging name while
-    `_replace_output` sets another file aside. A partial goes away only by the
-    move, or after its row was corrected (_correct_rows); the swap leaves the
-    file it set aside, and undoing the swap (`replace.recover`) takes it back.
+    `_replace_output` sets another file aside. That name can be gone without a
+    move, because a run that does not know this database cleans up too, and
+    another encode with the same settings has the same size. The move keeps the
+    file's time, though, and the row says when its encode was written.
 
     Args:
         target (Path): The mirrored output path.
-        recorded (Path): The path the row names.
-        size (int): The size the row records.
+        row (sqlite3.Row): The encode's row.
 
     Returns:
         bool: True when the encode was moved to `target`.
     """
     try:
         found = os.lstat(target)
-        if recorded.name == staging_path_for(target).name:
-            os.lstat(retained_path_for(target))
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                return os.path.samestat(os.lstat(partial_output_path(target)), found)
+        with contextlib.suppress(FileNotFoundError):
+            return os.path.samestat(os.lstat(row["output_file"]), found)
     except OSError:
         return False
-    return found.st_size == size
+    recorded_at = datetime.fromisoformat(row["encoded_at"]).replace(tzinfo=timezone.utc)
+    written = found.st_mtime - recorded_at.timestamp()
+    # up to a minute later, because a file server's clock can be ahead; no other
+    # run writes here that soon, it has to wait for the killed run's lock
+    in_time = -(row["encode_seconds"] or 0) <= written <= 60
+    return in_time and found.st_size == int(row["output_size"])
 
 
 def _correct_rows(connection: sqlite3.Connection | None, target: Path) -> None:
@@ -786,7 +789,7 @@ def _correct_rows(connection: sqlite3.Connection | None, target: Path) -> None:
         return
     for place in _unmoved_places(target):
         for row in db.encodes_recorded_at(connection, str(place)):
-            if _reached_output(target, place, int(row["output_size"])):
+            if _reached_output(target, row):
                 db.set_encode_output(connection, int(row["id"]), str(target.resolve()))
             else:
                 reason = "the run ended before the encode was moved to its output path"
@@ -1259,7 +1262,8 @@ def publish_output(
             db.set_encode_output(connection, encode_id, output_file, reason)
 
     def give_up(reason: str) -> str:
-        # the row first: a partial that is gone says that the encode was moved
+        # the row first: without the partial only size and time tell this
+        # encode from the file at `target` (_reached_output)
         record(None, reason)
         _remove_partial(partial)
         return reason
@@ -1387,7 +1391,7 @@ def finished_movies(
                 target = layout.target(movie)
                 if recorded in _unmoved_places(target):
                     row = db.encodes_recorded_at(connection, str(recorded))[-1]
-                    if not _reached_output(target, recorded, int(row["output_size"])):
+                    if not _reached_output(target, row):
                         continue
                     recorded = target
         if recorded is not None:

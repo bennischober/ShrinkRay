@@ -328,8 +328,9 @@ IS NULL) falls back to the run's output directory, where the duration check does
 compare two different files (issue #647). A run
 killed around the move of its encode onto the output path leaves a row that names the
 encode's earlier place, a hidden name beside the output: such a file counts as encoded
-when the encode did reach the output path, and the next run that comes to the file
-corrects the row, or marks the encode as discarded (#837). The
+when the encode did reach the output path (the file there has the recorded size and was
+last written during that encode), and the next run that comes to the file corrects the
+row, or marks the encode as discarded (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
 the source path: without it, a restored original — the documented recovery path,
 delete the AV1 output and rename the retained `<name>.shrinkray-original` back —
