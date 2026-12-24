@@ -312,6 +312,7 @@ describe('openFailures — the failures that still need the operator (issue #799
     for (const [failed, error] of [[ran(1, 10), 'run 1'], [stage(1, 10, 'A'), 'search 1']] as const) {
       expect(open([failed], title('A', LATER))).toEqual([])
       expect(open([failed], title('A', { ...LATER, outcome: 'skipped' }))).toEqual([])
+      expect(open([failed], title('A', { encoded_at: '2026-12-15 10:00:00' }))).toEqual([])
       expect(open([failed], title('A', { encoded_at: '2026-12-15 09:00:00' }))).toEqual([error])
     }
   })
@@ -320,6 +321,8 @@ describe('openFailures — the failures that still need the operator (issue #799
     expect(open([ran(1, 10)])).toEqual(['run 1'])
     expect(open([ran(1, 10)], title('A', null))).toEqual(['run 1'])
     expect(open([ran(1, 10)], title('A', { encoded_at: null }))).toEqual(['run 1'])
+    // of a stopped run nothing is reported
+    expect(open([ran(1, 10, { state: 'cancelled' })])).toEqual([])
     // a declined swap is lost work itself
     expect(open([ran(1, 10)], title('A', { ...LATER, outcome: 'discarded' }))).toEqual(['run 1'])
     // a run that failed as a whole is no file's failure
@@ -339,6 +342,10 @@ describe('openFailures — the failures that still need the operator (issue #799
       },
     })
     expect(open([ran(3, 12), both], title('A', null))).toEqual(['run 3', 'only here'])
+    expect(open([both], title('A', null))).toEqual(['known'])
+    // whatever the stage, also for a file that is not in the library
+    const decision = { ...stage(2, 10, 'A'), kind: 'decision' } as Job
+    expect(open([stage(6, 14, 'A'), decision])).toEqual(['search 6'])
   })
 
   it('a run that fails as a whole at every start counts once', () => {
@@ -384,8 +391,12 @@ describe('openFailures — the failures that still need the operator (issue #799
     // the run stopped there: the file's own record does not settle the folder's
     expect(open([row, run], title('A', { encoded_at: '2026-12-15 11:30:00' }))).toEqual(['OSError: disk full'])
     expect(open(raised(1, 11, ['/m/A/S01E01.mkv']), title('A', { encoded_at: '2026-12-15 11:30:00' }))).toEqual([])
+    // an older run whose own row is gone is not this one's
+    const [newerRow] = raised(5, 13, ['/m'])
+    expect(open([newerRow, run], A)).toEqual(['disk full', 'OSError: disk full'])
     // a run that failed for another reason is another failure
     expect(open([row, { ...run, error: 'boom' }], A)).toEqual(['disk full', 'boom'])
+    expect(open([{ ...row, error: '' }, { ...run, error: 'boom' }], A)).toEqual(['', 'boom'])
     // a plan does not encode again
     const plan = ran(9, 14, { kind: 'plan', started_at: '2026-12-15 12:00:00', result: { plans: [] } })
     expect(open([plan, row], A)).toEqual(['disk full'])
@@ -414,6 +425,15 @@ describe('openFailures — the failures that still need the operator (issue #799
     }
     // one that decided to skip it
     expect(open([plan('skip'), stage(1, 10, 'A')], title('A', null))).toEqual([])
+    // the finished encode row of the file that was busy is no run over it
+    const row = ran(10, 13, {
+      started_at: '2026-12-15 12:30:00',
+      payload: { paths: ['/m/A/S01E01.mkv'], pipeline: 'encode' },
+      result: { skipped: true, error: 'another encoder is using it' },
+    })
+    expect(open([row, later(['/m'], [busy]), ran(1, 10)], title('A', null))).toEqual(['run 1'])
+    const raised = { ...stage(1, 10, 'A'), kind: 'encode' } as Job
+    expect(open([row, later(['/m'], [busy]), raised], title('A', null))).toEqual(['search 1'])
     // a file name with a backslash is a file, not a path of the run
     const odd = { movie: 'Show\\S01E02.mkv', state: 'skipped' }
     expect(open([later(['/m'], [odd]), ran(1, 10)], title('A', null))).toEqual([])
@@ -439,6 +459,7 @@ describe('openFailures — the failures that still need the operator (issue #799
       const kept = [
         // it started before the failure: the run the stage row belongs to
         again({ started_at: '2026-12-15 09:00:00' }),
+        again({ started_at: '2026-12-15 10:00:00' }),
         again({ payload: { paths: ['/media'] } }),
         again({ payload: { paths: ['/m/B'] } }),
         again({ state: 'cancelled' }),
@@ -451,6 +472,24 @@ describe('openFailures — the failures that still need the operator (issue #799
       ]
       for (const run of kept) expect(open([run, failed])).toHaveLength(1)
     }
+    // the root of a drive or a share keeps its slash in the entry
+    for (const root of ['D:\\', '\\\\nas\\media\\', '/']) {
+      const at = { payload: { paths: [root] } }
+      const away = again({ ...at, result: { outcomes: [{ movie: root, state: 'skipped' }] } })
+      expect(open([away, ran(1, 10, at)])).toEqual(['run 1'])
+      expect(open([again(at), ran(1, 10, at)])).toEqual([])
+    }
+    // Windows does not mind the case, and /media is not a folder in /m
+    expect(open([again({ payload: { paths: ['/M'] } }), ran(1, 10)])).toEqual([])
+    expect(open([again(), ran(1, 10, { payload: { paths: ['/media'] } })])).toEqual(['run 1'])
+    // a job without a path is not one over this folder
+    expect(open([again(), { ...whole, payload: {} } as Job])).toEqual(['boom'])
+    // an encode run is no answer to a plan that failed
+    expect(open([again(), { ...whole, kind: 'plan' } as Job])).toEqual(['boom'])
+    // a run over two folders failed: one over only the first is no answer to it
+    const both = { ...whole, payload: { paths: ['/m', '/n'] } } as Job
+    expect(open([again(), both])).toEqual(['boom'])
+    expect(open([again({ payload: { paths: ['/n', '/m'] } }), both])).toEqual([])
     // a plan decides and searches again, it does not encode
     const plan = again({ kind: 'plan', result: { plans: [] } })
     expect(open([plan, stage(1, 10, 'A')])).toEqual([])
@@ -466,9 +505,9 @@ describe('openFailures — the failures that still need the operator (issue #799
       'search 2',
     ])
     expect(open([stage(2, 10, 'A')], title('A', LATER), title('B', null))).toEqual([])
-    expect(open([stage(3, 12, 'A'), ran(1, 10)], title('A', null), title('B', null))).toEqual([
-      'search 3',
-      'run 1',
-    ])
+    for (const folder of ['A', 'B']) {
+      const both = [stage(3, 12, folder), ran(1, 10)]
+      expect(open(both, title('A', null), title('B', null))).toEqual(['search 3', 'run 1'])
+    }
   })
 })

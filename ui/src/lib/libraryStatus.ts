@@ -167,7 +167,9 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 /** A path's file name, which is all a per-file entry of a job carries. */
 export const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
 
-const normPath = (path: string): string => path.replace(/[\\/]+/g, '/').toLowerCase()
+/** One spelling per path; a drive's or a share's root comes with a slash at the end. */
+const normPath = (path: string): string =>
+  path.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
 
 /** A row of the job list whose failure still needs the operator, and why. */
 export interface OpenFailure {
@@ -186,16 +188,16 @@ interface DecidingRun {
 
 /** The finished runs whose results are listed. A run turned away as a whole
  * looked at no file: its entries name its own paths. A file that an encode run
- * skipped was decided about only if a record says so (it may have been busy), a
- * plan's entry says it itself, and an entry with an error has a failed row of
- * its own if there was anything to decide. */
+ * skipped was decided about only if a record says so (it may have been busy),
+ * a plan's entry says itself that it left the file undecided, and an entry with
+ * an error is no decision. */
 function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
   const runs: DecidingRun[] = []
   for (const job of jobs) {
     if (job.state !== 'done' || isStageRow(job) || !job.result || !job.started_at) continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] }
     const entries = r.outcomes ?? r.plans ?? []
-    const roots = jobPaths(job).map((path) => normPath(path).replace(/\/$/, ''))
+    const roots = jobPaths(job).map(normPath)
     if (entries.some((o) => o.movie === '*' || roots.includes(normPath(o.movie)))) continue
     const undecided = entries.filter((o) => o.undecided || o.state === 'skipped' || o.state === 'error')
     runs.push({
@@ -208,19 +210,17 @@ function decidingRuns(jobs: readonly Job[]): DecidingRun[] {
   return runs
 }
 
-/** Whether `run` is the encode run that ended because `row`, the encode of one
- * of its files, raised. The worker runs one job at a time. */
+/** Whether `run` failed because `row`, a stage of one of its files, raised: the
+ * row ended while it ran, and its own error is the row's with the exception's
+ * type in front. The worker runs one job at a time. */
 function endedBy(run: Job, row: Job): boolean {
   return (
-    run.state === 'failed' &&
-    run.kind === 'encode' &&
-    !isStageRow(run) &&
     run.started_at != null &&
     run.finished_at != null &&
     row.finished_at != null &&
     run.started_at <= row.finished_at &&
     row.finished_at <= run.finished_at &&
-    (run.error ?? '').endsWith(row.error ?? '')
+    (run.error ?? '').endsWith(`: ${row.error ?? ''}`)
   )
 }
 
@@ -278,7 +278,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
         file: normPath(path),
         error: job.error ?? '',
       }))
-    } else if (job.state === 'done' && job.kind === 'encode') {
+    } else if (job.state === 'done') {
       const outcomes = (job.result as { outcomes?: JobOutcome[] } | null)?.outcomes ?? []
       failed = outcomes
         .filter(isFailedOutcome)
@@ -293,7 +293,7 @@ export function openFailures(jobs: readonly Job[], movies: readonly Movie[]): Op
         settled: '',
       }
       if (job.finished_at != null && title.settled >= job.finished_at) continue
-      if (isStageRow(job) && job.kind === 'encode') {
+      if (isStageRow(job)) {
         const run = jobs.find((other) => endedBy(other, job))
         if (run) namedByRow.add(run)
       }
