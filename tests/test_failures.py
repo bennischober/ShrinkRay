@@ -318,6 +318,10 @@ class TestTheJobs(FailuresCase):
 
         return stage
 
+    @staticmethod
+    def _raises_always(*args, **kwargs):
+        raise RuntimeError("bad")
+
     def test_every_stage_of_an_encode_run_records_its_failure(self) -> None:
         def failed_encode(movie, output, *args, **kwargs):
             result = _encoded(movie, output)
@@ -431,6 +435,75 @@ class TestTheJobs(FailuresCase):
         (out / "A" / "S01E01.mkv").unlink()
         self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
         self.assertEqual(self._open(), [])
+
+    def test_an_encode_that_cannot_be_moved_to_its_place_is_a_failure(self) -> None:
+        """The run goes on and calls the file skipped, but the encode is lost."""
+        out = Path(self.tmp.name) / "out"
+        broken = OSError(5, "Input/output error")
+        with (
+            patch("shrinkray.server.jobs.os.link", side_effect=broken),
+            patch("shrinkray.server.jobs.os.rename", side_effect=broken),
+        ):
+            self._run(jobs.JobKind.ENCODE, [self.movie, self.twin], output_dir=out)
+        failures = self._open()
+        self.assertEqual([path for path, _ in failures], ["B/S01E01.mkv", "A/S01E01.mkv"])
+        self.assertIn("the output could not be moved to", failures[0][1])
+        self.assertEqual([path for path in out.rglob("*") if path.is_file()], [])
+        # a good plan says nothing about it, the next encode does
+        self._run(jobs.JobKind.PLAN, [self.movie, self.twin])
+        self.assertEqual(self._open(), failures)
+        self._run(jobs.JobKind.ENCODE, [self.movie, self.twin], output_dir=out)
+        self.assertEqual(self._open(), [])
+
+    def test_a_linked_file_settles_its_failure(self) -> None:
+        """A one-file job names the link, and its swap puts a file in the place
+        of the link. The failure is kept under the target."""
+        target = Path(self.tmp.name).resolve() / "store" / "real.mkv"
+        target.parent.mkdir()
+
+        def swap_raises(*args, **kwargs):
+            self.movie.unlink()
+            raise OSError("the mount went away")
+
+        encode_fails = {"encode_with_quality": self._raises(RuntimeError("bad"))}
+        swap_fails = {"shrinkray.service.swap_encode_into_place": swap_raises}
+        for name, seams in (("the encode", encode_fails), ("the swap", swap_fails)):
+            with self.subTest(name):
+                self._file("A/S01E01.mkv").rename(target)
+                self.movie.symlink_to(target)
+                self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True, **seams)
+                (row,) = db.open_failures(self.connection, 10)[1]
+                self.assertEqual(row["path"], str(target))
+                if not self.movie.is_symlink():
+                    self.movie.symlink_to(target)
+                self._run(jobs.JobKind.ENCODE, [self.movie])
+                self.assertFalse(self.movie.is_symlink())
+                self.assertEqual(self._open(), [])
+                retained_path_for(self.movie).unlink()
+                # the second round encodes the file anew
+                self.connection.execute("DELETE FROM encodes")
+
+    def test_a_linked_file_settles_what_was_recorded_without_the_link(self) -> None:
+        """An interrupted swap left the link's place empty."""
+        db.record_failure(self.connection, self.movie, "interrupted swap not recovered")
+        target = Path(self.tmp.name) / "real.mkv"
+        self.movie.rename(target)
+        self.movie.symlink_to(target)
+        self._run(jobs.JobKind.PLAN, [self.movie])
+        self.assertEqual(self._open(), [])
+
+    def test_a_name_that_is_not_utf8_does_not_end_the_run(self) -> None:
+        """The database cannot hold it, so its failure is only logged, and a
+        job that fails over it still ends."""
+        movie = self.movie.with_name("caf\udce9.mkv")
+        with patch.object(db, "log_error") as logged:
+            db.record_failure(self.connection, movie, "bad")
+            raises = {"shrinkray.server.jobs.execute_encode": self._raises_always}
+            state = self._run(jobs.JobKind.ENCODE, [movie], watcher=True, **raises)
+        self.assertEqual(state, "failed")
+        self.assertEqual(self._open(), [])
+        self.assertEqual(logged.call_count, 2)
+        self.assertIn("caf\\udce9.mkv", logged.call_args_list[0].args[0])
 
     def test_a_file_already_encoded_has_no_open_failure(self) -> None:
         """The run leaves it out without a new record, so nothing else would

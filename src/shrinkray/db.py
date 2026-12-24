@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
 SCHEMA_VERSION = 23
@@ -488,21 +489,25 @@ MIGRATIONS = {
         "ALTER TABLE jobs ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
         "UPDATE jobs SET stage = 1 WHERE json_extract(payload, '$.pipeline') IS NOT NULL",
         # the watcher marks its one-file jobs from now on. The older ones are the
-        # encode jobs that name no folder: a folder of the library has files
-        # below it, and the startup backlog scans and plans the same folder
+        # encode jobs whose one path ends in a file extension and has no file of
+        # the library below it. Asked of the name first, because the library can
+        # be a link: its files are stored under their real paths. ('0' and ']'
+        # follow '/' and '\\', so the ranges hold what is below the path.)
         """
-        UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true')) WHERE id IN (
-            WITH named AS MATERIALIZED (
-                SELECT id, kind, json_extract(payload, '$.paths[0]') AS path FROM jobs
-                WHERE stage = 0 AND json_array_length(payload, '$.paths') = 1
-            )
-            SELECT id FROM named AS job WHERE kind = 'encode'
-            AND path NOT IN (SELECT path FROM named WHERE kind IN ('scan', 'plan'))
-            AND NOT EXISTS (
-                SELECT 1 FROM files
-                WHERE instr(files.path, job.path || '/') = 1
-                   OR instr(files.path, job.path || '\\') = 1
-            )
+        UPDATE jobs SET payload = json_set(payload, '$.watcher', json('true'))
+        WHERE kind = 'encode' AND stage = 0 AND json_array_length(payload, '$.paths') = 1
+        AND rtrim(
+            lower(json_extract(payload, '$.paths[0]')), 'abcdefghijklmnopqrstuvwxyz0123456789'
+        ) LIKE '%.'
+        AND NOT EXISTS (
+            SELECT 1 FROM files
+            WHERE path > json_extract(payload, '$.paths[0]') || '/'
+              AND path < json_extract(payload, '$.paths[0]') || '0'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM files
+            WHERE path > json_extract(payload, '$.paths[0]') || '\\'
+              AND path < json_extract(payload, '$.paths[0]') || ']'
         )
         """,
         # the dashboard's open failures: the job history cannot say them,
@@ -1189,7 +1194,9 @@ def record_failure(
     """Records that a file failed, in place of its earlier failure (issue #799).
 
     It stays open until something is decided about the file (`clear_failure`)
-    or the file is gone (`prune_missing`, and the watcher's passes).
+    or the file is gone (`prune_missing`, and the watcher's passes). A file
+    whose name is not valid UTF-8 has no place in the database, so its failure
+    is only logged: it must not end the run that reports it.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -1199,26 +1206,34 @@ def record_failure(
             about it. That stays so when a decision fails afterwards.
     """
     resolved = str(path.resolve())
-    connection.execute(
-        "INSERT OR REPLACE INTO failures (path, error, encode_failed) VALUES (?, ?, "
-        "? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed))",
-        (resolved, error, encode_failed, resolved),
-    )
+    try:
+        connection.execute(
+            "INSERT OR REPLACE INTO failures (path, error, encode_failed) VALUES (?, ?, "
+            "? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed))",
+            (resolved, error, encode_failed, resolved),
+        )
+    except UnicodeEncodeError:
+        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        return
     connection.commit()
 
 
 def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
     """Drops a file's open failure, because something was decided about it.
 
+    The failure of a linked file stands under its target, or under the link's
+    own path when that was empty at the time (an interrupted swap).
+
     Args:
         connection (sqlite3.Connection): The database connection.
-        path (Path): The movie file.
+        path (Path): The movie file. A swap puts a file in the place of a link,
+            so afterwards this must be the path as it resolved before.
         planned (bool): Only a plan was made, which says nothing about an
             encode that failed.
     """
     connection.execute(
-        "DELETE FROM failures WHERE path = ? AND NOT (? AND encode_failed)",
-        (str(path.resolve()), planned),
+        "DELETE FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
+        (str(path.resolve()), str(path.parent.resolve() / path.name), planned),
     )
     connection.commit()
 

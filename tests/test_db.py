@@ -545,20 +545,31 @@ class TestDb(unittest.TestCase):
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""
-        db.upsert_file(self.connection, self._record("/m/a.mkv"))
+        stored = ("/m/a.mkv", "/m/tv.2024/b.mkv", "D:\\c.mkv", "D:\\tv.2024\\d.mkv")
+        self.connection.executemany(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES (?, 1, 1, 'x', 'C')",
+            [(path,) for path in stored],
+        )
+        # the last two: the library has lost the file since
+        files = (*stored, "/m/gone.MKV", "\\\\nas\\tv\\gone.ts")
+        folders = (
+            "/m",
+            "/m/tv.2024",
+            "D:\\",
+            "D:\\tv.2024",
+            "/",
+            # not in the table: an empty folder, a share, or a link to the library
+            "/link",
+            "/mnt/v1.0/link",
+            "\\\\nas\\media\\",
+            "\\\\nas\\films.4k\\",
+        )
         jobs = (
-            ("encode", {"paths": [str(Path("/m/a.mkv"))], "quality": True}, True),
-            # the library has lost the file since
-            ("encode", {"paths": [str(Path("/m/gone.mkv"))], "quality": True}, True),
-            # a folder of the library, whose scan and plan are pruned
-            ("encode", {"paths": [str(Path("/m"))], "quality": True}, False),
-            # a folder without a file in the library
-            ("encode", {"paths": ["/empty"], "quality": True}, False),
-            ("scan", {"paths": ["/empty"]}, False),
-            ("encode", {"paths": ["/link"], "quality": True}, False),
-            ("plan", {"paths": ["/link"], "quality": True}, False),
-            ("encode", {"paths": ["/m2", "/m3"], "quality": True}, False),
-            ("encode", {"paths": [str(Path("/m/a.mkv"))], "pipeline": "encode"}, False),
+            *(("encode", {"paths": [path], "quality": True}, True) for path in files),
+            *(("encode", {"paths": [path], "quality": True}, False) for path in folders),
+            ("encode", {"paths": ["/m/a.mkv", "/m2/b.mkv"], "quality": True}, False),
+            ("plan", {"paths": ["/m/a.mkv"], "quality": True}, False),
+            ("encode", {"paths": ["/m/a.mkv"], "pipeline": "encode"}, False),
             ("encode", {}, False),
         )
         self.connection.executemany(

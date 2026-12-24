@@ -1993,9 +1993,13 @@ def _publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | No
 
     Returns:
         str | None: None once the output stands at `target`; otherwise why it
-            does not (the partial is then removed, so nothing half-claimed
-            stays behind).
+            does not: a file is kept there.
+
+    Raises:
+        OSError: The move itself failed. Either way the partial is removed, so
+            nothing half-claimed stays behind.
     """
+    failed: OSError | None = None
     try:
         if overwrite:
             os.replace(partial, target)
@@ -2016,6 +2020,7 @@ def _publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | No
         )
     except OSError as e:
         reason = f"the output could not be moved to '{target}': {e}"
+        failed = e
     else:
         # the link IS the publish: the output stands at its name, so a
         # failure to drop the partial name never discards the encode
@@ -2031,6 +2036,8 @@ def _publish_output(partial: Path, target: Path, *, overwrite: bool) -> str | No
         partial.unlink(missing_ok=True)
     except OSError as e:
         log_error(f"Could not remove the partial output '{partial}': {e}")
+    if failed is not None:
+        raise OSError(reason) from failed
     return reason
 
 
@@ -2133,6 +2140,9 @@ def _encode_measured(
         # (issue #247); the running encode keeps the settings it started with
         config = refresh_config()
         apply_reloaded_config(config)
+        # the target of a link, whose place an encode takes: the file's failure
+        # is kept under it
+        source = movie.resolve()
         if str(movie) in encoded_paths:
             db.clear_failure(connection, movie)
             outcomes.append({"movie": movie.name, "state": "already_encoded"})
@@ -2435,11 +2445,15 @@ def _encode_measured(
                     final_output=movie if in_place else target if partial_output else None,
                 )
                 declined_error: str | None = None
+                move_failed = False
                 if partial_output is not None:
                     if outcome.encoded:
-                        reason = _publish_output(
-                            partial_output, target, overwrite=bool(payload.get("overwrite"))
-                        )
+                        try:
+                            reason = _publish_output(
+                                partial_output, target, overwrite=bool(payload.get("overwrite"))
+                            )
+                        except OSError as e:
+                            reason, move_failed = str(e), True
                         if reason is not None:
                             # the row must not claim an output that is not
                             # there; clearing the path is the discard
@@ -2520,7 +2534,7 @@ def _encode_measured(
             # folder job fails too, and the row carries the same reason
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
-            db.record_failure(connection, movie, str(e), encode_failed=True)
+            db.record_failure(connection, source, str(e), encode_failed=True)
             raise
         if queue is not None and encode_row is not None:
             queue.finish_stage(
@@ -2549,12 +2563,13 @@ def _encode_measured(
             "error": (declined_error if declined else result.error),
         }
         outcomes.append(entry)
-        # lost work, by the dashboard's definition (`isFailedOutcome`)
-        if entry["state"] == "failed" or (in_place and declined):
+        # lost work; a file that is kept at the output name is none
+        if entry["state"] == "failed" or (in_place and declined) or move_failed:
             reason = declined_error or result.error or "the encode failed"
-            db.record_failure(connection, movie, reason, encode_failed=True)
+            db.record_failure(connection, source, reason, encode_failed=True)
         elif outcome.encoded and not declined:
             # only now: the encode is where it belongs
+            db.clear_failure(connection, source)
             db.clear_failure(connection, movie)
         if progress:
             progress(
@@ -2877,7 +2892,11 @@ class JobWorker:
                 self.queue.report_progress(job, data)
 
         unknown_kind = job.kind not in (JobKind.SCAN, JobKind.PLAN, JobKind.ENCODE)
+        one_file: Path | None = None
         try:
+            if job.payload.get("watcher"):
+                # the target of a link, whose place the job's encode takes
+                one_file = Path(job.payload["paths"][0]).resolve()
             if unknown_kind:
                 result = {}
             elif job.kind == JobKind.SCAN:
@@ -2904,13 +2923,11 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = f"{type(e).__name__}: {e}"
-            if job.payload.get("watcher"):
+            if one_file is not None:
                 # a one-file job that fails is that file's failure, also when
                 # it never got to the file's first stage. Before the job's own
                 # end: the next start runs a job again that has not ended
-                db.record_failure(
-                    self.connection, Path(job.payload["paths"][0]), failure, encode_failed=True
-                )
+                db.record_failure(self.connection, one_file, failure, encode_failed=True)
             self.queue.fail(job, failure)
         else:
             # the terminal write runs OUTSIDE the engine's exception boundary
