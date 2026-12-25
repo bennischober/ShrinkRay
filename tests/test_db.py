@@ -2744,12 +2744,12 @@ class TestDb(unittest.TestCase):
     def test_prune_missing_waits_for_the_scans_and_for_the_days(self):
         # issue #874: three scans can all fall within one start of the server
         self._set_clock("+0 seconds")  # the last two cases are exactly at the limit
-        days = f"-{db.MISSING_GRACE_DAYS} days"
+        # the decided numbers and not the constants, which would move the test along
         for scans, since, gone in (
-            (db.MISSING_GRACE + 5, ("+0 days", "+0 days"), False),
-            (db.MISSING_GRACE + 5, (days, "+1 second"), False),
-            (db.MISSING_GRACE - 1, (days, "+0 days"), False),
-            (db.MISSING_GRACE, (days, "+0 days"), True),
+            (8, ("+0 days", "+0 days"), False),
+            (8, ("-7 days", "+1 second"), False),
+            (2, ("-7 days", "+0 days"), False),
+            (3, ("-7 days", "+0 days"), True),
         ):
             with self.subTest(scans=scans, since=since):
                 file_id = db.upsert_file(self.connection, self._record("/lib/a.mkv"))
