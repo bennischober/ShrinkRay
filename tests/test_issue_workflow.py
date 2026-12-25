@@ -173,6 +173,38 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("review-open", review_prompt)
         self.assertIn("post the comment first, then remove the label", review_prompt)
 
+    def test_prompts_hint_only_at_commands_that_do_not_query_classic_projects(self) -> None:
+        # gh 2.45.0 fails on `gh pr edit` and on `gh issue|pr view --comments`: both query the
+        # retired Projects (classic) cards.
+        _, calls = run(
+            **{
+                **{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 5)},
+                "merge #12 a1": {"status": "needs_round", "head_sha": SHA2, "note": "1"},
+            }
+        )
+        prompts = {c["opts"]["label"].split(" ")[0]: c["prompt"] for c in calls}
+        self.assertEqual(set(prompts), {"implement", "review", "answer", "merge", "park"})
+        for kind, prompt in prompts.items():
+            with self.subTest(prompt=kind):
+                self.assertNotIn("gh pr edit", prompt)
+                self.assertNotRegex(prompt, r"gh (?:issue|pr) view [^`]*--comments")
+                self.assertIn(
+                    'gh api -X PATCH "repos/{owner}/{repo}/pulls/<n>" -F "body=@<file>"', prompt
+                )
+        labels = "repos/{owner}/{repo}/issues/12/labels"
+        add = f'gh api "{labels}" -f "labels[]=%s"'
+        self.assertIn(add % "review-open", prompts["review"])
+        self.assertIn(f'gh api -X DELETE "{labels}/review-open"', prompts["review"])
+        self.assertIn(add % "review-open", prompts["answer"])
+        self.assertIn(add % "needs-human-review", prompts["merge"])
+        self.assertIn(add % "needs-human-review", prompts["park"])
+        # `comments` leaves out submitted reviews; without `reviews` a "Request changes" is invisible.
+        for kind in ("review", "answer"):
+            self.assertIn(
+                "gh pr view 12 --json title,state,labels,body,comments,reviews`", prompts[kind]
+            )
+        self.assertIn("gh issue view 12 --json title,state,labels,body,comments", prompts["review"])
+
     def test_implement_failure_and_needs_decision_stop_before_review(self) -> None:
         for status in ("failed", "needs_decision", "post_merge_review_owed"):
             with self.subTest(status=status):
@@ -265,9 +297,44 @@ class TestIssueWorkflow(unittest.TestCase):
             ["implement #12", "review #12 r1", "review #12 r2", "merge #12 a1"],
         )
 
-    def test_reviewer_note_is_kept_in_the_result(self) -> None:
-        result, _ = run(**{"review #12 r1": {"note": "posting the comment failed"}})
-        self.assertEqual(result["findings"][0]["reviewer_note"], "posting the comment failed")
+    def test_a_clean_round_with_an_informational_note_counts(self) -> None:
+        note = "the label command was refused; removed the label through the API instead"
+        result, calls = run(**{"review #12 r1": {"note": note}})
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 1))
+        self.assertEqual(labels_of(calls), ["implement #12", "review #12 r1", "merge #12 a1"])
+        self.assertEqual(result["findings"][0]["reviewer_note"], note)
+
+    def test_a_reported_failure_is_named_in_the_result(self) -> None:
+        result, _ = run(**{"review #12 r1": {"failure": "posting the comment failed"}})
+        self.assertIn("posting the comment failed", result["findings"][0]["note"])
+
+    def test_reported_failures_are_named_in_the_park_reason(self) -> None:
+        failed = {"failure": "review-open could not be removed"}
+        cases = {
+            "invalid limit": {f"review #12 r{n}": failed for n in range(1, 4)},
+            "round limit": {
+                **{f"review #12 r{n}": {"findings": FINDING} for n in range(1, 5)},
+                "review #12 r5": failed,
+            },
+        }
+        for name, agents in cases.items():
+            with self.subTest(case=name):
+                result, calls = run(**agents)
+                self.assertEqual(result["outcome"], "needs_human_review")
+                park_prompt = next(c["prompt"] for c in calls if c["opts"]["label"] == "park #12")
+                self.assertIn("review-open could not be removed", park_prompt)
+
+    def test_the_review_report_separates_a_failure_from_a_note(self) -> None:
+        _, calls = run()
+        schema = calls[1]["opts"]["schema"]
+        self.assertIn("failure", schema["required"])
+        self.assertIn("workaround", schema["properties"]["note"]["description"])
+        self.assertIn("say so in `failure`", calls[1]["prompt"])
+        # A red check run must reach the author as a finding; as a failure it would void the round.
+        self.assertIn(
+            "checks that could not be run", schema["properties"]["failure"]["description"]
+        )
+        self.assertIn("red is a numbered finding, not a `failure`", calls[1]["prompt"])
 
     def test_findings_answer_fix_then_clean_round_merges(self) -> None:
         result, calls = run(
@@ -301,7 +368,8 @@ class TestIssueWorkflow(unittest.TestCase):
             {"reviewed_commit": "f" * 40},
             {"check_result_line": ""},
             {"check_result_line": "   "},
-            {"note": "posting the comment failed"},
+            {"failure": "posting the comment failed"},
+            {"failure": None},
             None,
         ):
             with self.subTest(answer=answer):
