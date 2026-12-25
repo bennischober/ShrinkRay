@@ -171,6 +171,7 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | Routes, token auth, path containment, jobs, SSE | `src/shrinkray/server/AGENTS.md` |
 | The subprocess boundary, one module per binary | `src/shrinkray/tools/AGENTS.md` |
 | The test suite, fixtures, patch seams | `tests/AGENTS.md` |
+| The ignored real-media folder and its synthetic-fixture script | `test_media/README.md` |
 | The Svelte dashboard and its toolchain | `ui/AGENTS.md` |
 | Product direction, modes, deployment target | `PRODUCT.md` |
 | Every gate of the encode decision | `docs/encode-decision.md` |

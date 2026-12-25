@@ -53,10 +53,10 @@ ui/
   shows with a hand-rolled `toFixed`/`toLocale*`/`1024 **`. Values that feed geometry
   rather than text — SVG coordinates, bar widths, axis positions — stay numbers.
 - **Fixtures and the browser check**: `ui/fixtures/*.json` are invented scenarios
-  (`empty`, `nasty-names`, `failures`, `overlap-probe`; `busy`, `busy-changing`,
-  `busy-history`, `busy-cached` and `huge` come from `fixtures/generated.ts`,
-  with `busy-changing` the #661 discrimination scenario: the busy workload whose
-  library payload moves on every poll) served by
+  (`empty`, `nasty-names`, `failures`, `overlap-probe`; `busy`, `busy-history`,
+  `busy-cached` and `huge` come from `fixtures/generated.ts`; `busy-changing` is
+  the #661 discrimination scenario: the generated `busy` workload with a library
+  payload that moves on every poll, done in `fixtureMock.ts`) served by
   `fixtureMock.ts`, a `serve`-only Vite plugin, so a page renders with no resident
   app: run `npm run dev`, then open
   `http://localhost:5173/?fixture=<name>` — the query belongs on the BROWSER URL, not
