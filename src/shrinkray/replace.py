@@ -573,26 +573,40 @@ def _walk_staged(directory: Path, report: RecoveryReport) -> Iterator[tuple[Path
             yield Path(folder), staged_names
 
 
-def preview_recovery(directory: Path) -> RecoveryReport:
+def preview_recovery(
+    directory: Path, *, folder_held: Callable[[Path], str | None] | None = None
+) -> RecoveryReport:
     """Lists what `recover_directory` would do, touching nothing.
 
     The read-only twin of `recover_directory` for `encode --dry-run` (issue
     #839): the same walk and the same staging files, classified from the disk
     alone (`swap_interrupted`, `staging_only`). No encode slot is asked for
-    and nothing is renamed or unlinked, so `held` stays empty; the outcomes
-    read as the recovery would print them ("would restore the original").
+    and nothing is renamed or unlinked; the outcomes read as the recovery
+    would print them ("would restore the original"). A folder a live encoder
+    holds is not classified from its files: `folder_held` answers that from
+    the lock's heartbeat (review round 1, finding 3), and the folder goes to
+    `held` as a real recovery reports it. The callback sits outside this
+    module because it lives in `engine.lock`, above this layer.
 
     Args:
         directory (Path): The directory to inspect.
+        folder_held (Callable[[Path], str | None] | None): Returns the busy
+            message when a live encoder holds the folder's slot, else None
+            (None: no held check is made).
 
     Returns:
-        RecoveryReport: What a recovery walk would resolve, leave alone or
-        could not read, by full path.
+        RecoveryReport: What a recovery walk would resolve, leave alone,
+        find held or could not read, by full path.
     """
     report = RecoveryReport()
     if not directory.is_dir():
         return report
     for folder, staged_names in _walk_staged(directory, report):
+        if folder_held is not None:
+            reason = folder_held(folder)
+            if reason is not None:
+                report.held[str(folder)] = reason
+                continue
         for name in staged_names:
             source = folder / name[: -len(STAGING_SUFFIX)]
             if swap_interrupted(source):

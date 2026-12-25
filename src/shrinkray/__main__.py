@@ -35,6 +35,7 @@ from shrinkray.engine.lock import (
     EncodeBusyError,
     EncodeSlotUnavailableError,
     guard_encodes,
+    holder_reason,
     restore_interrupted_source,
     try_encode_slot,
 )
@@ -44,6 +45,7 @@ from shrinkray.engine.scan import (
     get_category,
     get_name,
     human_size,
+    is_glob_argument,
     linked_sources,
     literal_folder,
     resolve_input_paths,
@@ -463,7 +465,7 @@ def encode(
         # the folder's slot, or the resolution below reports it as missing
         # (issue #774 round 6); a glob names no single file. A dry run takes
         # no slot and touches nothing: it says what a real run would do
-        if not any(char in path for char in "*?"):
+        if not is_glob_argument(path):
             named = Path(path)
             if dry_run and swap_interrupted(named):
                 log_warning(
@@ -487,9 +489,11 @@ def encode(
         # only matches were interrupted files would raise "matched no movie
         # file", and a folder's scan would treat a restored source as absent.
         # A dry run takes no slot and touches nothing: it lists what a real
-        # run would do (`replace.preview_recovery`).
+        # run would do (`replace.preview_recovery`), and ends after that report
+        # as a named-file dry run does - a glob whose only matches are
+        # interrupted files has nothing else to match yet.
         recovery_root: Path | None = None
-        if any(char in path for char in "*?"):
+        if is_glob_argument(path):
             # the glob's leading literal folder, as resolve_input_paths would
             # resolve it (`literal_folder`)
             recovery_root = literal_folder(path).resolve()
@@ -497,7 +501,10 @@ def encode(
             recovery_root = Path(path).resolve()
         if recovery_root is not None:
             if dry_run:
-                _print_recovery_report(preview_recovery(recovery_root))
+                preview = preview_recovery(recovery_root, folder_held=holder_reason)
+                _print_recovery_report(preview)
+                if preview.resolved or preview.failed:
+                    raise typer.Exit(1 if preview.failed else 0)
             else:
                 _print_recovery_report(
                     recover_directory(
@@ -520,7 +527,7 @@ def encode(
         # would make the layout's inside-library guard refuse an output folder
         # beside the source. library_root_of treats an existing file as its
         # own folder, so the single-file target stays `output_dir / name`.
-        named_file = not any(char in path for char in "*?") and Path(path).is_file()
+        named_file = not is_glob_argument(path) and Path(path).is_file()
         layout: MirroredLayout | None = None
         if output_dir is not None:
             layout = MirroredLayout.of(

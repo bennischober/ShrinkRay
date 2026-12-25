@@ -1586,6 +1586,48 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
             self.messages,
         )
 
+    def test_a_bracket_only_pattern_resolves_an_interrupted_swap(self) -> None:
+        from shrinkray import replace
+
+        # resolve_input_paths treats a bracket-only pattern as a glob too
+        # (review round 1, finding 1): the walk covers its literal folder
+        pattern = str(self.root / "[T]itle (2020)" / "film.mkv")
+        result, scanned = self._run("encode", pattern)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertEqual(scanned, [[self.source.resolve()]])
+
+    def test_a_dry_run_of_a_glob_whose_only_match_is_a_swap_exits_0_after_the_report(self) -> None:
+        from shrinkray import replace
+
+        self.other.unlink()
+        with patch("shrinkray.engine.lock.acquire_encode_slot") as acquire:
+            result, _scanned = self._run("encode", "--dry-run", str(self.root / "*" / "*.mkv"))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"{self.source}: would restore the original", result.output.replace("\n", ""))
+        self.assertNotIn("matched no movie file", " ".join(self.messages))
+        acquire.assert_not_called()
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
+    def test_a_dry_run_reports_a_held_folder_as_held_not_as_would_restore(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result, _scanned = self._run("encode", "--dry-run", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("would restore", result.output)
+        self.assertNotIn("would discard", result.output)
+        self.assertTrue(
+            any(
+                "left '" in message and str(self.title) in message and "alone" in message
+                for message in self.messages
+            ),
+            self.messages,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1673,6 +1715,21 @@ class TestInputShapes(unittest.TestCase):
         pattern = str(self.nested / "*")
         _root, found, _walked = scan.resolve_input_paths(pattern, self.extensions)
         self.assertEqual(found, [self.one.resolve()])
+
+    def test_the_glob_shape_rule(self) -> None:
+        """Issue #839: one predicate decides which arguments are globs."""
+        self.assertTrue(scan.is_glob_argument(str(self.movies / "*.mkv")))
+        self.assertTrue(scan.is_glob_argument(str(self.movies / "?wo.mp4")))
+        self.assertTrue(scan.is_glob_argument(str(self.movies / "[T]wo.mp4")))
+        # a bracket is legal in a literal file or folder name (issue #200)
+        bracketed_file = self.movies / "[2024] film.mkv"
+        bracketed_file.write_bytes(b"x")
+        self.assertFalse(scan.is_glob_argument(str(bracketed_file)))
+        bracketed_dir = self.movies / "[extras]"
+        bracketed_dir.mkdir()
+        self.assertFalse(scan.is_glob_argument(str(bracketed_dir)))
+        self.assertFalse(scan.is_glob_argument(str(self.one)))
+        self.assertFalse(scan.is_glob_argument(str(self.movies)))
 
 
 class TestStatelessModeA(unittest.TestCase):

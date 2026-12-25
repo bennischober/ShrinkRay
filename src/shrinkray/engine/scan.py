@@ -168,7 +168,7 @@ def resolve_input_paths(
             # happens to contain no * or ? (e.g. 'movies/[2024] film.mkv'):
             # only treat it as a pattern when it has one to expand, else the
             # error is the honest one (issue #200: '[' is legal in a name)
-            if "[" not in argument:
+            if not is_glob_argument(argument):
                 raise FileNotFoundError(f"'{argument}' does not exist")
             bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
             if bracketed:
@@ -192,8 +192,39 @@ def resolve_input_paths(
     return literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
 
 
+def is_glob_argument(argument: str) -> bool:
+    """Tells whether a CLI path argument is a glob pattern, not a file or folder.
+
+    The shape rule `resolve_input_paths` applies (issue #839): an argument
+    holding `*` or `?` is a pattern; one holding `[` is one only when it does
+    not name an existing file or directory - a literal `[2024] film.mkv` is a
+    file name (issue #200).
+
+    Args:
+        argument (str): The path or pattern from the CLI.
+
+    Returns:
+        bool: True for a glob pattern; False for a named file, an existing
+            folder, or a literal path that does not exist.
+    """
+    if any(char in argument for char in "*?"):
+        return True
+    if "[" not in argument:
+        return False
+    path = Path(argument)
+    return not path.is_file() and not path.is_dir()
+
+
 def literal_folder(pattern: str) -> Path:
-    """The leading folder of a glob pattern that holds no wildcard, as written."""
+    """The leading folder of a glob pattern that holds no wildcard, as written.
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+
+    Returns:
+        Path: The pattern's leading folder with no wildcard character in it;
+            a bare pattern such as ``*.mkv`` returns ``.``.
+    """
     folder = Path(pattern).parent
     while any(char in str(folder) for char in "*?["):
         folder = folder.parent
