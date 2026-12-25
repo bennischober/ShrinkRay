@@ -897,31 +897,46 @@ def _record_encodes(
                                     target,
                                     probe_duration_seconds(movie),
                                 )
-                            result = encode_with_quality(
-                                movie,
-                                written,
-                                target_vmaf=target_vmaf,
-                                min_saving_percent=config.min_saving_percent,
-                                db_file=db_file,
-                                encoder_threads=cap_threads(
-                                    threads or config.handbrake_max_threads
-                                ),
-                                progress=quality_progress,
-                                force_reprobe=replan,
-                                probe_encoder_preset=probe_encoder_preset,
-                                encoder_preset=encoder_preset,
-                                min_source_height=config.min_source_height,
-                                min_source_width=config.min_source_width,
-                                min_source_size_gb=config.min_source_size_gb,
-                                candidate_codecs=tuple(config.candidate_codecs),
-                                crop_sample_count=crop_samples,
-                                sample_every=sample_every,
-                                sample_count=sample_count,
-                                sample_seconds=sample_seconds,
-                                cancel=cancel,
-                                audio_languages=config.handbrake_audio_languages,
-                                subtitle_languages=config.handbrake_subtitle_languages,
-                            )
+                            try:
+                                result = encode_with_quality(
+                                    movie,
+                                    written,
+                                    target_vmaf=target_vmaf,
+                                    min_saving_percent=config.min_saving_percent,
+                                    db_file=db_file,
+                                    encoder_threads=cap_threads(
+                                        threads or config.handbrake_max_threads
+                                    ),
+                                    progress=quality_progress,
+                                    force_reprobe=replan,
+                                    probe_encoder_preset=probe_encoder_preset,
+                                    encoder_preset=encoder_preset,
+                                    min_source_height=config.min_source_height,
+                                    min_source_width=config.min_source_width,
+                                    min_source_size_gb=config.min_source_size_gb,
+                                    candidate_codecs=tuple(config.candidate_codecs),
+                                    crop_sample_count=crop_samples,
+                                    sample_every=sample_every,
+                                    sample_count=sample_count,
+                                    sample_seconds=sample_seconds,
+                                    cancel=cancel,
+                                    audio_languages=config.handbrake_audio_languages,
+                                    subtitle_languages=config.handbrake_subtitle_languages,
+                                )
+                            except (RuntimeError, FileNotFoundError) as e:
+                                if cancel is not None and cancel.is_set():
+                                    # a child the signal killed reads as this file's
+                                    # failure: the run ends, it does not go on
+                                    raise _EncodeCancelled("cancelled by user") from e
+                                # one file that cannot be measured or encoded must
+                                # not end the run (issue #877), as in plan and the
+                                # resident job
+                                log_error(f"Encoding '{movie.name}' failed: {e}")
+                                failed_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
                             if cancel is not None and cancel.is_set():
                                 # a signal after the engine's last check (the
                                 # encode finished, or a short probe it killed in

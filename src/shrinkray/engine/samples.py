@@ -108,7 +108,8 @@ def extract_samples(
             in seconds (the offset is part of a probe's cache identity).
 
     Raises:
-        RuntimeError: If a sample could not be extracted.
+        RuntimeError: If the source has no readable duration or a sample
+            could not be extracted.
         Cancelled: When the cancel event fires.
     """
     _check_cancel(cancel)
@@ -139,7 +140,16 @@ def extract_samples(
         raise RuntimeError(f"sample extraction cannot run 'ffprobe': {e}") from e
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed for '{movie}'")
-    duration = float(json.loads(proc.stdout.decode())["format"]["duration"])
+    try:
+        duration = float(json.loads(proc.stdout.decode())["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        duration = 0.0
+    if duration <= 0:
+        # ffprobe can succeed without knowing the duration (a raw stream under
+        # a container's name): no window can be placed, so nothing is measured.
+        # The callers turn only the documented RuntimeError into the failure of
+        # this one file (issue #877)
+        raise RuntimeError(f"no readable duration: ffprobe reports none for '{movie}'")
 
     samples: list[tuple[Path, float]] = []
     for index, offset in enumerate(sample_offsets(duration, count)):
