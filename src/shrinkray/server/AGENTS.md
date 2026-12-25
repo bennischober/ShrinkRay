@@ -127,9 +127,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   route is a product decision, not an implementation detail.
 - The worker is single-threaded by design (`jobs.py`): heavy encodes do not profit from
   running in parallel, so queueing more jobs would only add latency.
-- Job history keeps the newest `JOB_RETENTION = 100` finished runs; per-file stage rows
-  are kept by age (`STAGE_RETENTION_HOURS = 24`) and never count toward that cap
-  (`jobs.py`, #799).
+- Job history keeps the newest `JOB_RETENTION = 100` finished runs and, separately,
+  the newest 100 watcher one-file jobs (`_newest_finished` partitions on the payload's
+  `watcher` key); per-file stage rows count toward neither cap and are kept by age
+  (`STAGE_RETENTION_HOURS = 24`) (`jobs.py`, #799).
 - A boot resume step (`AppState.resume_interrupted_jobs`) re-queues the rows a
   shutdown or crash left `interrupted`, before the worker starts and independent
   of `app.auto_backlog` (issue #622): the same row keeps its id and order, a

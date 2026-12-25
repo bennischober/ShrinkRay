@@ -8,10 +8,13 @@ and `server/` all reach the binaries through these modules.
 **Known deviation:** three engine modules still call
 `subprocess.run` directly — `engine/crop.py` (2 sites, incl. its own
 `ffprobe -show_streams`), `engine/samples.py` (1), `engine/pipeline.py` (2:
-`_probe_movie`'s ffprobe and the watchdog-off blocking encode, #62).
-The long children (encodes, VMAF) all go through `_run`/`spawn_kwargs` when the
-watchdog is on. New short reads belong in the matching `tools/` module, not in a
-fourth copy.
+`_encode_with_command`'s blocking fallback when `progress` is None, and
+`_source_snapshot`'s ffprobe, called by `encode_with_quality` and
+`_encode_with_command`, #62).
+The long children go through the runner: VMAF always via
+`_run(..., watchdog=False)` (#431), encodes via `spawn_kwargs()` (streaming
+`Popen`, or that blocking fallback). New short reads belong in the matching
+`tools/` module, not in a fourth copy.
 
 ## MODULE MAP
 

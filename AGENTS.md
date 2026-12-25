@@ -181,7 +181,7 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | The terminal control surface (`shrinkray setup`) | `docs/tui.md` |
 | Versions, cutting a release, maintenance branches | `docs/releasing.md` |
 
-Root `tools/` deliberately has no `AGENTS.md` of its own; this file, `docs/docker.md` and `tests/AGENTS.md` are its guides.
+Root `tools/` has no `AGENTS.md` of its own; its scripts are documented across the docs in the table above and `tests/AGENTS.md`.
 
 **Precedence when documents disagree:** `docs/encode-decision.md` ("where the code disagrees with this document, the code is the defect") > this file > `docs/decisions/0001-module-layout.md` > PRODUCT.md. A disagreement you find is itself an issue to open; `docs/decisions/0001-module-layout.md` is partly stale — `src/shrinkray/AGENTS.md` carries the current module map.
 

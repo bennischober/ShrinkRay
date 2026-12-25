@@ -20,11 +20,13 @@ file is the module map plus the rules that bind the whole package. `engine/`,
 | Logging | `logger.py` | loguru; `log`, `log_warning`, `log_error` |
 | Scan-time conversions | `engine/scan.py` | size/time/progress helpers moved here when `helpers.py` dissolved (#227); `__main__.py` keeps `calc_time` |
 
-`__main__.py` resolves the database `--db` first, else `metadata.db` beside
-`$SHRINKRAY_CONFIG` when set (the instance database — `doctor`/`retained` work in
-the container without flags, #789), else `metadata.db` in the cwd; the Typer
-callback seeds `$SHRINKRAY_CONFIG` from `$SHRINKRAY_CONFIG_SEED` before every
-command (#247). `py.typed` (PEP 561, forced into the wheel) and the two VMAF model
+`doctor` and `retained` resolve the database `--db` first, else `metadata.db`
+beside `$SHRINKRAY_CONFIG` when set (the instance database — they work in the
+container without flags, #789), else `metadata.db` in the cwd; `serve` defaults
+to `metadata.db` in the cwd, `encode` and `plan` are stateless without `--db` (no
+database is created or read), and `setup` works in the state folder
+(`state_dir_for_cli`). The Typer callback seeds `$SHRINKRAY_CONFIG` from
+`$SHRINKRAY_CONFIG_SEED` before every command (#247). `py.typed` (PEP 561, forced into the wheel) and the two VMAF model
 JSONs (`models/vmaf_v0.6.1.json`, `models/vmaf_4k_v0.6.1.json`) ship as package
 data — the models are read from `tools/vmaf.py` and copied into a temp workdir per
 measurement, never edited. `__init__.py` reads `__version__` from installed package
