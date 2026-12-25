@@ -61,13 +61,19 @@ the killed run's encode lock left to its heartbeat.
   the build fails if `ffmpeg -h filter=libvmaf` fails or either version string
   does not match the pin: an image measuring with a different libvmaf would write
   scores that are not comparable with anyone else's. The ffmpeg pin points at
-  BtbN's rolling `autobuild-*` tags, which upstream prunes after a few weeks: the
-  v0.7.0 release's image build failed on exactly that (issue #742). A weekly
+  one of BtbN's `autobuild-*` tags, which upstream prunes: of the daily builds
+  only the last 14 are kept, while the last build of each month is kept for two
+  years ([their retention policy](https://github.com/BtbN/FFmpeg-Builds#release-retention-policy)).
+  Daily pins broke the v0.7.0 release's image build (issue #742) and rotted again
+  two weeks after the re-pin (issue #856), so the pin must be a month's last
+  build. `tests/test_workflows.py` refuses a tag not dated the last day of a month;
+  it cannot see whether upstream published a later build that same day. A weekly
   scheduled check (`.github/workflows/pin-check.yml`) reads the pin from the
   Dockerfile, verifies the asset URL still answers and the pinned digest still
   matches BtbN's published `checksums.sha256`, and opens an issue when it rots -
   so the re-pin happens on our schedule, not the release's. The re-pin procedure:
-  take the newest `autobuild-*` tag, its asset's digest from BtbN's
+  take the newest `autobuild-*` tag dated the last day of a month that is over
+  (the later one if that day has two), its `linux64-gpl` asset's digest from BtbN's
   `checksums.sha256`, verify the download with `sha256sum -c` before committing,
   and update the four pin values (version, asset, sha256, the built-version
   grep). HandBrake's pin is a stable release tag and upstream does not prune it,
