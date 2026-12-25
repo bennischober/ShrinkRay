@@ -409,6 +409,10 @@ The watcher, `shrinkray encode`, `shrinkray plan` and the server's jobs leave a 
 
 The reliable setup leaves nothing for the witness to judge: **write new files outside the library, then move them in.** Point your downloader's incomplete folder outside the library, but on the same filesystem, and make sure the program that moves finished files sees both folders inside **one** mount. Then the move is a rename, which is atomic, so a half-written file never appears in the library. Across two mounts the move becomes a copy, even when both are the same disk: two separate bind mounts in the downloader's container are two mounts, and `rename` fails across them (EXDEV). The copy is not atomic, and the watcher and `shrinkray encode` then rely on the witness: the watcher re-judges the file on its next pass, and the CLI's `wait_until_settled` sleeps until the copy has been quiet for a minute (or skips it at its wait limit).
 
+## Files that disappear from the library
+
+A file that a scan no longer finds is shown as missing, and its encode history stays in the database. It is forgotten, history included, only when at least three scans in a row did not find it **and** it has been missing for at least 7 days. The scans alone are not enough, because one container start scans the library three times (for the scan, the plan and the encode job), so a share that is not mounted yet would use them up at once ([#874](https://github.com/bennischober/ShrinkRay/issues/874)). A file that a scan finds again is a normal title again, with its history, and both counts start over. A file you deleted on purpose therefore stays listed as missing for at least 7 days, until the next scan after that.
+
 ## Pausing
 
 The resident app starts no new file while it is paused; the file it is working on

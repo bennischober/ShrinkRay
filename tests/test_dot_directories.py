@@ -21,6 +21,7 @@ so the follow-up fix has a failing test to flip.
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from shrinkray import db
 from shrinkray.engine import scan as engine_scan
@@ -293,6 +294,7 @@ class TestDotDirectoriesAreNotLibraryContent(unittest.TestCase):
         finally:
             conn.close()
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_explicit_scan_pinned_to_todays_sibling_pruning(self) -> None:
         """The maintainer's pin, updated to the post-#500 truth: an explicit
         file/glob scan reconciles EXACTLY its enumerated files (the #453

@@ -3,7 +3,7 @@
 Before the fix, `scan_movies(root, config, files=[a])`
 reconciled the database through `prune_missing(..., scope=str(root))`: every
 catalogued row under the root that the explicit call did not enumerate got
-flagged as missing and, after MISSING_GRACE scans, hard-deleted together
+flagged as missing and, after the grace period, hard-deleted together
 with its encode history - although the explicit scan never inspected those
 files. An explicit scan inspects exactly its files and has no opinion about
 the rest of the scope.
@@ -12,6 +12,7 @@ the rest of the scope.
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from shrinkray import db
 from shrinkray.engine import scan as engine_scan
@@ -137,6 +138,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
             )
         self.assertEqual(self._row_state(c), (0, True))
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_an_explicit_scan_still_flags_its_own_gone_file(self) -> None:
         """An explicit scan DOES reconcile its own files: an enumerated file
         that vanished from disk is flagged (grace applies) - the scan looked
@@ -234,6 +236,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
         result = db.prune_missing(self.connection, set(), scope=self.root, only={a})
         self.assertEqual(result.flagged, 1)
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_a_walked_folder_scan_still_reconciles_the_scope(self) -> None:
         """A WALKED folder scan is the operator's full-library statement:
         `shrinkray plan <folder>` passes the walk's result as `files` WITH
@@ -327,7 +330,6 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
         """
         import os
         from contextlib import contextmanager
-        from unittest.mock import patch
 
         from shrinkray.__main__ import app
 
@@ -413,6 +415,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
         _root, _files, walked = resolve_input_paths(str(self.root / "*.mkv"), [".mkv"])
         self.assertFalse(walked)
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_prune_missing_only_deletes_history_with_the_row(self) -> None:
         """db-level: when grace exhausts for an `only` row, its encodes go
         WITH it (the documented pairing) - and an unenumerated row's history
