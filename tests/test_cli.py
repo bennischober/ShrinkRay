@@ -1449,7 +1449,9 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         from shrinkray import replace
 
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # resolved: encode walks and prints the canonical recovery root (a
+        # symlinked TMPDIR - macOS - or an 8.3 short name would not match)
+        self.root = Path(self.tmp.name).resolve()
         self.title = self.root / "Title (2020)"
         self.title.mkdir()
         self.source = self.title / "film.mkv"
