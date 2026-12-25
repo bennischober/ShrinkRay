@@ -45,6 +45,7 @@ from shrinkray.engine.scan import (
     get_name,
     human_size,
     linked_sources,
+    literal_folder,
     resolve_input_paths,
     scan_movies,
 )
@@ -53,6 +54,9 @@ from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
     STAGING_DIR_PREFIX,
+    RecoveryReport,
+    preview_recovery,
+    recover_directory,
     retained_path_for,
     staging_only,
     staging_only_reason,
@@ -475,6 +479,32 @@ def encode(
             if refused is not None:
                 log_error(f"'{path}': interrupted swap not recovered: {refused}")
                 raise typer.Exit(1)
+        # a folder or glob gets the walk `retained recover --dir` and the boot
+        # recovery run, over every folder it covers - including folders with
+        # nothing else to encode (issue #839). It runs BEFORE
+        # resolve_input_paths: the scan skips the swap's staging siblings and
+        # an interrupted source is not a file discovery finds, so a glob whose
+        # only matches were interrupted files would raise "matched no movie
+        # file", and a folder's scan would treat a restored source as absent.
+        # A dry run takes no slot and touches nothing: it lists what a real
+        # run would do (`replace.preview_recovery`).
+        recovery_root: Path | None = None
+        if any(char in path for char in "*?"):
+            # the glob's leading literal folder, as resolve_input_paths would
+            # resolve it (`literal_folder`)
+            recovery_root = literal_folder(path).resolve()
+        elif Path(path).is_dir():
+            recovery_root = Path(path).resolve()
+        if recovery_root is not None:
+            if dry_run:
+                _print_recovery_report(preview_recovery(recovery_root))
+            else:
+                _print_recovery_report(
+                    recover_directory(
+                        recovery_root,
+                        claim_folder=lambda folder: try_encode_slot(folder, "encode-cli"),
+                    )
+                )
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
         try:
@@ -1451,6 +1481,29 @@ def setup(
     ).run()
 
 
+def _print_recovery_report(report: RecoveryReport) -> None:
+    """Prints a recovery walk's outcomes (`retained recover`, `encode`).
+
+    The one wording for both commands (issue #839).
+
+    Args:
+        report (RecoveryReport): What the walk resolved, held, failed or
+            could not read.
+    """
+    for source, outcome in report.resolved.items():
+        # a library path is data, not markup: "[director cut]" in a
+        # folder name would otherwise be eaten as a style tag (#774 round 14)
+        # soft_wrap: a long path is never broken by an inserted newline
+        # (piped output wraps at 80 columns), the terminal wraps it visually
+        console.print(f"{source}: {outcome}", markup=False, emoji=False, soft_wrap=True)
+    for folder, reason in report.held.items():
+        log_error(f"left '{folder}' alone: {reason}")
+    for path, reason in report.failed.items():
+        log_error(f"'{path}' {reason}")
+    for path, reason in report.unreadable.items():
+        log_warning(f"skipped '{path}': {reason}")
+
+
 @app.command("retained")
 def retained(
     action: str = typer.Argument(
@@ -1486,23 +1539,10 @@ def retained(
             # as a clean folder that was never looked at
             log_error(f"'{directory}' is not a folder: nothing to recover.")
             raise typer.Exit(1)
-        from shrinkray.replace import recover_directory
-
         report = recover_directory(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
-        for source, outcome in report.resolved.items():
-            # a library path is data, not markup: "[director cut]" in a
-            # folder name would otherwise be eaten as a style tag (#774 round 14)
-            # soft_wrap: a long path is never broken by an inserted newline
-            # (piped output wraps at 80 columns), the terminal wraps it visually
-            console.print(f"{source}: {outcome}", markup=False, emoji=False, soft_wrap=True)
-        for folder, reason in report.held.items():
-            log_error(f"left '{folder}' alone: {reason}")
-        for path, reason in report.failed.items():
-            log_error(f"'{path}' {reason}")
-        for path, reason in report.unreadable.items():
-            log_warning(f"skipped '{path}': {reason}")
+        _print_recovery_report(report)
         if report.held or report.failed or report.unreadable:
             # a folder left unrecovered, or not even inspected, is not success
             # for a command asked to inspect exactly this tree

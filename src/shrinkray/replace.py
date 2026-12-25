@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -542,6 +542,26 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     report = RecoveryReport()
     if not directory.is_dir():
         return report
+    for folder, staged_names in _walk_staged(directory, report):
+        _recover_under_claim(folder, staged_names, claim_folder, report)
+    return report
+
+
+def _walk_staged(directory: Path, report: RecoveryReport) -> Iterator[tuple[Path, list[str]]]:
+    """Yields each folder of a walk that holds staging files, with their names.
+
+    The scan's dot-directory rule applies below the walk root (issue #439):
+    a dot-directory (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
+    working directory) is never entered. A folder that cannot be listed is
+    recorded in `report.unreadable` and the walk goes on.
+
+    Args:
+        directory (Path): The directory to walk.
+        report (RecoveryReport): Where unreadable folders are recorded.
+
+    Yields:
+        tuple[Path, list[str]]: The folder and its sorted staging file names.
+    """
 
     def unreadable(error: OSError) -> None:
         report.unreadable[str(error.filename or directory)] = f"could not be read: {error}"
@@ -550,7 +570,38 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
         subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
         staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
         if staged_names:
-            _recover_under_claim(Path(folder), staged_names, claim_folder, report)
+            yield Path(folder), staged_names
+
+
+def preview_recovery(directory: Path) -> RecoveryReport:
+    """Lists what `recover_directory` would do, touching nothing.
+
+    The read-only twin of `recover_directory` for `encode --dry-run` (issue
+    #839): the same walk and the same staging files, classified from the disk
+    alone (`swap_interrupted`, `staging_only`). No encode slot is asked for
+    and nothing is renamed or unlinked, so `held` stays empty; the outcomes
+    read as the recovery would print them ("would restore the original").
+
+    Args:
+        directory (Path): The directory to inspect.
+
+    Returns:
+        RecoveryReport: What a recovery walk would resolve, leave alone or
+        could not read, by full path.
+    """
+    report = RecoveryReport()
+    if not directory.is_dir():
+        return report
+    for folder, staged_names in _walk_staged(directory, report):
+        for name in staged_names:
+            source = folder / name[: -len(STAGING_SUFFIX)]
+            if swap_interrupted(source):
+                report.resolved[str(source)] = "would restore the original"
+            elif staging_only(source):
+                report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
+            elif source.exists():
+                # a staging copy beside a present source: recovery discards it
+                report.resolved[str(source)] = "would discard an orphaned staging copy"
     return report
 
 

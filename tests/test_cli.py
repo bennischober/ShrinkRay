@@ -1438,6 +1438,155 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertTrue(replace.staging_path_for(self.source).exists())
 
 
+class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
+    """Issue #839: a one-shot `encode <folder>` or `encode '<glob>'` resolves
+    every interrupted swap in the folders it covers before it resolves its
+    input, including a folder with nothing else to encode; a folder another
+    encoder holds is named and left alone; `--dry-run` reports and touches
+    nothing."""
+
+    def setUp(self) -> None:
+        from shrinkray import replace
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.title = self.root / "Title (2020)"
+        self.title.mkdir()
+        self.source = self.title / "film.mkv"
+        replace.retained_path_for(self.source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(self.source).write_bytes(b"NEW")
+        self.other = self.root / "Other" / "other.mkv"
+        self.other.parent.mkdir()
+        self.other.write_bytes(b"x" * 8)
+        self.messages: list[str] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, *argv: str) -> tuple["object", list[list[Path]]]:
+        """Runs the CLI with the scan stubbed, recording the file list it got."""
+        scanned: list[list[Path]] = []
+
+        def fake_scan(root, config, **kwargs):
+            scanned.append(list(kwargs.get("files") or []))
+            return {}, [], True
+
+        def recording_error(message, *args, **kwargs):
+            self.messages.append(str(message))
+
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
+            patch("shrinkray.__main__.log_error", side_effect=recording_error),
+            patch("shrinkray.__main__.log_warning", side_effect=recording_error),
+        ):
+            result = CliRunner().invoke(app, list(argv))
+        return result, scanned
+
+    def test_a_folder_encode_resolves_an_interrupted_swap_before_scanning(self) -> None:
+        from shrinkray import replace
+
+        result, scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        # recovered BEFORE resolve_input_paths: the restored source is in the
+        # scan's file list, beside the ordinary file
+        self.assertEqual(scanned, [sorted([self.source.resolve(), self.other.resolve()])])
+        self.assertIn(f"{self.source}: restored the original", result.output.replace("\n", ""))
+
+    def test_a_folder_with_nothing_else_to_encode_still_resolves_its_swap(self) -> None:
+        self.other.unlink()
+        result, scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(scanned, [[self.source.resolve()]])
+
+    def test_a_glob_encode_resolves_the_swap_when_it_is_its_only_match(self) -> None:
+        from shrinkray import replace
+
+        # before the fix, resolve_input_paths raised "matched no movie file"
+        # for a glob whose only match was the interrupted source
+        self.other.unlink()
+        result, scanned = self._run("encode", str(self.root / "*" / "*.mkv"))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertEqual(scanned, [[self.source.resolve()]])
+
+    def test_a_dry_run_on_a_folder_and_a_glob_reports_the_swap_and_touches_nothing(self) -> None:
+        from shrinkray import replace
+
+        before = sorted((p.name, p.read_bytes()) for p in self.title.iterdir())
+        for argument in (str(self.root), str(self.root / "*" / "*.mkv")):
+            with (
+                self.subTest(argument=argument),
+                patch("shrinkray.engine.lock.acquire_encode_slot") as acquire,
+            ):
+                result, _scanned = self._run("encode", "--dry-run", argument)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn(
+                f"{self.source}: would restore the original", result.output.replace("\n", "")
+            )
+            acquire.assert_not_called()
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.title.iterdir()), before)
+            self.assertFalse(self.source.exists())
+            self.assertTrue(replace.staging_path_for(self.source).exists())
+            self.assertEqual(list(self.root.rglob(".shrinkray_encode.lock")), [])
+
+    def test_a_folder_another_encoder_holds_is_named_and_left_alone(self) -> None:
+        from shrinkray import replace
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result, scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+        self.assertEqual(scanned, [[self.other.resolve()]])
+        self.assertTrue(
+            any("left '" in message and str(self.title) in message for message in self.messages),
+            self.messages,
+        )
+
+    def test_an_orphaned_staging_copy_beside_a_present_source_is_discarded(self) -> None:
+        from shrinkray import replace
+
+        self.source.write_bytes(b"SOURCE")
+        with patch("shrinkray.engine.lock.acquire_encode_slot") as acquire:
+            dry, _scanned = self._run("encode", "--dry-run", str(self.root))
+        acquire.assert_not_called()
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+        self.assertIn(
+            f"{self.source}: would discard an orphaned staging copy", dry.output.replace("\n", "")
+        )
+        result, scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.source.read_bytes(), b"SOURCE")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertTrue(replace.retained_path_for(self.source).exists())
+        self.assertEqual(scanned, [sorted([self.source.resolve(), self.other.resolve()])])
+
+    def test_a_staging_only_source_is_reported_as_left_alone(self) -> None:
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).unlink()
+        result, scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
+        self.assertEqual(scanned, [[self.other.resolve()]])
+        self.assertTrue(
+            any(
+                f"'{self.source}' left alone:" in message
+                and "only a staging copy remains" in message
+                for message in self.messages
+            ),
+            self.messages,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

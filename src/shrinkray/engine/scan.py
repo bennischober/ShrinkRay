@@ -173,7 +173,7 @@ def resolve_input_paths(
             bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
             if bracketed:
                 return (
-                    _literal_folder(argument).resolve(),
+                    literal_folder(argument).resolve(),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
@@ -189,10 +189,10 @@ def resolve_input_paths(
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    return _literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+    return literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
 
 
-def _literal_folder(pattern: str) -> Path:
+def literal_folder(pattern: str) -> Path:
     """The leading folder of a glob pattern that holds no wildcard, as written."""
     folder = Path(pattern).parent
     while any(char in str(folder) for char in "*?["):
@@ -262,7 +262,7 @@ def linked_sources(
     elif named is not None and named.is_file():
         base, found = named.parent, [named]
     else:
-        base = _literal_folder(argument)
+        base = literal_folder(argument)
         found = _pattern_files(argument, extensions, exclude)
     shown = sorted(path.relative_to(base) for path in found)
     linked = set(movies) - {root / place for place in shown}
