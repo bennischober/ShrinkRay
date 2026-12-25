@@ -10,6 +10,9 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 - **Back up the data folder first.** Stop ShrinkRay and copy the folder that holds `metadata.db` (`/data` in the container). This release changes the database on its first start (schema 22 to 23) and keeps no copy of the old one. To go back to 0.7.0, restore that copy: 0.7.0 opens the changed database without a warning, and that combination is not supported.
 - **`serve` needs `--root`.** If you start it yourself, name every folder it may re-encode. The container's own command already does.
+- **An output folder must lie outside the library.** With `SHRINKRAY_WATCH_OUTPUT` inside a watched folder (or above one) the server does not start, and `encode` with an output folder inside the library skips every file and still exits 0. The variable now applies to every encode of the server: 0.7.0 encoded in place although it was set, 0.8.0 writes to that folder and leaves the library as it is. Unset it if you want your library to shrink. Outputs keep the library's subfolders: `lib/A/x.mkv` lands at `out/A/x.mkv`, no longer at `out/x.mkv`.
+- **Replace the dashboard token after the update.** Earlier versions could write it to the log, and the update keeps the old one. Delete `/data/token` (or change `SHRINKRAY_TOKEN`) and restart.
+- **A clone handles only `.mkv` by default.** If you run ShrinkRay from the repository and your library has other types, set `file.extensions` in `config.json`. The container's list is unchanged.
 - **A required VMAF with more than one decimal is refused.** Change a value like `95.55` in `config.json` before the update, or ShrinkRay does not start.
 - **`encode` exits 1 when a file failed.** A script that calls it may now see a failure it did not see before.
 
