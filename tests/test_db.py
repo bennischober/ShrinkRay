@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from shrinkray import config as config_helper
 from shrinkray import db
+from shrinkray.engine import watch
 from shrinkray.server import jobs
 from shrinkray.server.jobs import JobQueue
 
@@ -4108,16 +4109,60 @@ class TestAFolderThatIsAwayForOneStart(unittest.TestCase):
                 self._start()
                 self.assertEqual(self._known(), (0, 2))
 
-    def test_a_file_that_is_gone_for_good_leaves_the_library(self) -> None:
-        self.movie.unlink()
-        self._start()
+    def _days_pass(self) -> None:
         self.connection.execute(
             "UPDATE files SET missing_since = datetime(missing_since, ?)",
             (f"-{db.MISSING_GRACE_DAYS} days",),
         )
         self.connection.commit()
+
+    def _watcher_pass(self, root: Path, extensions: list[str] | None = None) -> None:
+        """One pass of the watcher; paused, so that it encodes nothing."""
+        with (
+            patch.object(watch, "WATCH_LOCK_FILE", Path(self.tmp.name) / "watch.lock"),
+            patch.object(watch, "pause_reason", return_value="a manual encode"),
+        ):
+            watch.watch([root], None, once=True, db_file=self.db_file, extensions=extensions)
+
+    def test_a_file_that_is_gone_for_good_leaves_the_library(self) -> None:
+        self.movie.unlink()
+        self._start()
+        self._days_pass()
+        self._watcher_pass(self.root)
         self._start()
         self.assertEqual(self._known(), (None, 1))
+
+    def test_a_later_start_without_the_folder_has_the_whole_grace_again(self) -> None:
+        """No scan ran while the folder was back, but the watcher saw it."""
+        folder, aside = self.movie.parent, self.root.parent / "aside"
+        folder.rename(aside)
+        self._start()
+        aside.rename(folder)
+        self._watcher_pass(self.root)
+        self.assertEqual(self._known(), (0, 2))
+        self._days_pass()
+        folder.rename(aside)
+        self._start()
+        self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
+
+    def test_the_watcher_finds_only_what_a_scan_would_find(self) -> None:
+        """Otherwise a file that the library leaves out would never leave it."""
+        folder, aside = self.movie.parent, self.root.parent / "aside"
+        folder.rename(aside)
+        self._start()
+        aside.rename(folder)
+        for root, extensions in ((self.root, [".mp4"]), (self.root / "A", [".mkv"])):
+            with self.subTest(root=root.name, extensions=extensions):
+                self._watcher_pass(root, extensions)
+                self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
+
+    def test_a_locked_database_does_not_end_the_watcher(self) -> None:
+        with (
+            patch.object(db, "missing_paths", side_effect=sqlite3.OperationalError("locked")),
+            patch.object(watch, "log_error") as logged,
+        ):
+            self._watcher_pass(self.root)
+        logged.assert_called_once()
 
 
 class TestInterruptedJobResume(unittest.TestCase):

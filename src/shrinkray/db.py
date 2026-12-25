@@ -1832,6 +1832,27 @@ def _is_missing(path: Path) -> bool:
     return False
 
 
+def missing_paths(connection: sqlite3.Connection) -> list[str]:
+    """Returns the paths of the files that are flagged as missing."""
+    return [
+        row["path"] for row in connection.execute("SELECT path FROM files WHERE missing_scans > 0")
+    ]
+
+
+def reset_missing(connection: sqlite3.Connection, paths: list[str]) -> None:
+    """Makes flagged files normal ones again, because they were found.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        paths (list[str]): Their paths, as `missing_paths` returns them.
+    """
+    with connection:
+        connection.executemany(
+            "UPDATE files SET missing_scans = 0, missing_since = NULL WHERE path = ?",
+            [(path,) for path in paths],
+        )
+
+
 def prune_missing(
     connection: sqlite3.Connection,
     existing_paths: set[str],
@@ -1846,7 +1867,8 @@ def prune_missing(
     recorded) and hard-deleted — including their encode history — only when
     MISSING_GRACE consecutive scans did not see them and MISSING_GRACE_DAYS
     have passed since the first of these (issue #874). Files that
-    reappear while flagged are reset to normal. The grace period also acts
+    reappear while flagged are reset to normal, here or by the watcher
+    (`reset_missing`), which sees them without a scan. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
     of wiping the whole scope). The open failure of a file goes with its row,
     or after MISSING_GRACE scans, whatever the time, when the file has none.
