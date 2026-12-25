@@ -27,7 +27,8 @@ ui/
 ├── src/lib/pages/              # Overview, Library, Jobs, Retained, Config, TitlePage
 │                               # + HintButton/HintMark (the shared hint glyphs)
 ├── src/tokens.css              # tokens + self-hosted Plex @font-face, both themes
-└── src/fonts/  public/         # woff2 faces, favicon.svg, icons.svg
+├── src/fonts/  public/         # woff2 faces, favicon.svg, icons.svg
+└── e2e/                        # Playwright specs, warmup.ts globalSetup, probe.mjs, known-failures.json
 ```
 
 ## WHERE TO LOOK
@@ -52,9 +53,10 @@ ui/
   shows with a hand-rolled `toFixed`/`toLocale*`/`1024 **`. Values that feed geometry
   rather than text — SVG coordinates, bar widths, axis positions — stay numbers.
 - **Fixtures and the browser check**: `ui/fixtures/*.json` are invented scenarios
-  (`empty`, `nasty-names`, `failures`; `busy` and `huge` are generated in
-  `fixtures/generated.ts`, and `busy-changing` is the #661 discrimination scenario:
-  the busy workload whose library payload moves on every poll) served by
+  (`empty`, `nasty-names`, `failures`, `overlap-probe`; `busy`, `busy-changing`,
+  `busy-history`, `busy-cached` and `huge` come from `fixtures/generated.ts`,
+  with `busy-changing` the #661 discrimination scenario: the busy workload whose
+  library payload moves on every poll) served by
   `fixtureMock.ts`, a `serve`-only Vite plugin, so a page renders with no resident
   app: run `npm run dev`, then open
   `http://localhost:5173/?fixture=<name>` — the query belongs on the BROWSER URL, not
@@ -69,7 +71,9 @@ ui/
   repeated list — the busy fixture mounts every page, and a scan of all of it does
   not return. `e2e/known-failures.json` lists the cases that fail today, each with
   the failure it allowlists (`expected`) and its reproduction command (`repro`); it
-  fails when a listed case starts passing, so it can only shrink. Adding a scenario
+  fails when a listed case starts passing, so it can only shrink (it is currently
+  empty `{}`), and `e2e/warmup.ts` (`globalSetup`) pre-compiles every route once with
+  the `busy` fixture before the measured run (#628). Adding a scenario
   is adding its JSON plus its name in `FIXTURES` (`src/lib/fixtures.ts`) — a scale
   scenario in `fixtures/generated.ts`, a status scenario in `fixtureMock.ts`'s
   `STATUS_SCENARIOS`. The `overlap-probe` fixture is the synthetic overlap proof
@@ -94,8 +98,8 @@ ui/
   `:root[data-theme='dark'|'light']`. Faces are self-hosted in `src/fonts` — no CDN.
   Form controls take their boundary from `--control-border` (SC 1.4.11, issue #636);
   panel/card seams stay `--seam`.
-- **Persistence split**: `localStorage` `shrinkray.token`, `ms.theme`, `ms.paths`, `ms.out`,
-  `ms.vmaf`, `ms.workers`; `sessionStorage` `ms.jobsKind`, `ms.jobsState` (the title page keeps no session state — the path rides the URL, issue #635).
+- **Persistence split**: `localStorage` holds only `shrinkray.token` and `ms.theme`;
+  `sessionStorage` holds `ms.jobsKind`, `ms.jobsState` (the title page keeps no session state — the path rides the URL, issue #635). The old `ms.paths`/`ms.out`/`ms.vmaf`/`ms.workers` drafts were removed with #331 — scan paths come from the latest scan job's payload and the VMAF target from `/api/config` (`App.svelte`).
   The library's filter, search, folder, sort and page state is URL state, not storage:
   it lives in the page's hash (`#/library?status=skipped&sort=size`, issue #634) and the
   shell keeps the last library hash across the detail round-trip.
@@ -120,9 +124,10 @@ ui/
 - `api` declares `status`, `library`, `libraryChanged`, `jobs` with no caller; the live
   methods are `snapshot`, `retained`, `movie`, `job`, `config`, `reveal`. Adding a caller
   is fine; changing a shape without the server is not.
-- `App.svelte` hardcodes Windows defaults (`D:\Movies`, `D:\Encoded`) and VMAF 96;
-  `SHORTCUT_LEGEND` says `1–4: pages` and the map binds exactly those keys (the
-  agreement is pinned in `App.test.ts`, issue #636).
+- `App.svelte` reads the VMAF target from `/api/config` (`quality.target_vmaf`) with a
+  96 fallback and has no hardcoded Windows paths; `SHORTCUT_LEGEND` is
+  `1–4: pages · /: search` and the map binds exactly those keys (the agreement is
+  pinned in `App.test.ts`, issue #636).
 - **The phone shell** (issue #636): below 900px the rail renders as a bottom tab
   bar (five icon+label tabs, 44px targets — the floor lives in the shell CSS,
   App.svelte's phone media block; the tab structure and the active marking are

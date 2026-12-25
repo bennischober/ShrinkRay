@@ -18,6 +18,7 @@ answers — is this file bigger than its quality requires, and does it carry bar
 | Scan -> DB rows | `scan.py` | `scan_movies`, `process_movie`, `resolve_input_paths`; pool `min(8, cpu)` |
 | Inbox watchdog | `watch.py` | `watch`, `_FsWaiter`, `decide`, `next_poll_interval`; `check_stability` (the is-it-complete witness: age + not sparse, one stat, no sleep, #479) and `wait_until_settled` (the CLI's bounded wait on it) |
 | One encoder per contended dir | `lock.py` | `guard_encodes`, keyed on the movie's own directory in place; 60 s heartbeat, 5 min silence window; busy raises, never waits (`EncodeSlotUnavailableError`, a subclass, when the slot cannot be taken at all: lock not creatable or not inspectable). On taking the slot `guard_encodes` first resolves the interrupted swaps directly in that directory (`replace.recover_folder`: restores a retained original whose staging copy is beside it, removes the staging copy of an interrupted stage beside a present source, never a staging copy that is all that remains) before the run stages anything (#774). `restore_interrupted_source` takes the slot (`try_encode_slot`) and runs the same recovery as `guard_encodes` (`_recover_held_folder`) for a NAMED file only when its path is empty with both the retained original and the staging copy present (`replace.swap_interrupted`), before the job or CLI reads it; a busy slot, or a recovery that leaves the path empty (the recovery's error and where the original is kept), returns a reason the caller reports as a skip; a staging-only path returns the manual-step reason (`replace.staging_only_reason`) without taking the slot, and an original-only path is left alone (returns None) (#774). `try_encode_slot` holds the slot for a short non-encode step and yields a `replace.ClaimRefused` (reason, live holder or not) instead of raising (the swap recovery, #774); when the lock file cannot be created or written (`LockNotWritableError`, a subclass carrying the lock path: a full disk) and no lock file exists in the folder, it yields None without holding the slot and logs a warning - every encoder that can be mid-swap holds that folder's lock file, and the recovery's renames need no free space (#774 round 24) |
+| Run identity | `identity.py` | `RunIdentity`, `capture_run_identity` (size + mtime once, before gates/sampling), `ensure_unchanged` (raises loudly before encode/commit, #436), `probe_scratch_prefix` (scratch name is decoration, never cache identity) |
 | The structured progress event | `progress.py` | `PROGRESS_VERSION`, `STAGES`, `STAGE_STEPS`, `file_state`, `event`, `with_run`, `merge` (issue #631); one constructor for every emission site |
 | Pause, manual encodes, cancel requests | `pause.py` | `pause_reason`, `manual_encode` (CLI marker), `wait_while_paused` (jobs), `set_operator_paused` (the TUI's switch); `write_cancel_request`/`read_pending_cancel_requests`/`remove_cancel_request` (the TUI and the resident poller, issue #621); markers carry the process start time, so a reused pid never pauses (issue #250) |
 
@@ -32,7 +33,7 @@ and checks the artifact. Sizing permission is a skip, never an error:
 `source codec not a candidate`, `already AV1 (the output format)`, `hdr not supported` (issue #518: the maintainer's
 #340 decision — HDR is not supported until libvmaf's HDR models, #519; the gate keys
 on the TRANSFER characteristic, so a bt2020nc SDR master and 10-bit SDR stay eligible),
-`no size gain`, `target unreachable`, `output not smaller` (`pipeline.py`).
+`target unreachable`, `saving below minimum`, `no size gain`, `output not smaller` (`pipeline.py`).
 
 HDR is not an override but a skip (issue #518, the maintainer's #340 decision): a
 source with an HDR transfer is refused at the gates (`is_hdr_file`, the code-fixed
@@ -54,6 +55,11 @@ so stored SDR plans keep matching while historical `hdr=hable` plans never do.
   pass (`scan.py`); the sampled fallback runs only for a pass that learned nothing (issue #525), stateless or not.
 - A hung child is a FAILURE, not a cancel (`pipeline.py`): a stall is
   self-terminated and must not be retried by the watch loop.
+- Run identity is captured once (size + mtime) before gates and sampling;
+  `ensure_unchanged` raises loudly before encode or commit (#436).
+- Decision 0001 rule 5 (no function-level `shrinkray` imports) still has violations
+  in `crop.py`, `pipeline.py`, `plan.py`, `scan.py`, `search.py` and `watch.py`;
+  any remaining function-level import carries a comment saying why, never "to avoid a cycle".
 
 ## ANTI-PATTERNS
 
@@ -71,3 +77,6 @@ so stored SDR plans keep matching while historical `hdr=hable` plans never do.
   the pending/debris filter (`pipeline.py`), or a live encode's output is
   classified as debris and deleted.
 - Never add a fixed-preset encode path back (#202): the search is the only mode.
+- Never let a file change mid-run (`identity.py`): `ensure_unchanged` aborts loudly
+  rather than logging and continuing (#436); probe scratch names are decoration,
+  never cache identity.
