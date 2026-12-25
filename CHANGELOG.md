@@ -4,6 +4,15 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
+**Before you update:**
+
+- **Back up the data folder first.** Stop ShrinkRay and copy the folder that holds `metadata.db` (`/data` in the container). This release changes the database on its first start (schema 22 to 23) and keeps no copy of the old one. To go back to 0.7.0, restore that copy: 0.7.0 opens the changed database without a warning, and that combination is not supported.
+- **`serve` needs `--root`.** If you start it yourself, name every folder it may re-encode. The container's own command already does.
+- **A required VMAF with more than one decimal is refused.** Change a value like `95.55` in `config.json` before the update, or ShrinkRay does not start.
+- **`encode` exits 1 when a file failed.** A script that calls it may now see a failure it did not see before.
+
 ### Changed
 
 - **The dashboard speaks one formatter voice everywhere** ([#655](https://github.com/bennischober/ShrinkRay/issues/655)): the bitrate readouts, the signed percent labels and every duration now come from the shared layer (a running row reads `1 h 5 min`, not `1h05m`), the engine's skip reasons render through the operator wording table instead of raw strings on every page that shows them, and full paths and exact timestamps are keyboard-readable (FileName and Time are focusable).
@@ -545,6 +554,7 @@ The MetaDataScrapper era ends with this release: the tool is renamed to **Shrink
 - Supply-chain hardening: uv malware-check gate, 7-day new-package cooldown with security-fix exemption, CodeQL-recognized path sanitization.
 - No secrets in tracked files: integration tokens live in environment variables by construction.
 
+[0.8.0]: https://github.com/bennischober/ShrinkRay/releases/tag/v0.8.0
 [0.7.0]: https://github.com/bennischober/ShrinkRay/releases/tag/v0.7.0
 [0.6.1]: https://github.com/bennischober/ShrinkRay/releases/tag/v0.6.1
 [0.6.0]: https://github.com/bennischober/ShrinkRay/releases/tag/v0.6.0
