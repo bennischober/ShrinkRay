@@ -7,7 +7,9 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest import mock
 from unittest.mock import patch
 
@@ -16,6 +18,29 @@ from shrinkray import db
 from shrinkray.engine import watch
 from shrinkray.server import jobs
 from shrinkray.server.jobs import JobQueue
+
+
+def grace_days_pass(connection: sqlite3.Connection) -> None:
+    """The days of the grace period are over for every file that is missing now.
+
+    The first miss moves to a fixed date, long ago: a limit of 0 days instead
+    would compare two readings of a clock that can step back (issue #885).
+    """
+    connection.execute(
+        "UPDATE files SET missing_since = '2000-01-01 00:00:00' WHERE missing_since IS NOT NULL"
+    )
+    connection.commit()
+
+
+def long_missing(test: Callable[..., None]) -> Callable[..., None]:
+    """Decorates a test in which only the number of the scans decides."""
+    prune_missing = db.prune_missing
+
+    def prune(connection: sqlite3.Connection, *args: Any, **kwargs: Any) -> db.PruneResult:
+        grace_days_pass(connection)
+        return prune_missing(connection, *args, **kwargs)
+
+    return patch.object(db, "prune_missing", prune)(test)
 
 
 class TestDb(unittest.TestCase):
@@ -2660,7 +2685,7 @@ class TestDb(unittest.TestCase):
         self.assertEqual(encodes[0]["preset"], "Fast 1080p30")
         self.assertEqual(encodes[0]["saved_percent"], 60.0)
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_prune_missing(self):
         # real paths: fictional ones like 'D:/Movies/a.mkv' are absolute on
         # windows but RELATIVE on linux (CI) => scope containment diverges
@@ -2694,12 +2719,35 @@ class TestDb(unittest.TestCase):
             # a.mkv was never missing => its encode history survives
             self.assertEqual(len(db.get_encodes_for_file(self.connection, id1)), 1)
 
+    def _set_clock(self, step: str) -> None:
+        """Gives the connection a clock of its own that moves by `step` per reading."""
+        reference = sqlite3.connect(":memory:")
+        self.addCleanup(reference.close)
+        now = "2026-01-01 00:00:00"
+
+        def read(_now: str, *modifiers: str) -> str:
+            nonlocal now
+            query = f"SELECT datetime(?, ?), datetime(?{', ?' * len(modifiers)})"
+            now, answer = reference.execute(query, (now, step, now, *modifiers)).fetchone()
+            return answer
+
+        self.connection.create_function("datetime", -1, read)
+
+    @long_missing
+    def test_long_missing_does_not_depend_on_the_clock(self):
+        # issue #885: the system clock can step back between two scans
+        self._set_clock("-1 hour")
+        db.upsert_file(self.connection, self._record("/lib/a.mkv"))
+        pruned = [db.prune_missing(self.connection, set()).pruned for _ in range(db.MISSING_GRACE)]
+        self.assertEqual(pruned, [0] * (db.MISSING_GRACE - 1) + [1])
+
     def test_prune_missing_waits_for_the_scans_and_for_the_days(self):
         # issue #874: three scans can all fall within one start of the server
+        self._set_clock("+0 seconds")  # the last two cases are exactly at the limit
         days = f"-{db.MISSING_GRACE_DAYS} days"
         for scans, since, gone in (
             (db.MISSING_GRACE + 5, ("+0 days", "+0 days"), False),
-            (db.MISSING_GRACE + 5, (days, "+1 hour"), False),
+            (db.MISSING_GRACE + 5, (days, "+1 second"), False),
             (db.MISSING_GRACE - 1, (days, "+0 days"), False),
             (db.MISSING_GRACE, (days, "+0 days"), True),
         ):
@@ -3857,7 +3905,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].issue, "unprobeable (corrupt/truncated?)")
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_prune_missing_scoped(self):
         # a scan of one root must not wipe the history of files outside it
         # (real tmp paths: fictional drives are relative paths on linux/CI)
@@ -3892,7 +3940,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(result.pruned, 1)
             self.assertIsNone(db.get_file_by_path(self.connection, root / "gone.mkv"))
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_prune_missing_spares_a_neighbour_whose_name_starts_the_same(self):
         # "TV" is a text prefix of "TV Shows", not its parent (issue #875)
 
@@ -4109,13 +4157,6 @@ class TestAFolderThatIsAwayForOneStart(unittest.TestCase):
                 self._start()
                 self.assertEqual(self._known(), (0, 2))
 
-    def _days_pass(self) -> None:
-        self.connection.execute(
-            "UPDATE files SET missing_since = datetime(missing_since, ?)",
-            (f"-{db.MISSING_GRACE_DAYS} days",),
-        )
-        self.connection.commit()
-
     def _watcher_pass(self, root: Path, extensions: list[str] | None = None) -> None:
         """One pass of the watcher; paused, so that it encodes nothing."""
         with (
@@ -4127,7 +4168,7 @@ class TestAFolderThatIsAwayForOneStart(unittest.TestCase):
     def test_a_file_that_is_gone_for_good_leaves_the_library(self) -> None:
         self.movie.unlink()
         self._start()
-        self._days_pass()
+        grace_days_pass(self.connection)
         self._watcher_pass(self.root)
         self._start()
         self.assertEqual(self._known(), (None, 1))
@@ -4140,7 +4181,7 @@ class TestAFolderThatIsAwayForOneStart(unittest.TestCase):
         aside.rename(folder)
         self._watcher_pass(self.root)
         self.assertEqual(self._known(), (0, 2))
-        self._days_pass()
+        grace_days_pass(self.connection)
         folder.rename(aside)
         self._start()
         self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
