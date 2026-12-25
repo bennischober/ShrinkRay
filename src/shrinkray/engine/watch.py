@@ -40,7 +40,7 @@ from shrinkray.engine.pipeline import (
 )
 from shrinkray.engine.plan import MIN_ENCODE_SECONDS, QualityResult
 from shrinkray.engine.samples import ProgressCallback
-from shrinkray.engine.scan import process_movie
+from shrinkray.engine.scan import find_movies, process_movie
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error
 from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, swap_leftover
@@ -289,6 +289,41 @@ def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
             connection.close()
     except (OSError, sqlite3.Error) as e:
         log_error(f"Looking for failed files that are gone failed: {e} => retried next pass.")
+
+
+def _reset_files_that_are_back(roots: list[Path], extensions: list[str], db_file: Path) -> None:
+    """Ends the grace period of missing files that are there again (issue #874).
+
+    The watcher knows such a file and does nothing with it, and a scan only runs
+    at a start with the backlog on. Without this, a folder that is away again at
+    a later start would count as missing since the earlier one, and the first
+    scan would delete the encode history of its files.
+
+    Args:
+        roots (list[Path]): The watched folders.
+        extensions (list[str]): The extensions of the library's files.
+        db_file (Path): The sqlite database file.
+    """
+    from shrinkray import db
+
+    try:
+        connection = db.connect(db_file)
+        try:
+            there = [path for path in db.missing_paths(connection) if os.path.isfile(path)]
+            if not there:
+                return
+            # by the scan's own rules: a file that the library leaves out (its
+            # suffix, a dot-directory) is missing for a scan although it is there
+            found = {str(movie) for root in roots for movie in find_movies(root, extensions)}
+            back = [path for path in there if path in found]
+            if back:
+                db.reset_missing(connection, back)
+                log(f"Recovered {len(back)} previously missing movie(s).")
+        finally:
+            connection.close()
+    except (OSError, RuntimeError, sqlite3.Error) as e:
+        # RuntimeError: a link that leads to itself, before Python 3.13
+        log_error(f"Looking for missing files that are back failed: {e} => retried next pass.")
 
 
 def _is_gone(path: Path, roots: list[Path]) -> bool:
@@ -1148,6 +1183,7 @@ def watch(
                     current = settings()
                 if db_file is not None:
                     _drop_failures_of_gone_files(roots, db_file)
+                    _reset_files_that_are_back(roots, extensions, db_file)
                 # paused (by the operator, or for a manual encode, issue #250):
                 # nothing enters `known`, so every file stays eligible, and the
                 # base interval (not the idle backoff) notices a resume promptly

@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from shrinkray import config as config_helper
 from shrinkray import db
+from shrinkray.engine import watch
 from shrinkray.server import jobs
 from shrinkray.server.jobs import JobQueue
 
@@ -2659,6 +2660,7 @@ class TestDb(unittest.TestCase):
         self.assertEqual(encodes[0]["preset"], "Fast 1080p30")
         self.assertEqual(encodes[0]["saved_percent"], 60.0)
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_prune_missing(self):
         # real paths: fictional ones like 'D:/Movies/a.mkv' are absolute on
         # windows but RELATIVE on linux (CI) => scope containment diverges
@@ -2691,6 +2693,30 @@ class TestDb(unittest.TestCase):
             self.assertIsNone(db.get_file_by_path(self.connection, root / "b.mkv"))
             # a.mkv was never missing => its encode history survives
             self.assertEqual(len(db.get_encodes_for_file(self.connection, id1)), 1)
+
+    def test_prune_missing_waits_for_the_scans_and_for_the_days(self):
+        # issue #874: three scans can all fall within one start of the server
+        days = f"-{db.MISSING_GRACE_DAYS} days"
+        for scans, since, gone in (
+            (db.MISSING_GRACE + 5, ("+0 days", "+0 days"), False),
+            (db.MISSING_GRACE + 5, (days, "+1 hour"), False),
+            (db.MISSING_GRACE - 1, (days, "+0 days"), False),
+            (db.MISSING_GRACE, (days, "+0 days"), True),
+        ):
+            with self.subTest(scans=scans, since=since):
+                file_id = db.upsert_file(self.connection, self._record("/lib/a.mkv"))
+                db.add_encode(self.connection, file_id, "p", "svt_av1", 2, 1, 50.0)
+                for scan in range(scans):
+                    db.prune_missing(self.connection, set())
+                    if scan == 0:
+                        self.connection.execute(
+                            "UPDATE files SET missing_since = datetime('now', ?, ?)", since
+                        )
+                self.assertEqual(
+                    db.get_file_by_path(self.connection, Path("/lib/a.mkv")) is None, gone
+                )
+                self.assertEqual(db.get_encodes_for_file(self.connection, file_id) == [], gone)
+                self.connection.execute("DELETE FROM files")  # and its encodes
 
     def test_prune_missing_recovers_reappeared_files(self):
 
@@ -3831,6 +3857,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].issue, "unprobeable (corrupt/truncated?)")
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_prune_missing_scoped(self):
         # a scan of one root must not wipe the history of files outside it
         # (real tmp paths: fictional drives are relative paths on linux/CI)
@@ -3865,6 +3892,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(result.pruned, 1)
             self.assertIsNone(db.get_file_by_path(self.connection, root / "gone.mkv"))
 
+    @patch.object(db, "MISSING_GRACE_DAYS", 0)
     def test_prune_missing_spares_a_neighbour_whose_name_starts_the_same(self):
         # "TV" is a text prefix of "TV Shows", not its parent (issue #875)
 
@@ -3999,6 +4027,142 @@ class TestInPlaceAuditTrail(unittest.TestCase):
             "SELECT output_file FROM encodes WHERE id = ?", (encode_id,)
         ).fetchone()
         self.assertIsNone(row["output_file"])
+
+
+class TestAFolderThatIsAwayForOneStart(unittest.TestCase):
+    """Issue #874: a start with the backlog on scans the library three times, so
+    a folder that is not mounted yet used up the whole grace within one start."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve() / "library"
+        self.db_file = Path(self.tmp.name) / "metadata.db"
+        self.movie = self.root / "B" / "B.mkv"
+        connection = db.connect(self.db_file)
+        self.addCleanup(connection.close)
+        self.connection = connection
+        for movie in (self.root / "A" / "A.mkv", self.movie):
+            movie.parent.mkdir(parents=True)
+            movie.write_bytes(b"x" * 16)
+            os.utime(movie, (0, 0))  # old enough for the witness (#586)
+            # as a scan leaves it, so that no scan here probes it
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=movie, mtime=0, size=16, name=movie.stem, category="C", duration_raw=60.0
+                ),
+            )
+            file_id = db.get_file_by_path(connection, movie)["id"]
+            db.add_encode(connection, file_id, "p", "svt_av1", 32, 16, 50.0)
+
+    def _start(self) -> None:
+        """One start of the server: its three jobs run in the real worker."""
+        from shrinkray.server import app as app_module
+
+        state = app_module.AppState(self.db_file)
+        try:
+            kinds = app_module.auto_backlog(state, [self.root], enabled=True)
+            self.assertEqual(kinds, ["scan", "plan", "encode"])
+            # what the jobs do with a file that is there is not the subject
+            with (
+                patch("shrinkray.engine.plan.decide_quality", side_effect=OSError("not here")),
+                patch("shrinkray.server.jobs.encode_window_open", return_value=True),
+            ):
+                for _ in kinds:
+                    state.worker._run_one()
+            self.assertEqual(state.queue.queued_jobs(), [])
+        finally:
+            state.shutdown()
+
+    def _known(self) -> tuple[int | None, int]:
+        """The misses on record for the file (None: no row), and its encodes."""
+        row = db.get_file_by_path(self.connection, self.movie)
+        encodes = self.connection.execute(
+            "SELECT COUNT(*) FROM encodes WHERE output_size = 16"
+        ).fetchone()[0]
+        return (None if row is None else row["missing_scans"], encodes)
+
+    def test_the_history_of_its_files_survives(self) -> None:
+        folder, aside = self.movie.parent, self.root.parent / "aside"
+        for shape in ("missing", "empty", "unreadable"):
+            with self.subTest(shape):
+                if shape == "unreadable":
+                    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+                        self.skipTest("permission bits do not keep this user out")
+                    folder.chmod(0)
+                else:
+                    folder.rename(aside)
+                    if shape == "empty":
+                        folder.mkdir()
+                try:
+                    self._start()
+                    # all three jobs missed the file
+                    self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
+                finally:
+                    if shape == "unreadable":
+                        folder.chmod(0o755)
+                    else:
+                        if shape == "empty":
+                            folder.rmdir()
+                        aside.rename(folder)
+                self._start()
+                self.assertEqual(self._known(), (0, 2))
+
+    def _days_pass(self) -> None:
+        self.connection.execute(
+            "UPDATE files SET missing_since = datetime(missing_since, ?)",
+            (f"-{db.MISSING_GRACE_DAYS} days",),
+        )
+        self.connection.commit()
+
+    def _watcher_pass(self, root: Path, extensions: list[str] | None = None) -> None:
+        """One pass of the watcher; paused, so that it encodes nothing."""
+        with (
+            patch.object(watch, "WATCH_LOCK_FILE", Path(self.tmp.name) / "watch.lock"),
+            patch.object(watch, "pause_reason", return_value="a manual encode"),
+        ):
+            watch.watch([root], None, once=True, db_file=self.db_file, extensions=extensions)
+
+    def test_a_file_that_is_gone_for_good_leaves_the_library(self) -> None:
+        self.movie.unlink()
+        self._start()
+        self._days_pass()
+        self._watcher_pass(self.root)
+        self._start()
+        self.assertEqual(self._known(), (None, 1))
+
+    def test_a_later_start_without_the_folder_has_the_whole_grace_again(self) -> None:
+        """No scan ran while the folder was back, but the watcher saw it."""
+        folder, aside = self.movie.parent, self.root.parent / "aside"
+        folder.rename(aside)
+        self._start()
+        aside.rename(folder)
+        self._watcher_pass(self.root)
+        self.assertEqual(self._known(), (0, 2))
+        self._days_pass()
+        folder.rename(aside)
+        self._start()
+        self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
+
+    def test_the_watcher_finds_only_what_a_scan_would_find(self) -> None:
+        """Otherwise a file that the library leaves out would never leave it."""
+        folder, aside = self.movie.parent, self.root.parent / "aside"
+        folder.rename(aside)
+        self._start()
+        aside.rename(folder)
+        for root, extensions in ((self.root, [".mp4"]), (self.root / "A", [".mkv"])):
+            with self.subTest(root=root.name, extensions=extensions):
+                self._watcher_pass(root, extensions)
+                self.assertEqual(self._known(), (db.MISSING_GRACE, 2))
+
+    def test_a_locked_database_does_not_end_the_watcher(self) -> None:
+        with (
+            patch.object(db, "missing_paths", side_effect=sqlite3.OperationalError("locked")),
+            patch.object(watch, "log_error") as logged,
+        ):
+            self._watcher_pass(self.root)
+        logged.assert_called_once()
 
 
 class TestInterruptedJobResume(unittest.TestCase):

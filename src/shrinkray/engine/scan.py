@@ -53,14 +53,15 @@ def log_prune_result(result: db.PruneResult) -> None:
     """
     if result.pruned:
         log(
-            f"Removed {result.pruned} movie(s) missing for {db.MISSING_GRACE} "
-            "consecutive scans (encode history deleted)."
+            f"Removed {result.pruned} movie(s) missing for {db.MISSING_GRACE} consecutive "
+            f"scans and {db.MISSING_GRACE_DAYS} days (encode history deleted)."
         )
     if result.flagged:
         log(
             f"Flagged {result.flagged} movie(s) as missing "
             f"({result.missing_now} flagged in total) — their history is kept "
-            f"until they have been missing for {db.MISSING_GRACE} consecutive scans."
+            f"until they have been missing for {db.MISSING_GRACE} consecutive scans "
+            f"and {db.MISSING_GRACE_DAYS} days."
         )
     if result.recovered:
         log(f"Recovered {result.recovered} previously missing movie(s).")

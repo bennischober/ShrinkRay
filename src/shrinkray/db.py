@@ -22,10 +22,13 @@ if TYPE_CHECKING:
     # an annotation only (a runtime import here would be an upward edge)
     from shrinkray.engine.crop import CropSummary
 
-# how many consecutive scans a file may be missing before its row (and its
-# encode history) is hard-deleted; the grace period also protects against
-# accidental mass deletions (e.g. a renamed media folder)
+# a missing file's row (and its encode history) is hard-deleted only when this
+# many scans in a row did not find it AND it has been missing for this many days.
+# The grace period also protects against accidental mass deletions (e.g. a
+# renamed media folder). The scans alone do not: one start of the server with
+# the backlog on scans the library three times (issue #874)
 MISSING_GRACE = 3
+MISSING_GRACE_DAYS = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -285,7 +288,7 @@ MIGRATIONS = {
     ],
     6: [
         # soft-missing: deleted files are flagged first (history retained),
-        # hard-deleted only after MISSING_GRACE consecutive scans
+        # hard-deleted only after the grace period (prune_missing)
         "ALTER TABLE files ADD COLUMN missing_scans INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE files ADD COLUMN missing_since TEXT",
     ],
@@ -1829,6 +1832,27 @@ def _is_missing(path: Path) -> bool:
     return False
 
 
+def missing_paths(connection: sqlite3.Connection) -> list[str]:
+    """Returns the paths of the files that are flagged as missing."""
+    return [
+        row["path"] for row in connection.execute("SELECT path FROM files WHERE missing_scans > 0")
+    ]
+
+
+def reset_missing(connection: sqlite3.Connection, paths: list[str]) -> None:
+    """Makes flagged files normal ones again, because they were found.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        paths (list[str]): Their paths, as `missing_paths` returns them.
+    """
+    with connection:
+        connection.executemany(
+            "UPDATE files SET missing_scans = 0, missing_since = NULL WHERE path = ?",
+            [(path,) for path in paths],
+        )
+
+
 def prune_missing(
     connection: sqlite3.Connection,
     existing_paths: set[str],
@@ -1840,12 +1864,14 @@ def prune_missing(
 
     Files of the scanned scope that are no longer on disk are not deleted
     immediately: they are flagged (missing_scans incremented, missing_since
-    recorded) and hard-deleted — including their encode history — only after
-    MISSING_GRACE consecutive scans still do not see them. Files that
-    reappear while flagged are reset to normal. The grace period also acts
+    recorded) and hard-deleted — including their encode history — only when
+    MISSING_GRACE consecutive scans did not see them and MISSING_GRACE_DAYS
+    have passed since the first of these (issue #874). Files that
+    reappear while flagged are reset to normal, here or by the watcher
+    (`reset_missing`), which sees them without a scan. The grace period also acts
     as a guard against accidents (e.g. a renamed media folder flags instead
-    of wiping the whole scope). The open failure of a file
-    goes with its row, or after as many scans when the file has none.
+    of wiping the whole scope). The open failure of a file goes with its row,
+    or after MISSING_GRACE scans, whatever the time, when the file has none.
 
     With a scope, only rows inside the given scope directory are
     considered: a scan of one folder must never touch the history of files
@@ -1881,7 +1907,11 @@ def prune_missing(
     Returns:
         PruneResult: What was flagged, recovered and hard-deleted.
     """
-    rows = connection.execute("SELECT id, path, missing_scans FROM files").fetchall()
+    rows = connection.execute(
+        "SELECT id, path, missing_scans, "
+        "COALESCE(missing_since <= datetime('now', ?), 0) AS days_over FROM files",
+        (f"-{MISSING_GRACE_DAYS} days",),
+    ).fetchall()
     # the db stores absolute paths; a relative scan root must resolve or the
     # prefix match would silently never fire (no flagging, no pruning)
     scope_normalized = str(Path(scope).resolve()) if scope is not None else None
@@ -1908,6 +1938,7 @@ def prune_missing(
             (set_aside if swap_leftover(Path(path)) else gone).add(path)
     result = PruneResult()
     pruned: set[str] = set()
+    flagged: set[str] = set()
     in_scope = 0
     for row in rows:
         path = row["path"]
@@ -1930,7 +1961,7 @@ def prune_missing(
                 result.recovered += 1
             continue
         scans = int(row["missing_scans"] or 0) + 1
-        if scans >= MISSING_GRACE:
+        if scans >= MISSING_GRACE and row["days_over"]:
             connection.execute("DELETE FROM encodes WHERE file_id = ?", (row["id"],))
             connection.execute("DELETE FROM files WHERE id = ?", (row["id"],))
             pruned.add(path)
@@ -1945,13 +1976,16 @@ def prune_missing(
                 """,
                 (scans, row["id"]),
             )
+            flagged.add(path)
             result.flagged += 1
     for failure in failures:
         path = failure["path"]
-        # a file that could not be read has no row that goes, so its failure has
-        # the same grace of its own
+        # a file that could not be read has no row that goes, so its failure
+        # counts the scans itself
         scans = failure["missing_scans"] + 1 if path in gone else 0
-        if scans >= MISSING_GRACE or (path in pruned and path not in set_aside):
+        if (scans >= MISSING_GRACE and path not in flagged) or (
+            path in pruned and path not in set_aside
+        ):
             connection.execute("DELETE FROM failures WHERE id = ?", (failure["id"],))
         elif scans != failure["missing_scans"]:
             connection.execute(
