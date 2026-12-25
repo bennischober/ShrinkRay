@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from shrinkray import db
 from shrinkray.engine import scan as engine_scan
+from tests.test_db import long_missing
 
 
 def _make_scan_config():
@@ -138,7 +139,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
             )
         self.assertEqual(self._row_state(c), (0, True))
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_an_explicit_scan_still_flags_its_own_gone_file(self) -> None:
         """An explicit scan DOES reconcile its own files: an enumerated file
         that vanished from disk is flagged (grace applies) - the scan looked
@@ -236,7 +237,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
         result = db.prune_missing(self.connection, set(), scope=self.root, only={a})
         self.assertEqual(result.flagged, 1)
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_a_walked_folder_scan_still_reconciles_the_scope(self) -> None:
         """A WALKED folder scan is the operator's full-library statement:
         `shrinkray plan <folder>` passes the walk's result as `files` WITH
@@ -415,7 +416,7 @@ class TestExplicitScanDoesNotPruneBeyondItsFiles(unittest.TestCase):
         _root, _files, walked = resolve_input_paths(str(self.root / "*.mkv"), [".mkv"])
         self.assertFalse(walked)
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_prune_missing_only_deletes_history_with_the_row(self) -> None:
         """db-level: when grace exhausts for an `only` row, its encodes go
         WITH it (the documented pairing) - and an unenumerated row's history

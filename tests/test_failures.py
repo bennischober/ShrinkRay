@@ -30,6 +30,7 @@ from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_pat
 from shrinkray.server import app as app_module
 from shrinkray.server import jobs
 from shrinkray.tools.process import Cancelled
+from tests.test_db import grace_days_pass, long_missing
 from tests.test_watch_output import _eligible_decision, _encoded, _prediction
 
 
@@ -186,7 +187,7 @@ class TestTheRecord(FailuresCase):
             db.prune_missing(self.connection, set(), **(scan or {"scope": str(self.root)}))
         return [path for path, _ in self._open()]
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_scans_drop_the_failure_with_the_file(self) -> None:
         """After the grace period, listed or not: a file that could not be read
         never was. An empty folder does not matter, unlike for the watcher."""
@@ -206,14 +207,11 @@ class TestTheRecord(FailuresCase):
         db.record_failure(self.connection, self.movie, "bad")
         self.movie.unlink()
         self.assertEqual(self._scan(db.MISSING_GRACE + 1), ["A/S01E01.mkv"])
-        self.connection.execute(
-            "UPDATE files SET missing_since = datetime(missing_since, ?)",
-            (f"-{db.MISSING_GRACE_DAYS} days",),
-        )
+        grace_days_pass(self.connection)
         self.assertEqual(self._scan(), [])
         self.assertIsNone(db.get_file_by_path(self.connection, self.movie))
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_a_file_that_the_library_leaves_out_takes_its_failure_along(self) -> None:
         """It is there, but its suffix is not one of the library's any more."""
         service.ensure_file_row(self.connection, self.movie)
@@ -309,7 +307,7 @@ class TestTheRecord(FailuresCase):
         db.record_failure(self.connection, self.movie, "cannot search 'out\udcff'")
         self.assertEqual(self._open(), [("A/S01E01.mkv", "cannot search 'out\\udcff'")])
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_a_scan_asks_the_disk_before_it_writes(self) -> None:
         """Its answer can take long, and another process must be able to write
         meanwhile. A file that the scan has listed is not asked for."""
@@ -448,7 +446,7 @@ class TestAFileThatIsGone(FailuresCase):
         db.record_failure(self.connection, self.movie, "not recovered", path_empty=True)
         self.assertEqual(len(self._pass()), 2)
 
-    @patch.object(db, "MISSING_GRACE_DAYS", 0)
+    @long_missing
     def test_a_file_with_a_swap_leftover_keeps_its_failure(self) -> None:
         """A swap that failed halfway left its path empty: something must be put
         back, and only the failure says so."""
