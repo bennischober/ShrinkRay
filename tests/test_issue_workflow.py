@@ -198,7 +198,11 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn(add % "review-open", prompts["answer"])
         self.assertIn(add % "needs-human-review", prompts["merge"])
         self.assertIn(add % "needs-human-review", prompts["park"])
-        self.assertIn("gh pr view 12 --json title,state,labels,body,comments", prompts["review"])
+        # `comments` leaves out submitted reviews; without `reviews` a "Request changes" is invisible.
+        for kind in ("review", "answer"):
+            self.assertIn(
+                "gh pr view 12 --json title,state,labels,body,comments,reviews`", prompts[kind]
+            )
         self.assertIn("gh issue view 12 --json title,state,labels,body,comments", prompts["review"])
 
     def test_implement_failure_and_needs_decision_stop_before_review(self) -> None:
@@ -326,6 +330,11 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("failure", schema["required"])
         self.assertIn("workaround", schema["properties"]["note"]["description"])
         self.assertIn("say so in `failure`", calls[1]["prompt"])
+        # A red check run must reach the author as a finding; as a failure it would void the round.
+        self.assertIn(
+            "checks that could not be run", schema["properties"]["failure"]["description"]
+        )
+        self.assertIn("red is a numbered finding, not a `failure`", calls[1]["prompt"])
 
     def test_findings_answer_fix_then_clean_round_merges(self) -> None:
         result, calls = run(
