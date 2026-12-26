@@ -144,6 +144,41 @@ test('each page has its title, its entry and the focus on its heading', async ({
   await expect(nav.locator('[aria-current="page"]')).toContainText('Films')
 })
 
+test('a page opened by its address, or reloaded, has the focus on its heading', async ({
+  page,
+}) => {
+  for (const { hash, heading } of PAGES) {
+    // from another document, so that each address is a first load
+    await page.goto('about:blank')
+    await page.goto(`/?fixture=busy${hash}`)
+    await expect(page.locator('h1'), hash).toHaveText(heading)
+    await expect(page.locator('h1'), hash).toBeFocused()
+    await page.reload()
+    await expect(page.locator('h1'), hash).toHaveText(heading)
+    await expect(page.locator('h1'), hash).toBeFocused()
+  }
+  // the key's page replaces the first one when the server answers 401
+  await page.goto('about:blank')
+  await page.goto('/?fixture=locked#/next')
+  await expect(page.locator('h1')).toHaveText('Enter your access key')
+  await expect(page.locator('h1')).toBeFocused()
+})
+
+test('"Film not found" takes the focus from the heading it replaces', async ({ page }) => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await page.route('**/api/snapshot*', async (route) => {
+    await held
+    await route.continue()
+  })
+  await page.goto(`/?fixture=busy${filmHash('/media/not there.mkv')}`)
+  await expect(page.getByText('Waiting for the server.')).toBeVisible()
+  await expect(page.locator('h1')).toBeFocused()
+  release()
+  await expect(page.locator('h1')).toHaveText('Film not found')
+  await expect(page.locator('h1')).toBeFocused()
+})
+
 test('the phone bar is low, and the computer has a sidebar', async ({ page }) => {
   const narrow = phone(page)
   if (narrow) await page.setViewportSize({ width: 320, height: 568 })
@@ -236,6 +271,30 @@ for (const list of ['there', 'still on its way'] as const) {
   })
 }
 
+// the list's entry already holds an older place: the newer one has to win
+test('after browser Forward and a reload, going back restores the newer place', async ({
+  page,
+}) => {
+  await page.goto('/?fixture=busy#/next/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  await rows.nth(2).click()
+  await page.goBack()
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  const row = rows.nth(44)
+  await row.scrollIntoViewIfNeeded()
+  await row.focus()
+  const before = await page.evaluate(() => scrollY)
+  await page.goForward()
+  await expect(page.getByText('not built yet')).toBeVisible()
+  await page.reload()
+  await expect(page.getByText('not built yet')).toBeVisible()
+  await page.getByRole('link', { name: 'All films' }).click()
+  await expect(rows).toHaveCount(60)
+  await expect(row).toBeFocused()
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
+})
+
 test('the last "Show 30 more" hands the focus to the first new row', async ({ page }) => {
   await page.goto('/?fixture=busy#/next/films')
   const rows = page.locator('main li a')
@@ -262,6 +321,7 @@ test('the access-key page is dark in both themes and says what a container name 
     ).toBeVisible()
     const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
     expect(ground, theme).toBe('rgb(20, 26, 32)')
+    await expect(page.locator('main .brand')).toHaveCSS('font-size', '22px')
   }
 })
 

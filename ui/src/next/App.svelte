@@ -36,6 +36,15 @@
       ? null
       : data.library.some((m) => m.path === route.path),
   )
+  // the first page, the key's page and "Film not found" bring a new heading
+  // without a navigation
+  const missing = $derived(filmFound === false)
+  $effect(() => {
+    void data.locked
+    void missing
+    nav.focusHeading()
+  })
+
   const title = $derived.by(() => {
     if (data.locked) return 'Access key'
     if (route.page === 'film') return filmFound === false ? 'Film not found' : fileName(route.path)
@@ -138,6 +147,7 @@
     font-size: 20px;
     font-weight: 700;
   }
+  .locked .brand { font-size: 22px; }
   header { display: none; }
 
   .side {

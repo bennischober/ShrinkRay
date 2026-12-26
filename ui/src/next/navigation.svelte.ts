@@ -7,6 +7,9 @@ import { isNextHash, parseRoute, type Route } from './route'
 /** A list shows this many rows, and "Show 30 more" adds as many. */
 export const PAGE_SIZE = 30
 
+/** The session storage name of an entry's place, before the entry's key. */
+const PLACE = 'shrinkray.next.place.'
+
 interface Place {
   y: number
   shown: number
@@ -18,9 +21,6 @@ interface Entry {
   key: number
   /** the page this entry was opened from, or null when opened by its address */
   from: Route['page'] | null
-  /** where the operator was when a link led on from here: it outlives a
-   * reload, which `places` does not */
-  place?: Place
 }
 
 /** A click the page may answer itself. Any other button, or a held key, asks
@@ -84,7 +84,7 @@ export class Navigation {
       scrollTo(0, 0)
       return
     }
-    history.replaceState({ ...this.entry, place: this.remember(focus) }, '')
+    this.remember(focus)
     this.entry = { key: ++this.lastKey, from: this.route.page }
     history.pushState(this.entry, '', hash)
     void this.show(null)
@@ -98,7 +98,20 @@ export class Navigation {
     history.replaceState(this.entry, '')
   }
 
-  private remember(focus?: string): Place {
+  /** A heading that appears, or replaces the one that had the focus, takes it.
+   * The focus stays wherever else the operator has put it. */
+  focusHeading(): void {
+    if (document.activeElement === document.body) this.heading()
+  }
+
+  private heading(): void {
+    document.querySelector<HTMLElement>('main h1')?.focus({ preventScroll: true })
+  }
+
+  /** Keeps the place of the entry that is being left, by a link or by the
+   * browser's Back and Forward. Session storage holds it over a reload; where
+   * the browser refuses storage, it lasts as long as the page. */
+  private remember(focus?: string): void {
     // left again before its list arrived: the place is still the waiting one
     const place = this.pending ?? {
       y: scrollY,
@@ -106,7 +119,21 @@ export class Navigation {
       focus: focus ?? (document.activeElement as HTMLElement | null)?.dataset.key ?? null,
     }
     this.places.set(this.entry.key, place)
-    return place
+    try {
+      sessionStorage.setItem(PLACE + this.entry.key, JSON.stringify(place))
+    } catch {
+      // storage blocked or full: `places` still has it
+    }
+  }
+
+  private recall(key: number): Place | null {
+    const place = this.places.get(key)
+    if (place) return place
+    try {
+      return JSON.parse(sessionStorage.getItem(PLACE + key) ?? 'null') as Place | null
+    } catch {
+      return null // storage blocked: the page opens at its top
+    }
   }
 
   private click(e: MouseEvent): void {
@@ -121,7 +148,7 @@ export class Navigation {
     if (!isNextHash(location.hash)) return // main.ts reloads
     this.remember()
     this.adopt()
-    void this.show(this.places.get(this.entry.key) ?? this.entry.place ?? null)
+    void this.show(this.recall(this.entry.key))
   }
 
   private async show(place: Place | null): Promise<void> {
@@ -143,7 +170,7 @@ export class Navigation {
       row.focus({ preventScroll: true })
       row.scrollIntoView({ block: 'nearest' })
     } else {
-      document.querySelector<HTMLElement>('main h1')?.focus({ preventScroll: true })
+      this.heading()
     }
   }
 }
