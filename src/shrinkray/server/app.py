@@ -2660,13 +2660,14 @@ def _watch_output_folder() -> Path | None:
     return resolved
 
 
-def _encode_job_covers(queue: JobQueue, movie: Path) -> bool:
-    """Whether a queued or running encode job decides this file (issue #780).
+def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | None:
+    """The queued or running encode job that decides this file (issue #780).
 
     A QUEUED job lists its files when it starts, so it decides every file it
-    names or that lies below a folder it names. A RUNNING job has made its
-    list: it decides a file only if the list holds it as it is now, and a file
-    that arrived or changed since is the watcher's to queue (invariant 9).
+    names or that lies below a folder it names, and so does a RUNNING one that
+    is still listing. Once the list is made it decides a file only if the list
+    holds it as it is now, and a file that arrived or changed since is the
+    watcher's to queue (invariant 9).
     Only `paths` is read - the `roots` key a per-file job carries (issue #775)
     names the watched folders and would cover every new file forever. A job
     whose output setting this start refuses (`_stale_output_folder`) skips
@@ -2681,20 +2682,22 @@ def _encode_job_covers(queue: JobQueue, movie: Path) -> bool:
     Args:
         queue (JobQueue): The app's job queue.
         movie (Path): The file the watcher discovered.
+        identity (str): The file as it is now (`watch._identity`).
 
     Returns:
-        bool: True when an encode job already covers the file.
+        int | None: The job's id, or None when no encode job covers the file.
     """
     direct = movie.parent.resolve() / movie.name
     target = movie.resolve()
     for job in queue.queued_jobs():
-        if job.kind is not JobKind.ENCODE:
+        # a stage row ("pipeline") is a step of the folder job, not a job
+        if job.kind is not JobKind.ENCODE or "pipeline" in job.payload:
             continue
         raw_output_dir = job.payload.get("output_dir")
         job_output_dir = Path(raw_output_dir) if isinstance(raw_output_dir, str) else None
         if _stale_output_folder(job_output_dir, queue) is not None:
             continue
-        if job.state is JobState.RUNNING and not queue.has_taken_on(job.id, movie):
+        if job.state is JobState.RUNNING and not queue.may_decide(job.id, identity):
             continue
         paths = job.payload.get("paths")
         if not isinstance(paths, list):
@@ -2709,8 +2712,8 @@ def _encode_job_covers(queue: JobQueue, movie: Path) -> bool:
                 continue
             for candidate in candidates:
                 if candidate == covered or covered in candidate.parents:
-                    return True
-    return False
+                    return job.id
+    return None
 
 
 def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -> None:
@@ -2732,8 +2735,11 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         return
     from shrinkray.config import refresh_config
     from shrinkray.engine.plan import QualityResult
-    from shrinkray.engine.watch import WatchSettings, watch
+    from shrinkray.engine.watch import WatchSettings, _identity, watch
     from shrinkray.service import record_quality_results
+
+    # covered files, each with the job last seen covering it (issue #780)
+    held: dict[str, int] = {}
 
     def record_watch_outcome(
         movie: Path, result: QualityResult, final_output: Path | None
@@ -2794,17 +2800,31 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         inside the library, which a read-only mount refuses. It carries the
         watched roots too: the payload names one file, and the job mirrors
         it below the roots' common folder and refuses a target inside any
-        of them (issue #775). An encode job that already covers the file
-        decides it, and the watcher queues nothing beside it (issue #780).
+        of them (issue #775).
+
+        An encode job that already covers the file decides it, and nothing is
+        queued beside it (issue #780). False keeps the watcher asking until
+        that job has decided the file or has ended: a file it did not get to
+        is queued here then, unless the operator cancelled the job.
         """
-        if _encode_job_covers(state.queue, movie):
+        try:
+            identity = _identity(movie)
+        except OSError:
+            return False  # it vanished: the next pass finds what is there
+        job_id = _covering_encode_job(state.queue, movie, identity)
+        if job_id is not None:
+            held[identity] = job_id
             return False
+        ended = held.pop(identity, None)
+        if ended is not None and state.queue.is_settled(ended, identity):
+            return True
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
             payload["roots"] = [str(root) for root in roots]
         state.queue.enqueue(Job(kind=JobKind.ENCODE, payload=payload))
+        log(f"Queued '{movie.name}' for the backlog.")
         return True
 
     def run_watch() -> None:

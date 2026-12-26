@@ -385,6 +385,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             (jobs_mod.JobState.RUNNING.value, folder.id),
         )
         self.state.connection.commit()
+        self.state.queue.take_on(folder.id, [])
         movie = self._movie("Arrival")
         self._watch_pass(self._watch_submit())
         watcher_jobs = self._watcher_jobs()
@@ -476,6 +477,194 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
 
         self._run_folder_job(during)
         self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(young)]])
+
+    def _folder_job(self, *paths: Path) -> jobs_mod.Job:
+        return self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(path) for path in paths or (self.root,)], "quality": True},
+            )
+        )
+
+    def _run_next_job(self, decide) -> None:
+        """Runs the next queued job on the worker; `decide(movie)` stands in
+        for the decision, and an ordinary return is a file it skips."""
+        from tests.test_watch import _watch_scan_data
+
+        def fake_decide(movie, **kwargs):
+            decide(movie)
+            raise RuntimeError("unreadable")
+
+        taken = self.state.queue.take_next()
+        assert taken is not None
+        with (
+            mock.patch("shrinkray.engine.plan.decide_quality", side_effect=fake_decide),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            self.state.worker._execute(taken)
+
+    def _watch_passes(self, *between) -> list[Path]:
+        """One watcher that stays up: a pass, then each step followed by a
+        pass. Returns the files it scanned."""
+        from tests.test_watch import _watch_scan_data
+
+        submit = self._watch_submit()
+        steps = list(between)
+        scanned: list[Path] = []
+        stop = threading.Event()
+
+        def step(seconds, stop_event, waiter=None):
+            if steps:
+                steps.pop(0)()
+            else:
+                stop.set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            scanned.append(filename)
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=step),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root], None, stop_event=stop, db_file=self.state.db_file, submit=submit
+            )
+        return scanned
+
+    def _queued_files(self) -> list[str]:
+        return sorted(job.payload["paths"][0] for job in self._watcher_jobs())
+
+    def test_the_files_a_failed_folder_job_did_not_decide_are_queued(self) -> None:
+        """A folder job that one file ends leaves the rest undecided: the
+        watcher queues that file and the ones behind it, each once, and not
+        the one the job was through with."""
+        self._movie("Alpha")
+        beta, gamma = self._movie("Beta"), self._movie("Gamma")
+        folder = self._folder_job()
+
+        def decide(movie: Path) -> None:
+            if movie == beta:
+                raise ValueError("unexpected")
+
+        scanned = self._watch_passes(
+            lambda: self.assertEqual(self._watcher_jobs(), []),
+            lambda: self._run_next_job(decide),
+            lambda: None,
+        )
+        job = self.state.queue.get(folder.id)
+        assert job is not None
+        self.assertEqual(job.state, jobs_mod.JobState.FAILED)
+        self.assertEqual(self._queued_files(), [str(beta), str(gamma)])
+        self.assertEqual(len(scanned), 3, "a covered file was probed again")
+
+    def test_the_files_a_full_disk_kept_from_the_folder_job_are_queued(self) -> None:
+        from shrinkray.tools.process import Cancelled
+
+        alpha, beta = self._movie("Alpha"), self._movie("Beta")
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            raise Cancelled("disk full")
+
+        self._watch_passes(lambda: self._run_next_job(decide))
+        self.assertEqual(self._queued_files(), [str(alpha), str(beta)])
+
+    def test_no_job_follows_a_folder_job_that_decided_its_files(self) -> None:
+        self._movie("Alpha")
+        self._movie("Beta")
+        self._folder_job()
+        self._watch_passes(lambda: self._run_next_job(lambda movie: None), lambda: None)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_the_watcher_does_not_resume_a_folder_job_the_operator_cancelled(self) -> None:
+        """An operator cancel is never resumed: not of a queued job, and not
+        of a running one with files left."""
+        self._movie("Alpha")
+        self._movie("Beta")
+        queued = self._folder_job()
+        assert queued.id is not None
+        queued_id = queued.id
+        self._watch_passes(lambda: self.assertTrue(self.state.queue.cancel(queued_id)))
+        self.assertEqual(self._watcher_jobs(), [])
+
+        running = self._folder_job()
+        assert running.id is not None
+        running_id = running.id
+        with mock.patch.object(watch_mod, "_known_identities_from_db", return_value=set()):
+            self._watch_passes(
+                lambda: self._run_next_job(
+                    lambda movie: self.assertTrue(self.state.queue.cancel(running_id))
+                )
+            )
+        job = self.state.queue.get(running_id)
+        assert job is not None
+        self.assertEqual(job.state, jobs_mod.JobState.CANCELLED)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_file_that_changes_after_its_folder_job_was_cancelled_is_queued(self) -> None:
+        movie = self._movie("Alpha")
+        folder = self._folder_job()
+        assert folder.id is not None
+        folder_id = folder.id
+
+        def change() -> None:
+            movie.write_bytes(b"y" * 140)
+            old = time.time() - 3600
+            os.utime(movie, (old, old))
+
+        self._watch_passes(lambda: self.assertTrue(self.state.queue.cancel(folder_id)), change)
+        self.assertEqual(self._queued_files(), [str(movie)])
+
+    def test_a_job_over_two_folders_covers_the_second_while_it_probes_the_first(self) -> None:
+        """Probing the first folder can take hours; the job's list holds the
+        files of both before it starts."""
+        self._movie("Alpha")
+        second = self._movie("Beta")
+        self._folder_job(self.root / "Alpha", self.root / "Beta")
+        listed: list[bool] = []
+        from shrinkray.engine import scan as scan_mod
+
+        real_scan = scan_mod.scan_movies
+
+        def probing(path, *args, **kwargs):
+            running = self.state.queue.queued_jobs()[0]
+            listed.append(self.state.queue._taken_on[0] == running.id)
+            listed.append(
+                app_module._covering_encode_job(
+                    self.state.queue, second, watch_mod._identity(second)
+                )
+                == running.id
+            )
+            arrived = self._movie(f"Beta/{path.name}-arrived")
+            listed.append(
+                app_module._covering_encode_job(
+                    self.state.queue, arrived, watch_mod._identity(arrived)
+                )
+                is None
+            )
+            return real_scan(path, *args, **kwargs)
+
+        with mock.patch.object(scan_mod, "scan_movies", side_effect=probing):
+            self._run_next_job(lambda movie: None)
+        self.assertEqual(listed, [True] * 6)
+
+    def test_a_job_that_is_still_listing_covers_what_its_paths_hold(self) -> None:
+        """The walk of a large library takes a while, and until it ends the
+        job has no list; the watcher waits for it instead of queuing."""
+        self._movie("Alpha")
+        self._folder_job()
+        self.assertIsNotNone(self.state.queue.take_next())
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
 
     def test_a_queued_encode_over_the_folder_covers_a_nested_file(self) -> None:
         """The folder job's `paths` key names its root; a file below that root

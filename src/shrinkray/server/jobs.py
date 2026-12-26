@@ -387,6 +387,10 @@ class JobQueue:
         # written by the worker, read by the watcher's enqueue, so it is
         # replaced as a whole and never changed in place
         self._taken_on: tuple[int | None, frozenset[str]] = (None, frozenset())
+        # how a covered file's wait ends (issue #780): the files that encode
+        # jobs are through with, and the jobs the operator cancelled
+        self._settled: set[str] = set()
+        self._declined: set[int] = set()
         self._connection_lock = connection_lock
         self._lock = threading.Lock()
         self._pending: list[Job] = []
@@ -886,6 +890,7 @@ class JobQueue:
                         # shutdown's (issue #622): the worker's cancel branches
                         # read this mark before the stop flag
                         self._operator_cancelled.add(job_id)
+                        self._declined.add(job_id)
             if cancelled is not None:
                 try:
                     self._connection.execute(
@@ -908,6 +913,7 @@ class JobQueue:
                 with self._lock:
                     if cancelled in self._pending:
                         self._pending.remove(cancelled)
+                    self._declined.add(job_id)
         if cancelled is not None:
             return True
         if event is not None:
@@ -988,7 +994,7 @@ class JobQueue:
 
         Args:
             job_id (int | None): The running job.
-            movies (list[Path]): What it listed; added to its earlier lists.
+            movies (list[Path]): Everything it listed.
         """
         from shrinkray.engine.watch import _identity, check_stability
 
@@ -1002,26 +1008,43 @@ class JobQueue:
                     listed.add(key)
             except OSError:
                 continue  # it vanished: nothing to cover
-        held = self._taken_on[1] if self._taken_on[0] == job_id else frozenset()
-        self._taken_on = (job_id, held | listed)
+        self._taken_on = (job_id, frozenset(listed))
 
-    def has_taken_on(self, job_id: int | None, movie: Path) -> bool:
-        """Whether the running encode job listed this file as it is now.
+    def may_decide(self, job_id: int | None, identity: str) -> bool:
+        """Whether the running encode job decides this file, as far as known.
 
         Args:
             job_id (int | None): The running job.
-            movie (Path): The file.
+            identity (str): The file as it is now (`watch._identity`).
 
         Returns:
-            bool: False also when the file changed since, or has vanished.
+            bool: True when the job listed the file, or is still listing.
         """
-        from shrinkray.engine.watch import _identity
-
         holder, listed = self._taken_on
-        try:
-            return holder == job_id and _identity(movie) in listed
-        except OSError:
-            return False
+        return holder != job_id or identity in listed
+
+    def settle(self, identity: str) -> None:
+        """Remembers that an encode job is through with a file (issue #780).
+
+        Args:
+            identity (str): The file as it was when the job reached it.
+        """
+        self._settled.add(identity)
+
+    def is_settled(self, job_id: int, identity: str) -> bool:
+        """Whether a covered file needs no other job once its job has ended.
+
+        Args:
+            job_id (int): The job that covered the file.
+            identity (str): The file as it is now.
+
+        Returns:
+            bool: True when an encode job got through with the file, or the
+                operator cancelled the job: a cancel is never resumed, not by
+                the watcher either. False when the job failed, or a full disk
+                ended it, before it was through with the file.
+        """
+        return identity in self._settled or job_id in self._declined
 
     def queued_jobs(self) -> list[Job]:
         """Returns the pending backlog: every queued and running job, oldest first.
@@ -1232,8 +1255,8 @@ def resolve_movies(
         db_file (Path | None): The database file, read per movie to project
             an existing timeline crop summary into the scan's flag (issue
             #181); None derives it from the connection.
-        on_listed (Callable | None): Told each payload path's files before
-            they are probed, which can take long (issue #780).
+        on_listed (Callable | None): Told the files of all payload paths once,
+            before the first is probed: probing can take long (issue #780).
 
     Returns:
         list[Path]: The movie files.
@@ -1242,16 +1265,19 @@ def resolve_movies(
 
     movies: list[Path] = []
     seen: set[Path] = set()
-    for path in payload_paths(payload):
-        if path.is_file():
-            # single movie file (per-movie action) => pass through directly
+    # a single movie file (per-movie action) => passed through directly
+    listings = [
+        (path, None if path.is_file() else find_movies(path, config.extensions, exclude=exclude))
+        for path in payload_paths(payload)
+    ]
+    if on_listed is not None:
+        on_listed(
+            [movie for path, listed in listings for movie in ([path] if listed is None else listed)]
+        )
+    for path, listed in listings:
+        if listed is None:
             candidates = [path]
-            if on_listed is not None:
-                on_listed(candidates)
         else:
-            listed = find_movies(path, config.extensions, exclude=exclude)
-            if on_listed is not None:
-                on_listed(listed)
             # the crop-cache projection needs the db FILE: the connection may
             # be None here (a stateless scan), and _db_file_of needs one
             derived = db_file if db_file is not None else None
@@ -1977,7 +2003,7 @@ def _encode_measured(
         skipped_result,
         stored_plan_row,
     )
-    from shrinkray.engine.watch import check_stability
+    from shrinkray.engine.watch import _identity, check_stability
     from shrinkray.service import (
         PartialStuck,
         TargetOccupied,
@@ -2032,8 +2058,14 @@ def _encode_measured(
         if payload.get("overwrite")
         else finished_movies(connection, movies, output_dir, layout)
     )
+    # the file of the loop's last turn, as it was when the job reached it: the
+    # job is through with it once the loop moves on, not when an error ends it
+    reached: str | None = None
     for index, movie in enumerate(movies):
         at_work.move_to(None)
+        if queue is not None and reached is not None:
+            queue.settle(reached)
+        reached = None
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2041,6 +2073,8 @@ def _encode_measured(
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
+        with contextlib.suppress(OSError):  # it vanished: nothing to settle
+            reached = _identity(movie)
         # a config saved while the job runs applies from the next file on
         # (issue #247); the running encode keeps the settings it started with
         config = refresh_config()
@@ -2501,6 +2535,8 @@ def _encode_measured(
                     detail=f"{movie.name}: {entry['state']}",
                 )
             )
+    if queue is not None and reached is not None:
+        queue.settle(reached)
     # what the caller still does (the staging folder goes) is no file's failure
     at_work.move_to(None)
     return {"outcomes": outcomes, "cancelled": cancel.is_set()}

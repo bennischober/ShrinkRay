@@ -1124,6 +1124,10 @@ def watch(
             import-linter contract), so the caller above passes this in - the
             resident app passes one closure, a stateless run passes None and
             records nothing, exactly as db_file=None does.
+        submit (Callable[[Path], bool] | None): Hands a scanned file to the job
+            queue (issue #231). True: the watcher is done with the file. False:
+            a job that covers the file has not decided it yet, so the next pass
+            asks again (issue #780). None: the watcher encodes itself.
     """
 
     # no provider: no language filter, the strict 1:1 behaviour the docstring
@@ -1162,6 +1166,9 @@ def watch(
         # instead of re-probing the whole library - the cost that made every
         # container restart burn hours of CPU on files it had already decided
         known = _known_identities_from_db(db_file)
+    # scanned files that wait for the job that covers them (issue #780): not
+    # known, because that job may end before it reaches them
+    covered: set[str] = set()
     lock_file = WATCH_LOCK_FILE
     sleep_interval = poll_interval
 
@@ -1310,6 +1317,8 @@ def watch(
                     for root in roots
                     for movie in find_new_movies(root, extensions, known)
                 ]
+                # a covered file is asked about again, it is no new arrival
+                found_new = False
                 for movie_root, movie in candidates:
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
@@ -1324,6 +1333,7 @@ def watch(
                         # old code added it to `known` first and never looked
                         # at it again, starving every normal copy arrival)
                         log(f"'{movie.name}' is not stable yet (still copying?) => later.")
+                        found_new = True
                         continue
                     if stability.incomplete is not None:
                         # an old file that is still incomplete is a stalled
@@ -1337,6 +1347,7 @@ def watch(
                         )
                         with suppress(OSError):
                             known.add(_identity(movie))
+                        found_new = True
                         continue
                     # a manual encode, a pause, or the encode window can begin
                     # mid-pass: hold this file and the rest back; the next pass
@@ -1348,14 +1359,23 @@ def watch(
                     ):
                         break
                     try:
-                        known.add(_identity(movie))
+                        identity = _identity(movie)
                     except OSError:
                         # the file vanished mid-pass (issue #427): skip it
                         continue
+                    known.add(identity)
+                    if identity not in covered:
+                        found_new = True
 
                     if settings is not None:
                         current = settings()
-                    decision = decide(movie, current.target_vmaf, encoder)
+                    # a covered file passed this check, and its scan below, when
+                    # it was first seen; each probes the file
+                    decision = (
+                        "encode"
+                        if identity in covered
+                        else decide(movie, current.target_vmaf, encoder)
+                    )
                     if decision != "encode":
                         log(f"Skipping '{movie.name}': {decision}.")
                         if decision == TOO_SHORT:
@@ -1369,23 +1389,28 @@ def watch(
                         # - with db rows, job history, retry and verification
                         # all coming from the queue's own path. submit is the
                         # enqueue seam the layer contract requires (engine
-                        # cannot import server); False means the queue refused
-                        # (e.g. the same file is already queued) and the file
-                        # stays eligible for a later pass.
-                        if _scan_into_db(movie, movie_root, db_file):
+                        # cannot import server); False means that a job which
+                        # covers the file has not decided it yet, and the file
+                        # stays eligible: the next pass asks again.
+                        if identity in covered or _scan_into_db(movie, movie_root, db_file):
                             try:
-                                queued = submit(movie)
+                                done = submit(movie)
                             except sqlite3.Error as e:
                                 # the enqueue's database write failed (a read-only
                                 # or full db, issue #427): a per-file failure -
-                                # the file stays eligible, retried when the file changes
-                                log_error(
-                                    f"Queuing '{movie.name}' failed: {e}"
-                                    " => retried when the file changes."
-                                )
+                                # retried when the file changes, and a covered
+                                # file, which is asked about again anyway, next pass
+                                when = "when the file changes"
+                                if identity in covered:
+                                    known.discard(identity)
+                                    when = "next pass"
+                                log_error(f"Queuing '{movie.name}' failed: {e} => retried {when}.")
                                 continue
-                            if queued:
-                                log(f"Queued '{movie.name}' for the backlog.")
+                            if done:
+                                covered.discard(identity)
+                            else:
+                                known.discard(identity)
+                                covered.add(identity)
                             continue
                         # the scan failed (unreadable file): log and retry when
                         # the file changes - it is already in `known`, so a
@@ -1532,7 +1557,7 @@ def watch(
                         log_error(f"Encoding '{movie.name}' failed: {e} => the watcher continues.")
                         continue
 
-                sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
+                sleep_interval = next_poll_interval(sleep_interval, poll_interval, found_new)
                 if once:
                     return
                 _wait_or_stop(sleep_interval, stop_event, waiter=waiter)

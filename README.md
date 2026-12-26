@@ -620,8 +620,10 @@ Example [config.json](config.json):
 > records them as done. The watcher queues no file that a queued or running encode job already
 > covers (issue #780): on a fresh start the backlog's encode decides each file once, while a file
 > that arrives or changes during a running folder job is queued by the watcher - that job's file
-> list was fixed when it started. After an in-place swap the new file's size, time and probe are
-> recorded at once, so the watcher knows the output and does not queue it again.
+> list was fixed when it started. If that encode fails, or a full disk ends it, the watcher queues
+> the files it had not decided; an encode job you cancel is not taken up again. After an in-place
+> swap the new file's size, time and probe are recorded at once, so the watcher knows the output
+> and does not queue it again.
 >
 > A job a shutdown interrupted does not depend on this switch: every start re-queues the same
 > row before the worker starts and before the backlog is enqueued, with or without `app.auto_backlog` (issue #622). The row keeps its
