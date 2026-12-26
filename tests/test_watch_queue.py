@@ -48,6 +48,7 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
                 # the probe metadata a DECIDED row carries: a stat-only row
                 # is no decision (issue #738) and is not the watcher's memory
                 # (issue #780)
+                codec="h264",
                 duration="00:01:00",
                 duration_raw=60.0,
             ),
@@ -56,6 +57,31 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
     def tearDown(self) -> None:
         self.connection.close()
         self.tmp.cleanup()
+
+    def test_a_probed_mkv_row_is_remembered_even_with_no_duration_raw(self) -> None:
+        """Issue #780 final-wave finding: a real probed Matroska file carries
+        the duration tag and no frame-count tags, so `get_raw_duration`
+        returns None for it. `duration_raw` therefore cannot tell a decided
+        row from the #738 stat-only row - the probe's `codec` does."""
+        mkv = self.root / "real.mkv"
+        mkv.write_bytes(b"x" * 64)
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=mkv,
+                mtime=mkv.stat().st_mtime,
+                size=mkv.stat().st_size,
+                name="real",
+                category="movies",
+                codec="h264",
+                duration="00:01:31",
+                duration_raw=None,
+            ),
+        )
+        known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertIn(watch_mod._identity(mkv), known)
+        candidates = watch_mod.find_new_movies(self.root, [".mkv"], known)
+        self.assertNotIn(mkv, candidates)
 
     def test_a_stat_only_row_is_no_decision_to_remember(self) -> None:
         """Issue #780 round 1: the #738 stat-only row (no duration) a scan
@@ -93,6 +119,7 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
                 size=1,
                 name="looped",
                 category="movies",
+                codec="h264",
                 duration="00:00:10",
                 duration_raw=10.0,
             ),
@@ -598,6 +625,7 @@ class TestARunningWatcherSeesASwappedFilesNewIdentity(unittest.TestCase):
                 size=movie.stat().st_size,
                 name="movie",
                 category="Filme",
+                codec="h264",
                 duration="00:01:00",
                 duration_raw=60.0,
             ),

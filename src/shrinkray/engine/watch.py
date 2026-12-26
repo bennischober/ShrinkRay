@@ -242,9 +242,11 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     the set (its mtime/size differ) and is re-decided, which is the contract's
     "a changed file is a new question". A stat-only row - the one the
     completeness witness leaves for a file a copy is still writing (issue
-    #738), with no duration - is no decision (`db.is_unchanged` never accepts
-    it) and is left out, so the watcher decides the file once it has settled
-    (issue #780).
+    #738), with no codec, duration or size - is no decision and is left out,
+    so the watcher decides the file once it has settled (issue #780). The
+    marker is `codec`, not `duration_raw`: a real probed Matroska file carries
+    the duration tag and no frame-count tags, so `get_raw_duration` returns
+    None for it (issue #780 final-wave finding).
 
     Args:
         db_file (Path): The sqlite database file (caller checked not-None).
@@ -257,7 +259,7 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     connection = db.connect(db_file)
     try:
         rows = connection.execute(
-            "SELECT path, mtime, size FROM files WHERE duration_raw IS NOT NULL"
+            "SELECT path, mtime, size FROM files WHERE codec IS NOT NULL"
         ).fetchall()
     finally:
         connection.close()
