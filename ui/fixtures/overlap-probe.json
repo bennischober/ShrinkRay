@@ -10,8 +10,6 @@
             "/media/Filme/Probe Titel (2020).mkv"
           ],
           "quality": true,
-          "run": {"job_id": 8, "done": 0, "total": 2},
-          "first_scan_done": true,
           "watcher": true
         },
         "result": null,
@@ -57,6 +55,8 @@
         "result_omitted": false
       }
     ],
+    "run": {"job_id": 8, "done": 0, "total": 2},
+    "first_scan_done": true,
     "watcher": "running",
     "watcher_error": null,
     "worker": "running",
