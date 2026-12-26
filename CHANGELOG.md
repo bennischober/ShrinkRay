@@ -4,6 +4,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+### Docs
+
+- **The readiness sweep files its issues with the new labels** ([#909](https://github.com/bennischober/ShrinkRay/pull/909)): `filing.md` now asks for one type, an `area:` label for anything about the product, and an `impact:` label for every bug. The names it listed before (`ui`, `quality`, `scanner`, `db`, `correctness`) were renamed or are no longer used for open issues.
+
 ## [0.8.0] - 2026-12-26
 
 **Before you update:**
