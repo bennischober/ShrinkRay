@@ -710,10 +710,7 @@ def _record_encodes(
         bytes_after = 0
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
-        left_missing = 0
-        # sources that were not encoded and are not readable at their path any
-        # more: the summary must not call those untouched either
-        lost_sources = 0
+        left_missing: set[Path] = set()
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -945,7 +942,6 @@ def _record_encodes(
                                 # mount for one
                                 log_error(f"Encoding '{movie.name}' failed: {e}")
                                 failed_count += 1
-                                lost_sources += is_lost(movie)
                                 size = counted_size(movie)
                                 bytes_before += size
                                 bytes_after += size
@@ -1043,7 +1039,7 @@ def _record_encodes(
                                     # declines before any rename and stays a
                                     # skip below, as the job classifies it
                                     failed_count += 1
-                                    left_missing += 1
+                                    left_missing.add(movie)
                                     bytes_after += result.input_size
                                 elif unmoved:
                                     failed_count += 1
@@ -1053,7 +1049,6 @@ def _record_encodes(
                                     # as the resident job classifies it
                                     # (jobs.py): skipped, never failed
                                     skipped_count += 1
-                                    lost_sources += is_lost(movie)
                                     bytes_after += result.input_size
                                 # a verification finding is logged by the engine's
                                 # tracks check (its own error line) and rides
@@ -1072,7 +1067,6 @@ def _record_encodes(
                             else:
                                 log_error(f"Encoding '{movie.name}' failed: {result.error}")
                                 failed_count += 1
-                                lost_sources += is_lost(movie)
                                 bytes_before += result.input_size
                                 bytes_after += result.input_size
         except _EncodeCancelled as e:
@@ -1096,15 +1090,21 @@ def _record_encodes(
             )
         else:
             totals = "0.00 GB -> 0.00 GB (no bytes to total)"
+        # asked of every source once the run is over, not where each file was
+        # settled: a source can go away before its turn or after it, and the
+        # summary must not call it untouched then
+        lost_sources = [m for m in movies if m not in left_missing and is_lost(m)]
+        for movie in lost_sources:
+            log_error(f"The source '{movie}' is missing or cannot be read at the end of the run.")
         missing = []
         if left_missing:
             missing.append(
-                f"{left_missing} source path(s) left empty by a failed swap; "
+                f"{len(left_missing)} source path(s) left empty by a failed swap; "
                 f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
             )
         if lost_sources:
             missing.append(
-                f"{lost_sources} source(s) missing or unreadable after the attempt "
+                f"{len(lost_sources)} source(s) missing or unreadable at the end of the run "
                 "(see the errors above)."
             )
         if missing:
