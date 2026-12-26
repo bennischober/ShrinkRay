@@ -98,11 +98,6 @@ def detect_vmaf_style(binary: str = FFMPEG_BINARY) -> str:
     return _vmaf_style
 
 
-# libvmaf v3 thread cap: values above ~8 crash the filter with EINVAL on
-# some builds (frame queue limit), so stay on the safe side
-MAX_VMAF_THREADS = 8
-
-
 def vmaf_pix_fmt(bit_depth: int | None) -> str:
     """Returns the analysis pixel format for a source's bit depth.
 
@@ -514,7 +509,13 @@ def measure_vmaf(
     reference = reference.resolve()
     shutil.copyfile(MODELS_DIR / recipe.model, workdir / recipe.model)
 
-    threads = min(cpu_count(), MAX_VMAF_THREADS)
+    # No fixed cap (issue #916): the former limit of 8 avoided an EINVAL seen
+    # above it on some libvmaf v3 builds in October 2026. ffmpeg
+    # N-129333-g7fdb4c2341 and N-128909-g604ef3784d run above 8, the latter with
+    # the same score at every count tried. Not measured: N-129410-g7deb6639f9
+    # (image v0.8.0) above 8, and whether more than 8 threads is faster. A build
+    # that still refuses the count fails the measurement visibly, below.
+    threads = cpu_count()
     if detect_vmaf_style() != VMAF_STYLE_MODERN:
         # legacy libvmaf (ffmpeg < 6) is single-threaded regardless of the option
         threads = 0

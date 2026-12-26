@@ -25,7 +25,16 @@ import healthcheck  # noqa: E402 - tools/ is not a package; the path is set abov
 
 
 class TestCpuCount(unittest.TestCase):
-    """os.cpu_count() ignores a container's quota; the helper must not."""
+    """os.cpu_count() ignores a container's quota and CPU pinning; the helper must not."""
+
+    def _cpu_count(self, machine: int, pinned: int | None, quota: int | None) -> int:
+        """Returns cpu_count() for a stubbed machine, CPU pinning and cgroup quota."""
+        with (
+            mock.patch.object(os, "cpu_count", return_value=machine),
+            mock.patch.object(resources, "_pinned_cpu_count", return_value=pinned),
+            mock.patch.object(resources, "_cgroup_cpu_quota", return_value=quota),
+        ):
+            return resources.cpu_count()
 
     def test_a_container_quota_caps_the_worker_plan(self) -> None:
         """--cpus=2 on a 24-core host must plan 2 workers, not 24.
@@ -34,14 +43,7 @@ class TestCpuCount(unittest.TestCase):
         report the host's 24 inside a 2-CPU container, so the quota has to come
         from the cgroup files.
         """
-        with (
-            mock.patch.object(
-                resources,
-                "_cgroup_cpu_quota",
-                return_value=2,
-            ),
-        ):
-            self.assertEqual(resources.cpu_count(), 2)
+        self.assertEqual(self._cpu_count(machine=24, pinned=24, quota=2), 2)
 
     def test_the_quota_is_read_from_cpu_max(self) -> None:
         """cgroup v2 spells it '<quota> <period>'; 200000/100000 is 2 CPUs."""
@@ -58,19 +60,32 @@ class TestCpuCount(unittest.TestCase):
             self.assertEqual(resources.cpu_count(), 1)
 
     def test_an_unreadable_quota_falls_back_to_the_machine(self) -> None:
-        with (
-            mock.patch.object(resources, "_cgroup_cpu_quota", return_value=None),
-            mock.patch.object(os, "cpu_count", return_value=16),
-        ):
-            self.assertEqual(resources.cpu_count(), 16)
+        self.assertEqual(self._cpu_count(machine=16, pinned=None, quota=None), 16)
+
+    def test_pinning_and_quota_apply_together(self) -> None:
+        """--cpuset-cpus and --cpus can both be set; the smaller one binds."""
+        self.assertEqual(self._cpu_count(machine=24, pinned=4, quota=None), 4)
+        self.assertEqual(self._cpu_count(machine=24, pinned=4, quota=8), 4)
+        self.assertEqual(self._cpu_count(machine=24, pinned=4, quota=2), 2)
+
+    @unittest.skipUnless(sys.platform == "linux", "CPU affinity is read on Linux only")
+    def test_a_pinned_process_counts_only_its_cpus(self) -> None:
+        """A process really pinned to one CPU (taskset, --cpuset-cpus) counts one."""
+        script = (
+            "import os\n"
+            "from shrinkray.tools.process import cpu_count\n"
+            "os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})\n"
+            "os.cpu_count = lambda: 24\n"
+            "print(cpu_count())\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=True
+        )
+        self.assertEqual(result.stdout.strip(), "1")
 
     def test_the_count_is_never_zero(self) -> None:
         """A zero would mean zero workers: a division by it or an empty pool."""
-        with (
-            mock.patch.object(resources, "_cgroup_cpu_quota", return_value=None),
-            mock.patch.object(os, "cpu_count", return_value=0),
-        ):
-            self.assertEqual(resources.cpu_count(), 1)
+        self.assertEqual(self._cpu_count(machine=0, pinned=None, quota=None), 1)
 
     def test_the_engine_uses_the_helper_not_os_cpu_count(self) -> None:
         """Every planner must ask the helper, or a quota is silently ignored."""
