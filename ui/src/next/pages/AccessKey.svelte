@@ -8,3 +8,4 @@
 <p>The new dashboard cannot take the key yet. <a href="#/overview">Enter it on the current dashboard</a>, then open this address again.</p>
 <p class="note">Type this in a terminal on your server. It prints the key. If you chose your own key when you set up ShrinkRay, use that one.</p>
 <Command text="docker exec shrinkray cat /data/token" />
+<p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>

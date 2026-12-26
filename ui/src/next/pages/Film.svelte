@@ -1,5 +1,6 @@
 <script lang="ts">
   import { splitName } from '../names'
+  import { isPlainClick } from '../navigation.svelte'
 
   /** The frame of a film's page; its content comes with issue #903. `found` is
    * null while the list of films has not arrived. */
@@ -8,6 +9,7 @@
   const parts = $derived(splitName(name))
 
   function back(e: MouseEvent) {
+    if (!isPlainClick(e)) return
     e.preventDefault()
     onback()
   }

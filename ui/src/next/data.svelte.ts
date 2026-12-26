@@ -5,6 +5,10 @@ import { api, isAuthFailure, type FileFailures, type Movie } from '../lib/api'
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
 import { connectEvents } from '../lib/progress.svelte'
 
+/** How long "Connecting" may wait for a first answer (the specification's
+ * "First load"). */
+const FIRST_LOAD_MS = 10_000
+
 export class DashboardData {
   /** null until the first answered poll */
   library = $state.raw<Movie[] | null>(null)
@@ -15,6 +19,7 @@ export class DashboardData {
   private failure = $state<string | null>(null)
   private now = $state(Date.now())
   private busy = false
+  private startedAt = Date.now()
 
   /** Not `deriveConnection`'s `stale` as it is: that is also true while only
    * the live events are interrupted, and the server still answers then. */
@@ -29,11 +34,14 @@ export class DashboardData {
   )
 
   /** What the shell says about the connection; empty while the data is current. */
-  stateLine = $derived(
-    this.connection === 'live'
-      ? ''
-      : (this.failure ?? (this.connection === 'loading' ? 'Connecting' : '')),
-  )
+  stateLine = $derived.by(() => {
+    if (this.connection === 'live' || this.connection === 'locked') return ''
+    if (this.failure !== null) return this.failure
+    // a poll that never returns fails nothing: only the clock can tell
+    if (this.connection === 'loading' && this.now - this.startedAt < FIRST_LOAD_MS)
+      return 'Connecting'
+    return 'No connection to server'
+  })
 
   /** Films with an open error (the badge on "Films"), or 0 while the data is
    * not current: a count is never drawn from old data. A file with both a
@@ -49,6 +57,7 @@ export class DashboardData {
   start(): () => void {
     let timer: ReturnType<typeof setTimeout> | undefined
     let stopped = false
+    this.startedAt = this.now = Date.now()
     const poll = async () => {
       await this.refresh()
       if (stopped) return

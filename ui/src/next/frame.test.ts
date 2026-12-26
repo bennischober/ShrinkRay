@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileName, splitName } from './names'
 import { filmHref, isNextHash, parseRoute } from './route'
+import Film from './pages/Film.svelte'
 import Bar from './parts/Bar.svelte'
 import Command from './parts/Command.svelte'
 import ErrorBlock from './parts/ErrorBlock.svelte'
@@ -58,6 +59,27 @@ describe('the shared parts', () => {
     document.body.innerHTML = ''
     vi.unstubAllGlobals()
   })
+
+  it.each([{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }])(
+    '"All films" leaves a click with %o to the browser',
+    (init) => {
+      const onback = vi.fn()
+      app = mount(Film, { target: target(), props: { name: 'a.mkv', found: true, onback } })
+      flushSync()
+      const click = new MouseEvent('click', { bubbles: true, cancelable: true, ...init })
+      // whether the component took the click, read before jsdom would follow it
+      let taken: boolean | undefined
+      const after = (e: Event) => {
+        taken = e.defaultPrevented
+        e.preventDefault()
+      }
+      window.addEventListener('click', after)
+      document.querySelector('a')!.dispatchEvent(click)
+      window.removeEventListener('click', after)
+      expect(taken).toBe(false)
+      expect(onback).not.toHaveBeenCalled()
+    },
+  )
 
   it('a film row is one link with the full name as title', () => {
     app = mount(FilmRow, { target: target(), props: { path: '/media/A film - Part 1.mkv' } })

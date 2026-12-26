@@ -20,6 +20,12 @@ interface Entry {
   from: Route['page'] | null
 }
 
+/** A click the page may answer itself. Any other button, or a held key, asks
+ * the browser for something else, such as a new tab. */
+export function isPlainClick(e: MouseEvent): boolean {
+  return e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
+}
+
 export class Navigation {
   route = $state.raw<Route>(parseRoute(location.hash))
   shown = $state(PAGE_SIZE)
@@ -87,8 +93,7 @@ export class Navigation {
   }
 
   private click(e: MouseEvent): void {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
-      return
+    if (e.defaultPrevented || !isPlainClick(e)) return
     const link = (e.target as Element).closest<HTMLAnchorElement>('a[href^="#/next"]')
     if (!link) return
     e.preventDefault()

@@ -70,6 +70,27 @@ describe('what the shell knows from the poll', () => {
     expect(data.library).toHaveLength(2)
   })
 
+  it('says there is no contact when a poll never returns', async () => {
+    snapshot.mockResolvedValueOnce(answer()).mockReturnValue(new Promise(() => {}))
+    const data = await start()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    flushSync()
+    expect(data.errorFilms).toBe(0)
+    expect(data.stateLine).toBe('No connection to server')
+  })
+
+  it('stops saying "Connecting" when the first poll never returns', async () => {
+    snapshot.mockReturnValue(new Promise(() => {}))
+    const data = await start()
+    await vi.advanceTimersByTimeAsync(9_000)
+    flushSync()
+    expect(data.stateLine).toBe('Connecting')
+    await vi.advanceTimersByTimeAsync(2_000)
+    flushSync()
+    expect(data.stateLine).toBe('No connection to server')
+  })
+
   it('asks for the key after a 401', async () => {
     snapshot.mockRejectedValue(new Error('API 401: snapshot'))
     const data = await start()

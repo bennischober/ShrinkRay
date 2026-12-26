@@ -58,6 +58,16 @@
   }
 }
 
+/* the access-key page is always dark */
+:root:has(main.locked) {
+  --bg: #141A20;
+  --soft: #0D1216;
+  --line: #66717B;
+  --ink: #F4F1EC;
+  --mut: #C5CACF;
+  color-scheme: dark;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;

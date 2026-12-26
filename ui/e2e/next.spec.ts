@@ -200,6 +200,35 @@ test('Back, "All films" and Escape restore the list and focus the row', async ({
   await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
 })
 
+test('the last "Show 30 more" hands the focus to the first new row', async ({ page }) => {
+  await page.goto('/?fixture=busy#/next/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  const more = page.getByRole('button', { name: 'Show 30 more' })
+  let before = 0
+  while (await more.isVisible()) {
+    before = await rows.count()
+    await more.press('Enter')
+    await expect.poll(() => rows.count()).toBeGreaterThan(before)
+  }
+  await expect(rows.nth(before)).toBeFocused()
+})
+
+test('the access-key page is dark in both themes and says what a container name changes', async ({
+  page,
+}) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('/?fixture=locked#/next')
+    await expect(page.locator('h1')).toHaveText('Enter your access key')
+    await expect(
+      page.getByText('If your container has another name, use that in place of the first “shrinkray”.'),
+    ).toBeVisible()
+    const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
+    expect(ground, theme).toBe('rgb(20, 26, 32)')
+  }
+})
+
 test('switching pages starts at the top', async ({ page }) => {
   await page.goto('/?fixture=busy#/next/films')
   await expect(page.locator('main li a')).toHaveCount(30)
