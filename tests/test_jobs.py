@@ -3208,7 +3208,20 @@ class TestTranscriptBoundaries(unittest.TestCase):
                     ]
                 }
             ),
-            "2 encoded, 1 skipped, 0 failed, 2 cancelled",
+            # issue #780: an already_encoded file did no work here - it joins
+            # the skipped bucket, never the encoded one
+            "1 encoded, 2 skipped, 0 failed, 2 cancelled",
+        )
+        self.assertEqual(
+            counts(
+                {
+                    "outcomes": [
+                        {"state": "already_encoded"},
+                        {"state": "already_encoded"},
+                    ]
+                }
+            ),
+            "0 encoded, 2 skipped, 0 failed",
         )
         self.assertEqual(
             counts({"movies": 3, "errors": ["a", "b"]}),
@@ -3228,6 +3241,58 @@ class TestTranscriptBoundaries(unittest.TestCase):
             ),
             "1 encoded, 0 skipped, 0 failed, 1 interrupted",
         )
+
+    def test_a_job_of_only_already_encoded_files_reports_skipped(self) -> None:
+        """Issue #780: the job the watcher queued for a swap's own output did
+        no work (the file is already the encode) and must not read '1 encoded'
+        in its end line - the issue's transcript said
+        'Job #55 (encode) finished in 0s - 1 encoded, 0 skipped, 0 failed'."""
+        from loguru import logger
+
+        movie = Path(self.tmp.name) / "movie.mkv"
+        movie.write_bytes(b"x" * 64)
+        os.utime(movie, (0, 0))  # old enough for the witness (#586)
+        size = movie.stat().st_size
+        file_id = db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=size,
+                name="movie",
+                category="Filme",
+            ),
+        )
+        # the record an applied in-place encode leaves: the output IS the
+        # source path, at the size it recorded (issue #232/#647)
+        db.add_encode(
+            self.connection,
+            file_id,
+            "VMAF>96",
+            "svt_av1",
+            size * 2,
+            size,
+            50.0,
+            chosen_crf=22,
+            achieved_vmaf=96.0,
+            output_file=str(movie),
+        )
+        job = self.queue.enqueue(
+            jobs.Job(
+                kind=jobs.JobKind.ENCODE,
+                payload={"paths": [str(movie)], "quality": True, "watcher": True},
+            )
+        )
+        worker = jobs.JobWorker(self.connection, self.queue)
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        try:
+            worker._execute(job)
+        finally:
+            logger.remove(sink_id)
+        text = "".join(captured)
+        self.assertIn("0 encoded, 1 skipped, 0 failed", text, text)
+        self.assertNotIn("1 encoded", text)
 
 
 class TestEncodeWindowGate(unittest.TestCase):

@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from unittest.mock import patch
 
 from shrinkray import db, replace
 from shrinkray.engine import lock as lock_mod
@@ -208,6 +209,179 @@ class TestSwap(unittest.TestCase):
         with self.assertRaises(replace.SwapError):
             replace.stage(missing, self.source)
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+
+
+class TestTheSwapRecordsTheSwappedInFilesIdentity(unittest.TestCase):
+    """Issue #780: after a swap the files row carries the new file's probed
+    identity. The watcher's memory and the scan's cache hit both read
+    path:mtime:size from that row, and a scan trusts a row whose mtime and
+    size match - so the row must describe the swapped-in bytes, not the
+    original's."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.source = self.root / "Filme" / "Sub" / "movie.mkv"
+        self.source.parent.mkdir(parents=True)
+        self.source.write_bytes(b"ORIGINAL" * 100)
+        self.output = self.root / "enc" / "movie.mkv"
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"NEW" * 10)
+        self.connection = db.connect(self.root / "metadata.db")
+        self.addCleanup(self.connection.close)
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=self.source,
+                mtime=self.source.stat().st_mtime,
+                size=self.source.stat().st_size,
+                name="Title (2020)",
+                category="Filme",
+                duration="00:01:00",
+                duration_raw=60.0,
+                codec="h264",
+                bitrate=5000,
+                aspect_ratio="16x9",
+                width=1920,
+                height=1080,
+                crop=False,
+                hdr=0,
+                other_codecs="",
+                audio_languages="",
+            ),
+        )
+
+    def _swap(self, **kwargs):
+        from shrinkray import service
+
+        return service.swap_encode_into_place(self.connection, self.source, self.output, **kwargs)
+
+    def test_a_successful_swap_writes_the_probed_values_and_the_new_identity(self) -> None:
+        from tests.test_scan_stability import _probe_data
+
+        probed = _probe_data("movie.mkv")
+        probed["codec"] = "av1"
+        with (
+            patch("shrinkray.engine.scan.get_data", return_value=probed) as probe,
+            patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            outcome = self._swap()
+        self.assertTrue(outcome.replaced)
+        # the freshly placed file is younger than the completeness witness's
+        # quiet window; the swap knows it is whole and probes it anyway
+        probe.assert_called_once()
+        row = db.get_file_by_path(self.connection, self.source)
+        self.assertEqual(row["size"], len(b"NEW" * 10))
+        self.assertEqual(row["mtime"], self.source.stat().st_mtime)
+        self.assertEqual(row["codec"], "av1")
+        self.assertEqual(row["duration_raw"], 10.0)
+        self.assertEqual(row["width"], 1920)
+        self.assertEqual(row["height"], 1080)
+        # the swap changed the file's bytes, not where the catalog keeps it
+        self.assertEqual(row["name"], "Title (2020)")
+        self.assertEqual(row["category"], "Filme")
+
+    def test_a_declined_swap_leaves_the_row_alone(self) -> None:
+        with patch("shrinkray.engine.scan.get_data") as probe:
+            outcome = self._swap(error="output lost 1 audio track(s)")
+        self.assertFalse(outcome.replaced)
+        probe.assert_not_called()
+        row = db.get_file_by_path(self.connection, self.source)
+        self.assertEqual(row["codec"], "h264")
+        self.assertEqual(row["size"], self.source.stat().st_size)
+
+    def test_a_failed_identity_write_is_logged_and_the_swap_stands(self) -> None:
+        import sqlite3
+
+        from tests.test_scan_stability import _probe_data
+
+        with (
+            patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _probe_data(path.name),
+            ),
+            patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+            patch(
+                "shrinkray.db.upsert_file",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ),
+            patch("shrinkray.service.log_error") as logged,
+        ):
+            outcome = self._swap()
+        self.assertTrue(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"NEW" * 10)
+        self.assertTrue(replace.retained_path_for(self.source).exists())
+        self.assertTrue(logged.called, "a failed identity write must be logged")
+        self.assertIn(
+            "database is locked",
+            " ".join(str(call.args[0]) for call in logged.call_args_list if call.args),
+        )
+        # the swap's ledger row was committed before the write and stands; the
+        # connection still works after the failed write
+        self.assertEqual(len(db.list_retained(self.connection)), 1)
+        self.assertEqual(self.connection.execute("SELECT 1").fetchone()[0], 1)
+
+    def test_the_identity_write_holds_the_connections_lock(self) -> None:
+        """The worker shares its connection with the routes and the watcher's
+        enqueue: a write (or its rollback) outside the lock mixes with theirs."""
+        import threading
+
+        from tests.test_scan_stability import _probe_data
+
+        free: list = []
+
+        def try_lock() -> None:
+            got = self.connection.lock.acquire(blocking=False)
+            free.append(got)
+            if got:
+                self.connection.lock.release()
+
+        def ask(*args) -> None:
+            other = threading.Thread(target=try_lock)
+            other.start()
+            other.join()
+
+        def probe(path, config):
+            ask()
+            return _probe_data(path.name)
+
+        with (
+            patch("shrinkray.engine.scan.get_data", side_effect=probe),
+            patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+            patch("shrinkray.db.upsert_file", side_effect=ask),
+        ):
+            self._swap()
+        # free during the probe (a disk that hangs must not block the
+        # dashboard), held during the write
+        self.assertEqual(free, [True, False])
+
+    def test_a_failed_probe_is_logged_and_the_swap_stands(self) -> None:
+        """A probe that cannot read the output (process_movie returns an
+        error) logs and leaves the row as it was - the swap already happened."""
+        with (
+            patch("shrinkray.engine.scan.get_data", side_effect=RuntimeError("ffprobe failed")),
+            patch("shrinkray.service.log_error") as logged,
+        ):
+            outcome = self._swap()
+        self.assertTrue(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"NEW" * 10)
+        self.assertTrue(logged.called)
+        self.assertIn(
+            "ffprobe failed",
+            " ".join(str(call.args[0]) for call in logged.call_args_list if call.args),
+        )
+        row = db.get_file_by_path(self.connection, self.source)
+        self.assertEqual(row["codec"], "h264")
+        self.assertEqual(row["size"], len(b"ORIGINAL" * 100))
+
+    def test_a_stateless_swap_probes_nothing(self) -> None:
+        from shrinkray import service
+
+        with patch("shrinkray.engine.scan.get_data") as probe:
+            outcome = service.swap_encode_into_place(None, self.source, self.output)
+        self.assertTrue(outcome.replaced)
+        probe.assert_not_called()
 
 
 class TestRecovery(unittest.TestCase):
@@ -764,7 +938,10 @@ class TestSwapGate(unittest.TestCase):
     def _swap(self) -> None:
         from shrinkray.__main__ import _swap_into_place
 
-        _swap_into_place(self.connection, self.source, self.output)
+        # the swap's row rewrite probes the file (issue #780); this test is
+        # about the size gate, not the probe
+        with patch("shrinkray.service._record_swapped_in_file"):
+            _swap_into_place(self.connection, self.source, self.output)
 
     def test_a_grown_output_is_refused(self) -> None:
         self.output.write_bytes(b"BIGGER" * 200)

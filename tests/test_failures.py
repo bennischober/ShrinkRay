@@ -152,6 +152,8 @@ class TestTheRecord(FailuresCase):
                     patch("shrinkray.__main__.record_quality_results", return_value=recorded),
                     patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
                     patch("shrinkray.__main__.publish_output", **moved) as publish,
+                    # the swap's row rewrite probes the file (issue #780)
+                    patch("shrinkray.service._record_swapped_in_file"),
                     self.assertRaises(typer.Exit) if failed else contextlib.nullcontext(),
                 ):
                     _record_encodes(
@@ -568,6 +570,9 @@ class TestTheJobs(FailuresCase):
             "shrinkray.engine.pipeline.encode_with_quality": _encoded,
             "shrinkray.service.record_quality_results": self._recorded,
             "shrinkray.server.jobs.cap_threads": lambda *a: 1,
+            # the swap's row rewrite probes the file (issue #780); the stage
+            # seams in this dict are what these tests fake
+            "shrinkray.service._record_swapped_in_file": lambda *a, **k: None,
         }
 
     def _recorded(self, connection, movie, result, config, **kwargs):

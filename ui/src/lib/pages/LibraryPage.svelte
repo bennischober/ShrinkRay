@@ -37,7 +37,8 @@
   }: {
     movies: Movie[]
     /** The job trail, for the failed per-movie outcomes (isFailedOutcome,
-     * issue #665) and the queue (a queued job on this path reads "Queued"). */
+     * issue #665) and the queue (a queued job on this path reads "Waiting to
+     * be checked", issue #780). */
     jobs?: Job[]
     targetVmaf: number
     runningProgress?: FileProgressView | null

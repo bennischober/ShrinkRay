@@ -39,7 +39,12 @@ class TestReplacedSentenceSize(unittest.TestCase):
         original file. (The GB number itself is pinned by the faked-outcome
         test below: at 800 vs 300 bytes both candidates round to 0.00 GB.)
         """
-        with patch("shrinkray.__main__.console") as fake_console:
+        with (
+            patch("shrinkray.__main__.console") as fake_console,
+            # the swap's row rewrite probes the file (issue #780); this test
+            # is about the sentence, not the probe
+            patch("shrinkray.service._record_swapped_in_file"),
+        ):
             _swap_into_place(self.connection, self.source, self.output)
         text = "".join(str(call.args[0]) for call in fake_console.print.call_args_list)
         # 800 bytes round to 0.00 GB either way; the faked-outcome test below
@@ -86,9 +91,13 @@ class TestReplacedSentenceSize(unittest.TestCase):
         from rich.console import Console
 
         out = io.StringIO()
-        with patch(
-            "shrinkray.__main__.console",
-            Console(file=out, force_terminal=True, color_system="standard", no_color=False),
+        with (
+            patch(
+                "shrinkray.__main__.console",
+                Console(file=out, force_terminal=True, color_system="standard", no_color=False),
+            ),
+            # the swap's row rewrite probes the file (issue #780)
+            patch("shrinkray.service._record_swapped_in_file"),
         ):
             _swap_into_place(self.connection, self.source, self.output)
         return out.getvalue()

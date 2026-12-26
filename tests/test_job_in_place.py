@@ -49,6 +49,9 @@ class TestEncodeJobInPlace(unittest.TestCase):
         with (
             patch("shrinkray.engine.pipeline.encode_with_quality") as fake_encode,
             patch("shrinkray.service.record_quality_results") as fake_record,
+            # the swap's row rewrite probes the file (issue #780); this test is
+            # about the job flow, not the probe
+            patch("shrinkray.service._record_swapped_in_file"),
         ):
 
             def encode_and_write(movie, output, **kwargs):
@@ -96,6 +99,8 @@ class TestEncodeJobInPlace(unittest.TestCase):
         with (
             patch("shrinkray.engine.pipeline.encode_with_quality") as fake_encode,
             patch("shrinkray.service.record_quality_results") as fake_record,
+            # the swap's row rewrite probes the file (issue #780)
+            patch("shrinkray.service._record_swapped_in_file"),
         ):
 
             def encode_and_write(movie, output, **kwargs):

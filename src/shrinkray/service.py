@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from shrinkray import db
-from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET
+from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET, load_config
 from shrinkray.db import MovieRecord
 from shrinkray.engine.identity import (
     PROBE_GRAMMAR_PREFIX as _PROBE_GRAMMAR_PREFIX,
@@ -32,7 +32,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
-from shrinkray.engine.scan import human_size
+from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
@@ -214,6 +214,12 @@ def swap_encode_into_place(
             size_before,
             size_after,
         )
+        try:
+            _record_swapped_in_file(connection, source)
+        except (OSError, sqlite3.Error) as e:
+            # a failed probe or write (a full disk, a locked db) costs the
+            # row's freshness, never the completed swap (issue #780)
+            log_error(f"Recording '{source.name}' after the swap failed: {e}")
     output.unlink(missing_ok=True)
     return SwapOutcome(
         replaced=True,
@@ -221,6 +227,41 @@ def swap_encode_into_place(
         size_before=size_before,
         size_after=size_after,
     )
+
+
+def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> None:
+    """Rewrites the files row for the file a swap just replaced (issue #780).
+
+    The row still describes the ORIGINAL - its mtime, size and probe - so a
+    running watcher re-queues the output as a new file and a scan would take
+    the original's metadata from its cache. The row is re-probed the way the
+    scan records it; the swap knows the file is settled (the artifact was
+    verified and placed), and a freshly written file would otherwise be
+    catalogued from the stat alone. The name and category stay the ones the
+    row carries, because the swap does not know the scan root. How long they
+    stay depends on the row: a later scan takes one with a `duration_raw` from
+    its cache while the file is unchanged, and re-probes one without (a
+    Matroska file, as a rule) every time (`db.is_unchanged`), which sets both
+    from that scan's root.
+
+    Args:
+        connection: The database connection.
+        source: The library file the output replaced.
+    """
+    movie = source.resolve()
+    data, error = process_movie(movie, movie.parent.parent, load_config(), settled=True)
+    if data is None:
+        log_error(f"Recording '{movie.name}' after the swap failed: {error}")
+        return
+    with db.shared_write(connection):
+        row = connection.execute(
+            "SELECT name, category FROM files WHERE path = ?", (str(movie),)
+        ).fetchone()
+        if row is not None:
+            # the swap changed the file's bytes, not its place in the catalog
+            data["name"] = row["name"] or data["name"]
+            data["category"] = row["category"] or data["category"]
+        db.upsert_file(connection, movie_record_from_data(movie, data))
 
 
 def _encode_discarded(

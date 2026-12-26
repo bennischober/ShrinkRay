@@ -8,6 +8,7 @@ and scans, and the app hands it the enqueue seam.
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
@@ -17,6 +18,8 @@ from unittest import mock
 from shrinkray import db
 from shrinkray.engine import watch as watch_mod
 from shrinkray.engine.plan import QualityResult
+from shrinkray.server import app as app_module
+from shrinkray.server import jobs as jobs_mod
 
 
 def _isolated_lock(stack: ExitStack, tmp) -> None:
@@ -42,12 +45,95 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
                 size=self.movie.stat().st_size,
                 name="one",
                 category="movies",
+                # the probe metadata a DECIDED row carries: a stat-only row
+                # is no decision (issue #738) and is not the watcher's memory
+                # (issue #780)
+                codec="h264",
+                duration="00:01:00",
+                duration_raw=60.0,
             ),
         )
 
     def tearDown(self) -> None:
         self.connection.close()
         self.tmp.cleanup()
+
+    def test_a_probed_mkv_row_is_remembered_even_with_no_duration_raw(self) -> None:
+        """Issue #780 final-wave finding: a real probed Matroska file carries
+        the duration tag and no frame-count tags, so `get_raw_duration`
+        returns None for it. `duration_raw` therefore cannot tell a decided
+        row from the #738 stat-only row - the probe's `codec` does."""
+        mkv = self.root / "real.mkv"
+        mkv.write_bytes(b"x" * 64)
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=mkv,
+                mtime=mkv.stat().st_mtime,
+                size=mkv.stat().st_size,
+                name="real",
+                category="movies",
+                codec="h264",
+                duration="00:01:31",
+                duration_raw=None,
+            ),
+        )
+        known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertIn(watch_mod._identity(mkv), known)
+        candidates = watch_mod.find_new_movies(self.root, [".mkv"], known)
+        self.assertNotIn(mkv, candidates)
+
+    def test_a_stat_only_row_is_no_decision_to_remember(self) -> None:
+        """Issue #780 round 1: the #738 stat-only row (no duration) a scan
+        writes for a file a copy is still writing must not hide the file
+        from the watcher once it has settled - `db.is_unchanged` does not
+        accept that row either."""
+        young = self.root / "young.mkv"
+        young.write_bytes(b"x" * 64)
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=young,
+                mtime=young.stat().st_mtime,
+                size=young.stat().st_size,
+                name="young",
+                category="movies",
+            ),
+        )
+        known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertNotIn(watch_mod._identity(young), known)
+        self.assertIn(watch_mod._identity(self.movie), known)
+        found = watch_mod.find_new_movies(self.root, [".mkv"], known)
+        self.assertEqual(found, [young])
+
+    def test_a_row_that_cannot_be_resolved_is_skipped(self) -> None:
+        """Issue #780 round 3: on Python 3.10-3.12 a symlink loop raises
+        RuntimeError from Path.resolve(); the watcher's memory skips that row
+        instead of crashing the pass."""
+        looped = self.root / "looped"
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=looped,
+                mtime=1.0,
+                size=1,
+                name="looped",
+                category="movies",
+                codec="h264",
+                duration="00:00:10",
+                duration_raw=10.0,
+            ),
+        )
+        real = Path.resolve
+
+        def resolve(path, strict=False):
+            if path.name == "looped":
+                raise RuntimeError("Symlink loop from 'looped'")
+            return real(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertEqual(known, {watch_mod._identity(self.movie)})
 
     def test_a_scanned_file_is_not_a_candidate_after_a_restart(self) -> None:
         """The database is the memory: a restart does not re-probe.
@@ -195,6 +281,929 @@ class TestWatcherSubmitsToTheQueue(unittest.TestCase):
                     submit=lambda movie: (submitted.append(movie), True)[1],
                 )
         self.assertEqual(submitted, [])
+
+
+class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
+    """Issue #780: a file a queued or running folder job covers is not queued again.
+
+    On first start the boot backlog queues scan, plan and encode over the
+    roots while the watcher independently queued one encode job per discovered
+    file, so every file ran twice. A RUNNING job covers only the files it
+    listed at its start, so a file arriving mid-run must be queued by the
+    watcher exactly once (invariant 9).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve() / "library"
+        self.root.mkdir()
+        self.state = app_module.AppState(Path(self.tmp.name).resolve() / "metadata.db")
+        self.addCleanup(self.state.shutdown)
+
+    def _movie(self, category: str) -> Path:
+        movie = self.root / category / "movie.mkv"
+        movie.parent.mkdir(parents=True, exist_ok=True)
+        movie.write_bytes(b"x" * 100)
+        old = time.time() - 3600
+        os.utime(movie, (old, old))
+        return movie
+
+    def _write(self, movie: Path, content: bytes) -> None:
+        """New content whose last write is long past."""
+        movie.write_bytes(content)
+        old = time.time() - 3600
+        os.utime(movie, (old, old))
+
+    def _watch_submit(self, output_dir: Path | None = None):
+        """The submit seam start_watch hands the watch loop, with watch()
+        faked away so no loop runs in the background."""
+        captured: dict = {}
+
+        def fake_watch(roots, output, **kwargs):
+            captured["submit"] = kwargs["submit"]
+
+        with mock.patch.object(watch_mod, "watch", side_effect=fake_watch):
+            app_module.start_watch(self.state, [self.root], output_dir)
+        thread = self.state.watch_thread
+        assert thread is not None
+        thread.join(timeout=10.0)
+        return captured["submit"]
+
+    def _watch_pass(self, submit, output_dir: Path | None = None) -> None:
+        """One real pass of the watch loop over the library; the scan's probe
+        is faked (the temp files are not videos)."""
+        from tests.test_watch import _watch_scan_data
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+            mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                output_dir,
+                once=True,
+                db_file=self.state.db_file,
+                submit=submit,
+            )
+
+    def _watcher_jobs(self) -> list:
+        return [job for job in self.state.queue.queued_jobs() if job.payload.get("watcher")]
+
+    def test_a_fresh_start_queues_the_backlog_once_with_no_file_beside_it(self) -> None:
+        """Acceptance (1): on a fresh database with a small library the queued
+        list is the backlog's three jobs and no per-file job."""
+        self._movie("Alpha")
+        self._movie("Beta")
+        self.assertEqual(
+            app_module.auto_backlog(self.state, [self.root], enabled=True),
+            ["scan", "plan", "encode"],
+        )
+        self._watch_pass(self._watch_submit())
+        queued = self.state.queue.queued_jobs()
+        self.assertEqual(
+            [(job.kind.value, job.payload["paths"]) for job in queued],
+            [
+                ("scan", [str(self.root)]),
+                ("plan", [str(self.root)]),
+                ("encode", [str(self.root)]),
+            ],
+        )
+
+    def test_a_file_arriving_while_a_folder_job_runs_is_queued_exactly_once(self) -> None:
+        """Acceptance (4): a running folder job made its movie list at its
+        start, so the watcher queues a file that is not in it once."""
+        folder = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self.assertIs(self.state.queue.take_next(), folder)
+        self.state.queue.take_on(folder.id, [])
+        movie = self._movie("Arrival")
+        self._watch_pass(self._watch_submit())
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual(len(watcher_jobs), 1, watcher_jobs)
+        self.assertEqual(watcher_jobs[0].kind, jobs_mod.JobKind.ENCODE)
+        self.assertEqual(watcher_jobs[0].payload["paths"], [str(movie)])
+
+    def _run_folder_job(self, during, payload: dict | None = None) -> None:
+        """Runs a folder encode job on the worker and calls `during` while the
+        job works on its files, with every decision faked to a skip."""
+        job = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload=payload or {"paths": [str(self.root)], "quality": True},
+            )
+        )
+        taken = self.state.queue.take_next()
+        assert taken is not None
+        self.assertEqual(taken.id, job.id)
+        called: list = []
+
+        def hold(connection, cancel, progress, movie):
+            if not called:
+                called.append(movie)
+                during()
+            cancel.set()
+
+        from tests.test_watch import _watch_scan_data
+
+        with (
+            mock.patch.object(jobs_mod, "_hold_while_paused", side_effect=hold),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            self.state.worker._execute(taken)
+        self.assertEqual(len(called), 1, "the job never reached a file")
+
+    def test_a_running_folder_job_covers_the_files_it_listed(self) -> None:
+        """Acceptance (1), "queued or running": the watcher first looks while
+        the job already runs (it was paused, or the encode window opened), and
+        queues neither file the job took on."""
+        self._movie("Alpha")
+        self._movie("Beta")
+
+        def during() -> None:
+            # a watcher that started before the job's scan wrote its rows: a
+            # fresh start would know both files from the table
+            with mock.patch.object(watch_mod, "_known_identities_from_db", return_value=set()):
+                self._watch_pass(self._watch_submit())
+
+        self._run_folder_job(during)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_running_folder_job_does_not_cover_what_came_after_its_list(self) -> None:
+        """A file that arrived after the running job listed its files, or
+        changed after the job reached it, is queued: the job never reads it,
+        or has read it already."""
+        changed = self._movie("Alpha")
+        self._movie("Beta")
+        arrived: list[Path] = []
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            if movie == changed:
+                self._write(changed, b"y" * 140)
+                arrived.append(self._movie("Gamma"))
+                self._watch_pass(self._watch_submit())
+
+        self._run_next_job(decide)
+        self.assertEqual(self._queued_files(), sorted([str(changed), str(arrived[0])]))
+
+    def test_a_listed_file_that_settles_or_changes_before_its_turn_is_decided_once(self) -> None:
+        """The job judges a file when it reaches it. One that was still being
+        written when the job listed it is whole by then, so the job decides
+        it, and the watcher queues nothing beside it."""
+        alpha = self._movie("Alpha")
+        young, growing = self._movie("Young"), self._movie("Zeta")
+        written = time.time() - 10
+        os.utime(young, (written, written))
+        os.utime(growing, (written, written))
+        self._folder_job()
+        decided: list[Path] = []
+
+        def decide(movie: Path) -> None:
+            decided.append(movie)
+            if movie == alpha:
+                # the quiet window passes while the job is at the first file
+                old = time.time() - 3600
+                os.utime(young, (old, old))
+                self._write(growing, b"y" * 140)
+                self._watch_pass(submit)
+
+        submit = self._watch_submit()
+        self._run_next_job(decide)
+        self._watch_pass(submit)
+        self.assertEqual(decided, [alpha, young, growing])
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_file_the_running_job_found_unfinished_is_queued(self) -> None:
+        """The job skips a file that is still being written when it reaches it
+        and says a later pass decides it, so that pass must queue it, also
+        while the job is still at work."""
+        young = self._movie("Alpha")
+        self._movie("Beta")
+        written = time.time() - 10
+        os.utime(young, (written, written))
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            self.assertNotEqual(movie, young)
+            # the quiet window has passed since: same mtime, same size
+            with mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0):
+                self._watch_pass(self._watch_submit())
+
+        self._run_next_job(decide)
+        self.assertEqual(self._queued_files(), [str(young)])
+
+    def test_a_file_first_seen_after_its_job_decided_it_is_not_queued(self) -> None:
+        """The watcher's first pass over a large library can come to a file
+        after the folder job has decided it, during the job or after it."""
+        alpha, beta = self._movie("Alpha"), self._movie("Beta")
+        self._folder_job()
+        submit = self._watch_submit()
+        during: list[list] = []
+
+        def decide(movie: Path) -> None:
+            if movie == beta:
+                submit(alpha)
+                during.append(self._watcher_jobs())
+
+        self._run_next_job(decide)
+        self.assertEqual(during, [[]])
+        self.assertTrue(submit(alpha))
+        self.assertTrue(submit(beta))
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_the_cover_check_does_not_walk_the_queue(self) -> None:
+        """A first start without the backlog queues one job per file: a check
+        that reads every waiting job takes quadratic time in the library."""
+        submit = self._watch_submit()
+        real = Path.resolve
+        resolved: list[Path] = []
+
+        def resolve(path, strict=False):
+            resolved.append(path)
+            return real(path, strict=strict)
+
+        def cost(movie: Path) -> int:
+            resolved.clear()
+            with (
+                mock.patch.object(Path, "resolve", resolve),
+                mock.patch.object(self.state.queue, "queued_jobs", side_effect=AssertionError),
+            ):
+                self.assertTrue(submit(movie))
+            return len(resolved)
+
+        first = cost(self._movie("First"))
+        for number in range(20):
+            submit(self._movie(f"Other{number}"))
+        self.assertEqual(cost(self._movie("Last")), first)
+
+    def test_an_ended_job_covers_nothing(self) -> None:
+        """Every way a job ends takes it out of the cover check."""
+        movie = self._movie("Alpha")
+        queue = self.state.queue
+        for end in (
+            lambda job: queue.finish(job, {}),
+            lambda job: queue.fail(job, "error"),
+            queue.mark_cancelled,
+            queue.mark_interrupted,
+            lambda job: queue.cancel(job.id),
+        ):
+            job = self._folder_job(movie, self.root)
+            self.assertEqual(queue.encodes_over(movie), [job, job])
+            end(job)
+            self.assertEqual(queue.encodes_over(movie), [])
+            self.assertEqual((queue._encodes_by_path, queue._encode_paths), ({}, {}))
+
+    def test_a_queued_job_from_before_a_restart_covers_its_files(self) -> None:
+        movie = self._movie("Alpha")
+        folder = self._folder_job()
+        restarted = jobs_mod.JobQueue(self.state.connection)
+        self.assertEqual([job.id for job in restarted.encodes_over(movie)], [folder.id])
+
+    def _folder_job(self, *paths: Path) -> jobs_mod.Job:
+        return self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(path) for path in paths or (self.root,)], "quality": True},
+            )
+        )
+
+    def _run_next_job(self, decide) -> None:
+        """Runs the next queued job on the worker; `decide(movie)` stands in
+        for the decision, and an ordinary return is a file it skips."""
+        from tests.test_watch import _watch_scan_data
+
+        def fake_decide(movie, **kwargs):
+            decide(movie)
+            raise RuntimeError("unreadable")
+
+        taken = self.state.queue.take_next()
+        assert taken is not None
+        with (
+            mock.patch("shrinkray.engine.plan.decide_quality", side_effect=fake_decide),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            self.state.worker._execute(taken)
+
+    def _watch_passes(self, *between) -> list[Path]:
+        """One watcher that stays up: a pass, then each step followed by a
+        pass. Returns the files it scanned."""
+        from tests.test_watch import _watch_scan_data
+
+        submit = self._watch_submit()
+        steps = list(between)
+        scanned: list[Path] = []
+        stop = threading.Event()
+
+        def step(seconds, stop_event, waiter=None):
+            if steps:
+                steps.pop(0)()
+            else:
+                stop.set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            scanned.append(filename)
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=step),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root], None, stop_event=stop, db_file=self.state.db_file, submit=submit
+            )
+        return scanned
+
+    def _queued_files(self) -> list[str]:
+        return sorted(job.payload["paths"][0] for job in self._watcher_jobs())
+
+    def test_the_files_a_failed_folder_job_did_not_decide_are_queued(self) -> None:
+        """A folder job that one file ends leaves the rest undecided: the
+        watcher queues that file and the ones behind it, each once, and not
+        the one the job was through with."""
+        self._movie("Alpha")
+        beta, gamma = self._movie("Beta"), self._movie("Gamma")
+        folder = self._folder_job()
+
+        def decide(movie: Path) -> None:
+            if movie == beta:
+                raise ValueError("unexpected")
+
+        scanned = self._watch_passes(
+            lambda: self.assertEqual(self._watcher_jobs(), []),
+            lambda: self._run_next_job(decide),
+            lambda: None,
+        )
+        job = self.state.queue.get(folder.id)
+        assert job is not None
+        self.assertEqual(job.state, jobs_mod.JobState.FAILED)
+        self.assertEqual(self._queued_files(), [str(beta), str(gamma)])
+        self.assertEqual(len(scanned), 3, "a covered file was probed again")
+
+    def test_the_files_a_full_disk_kept_from_the_folder_job_are_queued(self) -> None:
+        from shrinkray.tools.process import Cancelled
+
+        alpha, beta = self._movie("Alpha"), self._movie("Beta")
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            raise Cancelled("disk full")
+
+        self._watch_passes(lambda: self._run_next_job(decide))
+        self.assertEqual(self._queued_files(), [str(alpha), str(beta)])
+
+    def test_no_job_follows_a_folder_job_that_decided_its_files(self) -> None:
+        self._movie("Alpha")
+        self._movie("Beta")
+        self._folder_job()
+        self._watch_passes(lambda: self._run_next_job(lambda movie: None), lambda: None)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_the_watcher_does_not_resume_a_folder_job_the_operator_cancelled(self) -> None:
+        """An operator cancel is never resumed: not of a queued job, and not
+        of a running one with files left."""
+        self._movie("Alpha")
+        self._movie("Beta")
+        queued = self._folder_job()
+        assert queued.id is not None
+        queued_id = queued.id
+        self._watch_passes(lambda: self.assertTrue(self.state.queue.cancel(queued_id)))
+        self.assertEqual(self._watcher_jobs(), [])
+
+        running = self._folder_job()
+        assert running.id is not None
+        running_id = running.id
+        with mock.patch.object(watch_mod, "_known_identities_from_db", return_value=set()):
+            self._watch_passes(
+                lambda: self._run_next_job(
+                    lambda movie: self.assertTrue(self.state.queue.cancel(running_id))
+                )
+            )
+        job = self.state.queue.get(running_id)
+        assert job is not None
+        self.assertEqual(job.state, jobs_mod.JobState.CANCELLED)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_file_that_changes_after_its_folder_job_was_cancelled_is_queued(self) -> None:
+        movie = self._movie("Alpha")
+        folder = self._folder_job()
+        assert folder.id is not None
+        folder_id = folder.id
+
+        def change() -> None:
+            movie.write_bytes(b"y" * 140)
+            old = time.time() - 3600
+            os.utime(movie, (old, old))
+
+        self._watch_passes(lambda: self.assertTrue(self.state.queue.cancel(folder_id)), change)
+        self.assertEqual(self._queued_files(), [str(movie)])
+
+    def test_a_job_over_two_folders_covers_the_second_while_it_probes_the_first(self) -> None:
+        """Probing the first folder can take hours; the job's list holds the
+        files of both before it starts."""
+        self._movie("Alpha")
+        second = self._movie("Beta")
+        self._folder_job(self.root / "Alpha", self.root / "Beta")
+        listed: list[bool] = []
+        from shrinkray.engine import scan as scan_mod
+
+        real_scan = scan_mod.scan_movies
+
+        def probing(path, *args, **kwargs):
+            running = self.state.queue.queued_jobs()[0]
+            listed.append(self.state.queue._taken_on[0] == running.id)
+            listed.append(
+                app_module._covering_encode_job(
+                    self.state.queue, second, watch_mod._identity(second)
+                )
+                == running.id
+            )
+            arrived = self._movie(f"Beta/{path.name}-arrived")
+            listed.append(
+                app_module._covering_encode_job(
+                    self.state.queue, arrived, watch_mod._identity(arrived)
+                )
+                is None
+            )
+            return real_scan(path, *args, **kwargs)
+
+        with mock.patch.object(scan_mod, "scan_movies", side_effect=probing):
+            self._run_next_job(lambda movie: None)
+        self.assertEqual(listed, [True] * 6)
+
+    def test_a_job_that_is_still_listing_covers_what_its_paths_hold(self) -> None:
+        """The walk of a large library takes a while, and until it ends the
+        job has no list; the watcher waits for it instead of queuing."""
+        self._movie("Alpha")
+        self._folder_job()
+        self.assertIsNotNone(self.state.queue.take_next())
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_queued_encode_over_the_folder_covers_a_nested_file(self) -> None:
+        """The folder job's `paths` key names its root; a file below that root
+        is covered."""
+        self._movie("Alpha")
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_queued_encode_naming_the_file_covers_it(self) -> None:
+        movie = self._movie("Alpha")
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(movie)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_queued_encode_over_another_folder_does_not_cover_the_file(self) -> None:
+        movie = self._movie("Alpha")
+        other = Path(self.tmp.name).resolve() / "other"
+        other.mkdir()
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(other)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(movie)]])
+
+    def test_a_queued_scan_does_not_stand_in_for_the_encode(self) -> None:
+        """A scan (or plan) over the root catalogs the file but encodes
+        nothing, so the watcher still queues its encode."""
+        movie = self._movie("Alpha")
+        self.state.queue.enqueue(
+            jobs_mod.Job(kind=jobs_mod.JobKind.SCAN, payload={"paths": [str(self.root)]})
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(movie)]])
+
+    def test_a_symlinked_movie_whose_target_is_outside_the_root_is_covered(self) -> None:
+        """Issue #780 round 1: the queued folder job's scan resolves a library
+        symlink to its target, so the file is the job's - even when the target
+        lies outside every watched root."""
+        self._movie("Alpha")
+        elsewhere = Path(self.tmp.name).resolve() / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "movie.mkv"
+        target.write_bytes(b"x" * 100)
+        old = time.time() - 3600
+        os.utime(target, (old, old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def _symlink_movie_outside_the_root(self) -> Path:
+        elsewhere = Path(self.tmp.name).resolve() / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "movie.mkv"
+        target.write_bytes(b"x" * 100)
+        old = time.time() - 3600
+        os.utime(target, (old, old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+        return link
+
+    def test_a_symlink_is_not_covered_by_a_queued_job_writing_to_an_output_folder(self) -> None:
+        """Issue #780 round 2: with an output folder the folder job's scan
+        resolves a library symlink to its target outside the library root,
+        which the mirrored layout refuses - the folder job skips that file,
+        so the watcher's own per-file job must be queued for it."""
+        link = self._symlink_movie_outside_the_root()
+        out = Path(self.tmp.name).resolve() / "out"
+        out.mkdir()
+        self.state.queue.output_folder = out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.root)],
+                    "quality": True,
+                    "output_dir": str(out),
+                },
+            )
+        )
+        self._watch_pass(self._watch_submit(out), out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(link)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(out))
+
+    def test_a_job_with_a_stale_output_folder_covers_nothing(self) -> None:
+        """Issue #780 round 2: a restored queued encode keeps the output
+        folder it was queued with, and a start whose folder differs refuses
+        it (`_stale_output_folder`) - the job skips every file, so the
+        watcher still queues the file with this start's setting."""
+        movie = self._movie("Alpha")
+        old_out = Path(self.tmp.name).resolve() / "oldout"
+        new_out = Path(self.tmp.name).resolve() / "newout"
+        old_out.mkdir()
+        new_out.mkdir()
+        self.state.queue.output_folder = new_out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.root)],
+                    "quality": True,
+                    "output_dir": str(old_out),
+                },
+            )
+        )
+        self._watch_pass(self._watch_submit(new_out), new_out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(movie)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(new_out))
+
+    def test_an_in_place_job_queued_before_the_output_folder_was_set_covers_nothing(self) -> None:
+        """Issue #780 round 2: an in-place job is refused when this start
+        writes to an output folder ("a writable library would otherwise be
+        swapped although the operator asked to leave it alone") - it covers
+        nothing, and the watcher queues the file with the output folder."""
+        movie = self._movie("Alpha")
+        out = Path(self.tmp.name).resolve() / "out"
+        out.mkdir()
+        self.state.queue.output_folder = out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit(out), out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(movie)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(out))
+
+    def test_a_queued_job_path_that_cannot_be_resolved_is_skipped(self) -> None:
+        """Issue #780 round 3: a payload path whose resolve() raises (a
+        symlink loop before Python 3.13) is skipped, not crashing the pass."""
+        self._movie("Alpha")
+        real = Path.resolve
+
+        def resolve(path, strict=False):
+            if path.name == "looped":
+                raise RuntimeError("Symlink loop from 'looped'")
+            return real(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            self.state.queue.enqueue(
+                jobs_mod.Job(
+                    kind=jobs_mod.JobKind.ENCODE,
+                    payload={
+                        "paths": [str(self.root / "looped"), str(self.root)],
+                        "quality": True,
+                    },
+                )
+            )
+            self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_the_watchers_roots_key_does_not_cover_the_whole_folder(self) -> None:
+        """A queued one-file job carries the watched roots in `roots` (issue
+        #775); reading that key would hold back every new file forever."""
+        first = self._movie("Alpha")
+        second = self._movie("Beta")
+        seeded = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(first)],
+                    "quality": True,
+                    "watcher": True,
+                    "roots": [str(self.root)],
+                },
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        new = [job for job in self._watcher_jobs() if job.id != seeded.id]
+        self.assertEqual([job.payload["paths"] for job in new], [[str(second)]])
+
+
+class TestARunningWatcherSeesASwappedFilesNewIdentity(unittest.TestCase):
+    """Acceptance (2): the watcher's `known` set is seeded from the files
+    table once at start; a swap writes the output's identity into that table,
+    and the running watcher sees it on its next pass as a union - never a
+    replacement, the set also holds identities that never reach the table."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve() / "library"
+        self.root.mkdir()
+        self.db_file = Path(self.tmp.name).resolve() / "metadata.db"
+        self.connection = db.connect(self.db_file)
+        self.addCleanup(self.connection.close)
+
+    def test_no_job_follows_a_swap_the_watcher_lived_through(self) -> None:
+        from shrinkray import service
+        from tests.test_watch import _watch_scan_data
+
+        movie = self.root / "Filme" / "movie.mkv"
+        movie.parent.mkdir()
+        movie.write_bytes(b"x" * 200)
+        old = time.time() - 3600
+        os.utime(movie, (old, old))
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=movie.stat().st_size,
+                name="movie",
+                category="Filme",
+                codec="h264",
+                duration="00:01:00",
+                duration_raw=60.0,
+            ),
+        )
+        submitted: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 1:
+                # the swap lands while the watcher sleeps between two passes
+                encoded = Path(self.tmp.name).resolve() / "encoded.mkv"
+                encoded.write_bytes(b"y" * 50)
+                outcome = service.swap_encode_into_place(self.connection, movie, encoded)
+                self.assertTrue(outcome.replaced)
+            else:
+                (stop_event or stop).set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+            mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0),
+            mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: (submitted.append(candidate), True)[1],
+            )
+        self.assertEqual(len(waits), 2, waits)
+        self.assertEqual(submitted, [], "a swap's output was queued again")
+
+    def test_a_file_another_run_scanned_is_still_queued(self) -> None:
+        """A scan is no decision: a `plan --db` or `encode --db` run catalogs
+        a file while the watcher holds back (paused, or outside the encode
+        window). The log says "Files stay eligible", so the next pass queues
+        the file - only a swap's own output is known from its row."""
+        from tests.test_watch import _watch_scan_data
+
+        movie = self.root / "Filme" / "arrival.mkv"
+        movie.parent.mkdir()
+        submitted: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 1:
+                movie.write_bytes(b"x" * 100)
+                old = time.time() - 3600
+                os.utime(movie, (old, old))
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=movie,
+                        mtime=movie.stat().st_mtime,
+                        size=movie.stat().st_size,
+                        name="arrival",
+                        category="Filme",
+                        codec="h264",
+                        duration="00:01:00",
+                        duration_raw=60.0,
+                    ),
+                )
+            else:
+                (stop_event or stop).set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: (submitted.append(candidate), True)[1],
+            )
+        self.assertEqual(submitted, [movie], "a scanned file was taken for a decided one")
+
+    def test_a_stat_only_row_does_not_hide_the_file_once_it_settles(self) -> None:
+        """Issue #780 round 1: pass 1 sees the file young (the witness keeps it
+        out of `known`); a connection-backed scan writes the #738 stat-only
+        row meanwhile; once the file settles, pass 2 must decide it - the row
+        is no decision and must not enter `known`."""
+        from tests.test_watch import _watch_scan_data
+
+        movie = self.root / "Filme" / "young.mkv"
+        movie.parent.mkdir()
+        movie.write_bytes(b"x" * 100)
+        submitted: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 1:
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=movie,
+                        mtime=movie.stat().st_mtime,
+                        size=movie.stat().st_size,
+                        name="young",
+                        category="Filme",
+                    ),
+                )
+                # the clock moves on: the same mtime+size now count as settled
+                watch_mod.STABLE_MIN_AGE = 0.0
+            else:
+                (stop_event or stop).set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+            mock.patch.object(watch_mod, "STABLE_MIN_AGE", 60.0),
+            mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: (submitted.append(candidate), True)[1],
+            )
+        self.assertEqual(len(waits), 2, waits)
+        self.assertEqual(
+            submitted, [movie], "a stat-only row hid the settled file from the watcher"
+        )
+
+    def test_a_file_the_database_never_saw_stays_known_across_passes(self) -> None:
+        """The per-pass refresh is a UNION, never a replacement: a file
+        decide() skipped (or a stalled download) never reaches the files
+        table, and a replacement would re-decide and re-log it every pass."""
+        movie = self.root / "Filme" / "short.mkv"
+        movie.parent.mkdir()
+        movie.write_bytes(b"x" * 20)
+        old = time.time() - 3600
+        os.utime(movie, (old, old))
+        decided: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 2:
+                (stop_event or stop).set()
+
+        def fake_decide(candidate, target_vmaf, encoder):
+            decided.append(candidate)
+            return "too short"
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "decide", side_effect=fake_decide),
+            mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0),
+            mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: True,
+            )
+        self.assertEqual(len(waits), 2, waits)
+        self.assertEqual(decided, [movie], "a skipped file the database never saw was re-decided")
 
 
 if __name__ == "__main__":

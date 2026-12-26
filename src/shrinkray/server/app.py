@@ -56,6 +56,7 @@ from shrinkray.server.jobs import (
     JobState,
     JobWorker,
     ProgressBus,
+    _stale_output_folder,
     merge_job_result,
     servable,
     utc_timestamp,
@@ -2659,6 +2660,46 @@ def _watch_output_folder() -> Path | None:
     return resolved
 
 
+def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | None:
+    """The queued or running encode job that decides this file (issue #780).
+
+    A QUEUED job lists its files when it starts, so it decides every file it
+    names or that lies below a folder it names, and so does a RUNNING one that
+    is still listing. Once the list is made, a file that arrived since, or
+    changed after the job had reached it, is the watcher's to queue
+    (invariant 9; `JobQueue.may_decide`). A job whose output setting this
+    start refuses (`_stale_output_folder`) skips every file and covers nothing.
+
+    A library symlink whose target lies outside every watched root is covered
+    through the path the walk found, but only by an in-place job: its scan
+    resolves the link and swaps into that target, whereas a job with an
+    output folder mirrors the library and refuses a target outside the root,
+    so such a file is left to the watcher's own per-file job.
+
+    Args:
+        queue (JobQueue): The app's job queue.
+        movie (Path): The file the watcher discovered.
+        identity (str): The file as it is now (`watch._identity`).
+
+    Returns:
+        int | None: The job's id, or None when no encode job covers the file.
+    """
+    target = movie.resolve()
+    jobs = queue.encodes_over(target)
+    direct = movie.parent.resolve() / movie.name
+    if direct != target:
+        jobs += [job for job in queue.encodes_over(direct) if not job.payload.get("output_dir")]
+    for job in jobs:
+        raw_output_dir = job.payload.get("output_dir")
+        job_output_dir = Path(raw_output_dir) if raw_output_dir else None
+        if _stale_output_folder(job_output_dir, queue) is not None:
+            continue
+        if job.state is JobState.RUNNING and not queue.may_decide(job.id, target, identity):
+            continue
+        return job.id
+    return None
+
+
 def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -> None:
     """Starts the watch loop as a daemon thread (the resident app's own work).
 
@@ -2678,8 +2719,11 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         return
     from shrinkray.config import refresh_config
     from shrinkray.engine.plan import QualityResult
-    from shrinkray.engine.watch import WatchSettings, watch
+    from shrinkray.engine.watch import WatchSettings, _identity, watch
     from shrinkray.service import record_quality_results
+
+    # covered files, each with the job last seen covering it (issue #780)
+    held: dict[str, int] = {}
 
     def record_watch_outcome(
         movie: Path, result: QualityResult, final_output: Path | None
@@ -2741,13 +2785,29 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         watched roots too: the payload names one file, and the job mirrors
         it below the roots' common folder and refuses a target inside any
         of them (issue #775).
+
+        An encode job that already covers the file decides it, and nothing is
+        queued beside it (issue #780). False keeps the watcher asking until
+        that job has decided the file or has ended: a file it did not get to
+        is queued here then, unless the operator cancelled the job.
         """
+        try:
+            identity = _identity(movie)
+        except OSError:
+            return False  # it vanished: the next pass finds what is there
+        job_id = _covering_encode_job(state.queue, movie, identity)
+        if job_id is not None:
+            held[identity] = job_id
+            return False
+        if state.queue.is_settled(held.pop(identity, None), identity):
+            return True
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
         if output_dir is not None:
             payload["output_dir"] = str(output_dir)
             payload["roots"] = [str(root) for root in roots]
         state.queue.enqueue(Job(kind=JobKind.ENCODE, payload=payload))
+        log(f"Queued '{movie.name}' for the backlog.")
         return True
 
     def run_watch() -> None:

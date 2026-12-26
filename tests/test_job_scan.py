@@ -98,6 +98,47 @@ class TestCacheHitKeepsTheStoredHash(unittest.TestCase):
             scan_movies(self.root, Conf(), connection=self.connection, rescan=True, db_file=None)
         self.assertEqual(self._stored_hash(), "fresh-hash")
 
+    def test_a_cache_hit_keeps_the_stored_category_on_a_narrow_root(self) -> None:
+        """Issue #780 round 5: recomputing name and category from the scanned
+        root on a cache hit let a single-file or subfolder scan (`plan <file>
+        --db`) rewrite an unchanged row's category to Uncategorized or a
+        deeper folder. A cache hit keeps the stored words; the swap's
+        trade-off is that a category recorded from a narrower root stays
+        until the file is re-probed."""
+        from shrinkray.config import Conf
+        from shrinkray.engine.scan import scan_movies
+
+        movie = self.root / "Filme" / "Sub" / "movie.mkv"
+        movie.parent.mkdir(parents=True)
+        movie.write_bytes(b"x" * 64)
+        # the setUp fixture file has no row: this scan has one cached movie
+        self.movie.unlink()
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=movie.stat().st_size,
+                name="movie",
+                category="Filme",
+                duration="00:00:10",
+                duration_raw=10.0,
+            ),
+        )
+        # a single-file scan's root is the file's parent: get_category would
+        # say Uncategorized there, and a subfolder root would say the deeper
+        # folder - neither may rewrite the stored row on a cache hit
+        with patch("shrinkray.engine.scan.process_movie") as probe:
+            by_category, _files, errors = scan_movies(
+                movie.parent, Conf(), connection=self.connection, files=[movie], walked=False
+            )
+        probe.assert_not_called()
+        self.assertEqual(errors, [])
+        self.assertEqual([data["category"] for data in by_category["Filme"]], ["Filme"])
+        row = db.get_file_by_path(self.connection, movie)
+        self.assertEqual(row["category"], "Filme")
+        self.assertEqual(row["name"], "movie")
+
 
 class TestScanJobCategoryRoot(unittest.TestCase):
     """Issue #489: a single-file scan job RECORDS the category the watch path

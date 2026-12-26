@@ -235,27 +235,85 @@ def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
 def _known_identities_from_db(db_file: Path) -> set[str]:
     """Builds the watcher's change-tracking keys from the scanned library.
 
-    Every row in the files table records the mtime and size its scan decided
-    from, which is exactly the watcher's identity key - so the database, not
-    an in-process set, is the memory (issue #231). A restart seeds from here
-    and resumes; a file that changed since its scan is NOT in the set (its
-    mtime/size differ) and is re-decided, which is the contract's "a changed
-    file is a new question".
+    Every DECIDED row in the files table records the mtime and size its scan
+    decided from, which is exactly the watcher's identity key - so the
+    database, not an in-process set, is the memory (issue #231). A restart
+    seeds from here and resumes; a file that changed since its scan is NOT in
+    the set (its mtime/size differ) and is re-decided, which is the contract's
+    "a changed file is a new question". A stat-only row - the one the
+    completeness witness leaves for a file a copy is still writing (issue
+    #738), with no codec and no probe metadata (duration, fps, resolution) -
+    is no decision and is left out, so the watcher decides the file once it
+    has settled (issue #780). The marker is `codec`, not `duration_raw`: a
+    real probed Matroska file carries the duration tag and no frame-count
+    tags, so `get_raw_duration` returns None for it (issue #780 final-wave
+    finding).
 
     Args:
         db_file (Path): The sqlite database file (caller checked not-None).
 
     Returns:
-        set[str]: "path:mtime:size" keys, one per scanned file.
+        set[str]: "path:mtime:size" keys, one per decided file.
     """
     from shrinkray import db
 
     connection = db.connect(db_file)
     try:
-        rows = connection.execute("SELECT path, mtime, size FROM files").fetchall()
+        rows = connection.execute(
+            "SELECT path, mtime, size FROM files WHERE codec IS NOT NULL"
+        ).fetchall()
     finally:
         connection.close()
-    return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+    known: set[str] = set()
+    for row in rows:
+        try:
+            path = Path(row["path"]).resolve()
+        except (OSError, RuntimeError):
+            # a row whose folder cannot be resolved (a symlink loop raises
+            # RuntimeError before Python 3.13) holds no usable identity
+            continue
+        known.add(f"{path}:{row['mtime']}:{row['size']}")
+    return known
+
+
+def _swapped_identities_from_db(db_file: Path) -> set[str]:
+    """The identities of the files that a swap put into the library (issue #780).
+
+    What a running watcher adds to its memory on every pass. Only the swap's
+    own output: any other row says that a file was scanned, not that something
+    decides it. A `plan --db` or `encode --db` run writes such rows for files
+    the watcher holds back (paused, or outside the encode window), and taking
+    them for known would mean that nothing ever queues them.
+
+    Args:
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        set[str]: "path:mtime:size" keys, one per swapped-in file whose row
+            still describes the output (its size is the one the swap recorded).
+    """
+    from shrinkray import db
+
+    known: set[str] = set()
+    connection = db.connect(db_file)
+    try:
+        for swap in connection.execute(
+            "SELECT DISTINCT source_path, size_after FROM retained"
+        ).fetchall():
+            try:
+                path = Path(swap["source_path"]).resolve()
+            except (OSError, RuntimeError):
+                # a symlink loop raises RuntimeError before Python 3.13
+                continue
+            row = connection.execute(
+                "SELECT mtime, size FROM files WHERE path = ? AND size = ?",
+                (str(path), swap["size_after"]),
+            ).fetchone()
+            if row is not None:
+                known.add(f"{path}:{row['mtime']}:{row['size']}")
+    finally:
+        connection.close()
+    return known
 
 
 def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
@@ -1066,6 +1124,10 @@ def watch(
             import-linter contract), so the caller above passes this in - the
             resident app passes one closure, a stateless run passes None and
             records nothing, exactly as db_file=None does.
+        submit (Callable[[Path], bool] | None): Hands a scanned file to the job
+            queue (issue #231). True: the watcher is done with the file. False:
+            a job that covers the file has not decided it yet, so the next pass
+            asks again (issue #780). None: the watcher encodes itself.
     """
 
     # no provider: no language filter, the strict 1:1 behaviour the docstring
@@ -1104,6 +1166,9 @@ def watch(
         # instead of re-probing the whole library - the cost that made every
         # container restart burn hours of CPU on files it had already decided
         known = _known_identities_from_db(db_file)
+    # scanned files that wait for the job that covers them (issue #780): not
+    # known, because that job may end before it reaches them
+    covered: set[str] = set()
     lock_file = WATCH_LOCK_FILE
     sleep_interval = poll_interval
 
@@ -1236,11 +1301,24 @@ def watch(
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
+                if db_file is not None:
+                    # a swap (the job worker's, or a one-shot run's with this
+                    # database) gave its file a new identity: ShrinkRay's own
+                    # output is not a new arrival (issue #780)
+                    try:
+                        known |= _swapped_identities_from_db(db_file)
+                    except (OSError, sqlite3.Error) as e:
+                        log_error(
+                            f"Reading the swapped files' identities failed: {e}"
+                            " => retried next pass."
+                        )
                 candidates = [
                     (root, movie)
                     for root in roots
                     for movie in find_new_movies(root, extensions, known)
                 ]
+                # a covered file is asked about again, it is no new arrival
+                found_new = False
                 for movie_root, movie in candidates:
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
@@ -1255,6 +1333,7 @@ def watch(
                         # old code added it to `known` first and never looked
                         # at it again, starving every normal copy arrival)
                         log(f"'{movie.name}' is not stable yet (still copying?) => later.")
+                        found_new = True
                         continue
                     if stability.incomplete is not None:
                         # an old file that is still incomplete is a stalled
@@ -1268,6 +1347,7 @@ def watch(
                         )
                         with suppress(OSError):
                             known.add(_identity(movie))
+                        found_new = True
                         continue
                     # a manual encode, a pause, or the encode window can begin
                     # mid-pass: hold this file and the rest back; the next pass
@@ -1279,14 +1359,23 @@ def watch(
                     ):
                         break
                     try:
-                        known.add(_identity(movie))
+                        identity = _identity(movie)
                     except OSError:
                         # the file vanished mid-pass (issue #427): skip it
                         continue
+                    known.add(identity)
+                    if identity not in covered:
+                        found_new = True
 
                     if settings is not None:
                         current = settings()
-                    decision = decide(movie, current.target_vmaf, encoder)
+                    # a covered file passed this check, and its scan below, when
+                    # it was first seen; each probes the file
+                    decision = (
+                        "encode"
+                        if identity in covered
+                        else decide(movie, current.target_vmaf, encoder)
+                    )
                     if decision != "encode":
                         log(f"Skipping '{movie.name}': {decision}.")
                         if decision == TOO_SHORT:
@@ -1300,23 +1389,28 @@ def watch(
                         # - with db rows, job history, retry and verification
                         # all coming from the queue's own path. submit is the
                         # enqueue seam the layer contract requires (engine
-                        # cannot import server); False means the queue refused
-                        # (e.g. the same file is already queued) and the file
-                        # stays eligible for a later pass.
-                        if _scan_into_db(movie, movie_root, db_file):
+                        # cannot import server); False means that a job which
+                        # covers the file has not decided it yet, and the file
+                        # stays eligible: the next pass asks again.
+                        if identity in covered or _scan_into_db(movie, movie_root, db_file):
                             try:
-                                queued = submit(movie)
+                                done = submit(movie)
                             except sqlite3.Error as e:
                                 # the enqueue's database write failed (a read-only
                                 # or full db, issue #427): a per-file failure -
-                                # the file stays eligible, retried when the file changes
-                                log_error(
-                                    f"Queuing '{movie.name}' failed: {e}"
-                                    " => retried when the file changes."
-                                )
+                                # retried when the file changes, and a covered
+                                # file, which is asked about again anyway, next pass
+                                when = "when the file changes"
+                                if identity in covered:
+                                    known.discard(identity)
+                                    when = "next pass"
+                                log_error(f"Queuing '{movie.name}' failed: {e} => retried {when}.")
                                 continue
-                            if queued:
-                                log(f"Queued '{movie.name}' for the backlog.")
+                            if done:
+                                covered.discard(identity)
+                            else:
+                                known.discard(identity)
+                                covered.add(identity)
                             continue
                         # the scan failed (unreadable file): log and retry when
                         # the file changes - it is already in `known`, so a
@@ -1463,7 +1557,7 @@ def watch(
                         log_error(f"Encoding '{movie.name}' failed: {e} => the watcher continues.")
                         continue
 
-                sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
+                sleep_interval = next_poll_interval(sleep_interval, poll_interval, found_new)
                 if once:
                     return
                 _wait_or_stop(sleep_interval, stop_event, waiter=waiter)

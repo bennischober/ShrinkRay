@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_LIBRARY_VIEW,
   LIBRARY_PAGE_SIZE,
+  STATUS_WORDS,
   libraryStatus,
   libraryTotals,
   libraryViewHash,
@@ -76,10 +77,14 @@ describe('libraryStatus — one test per status', () => {
     expect(libraryStatus(movie(), ctx({ runningHere: true })).text).toBe('In progress…')
   })
 
-  it('a queued job on this path reads "Queued"', () => {
+  it('a queued job on this path reads "Waiting to be checked"', () => {
     const status = libraryStatus(movie(), ctx({ queuedHere: true }))
     expect(status.key).toBe('queued')
-    expect(status.text).toBe('Queued')
+    expect(status.text).toBe('Waiting to be checked')
+    // the title page's badge word and the sentence agree (issue #780 round 1)
+    expect(STATUS_WORDS.queued).toBe('Waiting to be checked')
+    const withPosition = libraryStatus(movie(), ctx({ queuedHere: true, queuedPosition: 2 }))
+    expect(withPosition.text.startsWith(STATUS_WORDS.queued)).toBe(true)
   })
 
   it('a missing file reads "Missing since <date>" (frozen clock)', () => {
