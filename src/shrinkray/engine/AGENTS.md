@@ -60,7 +60,8 @@ so stored SDR plans keep matching while historical `hdr=hable` plans never do.
 - Decision 0001 rule 5 (no function-level `shrinkray` imports) still has violations
   in `crop.py`, `pipeline.py`, `plan.py`, `scan.py`, `search.py` and `watch.py`;
   the rule asks any remaining one to carry a comment saying why, never "to avoid
-  a cycle" - in the tree only one does (`scan.py:474`, naming the reverse import).
+  a cycle" - among those six files only one does (`scan.py:474`, naming the reverse
+  import).
 
 ## ANTI-PATTERNS
 
