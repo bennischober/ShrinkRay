@@ -635,6 +635,12 @@ Example [config.json](config.json):
 > (issue #626), and finished files are not re-encoded either, because the database already
 > records them as done.
 >
+> On a first start the backlog and the watcher both queue the files they find, so the job list
+> shows a file twice for a while. Whichever job comes second finds the file already decided
+> (same size and modification time, current settings) and ends at once; its log line then reads
+> `0 encoded, 1 skipped (1 already decided), 0 failed`. A file whose earlier job failed or was
+> cancelled is decided by the later one (issue #780).
+>
 > A job a shutdown interrupted does not depend on this switch: every start re-queues the same
 > row before the worker starts and before the backlog is enqueued, with or without `app.auto_backlog` (issue #622). The row keeps its
 > id, so an interrupted scan -> plan -> encode chain runs in its original order, and the work

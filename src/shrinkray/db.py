@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -116,7 +116,10 @@ CREATE TABLE IF NOT EXISTS encodes (
     -- rides outcome_reason so the UI can say WHY nothing was reclaimed.
     outcome TEXT NOT NULL DEFAULT 'applied',
     outcome_reason TEXT,
-    encoded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    encoded_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- what a finished encode was made from and with (engine.plan.encode_fingerprint);
+    -- only the skip of an output that was not smaller names it
+    encode_fingerprint TEXT
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -535,6 +538,13 @@ MIGRATIONS = {
             missing_scans INTEGER NOT NULL DEFAULT 0
         )
         """,
+    ],
+    24: [
+        # an encode that did not shrink its file is the answer only for these
+        # bytes and the settings that shaped its output (issue #780). Older rows
+        # cannot name theirs: they stay NULL, and such a file is encoded once
+        # more, as before.
+        "ALTER TABLE encodes ADD COLUMN encode_fingerprint TEXT",
     ],
 }
 
@@ -1059,12 +1069,13 @@ def get_valid_plan(
         sample_seconds (float): The pending encode's sample length.
         crop_sample_count (int): The pending encode's crop sample count.
         vmaf_recipe (str): The pending encode's measurement recipe
-            (crop-independent part, issue #308). An empty string never
-            matches: a plan stored before the recipe existed is re-probed.
+            (crop-independent part, issue #308). A stored plan without one
+            never matches: it was stored before the recipe existed, or it is
+            the verdict of a gate, which measured nothing. The callers ask
+            about a file that has passed the gates, so such a verdict comes
+            from other settings (issue #780).
         min_saving_percent (int): The pending encode's minimum-saving
-            threshold (issue #316). Only measured plans carry it: a gate
-            skip never reached the size decision, so its verdict is
-            threshold-independent and stays reusable.
+            threshold (issue #316).
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -1077,7 +1088,7 @@ def get_valid_plan(
         FROM plans p JOIN files f ON f.id = p.file_id
         WHERE f.path = ?
         """,
-        (str(path),),
+        (str(path.resolve()),),
     ).fetchone()
     if row is None:
         return None
@@ -1097,18 +1108,9 @@ def get_valid_plan(
         or abs(row["sample_seconds"] - sample_seconds) > 0.01
         or int(row["crop_sample_count"]) != crop_sample_count
         or str(row["vmaf_statistic"]) != vmaf_statistic
-        # the recipe only matters when the plan MEASURED something: a gate skip
-        # (too short, resolution, size, codec) never ran a VMAF measurement, so
-        # its row carries '' and must stay reusable - requiring a recipe there
-        # would re-derive every gate skip on every run (issue #308's review).
-        or (row["achieved_vmaf"] is not None and str(row["vmaf_recipe"]) != vmaf_recipe)
-        # the threshold gates the size decision only (issue #316): a measured
-        # plan decided under another threshold is a different verdict; a gate
-        # skip never reached it and stays reusable under any threshold
-        or (
-            row["achieved_vmaf"] is not None
-            and int(row["min_saving_percent"]) != min_saving_percent
-        )
+        or not row["vmaf_recipe"]
+        or str(row["vmaf_recipe"]) != vmaf_recipe
+        or int(row["min_saving_percent"]) != min_saving_percent
     ):
         return None
     return cast("sqlite3.Row", row)
@@ -1216,11 +1218,11 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
 
 
 @contextlib.contextmanager
-def _failure_write(connection: sqlite3.Connection) -> Iterator[None]:
-    """Commits a write to the failure table, or rolls it back.
+def shared_write(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commits a write on a shared connection, or rolls it back.
 
-    The worker writes here while the routes and the watcher's enqueue use the
-    same connection, so the write holds their lock. A refused write must not
+    The worker writes through it while the routes and the watcher's enqueue use
+    the same connection, so the write holds their lock. A refused write must not
     leave its transaction open: it would keep the next read's snapshot, and every
     later write on the connection would fail at once, for as long as the server
     runs (issue #660).
@@ -1272,7 +1274,7 @@ def record_failure(
     if _storable(resolved) is None:
         log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
         return
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
             "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
@@ -1285,6 +1287,36 @@ def record_failure(
                 path_empty,
             ),
         )
+
+
+def _failure_paths(path: Path) -> tuple[str | None, str | None]:
+    """The paths a file's failure can stand under (see `clear_failure`).
+
+    Args:
+        path (Path): The movie file.
+
+    Returns:
+        tuple[str | None, str | None]: The target's path and the link's own;
+            None for a name the database cannot hold.
+    """
+    own = os.path.join(os.path.realpath(path.parent), path.name)
+    return _storable(os.path.realpath(path)), _storable(own)
+
+
+def _has_open_failure(connection: sqlite3.Connection, path: Path) -> bool:
+    """Whether the file's last failure is still open.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        bool: True when nothing has settled it.
+    """
+    row = connection.execute(
+        "SELECT 1 FROM failures WHERE path IN (?, ?)", _failure_paths(path)
+    ).fetchone()
+    return row is not None
 
 
 def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
@@ -1300,11 +1332,10 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
         planned (bool): Only a plan was made, which says nothing about an
             encode that failed.
     """
-    paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
-    with _failure_write(connection):
+    with shared_write(connection):
         settled = connection.execute(
             "SELECT id FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
-            (*map(_storable, paths), planned),
+            (*_failure_paths(path), planned),
         ).fetchall()
         # mostly none: a run over a finished library asks for every file, and a
         # DELETE takes the write lock for nothing
@@ -1320,7 +1351,7 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
         failure_id (int): The failure's id. Not the file's path, which can lead
             elsewhere by now.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
 
 
@@ -1336,7 +1367,7 @@ def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -
         connection (sqlite3.Connection): The database connection.
         roots (list[Path]): The watched folders, resolved.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         for row in connection.execute("SELECT id, path FROM failures").fetchall():
             if not any(_is_below(row["path"], str(root)) for root in roots):
                 connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
@@ -1394,6 +1425,7 @@ def add_encode(
     plan_created_at: str | None = None,
     outcome: str = "applied",
     outcome_reason: str | None = None,
+    encode_fingerprint: str | None = None,
 ) -> int:
     """Records an encode in the history table.
 
@@ -1430,6 +1462,8 @@ def add_encode(
         outcome_reason (str | None): Why the outcome is what it is - the
             decline's reason for a discarded attempt, the skip's reason for
             a skip marker.
+        encode_fingerprint (str | None): What the output was made from and
+            with (see add_skip).
 
     Returns:
         int: The encode id.
@@ -1443,9 +1477,9 @@ def add_encode(
             probe_count, probe_seconds, hdr, source_width, source_height,
             source_codec, source_bit_depth, source_duration, tool_versions,
             input_bitrate, output_bitrate, source_file, output_file, generation,
-            crf_source, plan_created_at, outcome, outcome_reason
+            crf_source, plan_created_at, outcome, outcome_reason, encode_fingerprint
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1477,6 +1511,7 @@ def add_encode(
             plan_created_at,
             outcome,
             outcome_reason,
+            encode_fingerprint,
         ),
     )
     connection.commit()
@@ -1555,6 +1590,7 @@ def add_skip(
     reason: str,
     chosen_crf: int | None = None,
     achieved_vmaf: float | None = None,
+    encode_fingerprint: str | None = None,
 ) -> int:
     """Records a skipped movie in the encode history.
 
@@ -1568,6 +1604,8 @@ def add_skip(
         reason (str): Why the movie was skipped, e.g. 'no size gain'.
         chosen_crf (int | None): The CRF used in the probe, if any.
         achieved_vmaf (float | None): The VMAF measured in the probe, if any.
+        encode_fingerprint (str | None): What the finished encode was made
+            from and with, when its size was the reason (issue #780).
 
     Returns:
         int: The encode row id.
@@ -1584,6 +1622,7 @@ def add_skip(
         achieved_vmaf=achieved_vmaf,
         outcome="skipped",
         outcome_reason=reason,
+        encode_fingerprint=encode_fingerprint,
     )
 
 
@@ -1616,6 +1655,80 @@ def get_latest_encode_output(connection: sqlite3.Connection, file_id: int) -> Pa
     if latest is None or latest["output_size"] <= 0 or not latest["output_file"]:
         return None
     return Path(latest["output_file"])
+
+
+# the reason of a skip that a finished encode showed, not the search before it
+OUTPUT_NOT_SMALLER = "output not smaller"
+
+
+def recorded_skip(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the skip that was decided last, when it is about the file's bytes.
+
+    The skip marker does not say about which size and modification time it was
+    decided; the stored plan does, when it names the same reason. A file with an
+    open failure is not decided: something went wrong since.
+
+    The skip holds for the settings it was made under; the caller checks them.
+    After a finished encode the plan says "encode", also a plan that is newer than
+    the skip: there the caller compares the row's `encode_fingerprint` with the
+    encode the plan asks for (issue #780).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        sqlite3.Row | None: The skip's encode row, or None when the file
+            changed, failed or was never skipped.
+
+    Raises:
+        OSError: When the file cannot be stat'ed.
+    """
+    row = get_file_by_path(connection, path.resolve())
+    latest = get_latest_encode(connection, int(row["id"])) if row is not None else None
+    if latest is None or latest["outcome"] != "skipped" or _has_open_failure(connection, path):
+        return None
+    found = path.stat()
+    plan = connection.execute(
+        "SELECT skipped_reason FROM plans WHERE file_id = ? AND input_mtime = ? AND input_size = ?",
+        (latest["file_id"], found.st_mtime, found.st_size),
+    ).fetchone()
+    if plan is None:
+        return None
+    reason = latest["outcome_reason"]
+    planned = None if reason == OUTPUT_NOT_SMALLER else reason
+    return latest if plan["skipped_reason"] == planned else None
+
+
+def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:
+    """Whether the file is an output that a swap put at its path (issue #780).
+
+    The ledger names the path and the output's size, and the file's row, which
+    the swap rewrote, its modification time. The row alone is not enough: any
+    scan writes one, also for a file that nothing has decided.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        bool: True when the file is that output, unchanged.
+
+    Raises:
+        OSError: When the file cannot be stat'ed.
+    """
+    resolved, own = _storable(str(path.resolve())), _storable(str(path))
+    if resolved is None or own is None:
+        return False  # the database holds no such name, so no swap recorded it
+    found = path.stat()
+    row = connection.execute(
+        """
+        SELECT 1 FROM files f JOIN retained r ON r.size_after = f.size
+        WHERE f.path = ? AND f.mtime = ? AND f.size = ? AND r.source_path IN (?, ?)
+        """,
+        (resolved, found.st_mtime, found.st_size, own, resolved),
+    ).fetchone()
+    return row is not None
 
 
 def latest_ancestry(

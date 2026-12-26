@@ -575,6 +575,8 @@ def process_movie(
     config: Conf,
     compute_hash: bool = False,
     db_file: Path | None = None,
+    *,
+    settled: bool = False,
 ) -> tuple[dict | None, str | None]:
     """Collects the metadata of a single movie file.
 
@@ -586,6 +588,9 @@ def process_movie(
         db_file (Path | None): The database file, read to project an existing
             timeline crop summary into the flag (issue #181). The expensive
             timeline pass is never run here.
+        settled (bool): The caller knows that the file is complete, although
+            it is younger than the completeness witness accepts: the output a
+            swap has just placed (issue #780).
 
     Returns:
         tuple: The movie data dictionary (or None on error) and an error
@@ -604,7 +609,7 @@ def process_movie(
     from shrinkray.engine.watch import check_stability
 
     try:
-        stability = check_stability(filename)
+        stability = None if settled else check_stability(filename)
     except OSError:
         # unreadable mid-scan (vanished, permission): the probe below reports
         # the real error, as it always has

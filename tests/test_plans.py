@@ -51,6 +51,7 @@ class TestPlans(unittest.TestCase):
             "crf_high": 32,
             "sample_count": 7,
             "sample_seconds": 5.0,
+            "vmaf_recipe": "vmaf=2;fmt=yuv420p;hdr=no",
         }
         args.update(overrides)
         return db.save_plan(self.connection, **args)
@@ -63,6 +64,7 @@ class TestPlans(unittest.TestCase):
             "crf_range": (14, 32),
             "sample_count": 7,
             "sample_seconds": 5.0,
+            "vmaf_recipe": "vmaf=2;fmt=yuv420p;hdr=no",
         }
         args.update(overrides)
         return db.get_valid_plan(self.connection, movie, **args)
