@@ -29,6 +29,7 @@ from shrinkray.engine.search import DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF, bise
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
+from shrinkray.tools import vmaf as tools_vmaf
 
 FIXTURES = Path(__file__).resolve().parents[1] / "ui" / "fixtures"
 SHAPE_FILE = FIXTURES / "server-shape.json"
@@ -124,9 +125,19 @@ class TestTheFixturesShape(unittest.TestCase):
                 duration=600.0,
             )
 
-        def encode(movie: Path, output: Path, **_: Any) -> QualityResult:
+        with (
+            patch("subprocess.run", return_value=SimpleNamespace(stdout=b"HandBrake 1.11.2\n")),
+            patch.object(
+                tools_vmaf, "detect_vmaf_style", return_value=tools_vmaf.VMAF_STYLE_MODERN
+            ),
+        ):
+            tool_versions = tools_vmaf._tool_versions("HandBrakeCLI")
+
+        def encode(movie: Path, output: Path, *, target_vmaf: float, **_: Any) -> QualityResult:
             output.write_bytes(b"y" * 8)
-            return self._result(movie, output=output)
+            return self._result(
+                movie, output=output, target_vmaf=target_vmaf, tool_versions=tool_versions
+            )
 
         job = self.state.queue.enqueue(
             jobs.Job(
@@ -194,6 +205,8 @@ class TestTheFixturesShape(unittest.TestCase):
         ).json()
         history = client.get("/api/movie", params={"path": str(self.media / "done.mkv")}).json()
         encodes = [row["encode"] for row in snapshot["library"] if row["encode"]]
+        # the encode this test ran: the earlier one has no tool versions
+        recorded = next(e for e in encodes if e["tool_versions"])
         # the applied swap, the earlier encode and the skip marker
         self.assertEqual({e["outcome"] for e in encodes}, {"applied", "skipped"})
 
@@ -205,6 +218,8 @@ class TestTheFixturesShape(unittest.TestCase):
             "failure": sorted(snapshot["failures"]["newest"][0]),
             "library": sorted(snapshot["library"][0]),
             "encode": sorted(encodes[0]),
+            # the form of two texts that the recorder writes
+            "encode_texts": {key: recorded[key] for key in ("preset", "tool_versions")},
             "retained": sorted(client.get("/api/retained").json()[0]),
             "movie": sorted(movie),
             "movie_file": sorted(movie["file"]),

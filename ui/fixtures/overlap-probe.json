@@ -497,7 +497,8 @@
         "stage": "decision",
         "step": 1,
         "steps": 7
-      }
+      },
+      "detail": "deciding Probe Titel (2020).mkv"
     },
     {
       "job_id": 8,
@@ -596,7 +597,8 @@
         "measured_at": "2026-11-14 11:31:00"
       },
       "source": "plan",
-      "measured_at": "2026-11-14 11:31:00"
+      "measured_at": "2026-11-14 11:31:00",
+      "detail": "using plan (probed 2026-11-14 11:31:00) · CRF 30"
     },
     {
       "job_id": 8,

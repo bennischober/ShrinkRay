@@ -111,6 +111,33 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     expect(order).toEqual(sorted)
   })
 
+  it("has the server's category and name for a path: the first folder below its root, and the file's stem", () => {
+    // `get_category` and `get_name` in engine/scan.py
+    const parts = (path: string) => path.replaceAll('\\', '/').split('/')
+    for (const { path, category, name: title } of library) {
+      const root = snapshot.status.roots
+        .map(parts)
+        .find((folders) => folders.every((folder, i) => folder === parts(path)[i]))
+      expect(root, `${path} is below no root`).toBeDefined()
+      const below = parts(path).slice(root!.length)
+      expect(category, path).toBe(below.length > 1 ? below[0] : 'Uncategorized')
+      const file = parts(path).at(-1)!
+      expect(title, path).toBe(/title|_t0/.test(file) ? parts(path).at(-2) : file.replace(/\.[^.]+$/, ''))
+    }
+  })
+
+  it("writes an encode's preset and tool versions like the server", () => {
+    for (const { path, encode } of library) {
+      if (!encode) continue
+      const { preset, tool_versions } = encode
+      expect({ preset, tool_versions }, path).toEqual(
+        encode.outcome === 'skipped'
+          ? { preset: `skipped (${encode.outcome_reason})`, tool_versions: null }
+          : serverShape.encode_texts,
+      )
+    }
+  })
+
   it('works only on files it can encode', () => {
     const inWork = jobs.filter((job) => job.state === 'running').flatMap(jobPaths)
     for (const path of inWork) {
@@ -309,6 +336,28 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
         source: 'plan',
         measured_at: plan.created_at,
       })
+    }
+  })
+
+  it("has the server's detail text on every event", () => {
+    // the texts of engine/plan.py, samples.py, search.py, pipeline.py and server/jobs.py
+    for (const { stage, file, sample, probe, chosen, source, measured_at, detail } of events) {
+      const expected: Record<string, unknown> = {
+        decision: `deciding ${file.movie}`,
+        bars: expect.stringMatching(/^(measuring black bars|no stable black bars|cropping top .+)$/),
+        samples: `extracting sample ${sample?.index}/${sample?.count}`,
+        'crf-search':
+          source === 'plan'
+            ? `using plan (probed ${measured_at}) · CRF ${chosen.crf}`
+            : !probe
+              ? undefined // the plan made from the search
+              : chosen
+                ? `search complete: ${probe.count} probes`
+                : `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
+        encode: undefined,
+      }
+      expect(Object.keys(expected)).toContain(stage)
+      expect(detail, stage).toEqual(expected[stage])
     }
   })
 

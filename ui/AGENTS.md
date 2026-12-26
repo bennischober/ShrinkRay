@@ -71,7 +71,10 @@ ui/
   the same file. After a schema change the first test is red until the shape file
   follows, the second until the fixtures do. Every CRF search a fixture shows is one
   of `fixtures/crf-searches.json`, which the same Python test replays through the
-  server's `bisect_crf`. Times are written in the server's
+  server's `bisect_crf`. A category is the first folder below one of the
+  scenario's `status.roots`, and a name is the file's stem, or the parent
+  folder's name where the file name contains `title` or `_t0`, as `engine/scan.py`
+  makes them. Times are written in the server's
   format relative to `FIXTURE_NOW` (`fixtures/generated.ts`); the mock moves them
   to the page's clock on each page load. `/api/movie` is built from the library
   row and the fixture's `plans`, `/api/config` from the shape file's defaults and

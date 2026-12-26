@@ -89,16 +89,19 @@ const ROUTES: Record<string, keyof Fixture> = {
   '/api/retained': 'retained',
 }
 
-/** A time as the server writes it (`YYYY-MM-DD HH:MM:SS`, UTC). */
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/
+/** A time as the server writes it (`YYYY-MM-DD HH:MM:SS`, UTC), alone or in a
+ * text: an event's `detail` names the time of the plan it uses. */
+const TIMESTAMP = /\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b/g
 
 /** The fixture with every time moved from `FIXTURE_NOW` to `now`: a job that
  * started three minutes before the one started three minutes before the other
  * (issue #767: a fixed time beside a real clock ran for weeks). */
 function onClock(fixture: Fixture, now: number): Fixture {
   return JSON.parse(JSON.stringify(fixture), (_key, value: unknown) =>
-    typeof value === 'string' && TIMESTAMP.test(value)
-      ? stamp(Date.parse(`${value.replace(' ', 'T')}Z`) - FIXTURE_NOW + now)
+    typeof value === 'string'
+      ? value.replace(TIMESTAMP, (time) =>
+          stamp(Date.parse(`${time.replace(' ', 'T')}Z`) - FIXTURE_NOW + now),
+        )
       : value,
   ) as Fixture
 }

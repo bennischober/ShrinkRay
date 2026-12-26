@@ -6,6 +6,7 @@
   "failure": ["error", "id", "path"],
   "library": ["category", "codec", "duration", "encode", "hdr", "missing", "missing_since", "name", "path", "reclaimed_bytes", "resolution", "size"],
   "encode": ["crf", "encode_seconds", "encoded_at", "encoder_preset", "generation", "input_bitrate", "input_size", "outcome", "outcome_reason", "output_bitrate", "output_size", "preset", "probe_count", "probe_seconds", "saved_percent", "tool_versions", "vmaf"],
+  "encode_texts": {"preset": "VMAF>96.0", "tool_versions": "hb=1.11.2;libvmaf=v3"},
   "retained": ["created_at", "present", "retained_path", "size_after", "size_before", "source_path"],
   "movie": ["file", "history", "plan"],
   "movie_file": ["category", "codec", "duration", "generation", "hdr", "missing", "missing_since", "name", "path", "resolution", "scanned_at", "size"],

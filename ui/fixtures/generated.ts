@@ -166,7 +166,7 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
   const { input_size, output_size } = sizes(index)
   const mbits = (size: number): number => rounded((size * 8) / seconds(lengthOf(index)) / 1_000_000)
   return {
-    preset: 'VMAF>96',
+    ...serverShape.encode_texts,
     crf,
     vmaf,
     input_size,
@@ -178,7 +178,6 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
     // (issue #602): the plan's probes, and no time spent on probing again
     probe_count: probes.length,
     probe_seconds: 0,
-    tool_versions: 'HandBrake 1.9.2; ffmpeg 7.1',
     generation: 1,
     input_bitrate: mbits(input_size),
     output_bitrate: mbits(output_size),
@@ -455,7 +454,8 @@ function encodeProgress(percent: number, length: string): Record<string, number>
   }
 }
 
-/** The running file's progress events so far; of the encode only the newest. */
+/** The running file's progress events so far: of a probe only its result, of the
+ * encode only the newest. */
 function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePlan): unknown[] {
   const steps = ['decision', 'bars', 'samples', 'crf-search', 'encode']
   const stageRows: Record<string, number> = { decision: 1, encode: 3 }
@@ -503,15 +503,22 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
   // the server's `sample_count_for`, with the config the scenario serves
   const sampleCount = Math.ceil(seconds(file.duration!) / serverShape.config.quality.sample_every)
   return [
-    event('decision'),
-    event('bars'),
+    event('decision', { detail: `deciding ${fileName(file.path)}` }),
+    event('bars', { detail: 'measuring black bars' }),
+    event('bars', { detail: 'no stable black bars' }),
     ...Array.from({ length: sampleCount }, (_, i) =>
       event('samples', {
         sample: { index: i + 1, count: sampleCount },
         detail: `extracting sample ${i + 1}/${sampleCount}`,
       }),
     ),
-    ...probes.map((probe) => event('crf-search', { target_vmaf: 96, probe })),
+    ...probes.map((probe) =>
+      event('crf-search', {
+        target_vmaf: 96,
+        probe,
+        detail: `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
+      }),
+    ),
     // the last probe again, now with the count, beside the decision
     event('crf-search', {
       target_vmaf: 96,
@@ -519,6 +526,7 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
       chosen,
       source: 'measured',
       measured_at: null,
+      detail: `search complete: ${probes.length} probes`,
     }),
     // the plan made from the search, with the size it predicts
     event('crf-search', { target_vmaf: 96, chosen: planned, source: 'measured', measured_at: null }),
@@ -531,6 +539,7 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
         probe: reused.at(-1),
         source: 'plan',
         measured_at: plan.created_at,
+        detail: `using plan (probed ${plan.created_at}) · CRF ${SEARCH.crf}`,
       },
       stageRows.encode,
     ),
