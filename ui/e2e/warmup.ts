@@ -19,5 +19,8 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
     await page.goto(`${baseURL}/?fixture=busy${route}`, { waitUntil: 'networkidle' })
     await page.evaluate(() => document.fonts.ready)
   }
+  // the new dashboard on its own page: crossing over from the old one reloads
+  const next = await browser.newPage()
+  await next.goto(`${baseURL}/?fixture=busy#/next`, { waitUntil: 'networkidle' })
   await browser.close()
 }

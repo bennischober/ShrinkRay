@@ -1,0 +1,260 @@
+import AxeBuilder from '@axe-core/playwright'
+import { expect, test, type Page } from '@playwright/test'
+
+/** The new dashboard at `#/next` (issue #901): every page at the four widths in
+ * both themes, and the promises of its frame about place, Back, unknown links,
+ * titles, the phone bar and the keyboard. */
+
+const FILM = '/media/Filme/Titel 0 (2000).mkv'
+const filmHash = (path: string) => `#/next/film/${encodeURIComponent(path)}`
+
+const PAGES = [
+  { hash: '#/next', heading: 'Overview' },
+  { hash: '#/next/films', heading: 'Films' },
+  { hash: '#/next/originals', heading: 'Originals' },
+  { hash: '#/next/settings', heading: 'Settings' },
+  { hash: '#/next/nowhere', heading: 'Page not found' },
+  { hash: filmHash('/media/not there.mkv'), heading: 'Film not found' },
+]
+
+const SCENARIOS = [
+  { name: 'busy', film: FILM },
+  { name: 'empty', film: null },
+  {
+    name: 'nasty-names',
+    film: '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
+  },
+  { name: 'locked', film: null },
+]
+
+const phone = (page: Page) => (page.viewportSize()?.width ?? 0) < 760
+
+/** Collects console errors; the 401 of the locked scenario is the scenario. */
+function watchErrors(page: Page, expected?: string): string[] {
+  const errors: string[] = []
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return
+    if (expected && message.text().includes(`status of ${expected}`)) return
+    errors.push(message.text())
+  })
+  page.on('pageerror', (error) => errors.push(String(error)))
+  return errors
+}
+
+async function expectSoundLayout(page: Page): Promise<void> {
+  const problems = await page.evaluate(() => {
+    const out: string[] = []
+    const width = document.documentElement.clientWidth
+    if (document.documentElement.scrollWidth > width + 1) out.push('scrolls sideways')
+    for (const el of document.querySelectorAll('main *, nav a, header *')) {
+      const rect = el.getBoundingClientRect()
+      // the text for screen readers is clipped to a pixel on purpose
+      if (rect.width <= 1 || rect.height === 0) continue
+      if (rect.right > width + 1) out.push(`${el.tagName} ${el.className} ends at ${rect.right}`)
+    }
+    // the children of a row, of the navigation and of the header never overlap
+    for (const row of document.querySelectorAll('nav, nav a, header, main a, .command')) {
+      const rects = [...row.children]
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 1 && r.height > 0)
+      rects.forEach((a, i) => {
+        for (const b of rects.slice(i + 1)) {
+          if (
+            Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+          )
+            out.push(`overlap in ${row.tagName} ${row.className}`)
+        }
+      })
+    }
+    for (const el of document.querySelectorAll('[aria-labelledby]')) {
+      for (const id of el.getAttribute('aria-labelledby')!.split(/\s+/))
+        if (!document.getElementById(id)) out.push(`aria-labelledby names a missing #${id}`)
+    }
+    return out.slice(0, 5)
+  })
+  expect(problems).toEqual([])
+}
+
+async function expectAccessible(page: Page): Promise<void> {
+  const axe = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+    .analyze()
+  const serious = axe.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')
+  expect(serious.map((v) => `${v.id}: ${v.nodes[0]?.target}`)).toEqual([])
+}
+
+for (const scenario of SCENARIOS) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`new dashboard · ${scenario.name} · ${theme}`, async ({ page }, testInfo) => {
+      test.setTimeout(120_000)
+      await page.emulateMedia({ colorScheme: theme })
+      const errors = watchErrors(page, scenario.name === 'locked' ? '401' : undefined)
+      const pages = scenario.film
+        ? [...PAGES, { hash: filmHash(scenario.film), heading: null }]
+        : PAGES
+      await page.goto(`/?fixture=${scenario.name}#/next`)
+      for (const { hash, heading } of pages) {
+        await page.evaluate((h) => (location.hash = h), hash)
+        await expect(page.locator('h1')).toHaveCount(1)
+        const h1 = scenario.name === 'locked' ? 'Enter your access key' : heading
+        if (h1) await expect(page.locator('h1')).toHaveText(h1)
+        await page.evaluate(() => document.fonts.ready)
+        await expectSoundLayout(page)
+        await expectAccessible(page)
+      }
+      await page.screenshot({
+        path: `test-results/screenshots/next-${scenario.name}-${theme}-${testInfo.project.name}.png`,
+      })
+      expect(errors).toEqual([])
+    })
+  }
+}
+
+test('the typeface is loaded and the theme follows the device', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.goto('/?fixture=busy#/next')
+  await expect(page.locator('h1')).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  expect(
+    await page.evaluate(() => document.fonts.check("700 26px 'Atkinson Hyperlegible Next'")),
+  ).toBe(true)
+  const ground = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor)
+  expect(await ground()).toBe('rgb(20, 26, 32)')
+  await page.emulateMedia({ colorScheme: 'light' })
+  expect(await ground()).toBe('rgb(255, 255, 255)')
+})
+
+test('each page has its title, its entry and the focus on its heading', async ({ page }) => {
+  await page.goto('/?fixture=failures#/next')
+  await expect(page).toHaveTitle('Overview · ShrinkRay')
+  const nav = page.getByRole('navigation', { name: 'Main menu' })
+  for (const name of ['Films', 'Originals', 'Settings', 'Overview']) {
+    await nav.getByRole('link', { name }).click()
+    await expect(page).toHaveTitle(`${name} · ShrinkRay`)
+    await expect(page.locator('h1')).toBeFocused()
+    await expect(nav.locator('[aria-current="page"]')).toContainText(name)
+    await expect(nav.locator('[aria-current="page"]')).toHaveCount(1)
+  }
+  await nav.getByRole('link', { name: 'Films' }).click()
+  const row = page.locator('main li a').first()
+  const file = await row.getAttribute('title')
+  await row.click()
+  await expect(page).toHaveTitle(`${file} · ShrinkRay`)
+  await expect(nav.locator('[aria-current="page"]')).toContainText('Films')
+})
+
+test('the phone bar is low, and the computer has a sidebar', async ({ page }) => {
+  const narrow = phone(page)
+  if (narrow) await page.setViewportSize({ width: 320, height: 568 })
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('/?fixture=failures#/next/films')
+    await expect(page.locator('main li a').first()).toBeVisible()
+    const nav = page.getByRole('navigation', { name: 'Main menu' })
+    const box = (await nav.boundingBox())!
+    if (narrow) {
+      // the whole fixed chrome at the bottom, its top line included
+      const top = await nav.evaluate((el) => el.parentElement!.getBoundingClientRect().top)
+      expect(568 - top).toBeLessThanOrEqual(57)
+      await expect(nav.locator('svg').first()).toBeHidden()
+      for (const link of await nav.getByRole('link').all()) {
+        const target = (await link.boundingBox())!
+        expect(target.height).toBeGreaterThanOrEqual(44)
+      }
+    } else {
+      expect(box.width).toBe(220)
+    }
+  }
+})
+
+test('Back, "All films" and Escape restore the list and focus the row', async ({ page }) => {
+  await page.goto('/?fixture=busy#/next/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  await expect(rows).toHaveCount(60)
+  const row = rows.nth(44)
+  await row.scrollIntoViewIfNeeded()
+  const before = await page.evaluate(() => scrollY)
+  expect(before).toBeGreaterThan(500)
+
+  const ways: [string, () => Promise<unknown>][] = [
+    ['Back', () => page.goBack()],
+    ['All films', () => page.getByRole('link', { name: 'All films' }).click()],
+    ['Escape', () => page.keyboard.press('Escape')],
+  ]
+  for (const [way, back] of ways) {
+    await row.click()
+    // a page opens at its top
+    await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+    expect(await page.evaluate(() => scrollY), way).toBe(0)
+    await back()
+    await expect(rows, way).toHaveCount(60)
+    await expect(row, way).toBeFocused()
+    await expect(row, way).toBeInViewport()
+    await expect.poll(() => page.evaluate(() => scrollY), { message: way }).toBeCloseTo(before, -1)
+  }
+  // "All films" and Escape went back in history: the film is still ahead
+  await page.goForward()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+})
+
+test('switching pages starts at the top', async ({ page }) => {
+  await page.goto('/?fixture=busy#/next/films')
+  await expect(page.locator('main li a')).toHaveCount(30)
+  await page.evaluate(() => scrollTo(0, 600))
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.getByRole('link', { name: 'Films' }).click()
+  await expect(page.locator('main li a')).toHaveCount(30)
+  expect(await page.evaluate(() => scrollY)).toBe(0)
+})
+
+test('an unknown link and an unknown film say so, with a way back', async ({ page }) => {
+  await page.goto('/?fixture=busy#/next/jobs/5')
+  await expect(page.locator('h1')).toHaveText('Page not found')
+  await expect(page).toHaveTitle('Page not found · ShrinkRay')
+  await page.getByRole('link', { name: 'Go to the Overview' }).click()
+  await expect(page.locator('h1')).toHaveText('Overview')
+
+  await page.goto(`/?fixture=busy${filmHash('/media/not there.mkv')}`)
+  await expect(page.locator('h1')).toHaveText('Film not found')
+  await page.getByRole('link', { name: 'All films' }).click()
+  await expect(page.locator('h1')).toHaveText('Films')
+})
+
+test('a row is one tab stop', async ({ page }) => {
+  await page.goto('/?fixture=nasty-names#/next/films')
+  const rows = page.locator('main li a')
+  await rows.first().focus()
+  const count = await rows.count()
+  for (let i = 1; i < count; i += 1) {
+    await page.keyboard.press('Tab')
+    await expect(rows.nth(i)).toBeFocused()
+  }
+})
+
+test('the current dashboard does not link here, and crossing over loads the other one', async ({
+  page,
+}) => {
+  await page.goto('/?fixture=busy#/overview')
+  await expect(page.locator('main h1:visible').first()).toBeVisible()
+  await expect(page.locator('a[href*="#/next"]')).toHaveCount(0)
+  await page.evaluate(() => (location.hash = '#/next/films'))
+  // a fresh load: the list is there although the old one had fetched it first
+  await expect(page.locator('main li a')).toHaveCount(30)
+  await expect(page.locator('.rail')).toHaveCount(0)
+  await page.goBack()
+  await expect(page.locator('.rail')).toBeVisible()
+})
+
+test('the live stream is opened again after a 502 (issue #811)', async ({ page }) => {
+  let requests = 0
+  await page.route('**/api/events*', (route) =>
+    ++requests === 1 ? route.fulfill({ status: 502 }) : route.continue(),
+  )
+  await page.goto('/?fixture=busy#/overview')
+  await expect.poll(() => requests).toBeGreaterThan(1)
+  await expect(page.locator('.freshness')).toHaveText('Live')
+  await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
+})
