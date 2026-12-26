@@ -114,7 +114,11 @@ class TestARunGoesOnAfterAFileWithoutADuration(unittest.TestCase):
         self._assert_untouched()
 
     def test_a_cancelled_encode_ends_the_run_although_its_file_failed(self) -> None:
-        """The signal also kills the running child, whose error is not the file's."""
+        """The signal also kills the running child, whose error is not the file's.
+
+        Also on the last file, after which no later check would see the signal:
+        a cancelled run prints no summary and names no failed file.
+        """
         tried: list[str] = []
         stop = threading.Event()
 
@@ -131,9 +135,18 @@ class TestARunGoesOnAfterAFileWithoutADuration(unittest.TestCase):
                 return_value=contextlib.nullcontext(stop),
             ),
         ):
-            result = CliRunner().invoke(app, ["encode", str(self.library), str(self.root / "out")])
-        self.assertEqual((result.exit_code, tried), (1, ["a.mkv"]), result.output)
-        self.assertNotIn("Encoded 0 file(s)", result.output)
+            for argument in (self.library, self.odd):
+                with (
+                    self.subTest(argument.name),
+                    patch("shrinkray.__main__.log_error") as log_error,
+                ):
+                    stop.clear()
+                    tried.clear()
+                    command = ["encode", str(argument), str(self.root / "out")]
+                    result = CliRunner().invoke(app, command)
+                    self.assertEqual((result.exit_code, tried), (1, ["a.mkv"]), result.output)
+                    self.assertNotIn("Encoded 0 file(s)", result.output)
+                    log_error.assert_called_once_with("cancelled by user")
 
     def test_the_servers_runs_report_the_file_and_decide_the_next(self) -> None:
         connection = db.connect(self.db_file)
