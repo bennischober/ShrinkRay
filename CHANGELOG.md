@@ -6,7 +6,7 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ### Fixed
 
-- **One file without a readable duration no longer ends the run over its folder** ([#877](https://github.com/bennischober/ShrinkRay/issues/877)): `ffprobe` can read a file and still report no duration (a raw H.264 stream named `.mkv`, for example), and `plan`, `encode` and the server's runs then stopped with a Python error, without looking at the files after it. Such a file is now reported by name with the reason and left alone, and the run goes on. `encode` also goes on after any other error in measuring or encoding one file, counts that file as failed and exits 1 at the end; it used to stop there.
+- **One file without a readable duration no longer ends the run over its folder** ([#877](https://github.com/bennischober/ShrinkRay/issues/877), [#892](https://github.com/bennischober/ShrinkRay/pull/892)): `ffprobe` can read a file and still report no duration (a raw H.264 stream named `.mkv`, for example), and `plan`, `encode` and the server's runs then stopped with a Python error, without looking at the files after it. Such a file is now reported by name with the reason and left alone, and the run goes on. `encode` also goes on after any other error in measuring or encoding one file, counts that file as failed and exits 1 at the end; it used to stop there.
 
 ## [0.8.0] - 2026-12-26
 
