@@ -7,7 +7,7 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 ### Added
 
 - **The server says why nothing is being converted** ([#921](https://github.com/bennischober/ShrinkRay/issues/921), [#927](https://github.com/bennischober/ShrinkRay/pull/927)): `/api/status` and `/api/snapshot` carry what paused ShrinkRay and since when (`paused_by`, `paused_since`), the free space while the watcher waits for it (`space_wait_free_bytes`), and whether the server runs in a Docker or Podman container (`in_container`). The current dashboard looks as before.
-- **The server says where a run stands, whether the folder has been looked through and which test piece is running** ([#922](https://github.com/bennischober/ShrinkRay/issues/922), [#PRNUM](https://github.com/bennischober/ShrinkRay/pull/PRNUM)): `/api/status` and `/api/snapshot` carry `run` (`job_id`, `done`, `total`, counted in files) and `first_scan_done`, and a running test's progress events carry `probe.sample` and `probe.samples`. The watcher's one-file jobs count as one run instead of "1 of 1" each, and a pause no longer drops the position.
+- **The server says where a run stands, whether the folder has been looked through and which test piece is running** ([#922](https://github.com/bennischober/ShrinkRay/issues/922), [#934](https://github.com/bennischober/ShrinkRay/pull/934)): `/api/status` and `/api/snapshot` carry `run` (`job_id`, `done`, `total`, counted in files) and `first_scan_done`, and a running test's progress events carry `probe.sample` and `probe.samples`. The watcher's one-file jobs count as one run instead of "1 of 1" each, and a pause no longer drops the position.
 
 ### Changed
 
