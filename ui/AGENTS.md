@@ -1,8 +1,10 @@
 # ui/ — ShrinkRay Console (Svelte 5 + Vite)
 
+> **This file describes the current dashboard, which is being replaced** ([#624](https://github.com/bennischober/ShrinkRay/issues/624)). The new one is specified in `docs/dashboard-redesign/README.md`; build new pages from that, not from `DESIGN.md`. The current pages are frozen: an issue labelled `old-ui` is not worked on by itself. The shared layer (`api.ts`, `progress.svelte.ts`, the formatters, the fixtures) is not frozen. The rule and its exceptions: root `AGENTS.md`, "Frozen work".
+
 A second toolchain and design system beside the Python core, so it earns its own file. Repo-wide rules (gate,
 commit, how to work) live in the root `AGENTS.md`, and the issue-to-`main` process is
-`.claude/workflows/issue.js` (root `AGENTS.md` Part I points there); the design record is the ROOT
+`.claude/workflows/issue.js` (root `AGENTS.md` Part I points there); the design record of the current dashboard is the ROOT
 `DESIGN.md` (there is no `ui/DESIGN.md`).
 
 ## OVERVIEW

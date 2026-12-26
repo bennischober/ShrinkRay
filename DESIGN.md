@@ -131,6 +131,8 @@ components:
 
 # Design System: ShrinkRay Console
 
+> **This file describes the current dashboard, which is being replaced** ([#624](https://github.com/bennischober/ShrinkRay/issues/624)). The new one is specified in [docs/dashboard-redesign/README.md](docs/dashboard-redesign/README.md); nothing below applies to it.
+
 ## Overview
 
 **Creative North Star: "The ShrinkRay Console"**
