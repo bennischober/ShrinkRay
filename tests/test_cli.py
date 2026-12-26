@@ -1878,11 +1878,11 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self._run("encode", str(self.root / "*" / "*.mkv"))
         self.assertEqual(sum("left alone" in m for m in self.messages), 1, self.messages)
 
-    def _lock_folder(self, folder: Path) -> None:
-        """Makes a folder one that can be listed but not entered."""
+    def _lock_folder(self, folder: Path, mode: int = 0o444) -> None:
+        """Takes permissions from a folder (0444: it can be listed, not entered)."""
         if os.name == "nt" or os.geteuid() == 0:
             self.skipTest("POSIX permission bits, and root ignores them")
-        folder.chmod(0o444)  # the TemporaryDirectory cleanup copes with it
+        folder.chmod(mode)  # the TemporaryDirectory cleanup copes with it
 
     def test_a_folder_that_cannot_be_inspected_does_not_stop_the_others(self) -> None:
         # up to Python 3.13 Path.exists raises for a file in such a folder,
@@ -1917,6 +1917,35 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         locked.parent.chmod(0o755)
         self.assertEqual(replace.staging_path_for(locked).read_bytes(), b"NEW")
         self.assertEqual(replace.retained_path_for(locked).read_bytes(), b"ORIGINAL")
+
+    def test_a_swap_in_a_folder_that_cannot_be_listed_is_named(self) -> None:
+        # the folder can be entered: the link and the glob lead to the swap by
+        # name, but the recovery has to list the folder and cannot
+        library = self._library_of_links()
+        movie = library / "ok.mkv"
+        movie.write_bytes(b"x")
+        self._lock_folder(self.title, 0o311)
+        by_link, by_glob = str(library), str(self.root / "Title*" / "film.mkv")
+        for argv, exit_code in (
+            (("encode", "--dry-run", by_link), 0),
+            (("encode", by_link), 0),
+            (("encode", "--dry-run", by_glob), 1),
+            (("encode", by_glob), 1),
+        ):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                result, scanned = self._run(*argv)
+                self.assertEqual(result.exit_code, exit_code, result.output)
+                named = [m for m in self.messages if f"'{self.source}'" in m]
+                self.assertEqual(len(named), 1, self.messages)
+                self.assertIn("could not be listed", named[0])
+                self.assertEqual(sum("skipped '" in m for m in self.messages), 1, self.messages)
+                self.assertFalse(self.source.exists())
+                if exit_code == 0:
+                    # not handed on: there is nothing to encode or to wait for
+                    self.assertEqual(scanned, [[movie]])
+                if argv == ("encode", by_link):
+                    self.assertIn(f"above): '{self.source}'. No file was", result.output)
 
     def _library_with_a_link(self, target: Path) -> tuple[Path, Path]:
         """A library with an ordinary movie beside a link; both paths."""

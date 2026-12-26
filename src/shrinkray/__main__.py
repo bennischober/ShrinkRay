@@ -1593,6 +1593,7 @@ def _recover_covered_swaps(
     # looked up before the recovery, which removes the staging copies
     matched = interrupted_sources(path, extensions, exclude)
     root = (literal_folder(path) if is_glob else Path(path)).resolve()
+    unlisted: set[str] = set()
 
     def claim(folder: Path) -> contextlib.AbstractContextManager[ClaimRefused | None]:
         return try_encode_slot(folder, "encode-cli")
@@ -1601,6 +1602,7 @@ def _recover_covered_swaps(
         _print_recovery_report(report)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
+        unlisted.update(report.unreadable)
         recovery.would_match = recovery.would_match or any(
             report.resolved.get(str(source)) == "would restore the original" for source in matched
         )
@@ -1612,13 +1614,22 @@ def _recover_covered_swaps(
     )
     take_over(walked)
     reported = {Path(source).parent for source in (*walked.resolved, *walked.failed)}
-    reported.update(Path(held) for held in walked.held)
+    reported.update(Path(folder) for folder in (*walked.held, *walked.unreadable))
     for folder in sorted({source.parent for source in matched} - reported):
         take_over(
             preview_folder(folder, folder_held=holder_reason)
             if dry_run
             else recover_claimed_folder(folder, claim_folder=claim)
         )
+    # a folder that can be entered but not listed: the recovery saw no file in
+    # it, but a link or the glob led to this source by name
+    for source in matched:
+        if str(source.parent) in unlisted and not os.path.exists(source):
+            log_error(
+                f"'{source}' not recovered: the source path is empty after an "
+                "interrupted swap, and its folder could not be listed"
+            )
+            recovery.left_empty.append(source)
     return recovery
 
 
