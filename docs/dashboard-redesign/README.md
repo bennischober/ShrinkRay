@@ -28,7 +28,7 @@ The mockup was drawn before the code was checked against it. These points were f
 
 | Picture | Here | Why |
 |---|---|---|
-| "Stopped: disk almost full … Conversion resumes automatically" (`TroublePhone`) | Not shown until the server has such a state. Too little space is an error of one film. | Before a conversion `check_disk_space` (`engine/pipeline.py`) compares the free space with that film’s size: too little fails this film, and the next one is tried. If less than 1 GB is left during a conversion, the film fails and the whole job ends ([#910](https://github.com/bennischober/ShrinkRay/issues/910)). In neither case does the server say that it stopped, and nothing resumes by itself. |
+| "Stopped: disk almost full … Conversion resumes automatically" (`TroublePhone`) | "Stopped: disk almost full" / "0.6 GB left. New films wait until at least 1.1 GB is free. ShrinkRay then goes on by itself.", only while the watcher waits for space. Too little space for one film is an error of that film. | Three things happen when space runs out. (1) Before each look for new films the watcher (`engine/watch.py`) checks the disk it writes to. Below 1 GB (1,024³ bytes, so 1.1 GB here) it takes no film, and it goes on by itself once there is space. It says so only in the log. (2) Before a conversion `check_disk_space` (`engine/pipeline.py`) compares the free space with that film’s size: too little fails this film, and the next one is tried. (3) If less than 1 GB is left during a conversion, the film fails and the whole job ends ([#910](https://github.com/bennischober/ShrinkRay/issues/910)). After (2) and (3) nothing resumes by itself, and each is shown as the error of its film. 38 GB is far above the limit of the first case. |
 | "Read error at 1:31:07 of 1:52:40" | "The file could not be converted." The raw text is under Technical details. | A failure is one text (`failures.newest[].error`). It has no position in the film. |
 | "ShrinkRay retries when the file changes" | "ShrinkRay tries again when the file changes or after a restart." | The watcher skips a file it has seen until its size or time changes; the backlog at start takes every film that has no finished conversion. The second half needs `app.auto_backlog`, which the container turns on. |
 | "ShrinkRay compared the new version with the original" and the history step "Compared with the original" | "ShrinkRay converted short pieces of this film as a test and compared them with the original." No such history step. | The score is measured on test pieces before the conversion (`search_quality`, mean over the pieces). The finished file is checked for size and tracks, not measured again. |
@@ -168,7 +168,7 @@ In this order: the state with the running film, a command if one helps, errors, 
 | Paused | "Paused since 25 Dec, 21:30" / "No films are converted until you resume." | mut | command | `status.paused` starts with "paused by the operator" | **missing**: since when (the sentence is "Paused"); a reason the page need not read out of a text |
 | No contact | "No connection to server" / "Current status unknown. Last contact today at 09:46." | err | command, "What to check"; on a phone "Last contact 09:46" beside the brand; no numbers, no lists | no answered poll for longer than `STALE_AFTER_MS` (22 s, `connection.ts`), or none at all when "First load" ends, and the last attempt got no answer. A poll is answered when it brought a snapshot. Without any answered poll the line is only "Current status unknown." and "Last contact" is left out. Not `deriveConnection`'s `stale`: that is also true while only the live events are interrupted | computed |
 | No films | "No films found" / "ShrinkRay is running. The folder /media is empty." After a failed run of the kind `scan` the second sentence is "ShrinkRay could not finish looking through /media." | err | errors, command, "What to check" | `library` is empty; `status.roots`; `failedRuns` | partly: an empty list also means that the first scan has not ended |
-| Disk almost full | "Stopped: disk almost full" / "38 GB left. No film is being converted." | err | errors | nothing | **missing**, and not a state the server has; see "Where this file departs" |
+| Disk almost full | "Stopped: disk almost full" / "0.6 GB left. New films wait until at least 1.1 GB is free. ShrinkRay then goes on by itself." | err | errors, then the action and the button of "Too little space" (see Errors), also when no film has that error | the watcher waits for space and no film is at work. No failure is recorded for it | **missing**: that the watcher waits for space, and how much is free on the disk it checks (the first watched folder’s, or the output folder’s). The state exists in the server, so [#900](https://github.com/bennischober/ShrinkRay/issues/900) delivers it rather than removing it: without it the page says "Idle" while the full disk holds ShrinkRay up. "By itself" is true for new films; the rest of a run that a full disk ended waits for a restart ([#910](https://github.com/bennischober/ShrinkRay/issues/910)) |
 
 The commands:
 
@@ -198,6 +198,7 @@ The server has these too, and [#902](https://github.com/bennischober/ShrinkRay/i
 | Live events interrupted | the sentence of the state that applies, without a percent. Under the running film, in place of percent, bar, position and time left: "Live progress is interrupted. It comes back by itself." | as the state | polls are answered, but `eventsConnected()` is false (`progress.svelte.ts`). The note appears after 10 seconds, so that a page being opened does not flash it. What is running then comes from the poll, see "Which state is shown". That it comes back is true only if the page opens the stream again itself: after a status other than 200 the browser does not ([#811](https://github.com/bennischober/ShrinkRay/issues/811)) |
 | Starting | "Starting" / "ShrinkRay is checking for interrupted work. This can take a few minutes." | mut | `status.starting` ([#840](https://github.com/bennischober/ShrinkRay/issues/840)) |
 | Scanning | "Looking through your folder" | ok | `event.stage` `scan`, `event.run` |
+| Preparing | "Preparing" (with errors "Preparing, 2 errors") / "ShrinkRay is checking which films are next." | ok | a job of the kind `plan` or `encode` is running and has named no stage yet. It first walks the folder, and an `encode` job also checks every film that is already converted (`resolve_movies`, `finished_movies`); it sends no event during that time, which grows with the library. The stage `paused` without `status.paused` counts the same: the pause has ended and the next film has not begun. The rest of the page is as with "Nothing running, films waiting"; before the first result it is as on the first day, without the running film |
 | Testing, later than the first day | "Testing" | ok | `event.stage` `decision`, `bars`, `samples` or `crf-search` |
 | Last checks | "Finishing" | ok | `event.stage` `verify` or `swap` |
 | Paused while a film is running | "Pausing after this film" | mut | `status.paused` (by the operator or for a manual encode) and a film at work |
@@ -222,14 +223,16 @@ Several conditions can be true at once: a film goes on being converted after the
 7. Paused by the operator. It comes before the time window, because the window's opening does not end it.
 8. Started by hand.
 9. Scanning. It comes before "No films", because the list is empty until the first scan has ended.
-10. No films.
-11. Outside the time window. It comes before "All done", because ShrinkRay does not look for new films while the window is closed.
-12. All done, with errors "Idle with errors".
-13. Nothing running, films waiting.
+10. Preparing. It comes before the time window for the same reason as a film at work: the job is already running.
+11. Disk almost full. It comes before "No films", because a film that arrives now is not in the list yet. It never meets a pause or a closed window: the watcher checks the disk only when neither holds it back.
+12. No films.
+13. Outside the time window. It comes before "All done", because ShrinkRay does not look for new films while the window is closed.
+14. All done, with errors "Idle with errors".
+15. Nothing running, films waiting. No job is running here; a running one is in step 6, 9 or 10.
 
 The error blocks "Not watching" and "Settings file not accepted" are not part of this order. They stand beside whichever state is shown from 4 on, like the errors of single films, but not where the state replaces the rest of the page.
 
-The stage is `event.stage`, and it counts only while `status.queue` holds that job as running. While the live events are interrupted, the stage comes from `status.queue` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning.
+The stage is `event.stage`, and it counts only while `status.queue` holds that job as running. While the live events are interrupted, the stage comes from `status.queue` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning. A running row of the kind `plan` or `encode` without `payload.pipeline` is the run over the folder (or the watcher’s one film); with no running row beside it that has `payload.pipeline`, it means preparing. Between two films or two steps a poll can meet the same picture for a moment, and the sentence is true then as well.
 
 #### The running film
 
@@ -281,7 +284,16 @@ The reason why a new version was not used is read from the same text, or from `e
 | "the source changed during the encode" | The film’s file changed while it was being converted. |
 | "the encode failed verification" | The new version did not pass the final check, for example because a sound or subtitle track is missing. |
 | "the output is not smaller" | The new version was not smaller. |
+| "already exists; move or delete the retained original" | An older original is still beside the film, and ShrinkRay never overwrites an original. |
 | anything else | no second sentence; the server's text is under Technical details |
+
+**An older original in the way** has its own action, because "tries again" does not help: the film was made smaller once, another file was then put under its name, and ShrinkRay converts that file in full before the swap refuses ([#913](https://github.com/bennischober/ShrinkRay/issues/913)). Each retry ends the same way until the older original is gone from its place. In place of "ShrinkRay tries again when the file changes or after a restart.", under Errors and in both boxes on the film’s page:
+
+- "Move the older original to another folder. Do not delete it before you have compared it with the film: it may be the only copy of the earlier version." and its path with "Copy path". The path is the film’s own path with `.shrinkray-original` at the end (computed); not the `/api/retained` row, which such an original need not have.
+- "Then restart ShrinkRay. It converts the film again; a film being converted starts over." and `docker restart shrinkray`. Moving the original does not change the film, so the watcher does not take it up by itself. Starting again needs `app.auto_backlog`, which the container turns on.
+- "Until then, every restart converts this film again without a result."
+
+The file status is then "ShrinkRay did not touch the film. A copy of the new version, ending in **.shrinkray-staging**, can remain beside it; ShrinkRay removes it when it next converts a film in that folder." The refused swap does leave that copy.
 
 "Original unchanged" is not said here, because the film itself may have changed. A swap that failed halfway and could not be undone also ends with "(the encode is discarded)"; it is "Film’s place is empty", not "Conversion not used".
 
@@ -352,7 +364,7 @@ The order without a search is: running, errors, then newest result first, then w
 |---|---|---|---|
 | Being converted, 7% done | running, `encode` | `event` | sent |
 | Being tested | running, before that | `event` | sent |
-| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | sent |
+| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: right after a swap `encode` is empty and `size` is still the old one until the watcher has seen the new file, which during a pause or outside the time window takes until that ends. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
 | Left alone. *Reason.* | `encode.outcome` `skipped` | `library[].encode.outcome_reason` | partly: a verdict that is only planned needs [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
 | Waiting to be tested | none of the others | | computed |
 | Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** |
@@ -391,7 +403,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | Missing | warning sign, "File missing" | "File not found in /media since 26 Dec, 03:10." Then File status and Action. |
 | Place empty (not drawn) | warning sign, "Film not in its place" | "ShrinkRay was interrupted while replacing the film, or could not finish." Then File status, Action and command, as on the Overview. |
 | Not used, with an open failure (not drawn) | warning sign, "New version not used" | "The conversion finished, but ShrinkRay did not use the new version." and the reason. Then File status and Action, as on the Overview. |
-| Not used, without an open failure (not drawn) | "New version not used" | The same sentence and reason, then "ShrinkRay did not touch the film. It tries again when the file changes or after a restart." |
+| Not used, without an open failure (not drawn) | "New version not used" | The same sentence and reason, then "ShrinkRay did not touch the film. It tries again when the file changes or after a restart." With an older original in the way, the last sentence is replaced by the action under Errors. |
 | Converting | "Being converted, 7% done" | "About 7 hours left, until around 17:00. The film stays as it is until the new version is finished and checked." |
 | Testing | "Being tested" | "ShrinkRay is looking for the smallest size that still looks the same. It may still decide to leave the film alone." |
 | Being copied | "Still being copied" | "The file is still growing. ShrinkRay waits until the copy is complete." |
@@ -408,10 +420,11 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | partly: an unreadable folder reads as "no longer there" ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
 | Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay converts the film again after its next restart. | `size_before` | sent; the last sentence is true until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
 | Its text, there, when it may be the only copy (see Originals; not drawn) | It takes up 27 GB. The smaller version was not found at the last look, so this may be the only copy of the film. Do not delete it. To bring it back, paste this in a terminal on your server. | as above, and `movie.file.missing` | partly: as old as the last scan |
+| Its text, there, when another file is in the film’s place (see Originals; not drawn) | It takes up 27 GB. The file in the film’s place is not the smaller version ShrinkRay made from it, so this may be the only copy of the earlier version. Do not delete it before you have compared the two. | as above, and `movie.file.size` | partly: as old as the last scan |
 | Its text, gone | It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back. | | sent |
 | Where it is | the path | `retained_path` | sent |
-| Bring it back | `docker exec shrinkray mv '<retained_path>' '<source_path>'`; when it may be the only copy, `mv -n`, which overwrites nothing if the smaller version is back | both paths | computed; not offered for a path that is not valid UTF-8 |
-| Delete button | Delete original (27 GB), disabled, with the sentence from "Decided"; left out when it may be the only copy | `size_before` | sent |
+| Bring it back | `docker exec shrinkray mv '<retained_path>' '<source_path>'`; when it may be the only copy, `mv -n`, which overwrites nothing if the smaller version is back | both paths | computed; not offered for a path that is not valid UTF-8, nor when another file is in the film’s place, because the command would overwrite that file |
+| Delete button | Delete original (27 GB), disabled, with the sentence from "Decided"; left out when it may be the only copy or another file is in the film’s place | `size_before` | sent |
 
 **History**, oldest first, one line per event, each event once:
 
@@ -435,10 +448,10 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 
 The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay.
 
-**An original may be the only copy** when the `library` row with its `source_path` is `missing`, or when there is no such row. The page then does not advise deleting it:
+**An original may be the only copy** when the `library` row with its `source_path` is `missing`, when there is no such row, or when **another file is in the film’s place**: the row’s `size` is neither `size_after` nor `size_before` of the newest `/api/retained` row with this `source_path`. (`size_before` is no sign of another file: right after a swap the `library` row still has the old size until the watcher’s next look.) The page then does not advise deleting it:
 
-- It stands in a group of its own above the others, "These may be the only copy", in both orders. Its line is "The smaller version was not found at the last look. Do not delete this original.", without a `library` row "ShrinkRay has no record of the smaller version. Do not delete this original before you have checked." There is no quality, no "New version" and no "Delete"; "Copy path" stays, and "To bring it back:" with the `mv -n` command from the film’s page.
-- It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy of its film." and, before the command, "The list also contains originals that may be the only copy."
+- It stands in a group of its own above the others, "These may be the only copy", in both orders. Its line is "The smaller version was not found at the last look. Do not delete this original.", without a `library` row "ShrinkRay has no record of the smaller version. Do not delete this original before you have checked." There is no quality, no "New version" and no "Delete"; "Copy path" stays, and "To bring it back:" with the `mv -n` command from the film’s page. With another file in the film’s place the line is "The file in the film’s place is not the smaller version ShrinkRay made from this original. Do not delete the original before you have compared the two.", and there is no command, because that file would be in its way.
+- It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy." and, before the command, "The list also contains originals that may be the only copy."
 - It is left out of the Overview's advice under "Too little space" and out of the space story.
 
 Until `library` has been loaded, no row says anything about its new version and "Would free" is left out.
@@ -448,7 +461,7 @@ Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second 
 | Shown | Source (`/api/retained`) | State |
 |---|---|---|
 | How many, how much | rows with `present`, the sum of `size_before` | partly: an original with two rows counts twice, an unreadable folder counts as gone ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
-| Is the new version there | `library[].missing`, by `source_path` | partly, and **missing** as a fact of now: only a scan sets `missing`, and the server scans at a start with `app.auto_backlog`, so a version deleted since then still counts as there. `/api/retained` should say for each row whether `source_path` exists |
+| Is the new version there | `library[].missing` and `library[].size`, by `source_path` | partly, and **missing** as a fact of now: only a scan sets `missing`, and the server scans at a start with `app.auto_backlog`, so a version deleted since then still counts as there. `/api/retained` should say for each row whether `source_path` exists and still is the version made from this original. Another file of exactly the same size is not noticed |
 | Would free | the sum of `size_before` over the rows with `present`, without those that may be the only copy | partly, as the two rows above |
 | Name | the last part of `source_path` | computed |
 | Size, new version, day | `size_before`, `size_after`, `created_at` | sent |
@@ -513,7 +526,7 @@ The mockup leaves these open. Each has a default so that nobody waits; the maint
 | [`AttentionPhone.png`](screens/AttentionPhone.png) | Overview, phone | converting, 2 errors | light |
 | [`AttentionPhoneFull.png`](screens/AttentionPhoneFull.png) | Overview, phone, full | converting, 2 errors | light |
 | [`AttentionDarkPhone.png`](screens/AttentionDarkPhone.png) | Overview, phone | converting, 2 errors | dark |
-| [`TroublePhone.png`](screens/TroublePhone.png) | Overview, phone | disk almost full (not a state of the server) | light |
+| [`TroublePhone.png`](screens/TroublePhone.png) | Overview, phone | disk almost full (other numbers and sentences here, see "Where this file departs") | light |
 | [`FirstDayComputer.png`](screens/FirstDayComputer.png) | Overview, computer | first day | light |
 | [`FirstDayPhone.png`](screens/FirstDayPhone.png) | Overview, phone | first day | light |
 | [`DoneComputer.png`](screens/DoneComputer.png) | Overview, computer | all done | light |
