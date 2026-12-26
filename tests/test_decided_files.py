@@ -333,11 +333,15 @@ class TestTheSecondJobForAFile(unittest.TestCase):
                 self.search.assert_called_once()
         with self.subTest("encoded"):
             self._record_an_in_place_encode(target)
-            before = self._records()
             with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
-                for job in (self._folder_job, self._file_job):
-                    self._assert_already_encoded(job())
-            self.assertEqual(self._records(), before)
+                self._assert_already_encoded(self._folder_job())
+                # a folder job scans, which renews the row's scan time; this one must not
+                self.connection.execute("UPDATE files SET scanned_at = '2020-01-01 00:00:00'")
+                self.connection.commit()
+                before = self._records()
+                self._assert_already_encoded(self._file_job())
+                self.assertEqual(self._records(), before)
+                self._assert_already_encoded(self._folder_job())
 
     def test_a_link_to_a_swapped_in_file_is_encoded_with_an_output_folder_too(self) -> None:
         """There an encode at another path than the source's is compared with
