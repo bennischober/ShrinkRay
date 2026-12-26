@@ -300,8 +300,9 @@ describe('LibraryPage', () => {
   })
 
   // issue #752 round 1 finding 5: the queued status carries its position
-  // in line (the issue's "Queued (#2 in line)") — by job id, the queue's
-  // creation order, regardless of the trail's newest-first order
+  // in line — by job id, the queue's creation order, regardless of the
+  // trail's newest-first order. Issue #780: the wording says the file is
+  // waiting to be checked, not that an encode is queued.
   it('a queued title reads its position in line', () => {
     renderLibrary({
       movies: [movie({ path: '/m/a.mkv', name: 'a.mkv' })],
@@ -310,7 +311,7 @@ describe('LibraryPage', () => {
         { id: 3, kind: 'encode', payload: { path: '/m/b.mkv' }, state: 'queued', result: null, error: null },
       ],
     })
-    expect(screen.getByText('Queued (#2 in line)')).toBeTruthy()
+    expect(screen.getByText('Waiting to be checked (#2 in line)')).toBeTruthy()
   })
 
   // issue #752 round 3 finding 1: a library hash arriving while the page

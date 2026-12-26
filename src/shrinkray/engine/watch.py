@@ -1236,6 +1236,21 @@ def watch(
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
+                if db_file is not None:
+                    # the files table is the memory shared with the rest of
+                    # the app (issue #780): a swap records the output's new
+                    # identity there, a backlog scan writes its rows - a
+                    # running watcher must see both on its next pass. UNION,
+                    # never a replacement: `known` also holds identities that
+                    # never reach the files table (a stalled download, a file
+                    # decide() skipped)
+                    try:
+                        known |= _known_identities_from_db(db_file)
+                    except (OSError, sqlite3.Error) as e:
+                        log_error(
+                            f"Reading the scanned library's identities failed: {e}"
+                            " => retried next pass."
+                        )
                 candidates = [
                     (root, movie)
                     for root in roots

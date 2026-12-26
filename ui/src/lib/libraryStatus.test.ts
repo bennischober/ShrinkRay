@@ -76,10 +76,10 @@ describe('libraryStatus — one test per status', () => {
     expect(libraryStatus(movie(), ctx({ runningHere: true })).text).toBe('In progress…')
   })
 
-  it('a queued job on this path reads "Queued"', () => {
+  it('a queued job on this path reads "Waiting to be checked"', () => {
     const status = libraryStatus(movie(), ctx({ queuedHere: true }))
     expect(status.key).toBe('queued')
-    expect(status.text).toBe('Queued')
+    expect(status.text).toBe('Waiting to be checked')
   })
 
   it('a missing file reads "Missing since <date>" (frozen clock)', () => {

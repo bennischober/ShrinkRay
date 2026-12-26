@@ -2659,6 +2659,42 @@ def _watch_output_folder() -> Path | None:
     return resolved
 
 
+def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
+    """Whether a queued encode job already covers this file (issue #780).
+
+    A QUEUED encode job naming the file or a folder above it decides the file
+    itself when it starts, so the watcher queues nothing beside it. A RUNNING
+    job covers nothing: its movie list was resolved once at start, so a file
+    that arrived since is not in it and the watcher must queue it (invariant
+    9). Only `paths` is read - the `roots` key a per-file job carries (issue
+    #775) names the watched folders and would cover every new file forever.
+
+    Args:
+        queue (JobQueue): The app's job queue.
+        movie (Path): The file the watcher discovered.
+
+    Returns:
+        bool: True when a queued encode job already covers the file.
+    """
+    target = movie.resolve()
+    for job in queue.queued_jobs():
+        if job.kind is not JobKind.ENCODE or job.state is not JobState.QUEUED:
+            continue
+        paths = job.payload.get("paths")
+        if not isinstance(paths, list):
+            continue
+        for raw in paths:
+            if not isinstance(raw, str):
+                continue
+            try:
+                covered = Path(raw).resolve()
+            except OSError:
+                continue
+            if target == covered or covered in target.parents:
+                return True
+    return False
+
+
 def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -> None:
     """Starts the watch loop as a daemon thread (the resident app's own work).
 
@@ -2740,8 +2776,14 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         inside the library, which a read-only mount refuses. It carries the
         watched roots too: the payload names one file, and the job mirrors
         it below the roots' common folder and refuses a target inside any
-        of them (issue #775).
+        of them (issue #775). A queued encode job that already covers the
+        file decides it, and the watcher queues nothing beside it (issue
+        #780).
         """
+        if _queued_encode_covers(state.queue, movie):
+            # the boot backlog's encode over the roots is still waiting in the
+            # queue and will read this file when it starts: no second job
+            return False
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
         if output_dir is not None:

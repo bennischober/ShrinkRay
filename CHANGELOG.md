@@ -4,6 +4,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+### Fixed
+
+- **The watcher no longer queues a file twice, and a job that encoded nothing says so** ([#780](https://github.com/bennischober/ShrinkRay/issues/780)): on a fresh start the boot backlog's scan, plan and encode covered every file while the watcher queued one encode job per discovered file, and after each in-place swap the watcher saw the swapped-in file as new and queued it again — a job that did nothing in 0 s and still logged `1 encoded, 0 skipped, 0 failed`. The watcher now skips a file a queued encode job already covers (a running folder job covers nothing: its file list was fixed at start, so a file arriving mid-run is still queued once), a successful in-place swap records the new file's size, mtime and probe in its database row at once and the running watcher picks that up on its next pass, and a job whose files were all already encoded counts them as skipped (`0 encoded, N skipped, 0 failed`). The Library's queued status reads "Waiting to be checked" instead of "Queued", since the queued job may still skip the file.
+
 ## [0.8.0] - 2026-12-26
 
 **Before you update:**

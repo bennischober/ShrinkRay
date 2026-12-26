@@ -2915,10 +2915,10 @@ class JobWorker:
             if movies is not None:
                 return f"{movies} scanned, {len(errors)} errors"
             return ""
-        encode_like = sum(
-            1 for x in items if x.get("state") in ("encode", "encoded", "already_encoded")
-        )
-        skipped = sum(1 for x in items if x.get("state") in ("skip", "skipped"))
+        encode_like = sum(1 for x in items if x.get("state") in ("encode", "encoded"))
+        # issue #780: a file that was already the encode did no work here; it
+        # reads skipped, never encoded
+        skipped = sum(1 for x in items if x.get("state") in ("skip", "skipped", "already_encoded"))
         failed = sum(1 for x in items if x.get("state") in ("error", "failed"))
         cancelled = sum(1 for x in items if x.get("state") == "cancelled")
         if "plans" in result:

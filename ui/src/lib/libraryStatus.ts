@@ -43,7 +43,8 @@ export interface LibraryStatusContext {
   /** A queued job targets this path. */
   queuedHere?: boolean
   /** This title's 1-based position in the queue, when queuedHere — the
-   * issue's "Queued (#2 in line)". Null when the trail carries no id. */
+   * "Waiting to be checked (#2 in line)" cell (issue #752). Null when the
+   * trail carries no id. */
   queuedPosition?: number | null
   /** This title's newest job-trail outcome's raw error or reason, when
    * that outcome failed (the page resolves it with `isFailedOutcome`,
@@ -82,9 +83,14 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     return { key: 'in-progress', text: label ? `In progress — ${label}…` : 'In progress…' }
   }
   if (ctx.queuedHere) {
+    // the queued job decides the file (it may skip it, issue #780): the cell
+    // says the file waits to be checked, never that an encode is coming
     return {
       key: 'queued',
-      text: ctx.queuedPosition != null ? `Queued (#${ctx.queuedPosition} in line)` : 'Queued',
+      text:
+        ctx.queuedPosition != null
+          ? `Waiting to be checked (#${ctx.queuedPosition} in line)`
+          : 'Waiting to be checked',
     }
   }
   if (movie.missing) {
