@@ -8,6 +8,7 @@ binaries and the engine's bar pass are faked.
 """
 
 import contextlib
+import errno
 import json
 import os
 import subprocess
@@ -22,7 +23,7 @@ from typer.testing import CliRunner
 
 from shrinkray import db
 from shrinkray.__main__ import app
-from shrinkray.engine import samples
+from shrinkray.engine import pipeline, samples
 from shrinkray.server import jobs
 
 STREAM = {
@@ -111,6 +112,30 @@ class TestARunGoesOnAfterAFileWithoutADuration(unittest.TestCase):
         self.assertIn("'a.mkv'", errors[0])
         self.assertIn("no readable duration", errors[0])
         self.assertIn("Encoded 0 file(s), skipped 1, failed 1", result.output)
+        self._assert_untouched()
+
+    def test_encode_goes_on_after_a_read_error_of_the_file_system(self) -> None:
+        """The engine's own look at the source can fail, on a network mount for one."""
+        capture = pipeline.capture_run_identity
+
+        def unreadable(movie):
+            if movie == self.odd:
+                raise OSError(errno.EIO, "Input/output error")
+            return capture(movie)
+
+        with (
+            self._engine(),
+            patch.object(pipeline, "capture_run_identity", side_effect=unreadable),
+            patch("shrinkray.__main__.log_error") as log_error,
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.library), str(self.root / "out")])
+        self.assertEqual(result.exit_code, 1, result.output)
+        log_error.assert_called_once_with(
+            "Encoding 'a.mkv' failed: [Errno 5] Input/output error",
+        )
+        self.assertIn("Encoded 0 file(s), skipped 1, failed 1", result.output)
+        # the file is still there: the summary may say so
+        self.assertIn("every source is untouched", result.output)
         self._assert_untouched()
 
     def test_a_cancelled_encode_ends_the_run_although_its_file_failed(self) -> None:

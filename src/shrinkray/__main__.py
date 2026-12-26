@@ -711,6 +711,9 @@ def _record_encodes(
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing = 0
+        # sources that were not encoded and are not readable at their path any
+        # more: the summary must not call those untouched either
+        lost_sources = 0
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -718,6 +721,14 @@ def _record_encodes(
                 return path.stat().st_size
             except OSError:
                 return 0
+
+        def is_lost(path: Path) -> bool:
+            """Whether the source is gone or cannot be read at its path."""
+            try:
+                path.stat()
+            except OSError:
+                return True
+            return False
 
         try:
             # the slot is taken PER MOVIE, on the movie's own directory (issue
@@ -923,16 +934,18 @@ def _record_encodes(
                                     audio_languages=config.handbrake_audio_languages,
                                     subtitle_languages=config.handbrake_subtitle_languages,
                                 )
-                            except (RuntimeError, FileNotFoundError) as e:
+                            except (RuntimeError, OSError) as e:
                                 if cancel is not None and cancel.is_set():
                                     # a child the signal killed reads as this file's
                                     # failure: the run ends, it does not go on
                                     raise _EncodeCancelled("cancelled by user") from e
                                 # one file that cannot be measured or encoded must
-                                # not end the run (issue #877), as in plan and the
-                                # resident job
+                                # not end the run (issue #877). OSError: the engine's
+                                # own reads of the source can fail, on a network
+                                # mount for one
                                 log_error(f"Encoding '{movie.name}' failed: {e}")
                                 failed_count += 1
+                                lost_sources += is_lost(movie)
                                 size = counted_size(movie)
                                 bytes_before += size
                                 bytes_after += size
@@ -1040,6 +1053,7 @@ def _record_encodes(
                                     # as the resident job classifies it
                                     # (jobs.py): skipped, never failed
                                     skipped_count += 1
+                                    lost_sources += is_lost(movie)
                                     bytes_after += result.input_size
                                 # a verification finding is logged by the engine's
                                 # tracks check (its own error line) and rides
@@ -1058,6 +1072,7 @@ def _record_encodes(
                             else:
                                 log_error(f"Encoding '{movie.name}' failed: {result.error}")
                                 failed_count += 1
+                                lost_sources += is_lost(movie)
                                 bytes_before += result.input_size
                                 bytes_after += result.input_size
         except _EncodeCancelled as e:
@@ -1081,11 +1096,19 @@ def _record_encodes(
             )
         else:
             totals = "0.00 GB -> 0.00 GB (no bytes to total)"
+        missing = []
         if left_missing:
-            clause = (
+            missing.append(
                 f"{left_missing} source path(s) left empty by a failed swap; "
                 f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
             )
+        if lost_sources:
+            missing.append(
+                f"{lost_sources} source(s) missing or unreadable after the attempt "
+                "(see the errors above)."
+            )
+        if missing:
+            clause = " ".join(missing)
         elif encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:

@@ -317,6 +317,8 @@ totals); a `--dry-run`, a cancelled or an aborted run prints none. A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
+When the source of a file whose encode failed or was declined is gone or unreadable
+afterwards, the summary says that too.
 
 ### `plan` — look before you leap
 

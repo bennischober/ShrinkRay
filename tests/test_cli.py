@@ -2822,6 +2822,32 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                             self.assertEqual(path.read_bytes(), encode)
                             self.assertIn(f"its encode is kept as '{path}'", messages)
                         self.assertIn("No such file or directory", messages)
+                        # the summary calls no source untouched that is gone
+                        self.assertIn(
+                            f"failed {len(landings)}: 0.00 GB -> 0.00 GB (no bytes to total). "
+                            f"{len(landings)} source(s) missing or unreadable after the attempt "
+                            "(see the errors above).",
+                            result.output,
+                        )
+                        self.assertNotIn("untouched", result.output)
+
+    def test_two_folder_a_success_does_not_hide_a_lost_source(self) -> None:
+        """One file is encoded, the other loses its source: "Sources are
+        untouched" would be wrong for the second."""
+
+        def second_is_lost(movie, output, **kwargs):
+            if movie == self.movie_b:
+                movie.unlink()
+                raise FileNotFoundError(f"'{movie}' is gone")
+            return self._default_fake(movie, output)
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=second_is_lost
+        )
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+        self.assertIn("1 source(s) missing or unreadable after the attempt", result.output)
+        self.assertNotIn("untouched", result.output)
 
     def test_two_folder_only_a_cut_off_encode_is_no_last_copy(self) -> None:
         """The source went away and took the end of the encode with it: the
