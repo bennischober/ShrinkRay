@@ -1630,6 +1630,55 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
             self.messages,
         )
 
+    def test_a_bracket_named_file_below_a_dot_directory_restores_by_name(self) -> None:
+        from shrinkray import replace
+
+        # review round 5, finding 1: a literal file under a bracket folder and
+        # a dot-directory reaches the named-file branch by its exact path
+        hidden = self.root / "[dir]" / ".hidden"
+        hidden.mkdir(parents=True)
+        source = hidden / "film.mkv"
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(source).write_bytes(b"NEW")
+        with patch("shrinkray.engine.lock.acquire_encode_slot") as acquire:
+            dry, _scanned = self._run("encode", "--dry-run", str(source))
+        self.assertEqual(dry.exit_code, 0, dry.output)
+        acquire.assert_not_called()
+        self.assertTrue(any("has an interrupted swap" in m for m in self.messages), self.messages)
+        self.assertFalse(source.exists())
+        result, scanned = self._run("encode", str(source))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertEqual(scanned, [[source.resolve()]])
+
+    def test_a_dry_run_of_a_staging_only_source_beside_a_movie_exits_0_like_the_real_run(
+        self,
+    ) -> None:
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).unlink()
+        dry, _scanned = self._run("encode", "--dry-run", str(self.root))
+        self.assertEqual(dry.exit_code, 0, dry.output)
+        self.assertTrue(
+            any(f"'{self.source}' left alone:" in message for message in self.messages),
+            self.messages,
+        )
+        result, _scanned = self._run("encode", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.output)
+
+    def test_a_dry_run_of_a_glob_matching_nothing_with_a_swap_elsewhere_exits_1(self) -> None:
+        from shrinkray import replace
+
+        # the swap lies below Title (2020)/, which root/*.mkv does not match: a
+        # real run restores it and then reports "matched no movie file"
+        result, _scanned = self._run("encode", "--dry-run", str(self.root / "*.mkv"))
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn(f"{self.source}: would restore the original", result.output.replace("\n", ""))
+        self.assertTrue(any("matched no movie file" in m for m in self.messages), self.messages)
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

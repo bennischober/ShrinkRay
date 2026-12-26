@@ -48,6 +48,7 @@ from shrinkray.engine.scan import (
     is_glob_argument,
     linked_sources,
     literal_folder,
+    pattern_matches,
     resolve_input_paths,
     scan_movies,
 )
@@ -464,8 +465,11 @@ def encode(
         # a named file whose swap a crash interrupted is put back first, through
         # the folder's slot, or the resolution below reports it as missing
         # (issue #774 round 6); a glob names no single file. A dry run takes
-        # no slot and touches nothing: it says what a real run would do
-        if not is_glob_argument(path):
+        # no slot and touches nothing: it says what a real run would do. A
+        # bracket-named file reaches this branch too (`[' is legal in a name,
+        # #200): its exact path's swap state is recovered by name, even below
+        # a dot-directory the folder walk skips (round 5, finding 1).
+        if not any(char in path for char in "*?"):
             named = Path(path)
             if dry_run and swap_interrupted(named):
                 log_warning(
@@ -489,9 +493,9 @@ def encode(
         # only matches were interrupted files would raise "matched no movie
         # file", and a folder's scan would treat a restored source as absent.
         # A dry run takes no slot and touches nothing: it lists what a real
-        # run would do (`replace.preview_recovery`), and ends after that report
-        # as a named-file dry run does - a glob whose only matches are
-        # interrupted files has nothing else to match yet.
+        # run would do (`replace.preview_recovery`) and goes on to
+        # resolve_input_paths like the real run, so its exit status matches
+        # the real run's (round 5, finding 2).
         recovery_root: Path | None = None
         if is_glob_argument(path):
             # the glob's leading literal folder, as resolve_input_paths would
@@ -499,12 +503,11 @@ def encode(
             recovery_root = literal_folder(path).resolve()
         elif Path(path).is_dir():
             recovery_root = Path(path).resolve()
+        preview: RecoveryReport | None = None
         if recovery_root is not None:
             if dry_run:
                 preview = preview_recovery(recovery_root, folder_held=holder_reason)
                 _print_recovery_report(preview)
-                if preview.resolved or preview.failed:
-                    raise typer.Exit(1 if preview.failed else 0)
             else:
                 _print_recovery_report(
                     recover_directory(
@@ -517,6 +520,11 @@ def encode(
         try:
             root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
         except FileNotFoundError as e:
+            if dry_run and preview is not None and _would_restore_matches(path, preview):
+                # a dry run of a glob whose only matches are the interrupted
+                # sources it says it would restore: a real run restores them
+                # first and resolves them, so this is not an error
+                raise typer.Exit(0) from None
             log_error(str(e))
             raise typer.Exit(1) from e
         # where the encodes land below the output directory (issue #837), in
@@ -1486,6 +1494,22 @@ def setup(
         state_dir_for_cli(db_file),
         db_file,
     ).run()
+
+
+def _would_restore_matches(path: str, preview: RecoveryReport) -> bool:
+    """Whether a dry run's would-restore sources include a match for an argument.
+
+    Args:
+        path (str): The CLI argument (a glob pattern).
+        preview (RecoveryReport): The dry run's recovery preview.
+
+    Returns:
+        bool: True when `path` matches a source the preview says it would restore.
+    """
+    return any(
+        outcome == "would restore the original" and pattern_matches(path, Path(source))
+        for source, outcome in preview.resolved.items()
+    )
 
 
 def _print_recovery_report(report: RecoveryReport) -> None:

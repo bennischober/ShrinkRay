@@ -8,6 +8,7 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 import sqlite3
@@ -229,6 +230,42 @@ def literal_folder(pattern: str) -> Path:
     while any(char in str(folder) for char in "*?["):
         folder = folder.parent
     return folder
+
+
+def pattern_matches(pattern: str, path: Path) -> bool:
+    """Tells whether a glob pattern matches a path that is not on disk.
+
+    The segment matching `glob.glob(recursive=True)` applies: `*`, `?` and
+    `[...]` match inside one path segment, and a `**` segment matches zero or
+    more segments. `encode --dry-run` uses it to recognise a glob whose only
+    matches are the interrupted swaps the dry run says it would restore
+    (issue #839).
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+        path (Path): The candidate file path.
+
+    Returns:
+        bool: True when the pattern matches the path.
+    """
+    pattern_parts = Path(pattern).parts
+    path_parts = path.parts
+
+    def match(pattern_index: int, path_index: int) -> bool:
+        if pattern_index == len(pattern_parts):
+            return path_index == len(path_parts)
+        part = pattern_parts[pattern_index]
+        if part == "**":
+            return match(pattern_index + 1, path_index) or (
+                path_index < len(path_parts) and match(pattern_index, path_index + 1)
+            )
+        if path_index == len(path_parts):
+            return False
+        return fnmatch.fnmatch(path_parts[path_index], part) and match(
+            pattern_index + 1, path_index + 1
+        )
+
+    return match(0, 0)
 
 
 def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) -> list[Path]:
