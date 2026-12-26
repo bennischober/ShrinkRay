@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import crfSearches from '../../fixtures/crf-searches.json' with { type: 'json' }
 import serverShape from '../../fixtures/server-shape.json' with { type: 'json' }
 import type { Config, Job, JobOutcome, MovieDetail, RetainedFile, Snapshot } from './api'
@@ -17,8 +17,7 @@ import { isStageRow } from './format'
 const WITHOUT_DATA: readonly string[] = ['offline', 'locked']
 
 /** A page that opened the scenario: every request answers from it. */
-function open(name: string): <T>(route: string) => T {
-  const request = client(name)
+function open(name: string, request = client(name)): <T>(route: string) => T {
   return <T>(route: string): T => {
     const response = request(route)
     expect(response.statusCode, route).toBe(200)
@@ -156,22 +155,26 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
 })
 
 describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the story of fixture %s', (name) => {
-  const get = open(name)
+  // one page load for the events too: they are on its clock
+  const page = client(name)
+  const get = open(name, page)
   const snapshot = get<Snapshot>('/api/snapshot?jobs_limit=100000')
   const jobs = snapshot.jobs!
   const library = snapshot.library!
   const runs = jobs.filter((job) => !isStageRow(job))
   const stageRows = jobs.filter(isStageRow)
-  const events = (client(name)('/api/events').body ?? '')
+  const events = (page('/api/events').body ?? '')
     .split('\n\n')
     .flatMap((frame) => (frame ? [JSON.parse(frame.slice('data: '.length))] : []))
-  const plans = new Map<string, MovieDetail['plan']>()
-  const planOf = (path: string) => {
-    if (!plans.has(path)) {
-      plans.set(path, get<MovieDetail>(`/api/movie?path=${encodeURIComponent(path)}`).plan)
-    }
-    return plans.get(path)
+  const details = new Map<string, MovieDetail>()
+  const detailOf = (path: string): MovieDetail => {
+    const known = details.get(path)
+    if (known) return known
+    const detail = get<MovieDetail>(`/api/movie?path=${encodeURIComponent(path)}`)
+    details.set(path, detail)
+    return detail
   }
+  const planOf = (path: string) => detailOf(path).plan
   const jobOf = new Map(
     runs.filter((job) => job.kind === 'encode' && job.finished_at).map((job) => [jobPaths(job)[0], job]),
   )
@@ -240,6 +243,66 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     expect([...created].sort((a, b) => b - a)).toEqual(created)
   })
 
+  it('has the encode numbers that follow from the sizes and the duration', () => {
+    const rounded = (value: number) => Math.round(value * 100) / 100
+    for (const { path, duration, encode } of library) {
+      if (!encode || encode.outcome === 'skipped') continue
+      const [h, m, s] = duration!.split(':').map(Number)
+      const mbits = (size: number) => rounded((size * 8) / (h * 3600 + m * 60 + s) / 1_000_000)
+      const { input_size, output_size } = encode as { input_size: number; output_size: number }
+      expect(encode, path).toMatchObject({
+        input_bitrate: mbits(input_size),
+        output_bitrate: mbits(output_size),
+        saved_percent: rounded((1 - output_size / input_size) * 100),
+      })
+    }
+  })
+
+  it('scanned a file after the encode whose result the scan shows', () => {
+    for (const { path, encode } of library) {
+      if (encode?.outcome !== 'applied') continue
+      const scanned = time(detailOf(path).file.scanned_at!)
+      // on a tie the title page lists the scan below the encode
+      expect(scanned, path).toBeGreaterThan(time(encode.encoded_at!))
+      expect(scanned, path).toBeLessThanOrEqual(Date.now())
+    }
+  })
+
+  it('has the events of a running encode: it reuses the plan its search stored', () => {
+    const encoding = stageRows.filter((job) => job.kind === 'encode' && job.state === 'running')
+    for (const row of encoding) {
+      const [path] = jobPaths(row)
+      const plan = planOf(path)!
+      const own = events.filter((event) => event.stage_job_id === row.id)
+      // said once, before the first encode tick
+      expect(own.map((event) => event.stage === 'crf-search'), path).toEqual(own.map((_, i) => i === 0))
+      const probes = plan.probes!.map(({ crf, vmaf, measured_at }, i) => ({
+        index: i + 1,
+        count: plan.probes!.length,
+        crf,
+        vmaf,
+        predicted_bytes: null,
+        passed: vmaf! >= plan.target_vmaf!,
+        cached: true,
+        measured_at: measured_at ?? plan.created_at,
+      }))
+      expect(own[0], path).toMatchObject({
+        target_vmaf: plan.target_vmaf,
+        chosen: {
+          crf: plan.crf,
+          vmaf: plan.achieved_vmaf,
+          predicted_bytes: plan.estimated_size,
+          reason: null,
+          source: 'plan',
+        },
+        probes,
+        probe: probes.at(-1),
+        source: 'plan',
+        measured_at: plan.created_at,
+      })
+    }
+  })
+
   it('says the same about a search in its stage row, its events and its plan', () => {
     const running = stageRows.filter((job) => job.state === 'running')
     for (const row of stageRows.filter((job) => job.kind === 'crf-search' && job.result)) {
@@ -256,7 +319,12 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
       expect(said.length > 0, `job ${row.id}`).toBe(inWork)
       for (const event of said) {
         expect([event.source, event.chosen.source]).toEqual([result.source, result.source])
-        expect(event.measured_at === null).toBe(result.measured_at === null)
+        expect(event.measured_at).toBe(result.measured_at)
+      }
+      // the search ends without a size, then the plan made from it says one
+      if (inWork) {
+        const sizes = said.map((event) => event.chosen.predicted_bytes)
+        expect(sizes, path).toEqual([null, plan.estimated_size])
       }
       const cached = result.source === 'cache'
       for (const probe of plan.probes!) {
@@ -377,6 +445,21 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
 describe('the fixture mock answers like the server (issue #767)', () => {
   it('sends the snapshot without an ETag header, so a reload gets the library again', () => {
     expect(fixtureMockClient()('/api/snapshot?fixture=busy').headers).not.toHaveProperty('etag')
+  })
+
+  it('keeps the scan time of a title while the page is open', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-01T10:00:00Z') })
+    try {
+      const get = open('busy')
+      const [{ path }] = get<Snapshot>('/api/snapshot').library!
+      const scannedAt = () =>
+        get<MovieDetail>(`/api/movie?path=${encodeURIComponent(path)}`).file.scanned_at
+      const first = scannedAt()
+      vi.advanceTimersByTime(600_000)
+      expect(scannedAt()).toBe(first)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('answers 404 for a title the library does not hold', () => {

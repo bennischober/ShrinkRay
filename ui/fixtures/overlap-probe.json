@@ -481,5 +481,145 @@
       "estimate_note": null
     }
   },
-  "events": []
+  "events": [
+    {
+      "job_id": 8,
+      "stage_job_id": 10,
+      "v": 1,
+      "stage": "decision",
+      "run": {
+        "done": 0,
+        "total": 1
+      },
+      "file": {
+        "movie": "Probe Titel (2020).mkv",
+        "path": "/media/Filme/Probe Titel (2020).mkv",
+        "stage": "decision",
+        "step": 1,
+        "steps": 7
+      }
+    },
+    {
+      "job_id": 8,
+      "stage_job_id": 12,
+      "v": 1,
+      "stage": "crf-search",
+      "run": {
+        "done": 0,
+        "total": 1
+      },
+      "file": {
+        "movie": "Probe Titel (2020).mkv",
+        "path": "/media/Filme/Probe Titel (2020).mkv",
+        "stage": "crf-search",
+        "step": 4,
+        "steps": 7
+      },
+      "target_vmaf": 96,
+      "chosen": {
+        "crf": 30,
+        "vmaf": 96.3,
+        "predicted_bytes": 1890000000,
+        "reason": null,
+        "source": "plan"
+      },
+      "probes": [
+        {
+          "index": 1,
+          "count": 6,
+          "crf": 42,
+          "vmaf": 84.2,
+          "predicted_bytes": null,
+          "passed": false,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        },
+        {
+          "index": 2,
+          "count": 6,
+          "crf": 25,
+          "vmaf": 99.5,
+          "predicted_bytes": null,
+          "passed": true,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        },
+        {
+          "index": 3,
+          "count": 6,
+          "crf": 33,
+          "vmaf": 93.3,
+          "predicted_bytes": null,
+          "passed": false,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        },
+        {
+          "index": 4,
+          "count": 6,
+          "crf": 29,
+          "vmaf": 97.3,
+          "predicted_bytes": null,
+          "passed": true,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        },
+        {
+          "index": 5,
+          "count": 6,
+          "crf": 31,
+          "vmaf": 95.3,
+          "predicted_bytes": null,
+          "passed": false,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        },
+        {
+          "index": 6,
+          "count": 6,
+          "crf": 30,
+          "vmaf": 96.3,
+          "predicted_bytes": null,
+          "passed": true,
+          "cached": true,
+          "measured_at": "2026-11-14 11:31:00"
+        }
+      ],
+      "probe": {
+        "index": 6,
+        "count": 6,
+        "crf": 30,
+        "vmaf": 96.3,
+        "predicted_bytes": null,
+        "passed": true,
+        "cached": true,
+        "measured_at": "2026-11-14 11:31:00"
+      },
+      "source": "plan",
+      "measured_at": "2026-11-14 11:31:00"
+    },
+    {
+      "job_id": 8,
+      "stage_job_id": 12,
+      "v": 1,
+      "stage": "encode",
+      "run": {
+        "done": 0,
+        "total": 1
+      },
+      "file": {
+        "movie": "Probe Titel (2020).mkv",
+        "path": "/media/Filme/Probe Titel (2020).mkv",
+        "stage": "encode",
+        "step": 5,
+        "steps": 7
+      },
+      "encode": {
+        "percent": 40,
+        "fps": 181.4,
+        "avg_fps": 181.2,
+        "eta_seconds": 447
+      }
+    }
+  ]
 }

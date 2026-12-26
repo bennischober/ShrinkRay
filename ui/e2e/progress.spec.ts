@@ -72,6 +72,9 @@ test('the same running file shows the same progress on all four pages (issue #63
   await expect(probes).toContainText('below target')
   await expect(probes).toContainText('CRF 24')
   await expect(page.locator('[data-chosen]')).toContainText('Found CRF 24')
+  await expect(page.locator('[data-chosen]')).toContainText('predicted')
+  // a server's encode takes its CRF from the plan the search stored, and says so
+  await expect(page.locator('[data-reused]')).toContainText('reused from the plan (measured')
   await page.screenshot({
     path: `test-results/screenshots/progress-probe-table-${testInfo.project.name}.png`,
   })
@@ -112,7 +115,9 @@ test('a cached probe replay is visibly reused (issue #631)', async ({ page }, te
   await page.goto('/?fixture=busy-cached#/overview', { waitUntil: 'load' })
   const reused = page.locator('[data-reused]').first()
   await expect(reused).toBeVisible({ timeout: 60_000 })
-  await expect(reused).toContainText('reused from the plan cache (measured')
+  // the search came from the probe cache, the running encode from its plan: the
+  // plan is the last word (the cache wording: progress.svelte.test.ts)
+  await expect(reused).toContainText('reused from the plan (measured')
   const probes = page.locator('[data-work-progress] .probes').first()
   await expect(probes).toBeVisible()
   await expect(probes).toContainText('CRF 25')

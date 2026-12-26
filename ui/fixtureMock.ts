@@ -103,17 +103,31 @@ function onClock(fixture: Fixture, now: number): Fixture {
   ) as Fixture
 }
 
+/** When a title was last scanned: an hour before the page loaded, or a minute
+ * after its encode if that is later, because the row already shows the output. */
+function scannedAt(encode: Fixture['library'][number]['encode'], loadedAt: number): string {
+  const hourAgo = stamp(loadedAt - 3600_000)
+  if (encode?.outcome !== 'applied' || !encode.encoded_at) return hourAgo
+  const afterEncode = stamp(Date.parse(`${encode.encoded_at.replace(' ', 'T')}Z`) + 60_000)
+  return afterEncode > hourAgo ? afterEncode : hourAgo
+}
+
 /** One title as `/api/movie` answers it, or null for a path the library does
  * not hold. Built from the library row, so the title page cannot tell another
  * story than the library (issue #767). */
-function movieDetail(library: Fixture['library'], plans: Fixture['plans'], path: string | null) {
+function movieDetail(
+  library: Fixture['library'],
+  plans: Fixture['plans'],
+  path: string | null,
+  loadedAt: number,
+) {
   const index = library.findIndex((movie) => movie.path === path)
   if (index < 0) return null
   const { encode, reclaimed_bytes: _reclaimed, ...file } = library[index]
   const attempted = encode != null && encode.outcome !== 'skipped'
   const applied = encode?.outcome === 'applied'
   return {
-    file: { ...file, scanned_at: stamp(Date.now() - 3600_000), generation: applied ? 2 : 1 },
+    file: { ...file, scanned_at: scannedAt(encode, loadedAt), generation: applied ? 2 : 1 },
     history: encode
       ? [
           {
@@ -208,7 +222,7 @@ const OVERLAY_SCRIPT = `
 export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
   const cache = new Map<string, Fixture>()
   /** the fixtures on the page's clock; a page load starts its own */
-  const served = new Map<string, Fixture>()
+  const served = new Map<string, { fixture: Fixture; loadedAt: number }>()
   /** fallback for cookieless clients (curl): the last `?fixture=` seen */
   let scenario: string | null = null
   /** `busy-changing` moves the library on every poll (issue #661) */
@@ -258,8 +272,11 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
     return fixture
   }
 
-  function onPageClock(name: string): Fixture {
-    const current = served.get(name) ?? onClock(load(name), Date.now())
+  function onPageClock(name: string): { fixture: Fixture; loadedAt: number } {
+    const known = served.get(name)
+    if (known) return known
+    const loadedAt = Date.now()
+    const current = { fixture: onClock(load(name), loadedAt), loadedAt }
     served.set(name, current)
     return current
   }
@@ -313,8 +330,9 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         }
 
         let fixture: Fixture
+        let loadedAt: number
         try {
-          fixture = onPageClock(active)
+          ;({ fixture, loadedAt } = onPageClock(active))
         } catch (error) {
           res.statusCode = 500
           res.end(`fixture ${active} is unreadable: ${String(error)}`)
@@ -385,7 +403,7 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
           return
         }
         if (url.pathname === '/api/movie') {
-          const detail = movieDetail(library, fixture.plans, url.searchParams.get('path'))
+          const detail = movieDetail(library, fixture.plans, url.searchParams.get('path'), loadedAt)
           if (!detail) res.statusCode = 404
           res.end(JSON.stringify(detail ?? { detail: 'movie not found in the library' }))
           return

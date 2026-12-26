@@ -119,6 +119,19 @@ function sizes(index: number): { input_size: number; output_size: number } {
   return { input_size, output_size: Math.round(input_size * (0.4 + (index % 5) / 20)) }
 }
 
+/** The length of a title, as its library row has it. */
+const lengthOf = (index: number): string =>
+  `0${1 + (index % 2)}:${String(index % 60).padStart(2, '0')}:00`
+
+/** A length in seconds, as the decision reports it. */
+function seconds(length: string): number {
+  const [h, m, s] = length.split(':').map(Number)
+  return h * 3600 + m * 60 + s
+}
+
+/** The server rounds the numbers it stores with an encode to two decimals. */
+const rounded = (value: number): number => Math.round(value * 100) / 100
+
 /** The last encode record of a title, as the snapshot's library row has it. */
 function encodeRecord(index: number, finished: number): Movie['encode'] {
   const state = stateOf(index, finished)
@@ -150,13 +163,14 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
   }
   if (state !== 'encoded' && state !== 'declined') return null
   const { input_size, output_size } = sizes(index)
+  const mbits = (size: number): number => rounded((size * 8) / seconds(lengthOf(index)) / 1_000_000)
   return {
     preset: 'VMAF>96',
     crf,
     vmaf,
     input_size,
     output_size,
-    saved_percent: (1 - output_size / input_size) * 100,
+    saved_percent: rounded((1 - output_size / input_size) * 100),
     encoder_preset: '5',
     encode_seconds: ENCODE_SECONDS,
     // the encode took the CRF from the stored plan of its job's own search
@@ -165,8 +179,8 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
     probe_seconds: 0,
     tool_versions: 'HandBrake 1.9.2; ffmpeg 7.1',
     generation: 1,
-    input_bitrate: 9.4,
-    output_bitrate: (9.4 * output_size) / input_size,
+    input_bitrate: mbits(input_size),
+    output_bitrate: mbits(output_size),
     outcome: state === 'encoded' ? 'applied' : 'discarded',
     outcome_reason: state === 'encoded' ? null : TRACK_LOST,
     encoded_at,
@@ -186,7 +200,7 @@ function movie(index: number, finished: number, nasty: boolean): Movie {
     path: `/media/${genre}/${name}.mkv`,
     name,
     category: genre,
-    duration: `0${1 + (index % 2)}:${String(index % 60).padStart(2, '0')}:00`,
+    duration: lengthOf(index),
     codec: encoded ? 'av1' : SOURCE_CODECS[index % SOURCE_CODECS.length],
     resolution: index % 7 === 0 ? [3840, 2160] : [1920, 1080],
     size: encoded ? output_size : input_size,
@@ -286,12 +300,6 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
   )
 }
 
-/** The length of a title in seconds, as the decision reports it. */
-function seconds(file: Movie): number {
-  const [h, m, s] = file.duration!.split(':').map(Number)
-  return h * 3600 + m * 60 + s
-}
-
 /** The stage rows a finished job wrote for its title, one per stage it reached:
  * a gate ends the work after the decision, a plan or a search without a gain
  * before the encode. The last one ends with the job. */
@@ -305,7 +313,7 @@ function finishedStages(firstId: number, index: number, finished: number, file: 
   const stages: { kind: JobKind; result: Record<string, unknown> | null }[] = [
     {
       kind: 'decision',
-      result: { eligible: !hdr, reason: hdr ? 'hdr not supported' : null, duration: seconds(file) },
+      result: { eligible: !hdr, reason: hdr ? 'hdr not supported' : null, duration: seconds(lengthOf(index)) },
     },
   ]
   if (!hdr) {
@@ -429,12 +437,12 @@ function liveJobs(firstId: number, files: readonly Movie[]): Job[] {
 }
 
 /** The running file's progress events so far, one per step. */
-function progressEvents(jobId: number, file: Movie, total: number): unknown[] {
+function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePlan): unknown[] {
   const steps = ['decision', 'bars', 'samples', 'crf-search', 'encode']
   const stageRows: Record<string, number> = { decision: 1, encode: 3 }
-  const event = (stage: string, detail: Record<string, unknown> = {}) => ({
+  const event = (stage: string, detail: Record<string, unknown> = {}, row = stageRows[stage] ?? 2) => ({
     job_id: jobId,
-    stage_job_id: jobId + QUEUED + (stageRows[stage] ?? 2),
+    stage_job_id: jobId + QUEUED + row,
     v: 1,
     stage,
     run: { done: 0, total },
@@ -458,6 +466,21 @@ function progressEvents(jobId: number, file: Movie, total: number): unknown[] {
     cached: false,
     measured_at: null,
   }))
+  const chosen = {
+    crf: SEARCH.crf,
+    vmaf: SEARCH.vmaf,
+    predicted_bytes: null as number | null,
+    reason: null,
+    source: 'measured',
+  }
+  const planned = { ...chosen, predicted_bytes: plan.estimated_size }
+  // the encode takes the CRF from the plan the search has just stored
+  const reused = probes.map((probe) => ({
+    ...probe,
+    count: probes.length,
+    cached: true,
+    measured_at: plan.created_at,
+  }))
   const encode = { fps: 12.3, avg_fps: 12.1, eta_seconds: 60 }
   return [
     event('decision'),
@@ -468,16 +491,24 @@ function progressEvents(jobId: number, file: Movie, total: number): unknown[] {
     event('crf-search', {
       target_vmaf: 96,
       probe: { ...probes.at(-1), count: probes.length },
-      chosen: {
-        crf: SEARCH.crf,
-        vmaf: SEARCH.vmaf,
-        predicted_bytes: null,
-        reason: null,
-        source: 'measured',
-      },
+      chosen,
       source: 'measured',
       measured_at: null,
     }),
+    // the plan made from the search, with the size it predicts
+    event('crf-search', { target_vmaf: 96, chosen: planned, source: 'measured', measured_at: null }),
+    event(
+      'crf-search',
+      {
+        target_vmaf: 96,
+        chosen: { ...planned, source: 'plan' },
+        probes: reused,
+        probe: reused.at(-1),
+        source: 'plan',
+        measured_at: plan.created_at,
+      },
+      stageRows.encode,
+    ),
     event('encode', { encode: { ...encode, percent: 70 } }),
     event('encode', { encode: { ...encode, percent: 88 } }),
   ]
@@ -561,7 +592,12 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
     })),
     config: {},
     plans,
-    events: progressEvents(folderId, files[0], files.filter((f) => f.category === 'Filme').length),
+    events: progressEvents(
+      folderId,
+      files[0],
+      files.filter((f) => f.category === 'Filme').length,
+      plans[files[0].path],
+    ),
   }
 }
 
@@ -587,9 +623,9 @@ export function busyHistory(): Fixture {
 }
 
 /** `busy-cached`: the busy stream with every probe reused from the probe cache
- * (cached=true, measured_at), so the UI must say "reused" instead of a fresh
- * search (maintainer 2026-11-14, issue #631). The events, the search's stage
- * row and the stored plan come from the same probes, so all three say it. */
+ * (cached=true, measured_at; maintainer 2026-11-14, issue #631). The events, the
+ * search's stage row and the stored plan come from the same probes, so all three
+ * say it. The encode's own reuse of the plan stays the last word, as in `busy`. */
 export function busyCached(): Fixture {
   const fixture = busy()
   const measuredAt = minutesAgo(228)
@@ -612,21 +648,17 @@ export function busyCached(): Fixture {
     },
     events: fixture.events.map((event) => {
       const frame = event as {
-        stage?: string
+        source?: string
         probe?: Record<string, unknown>
+        probes?: Record<string, unknown>[]
         chosen?: Record<string, unknown>
       }
-      if (frame.stage !== 'crf-search') return event
-      const next = { ...frame, source: 'cache', measured_at: measuredAt }
-      if (frame.probe) {
-        next.probe = {
-          ...frame.probe,
-          cached: true,
-          measured_at: measuredAt,
-        }
-      }
-      if (frame.chosen) next.chosen = { ...frame.chosen, source: 'cache' }
-      return next
+      const cached = { cached: true, measured_at: measuredAt }
+      const next = { ...frame }
+      if (frame.probe) next.probe = { ...frame.probe, ...cached }
+      if (frame.probes) next.probes = frame.probes.map((probe) => ({ ...probe, ...cached }))
+      if (frame.source !== 'measured') return next
+      return { ...next, chosen: { ...frame.chosen, source: 'cache' }, source: 'cache', measured_at: measuredAt }
     }),
   }
 }
