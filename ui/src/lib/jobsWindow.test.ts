@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { ViteDevServer } from 'vite'
-import { fixtureMock, jobsWindow } from '../../fixtureMock.js'
+import { jobsWindow } from '../../fixtureMock.js'
 import { busy } from '../../fixtures/generated.js'
 import type { FileFailures, Job } from './api'
+import { fixtureMockClient } from './fixtureMockClient'
+import { isStageRow } from './format'
 
 /** The fixture mock's jobs window (issue #799): the mock must answer the
  * way the resident app's `all_jobs` does after the fix — real (non-stage)
@@ -146,68 +147,40 @@ describe('jobsWindow (the fixture mock mirrors all_jobs, issue #799)', () => {
   })
 })
 
-/** The mock's middleware applied to the generated busy fixture: the wiring
- * under test, not only the rule. */
-type MiddlewareHandler = (req: unknown, res: unknown, next: () => void) => void
-
-function driveMiddleware(url: string): { body: string | undefined } {
-  let handler: MiddlewareHandler | undefined
-  const plugin = fixtureMock('/nonexistent')
-  const hook = plugin.configureServer
-  // Vite's Plugin hooks are ObjectHooks: the function itself, or {handler}.
-  // The mock's configureServer uses no `this`, so the hook is called as a
-  // plain function here.
-  const register = (typeof hook === 'function' ? hook : hook?.handler) as (
-    server: ViteDevServer,
-  ) => void
-  if (!register) throw new Error('the mock never registered its middleware')
-  register({
-    middlewares: {
-      use: (h: MiddlewareHandler) => {
-        handler = h
-      },
-    },
-  } as unknown as ViteDevServer)
-  if (!handler) throw new Error('the mock never registered its middleware')
-  const res = {
-    statusCode: 0,
-    setHeader: () => {},
-    end: (body?: string) => {
-      res.body = body
-    },
-    body: undefined as string | undefined,
-  }
-  handler({ url, headers: {} }, res, () => {
-    throw new Error(`next() called for ${url}`)
-  })
-  return res
-}
-
 describe('fixtureMock honours the jobs limit (issue #799)', () => {
   it('the snapshot route slices with the window rule, not first-N', () => {
-    const response = driveMiddleware('/api/snapshot?fixture=busy&jobs_limit=5')
+    const response = fixtureMockClient()('/api/snapshot?fixture=busy&jobs_limit=5')
     const body = JSON.parse(response.body!) as { jobs: Job[]; failures: FileFailures }
-    const ids = body.jobs.map((j) => j.id as number)
-    // busy carries one running stage row (1000), the running folder job (1),
-    // 40 queued rows (2-41) and 300 finished rows (42-341): at limit 5 the
-    // window is the five newest real rows, and the live rows ride along
-    expect(body.jobs.length).toBe(47)
-    for (let id = 337; id <= 341; id += 1) expect(ids).toContain(id)
-    expect(ids).not.toContain(336)
-    expect(ids).toContain(1)
-    expect(ids).toContain(1000)
-    // the fixture's own array starts with the stage row: a naive first-N
-    // slice would have answered 1000 first and never 341
-    expect(busy().jobs.slice(0, 5).map((j) => j.id)).toEqual([1000, 1, 2, 3, 4])
+    const all = busy().jobs
+    const folder = all.find((j) => j.state === 'running' && !isStageRow(j))!
+    const newest = (rows: typeof all) => rows.slice(0, 5).map((j) => j.id)
+    const finished = all.filter((j) => j.state !== 'running' && j.state !== 'queued')
+    const runs = finished.filter((j) => !isStageRow(j))
+    // busy carries finished runs, the watcher's and others, their stage rows,
+    // the running folder job, 40 queued rows and the running file's stage row.
+    // At limit 5 the window is the five newest of each finished group, and the
+    // live rows ride along
+    const expected = [
+      ...newest(runs.filter((j) => j.payload.watcher == null)),
+      ...newest(runs.filter((j) => j.payload.watcher != null)),
+      ...newest(finished.filter(isStageRow)),
+      ...all.filter((j) => j.state === 'running' || j.state === 'queued').map((j) => j.id),
+    ]
+    expect(expected).toHaveLength(5 + 5 + 5 + 42)
+    expect(body.jobs.map((j) => j.id)).toEqual(expected.sort((x, y) => y! - x!))
+    // the fixture's own array starts with the stage rows: a naive first-N slice
+    // would have answered them and never the running folder job
+    expect(newest(all)).not.toContain(folder.id)
     // the open failures do not come from the window
     expect(body.failures.ids.length).toBeGreaterThan(5)
   })
 
   it('the jobs route answers through the same window rule', () => {
-    const response = driveMiddleware('/api/jobs?fixture=busy&limit=3')
+    const response = fixtureMockClient()('/api/jobs?fixture=busy&limit=3')
     const body = JSON.parse(response.body!) as Job[]
-    // 3 newest real rows + the 42 live rows (folder, queue, stage)
-    expect(body.length).toBe(45)
-    expect(body.map((j) => j.id as number)).toContain(1)
+    // the 3 newest of the watcher's finished runs, of the others and of the
+    // finished stage rows + the 42 live rows (folder, queue, stage)
+    expect(body.length).toBe(3 + 3 + 3 + 42)
+    expect(body.some((j) => j.state === 'running' && !isStageRow(j))).toBe(true)
   })
 })

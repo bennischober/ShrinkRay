@@ -2,11 +2,18 @@ import emptyJson from '../../fixtures/empty.json' with { type: 'json' }
 import nastyNamesJson from '../../fixtures/nasty-names.json' with { type: 'json' }
 import failuresJson from '../../fixtures/failures.json' with { type: 'json' }
 import overlapProbeJson from '../../fixtures/overlap-probe.json' with { type: 'json' }
-import type { Config, FileFailures, Job, Movie, MovieDetail, RetainedFile, Status } from './api.js'
+import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status } from './api.js'
 
 /** A scenario a page can be rendered against with no resident process
- * (issue #628): every GET route's body, plus the events the SSE stream would
- * have sent.
+ * (issue #628): what the GET routes answer, plus the events the SSE stream
+ * would have sent. `config` holds only what differs from an unconfigured
+ * installation, and `plans` the stored plans by path; the mock builds
+ * `/api/config` and `/api/movie` from them and the library.
+ *
+ * Times are UTC in the server's format and written as if the page loaded at
+ * `FIXTURE_NOW` (`fixtures/generated.ts`); the mock moves them to the page's
+ * clock. `fixtures.test.ts` checks what the mock serves against the server's
+ * own field lists (issue #767).
  *
  * JSON cannot carry a tuple or a literal union, so exactly five fields are
  * widened here (`resolution` arrives as `number[]`, `watcher`/`worker`/
@@ -14,7 +21,7 @@ import type { Config, FileFailures, Job, Movie, MovieDetail, RetainedFile, Statu
  * widening — a hand-written fixture may carry a truthful queue). Everything else is the API's own type: a field added to
  * `Movie`, `Job` or `Status` without a matching fixture value fails
  * `npm run check`, which is how a fixture cannot drift from the contract. */
-export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'movie'> & {
+export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs'> & {
   status: Omit<Status, 'watcher' | 'worker' | 'queue'> & {
     watcher: string
     worker?: string
@@ -22,11 +29,6 @@ export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'movie'>
   }
   library: (Omit<Movie, 'resolution'> & { resolution: number[] | null })[]
   jobs: (Omit<Job, 'kind' | 'state'> & { kind: string; state: string })[]
-  movie:
-    | null
-    | (Omit<MovieDetail, 'file'> & {
-        file: Omit<Movie, 'encode' | 'reclaimed_bytes' | 'resolution'> & { resolution: number[] | null; generation?: number }
-      })
 }
 
 type FixtureBody = {
@@ -36,7 +38,7 @@ type FixtureBody = {
   failures: FileFailures
   retained: RetainedFile[]
   config: Config
-  movie: MovieDetail | null
+  plans: Record<string, MoviePlan>
   events: unknown[]
 }
 

@@ -680,6 +680,13 @@ describe('JobsPage render', () => {
     expect(note).not.toContain('VMAF>95')
   })
 
+  it('names no preset mode for a queued encode without the quality flag (issue #767)', () => {
+    // the server fails such a job before any work: there is no other mode
+    const queued = job({ id: 2, state: 'queued', started_at: null, finished_at: null, result: null, payload: { path: '/m/a' } })
+    const { container } = render(JobsPage, { history: [queued], onopenMovie: () => {} })
+    expect(container.textContent).not.toContain('fixed preset')
+  })
+
   it('gives the filename its own cell, never the KIND column (issue #630, case 13)', () => {
     // a long name inside the 104 px KIND column wrapped character by character
     // and drew over the start time: it needs a cell that can shrink

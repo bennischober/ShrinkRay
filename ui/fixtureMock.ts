@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
-import { busy, busyCached, busyHistory, huge } from './fixtures/generated.js'
+import { busy, busyCached, busyHistory, FIXTURE_NOW, huge, stamp } from './fixtures/generated.js'
+import serverShape from './fixtures/server-shape.json' with { type: 'json' }
 import { FIXTURES, type Fixture } from './src/lib/fixtures.js'
 import { isStageRow } from './src/lib/format.js'
 
@@ -86,8 +87,65 @@ const ROUTES: Record<string, keyof Fixture> = {
   '/api/library': 'library',
   '/api/jobs': 'jobs',
   '/api/retained': 'retained',
-  '/api/config': 'config',
-  '/api/movie': 'movie',
+}
+
+/** A time as the server writes it (`YYYY-MM-DD HH:MM:SS`, UTC), alone or in a
+ * text: an event's `detail` names the time of the plan it uses. */
+const TIMESTAMP = /\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b/g
+
+/** The fixture with every time moved from `FIXTURE_NOW` to `now`: a job that
+ * started three minutes before the one started three minutes before the other
+ * (issue #767: a fixed time beside a real clock ran for weeks). */
+function onClock(fixture: Fixture, now: number): Fixture {
+  return JSON.parse(JSON.stringify(fixture), (_key, value: unknown) =>
+    typeof value === 'string'
+      ? value.replace(TIMESTAMP, (time) =>
+          stamp(Date.parse(`${time.replace(' ', 'T')}Z`) - FIXTURE_NOW + now),
+        )
+      : value,
+  ) as Fixture
+}
+
+/** When a title was last scanned: an hour before the page loaded, or a minute
+ * after its encode if that is later, because the row already shows the output. */
+function scannedAt(encode: Fixture['library'][number]['encode'], loadedAt: number): string {
+  const hourAgo = stamp(loadedAt - 3600_000)
+  if (encode?.outcome !== 'applied' || !encode.encoded_at) return hourAgo
+  const afterEncode = stamp(Date.parse(`${encode.encoded_at.replace(' ', 'T')}Z`) + 60_000)
+  return afterEncode > hourAgo ? afterEncode : hourAgo
+}
+
+/** One title as `/api/movie` answers it, or null for a path the library does
+ * not hold. Built from the library row, so the title page cannot tell another
+ * story than the library (issue #767). */
+function movieDetail(
+  library: Fixture['library'],
+  plans: Fixture['plans'],
+  path: string | null,
+  loadedAt: number,
+) {
+  const index = library.findIndex((movie) => movie.path === path)
+  if (index < 0) return null
+  const { encode, reclaimed_bytes: _reclaimed, ...file } = library[index]
+  const attempted = encode != null && encode.outcome !== 'skipped'
+  const applied = encode?.outcome === 'applied'
+  return {
+    file: { ...file, scanned_at: scannedAt(encode, loadedAt), generation: applied ? 2 : 1 },
+    history: encode
+      ? [
+          {
+            ...encode,
+            id: index + 1,
+            probe_encoder_preset: encode.encoder_preset,
+            file_path: file.path,
+            file_name: file.name,
+            source_file: attempted ? file.path : null,
+            output_file: applied ? file.path : null,
+          },
+        ]
+      : [],
+    plan: plans[file.path] ?? null,
+  }
 }
 
 /** Scenarios that answer a status code instead of fixture data (issue #628):
@@ -166,6 +224,8 @@ const OVERLAY_SCRIPT = `
  * contains it. */
 export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
   const cache = new Map<string, Fixture>()
+  /** the fixtures on the page's clock; a page load starts its own */
+  const served = new Map<string, { fixture: Fixture; loadedAt: number }>()
   /** fallback for cookieless clients (curl): the last `?fixture=` seen */
   let scenario: string | null = null
   /** `busy-changing` moves the library on every poll (issue #661) */
@@ -215,6 +275,15 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
     return fixture
   }
 
+  function onPageClock(name: string): { fixture: Fixture; loadedAt: number } {
+    const known = served.get(name)
+    if (known) return known
+    const loadedAt = Date.now()
+    const current = { fixture: onClock(load(name), loadedAt), loadedAt }
+    served.set(name, current)
+    return current
+  }
+
   return {
     name: 'shrinkray-fixture-mock',
     apply: 'serve',
@@ -241,7 +310,6 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
           scenario = requested
           res.setHeader('Set-Cookie', `shrinkray-fixture=${requested}; Path=/; SameSite=Lax`)
         }
-        if (!url.pathname.startsWith('/api/')) return next()
         // the browser's cookie wins (it is the session that asked); the
         // sticky variable is the fallback for clients that send no cookie.
         // A cookie value the server never set (hand-edited, stale) is
@@ -250,7 +318,13 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         const cookie = /(?:^|;\s*)shrinkray-fixture=([^;\s]+)/.exec(req.headers.cookie ?? '')
         const active =
           cookie && (FIXTURES as readonly string[]).includes(cookie[1]) ? cookie[1] : scenario
-        if (active == null) return next()
+        // a page load starts the scenario's clock again, whether the query or
+        // the cookie names it; the page's own files are no page load
+        const isApi = url.pathname.startsWith('/api/')
+        const isPage = !isApi && req.headers.accept?.includes('text/html')
+        const opened = requested ?? (isPage ? active : null)
+        if (opened !== null) served.delete(opened)
+        if (active == null || !isApi) return next()
 
         const forced = STATUS_SCENARIOS[active]
         if (forced !== undefined) {
@@ -263,8 +337,9 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         }
 
         let fixture: Fixture
+        let loadedAt: number
         try {
-          fixture = load(active)
+          ;({ fixture, loadedAt } = onPageClock(active))
         } catch (error) {
           res.statusCode = 500
           res.end(`fixture ${active} is unreadable: ${String(error)}`)
@@ -273,18 +348,25 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
 
         res.setHeader('Content-Type', 'application/json')
         const changing = active === 'busy-changing'
-        const libraryTag = tag('lib', changing ? String(++changingPoll) : active)
+        if (changing && ['/api/snapshot', '/api/library'].includes(url.pathname)) changingPoll += 1
+        const libraryTag = tag('lib', changing ? String(changingPoll) : active)
         const jobsTag = tag('jobs', active)
         // `busy-changing` is the one scenario whose library really moves:
-        // its first title's size grows by one byte per request, so the client
-        // receives a full (different) library every poll. Every other scenario
+        // a title nothing was decided about grows by one byte per poll (a copy
+        // still being written), so the client receives a full (different)
+        // library every poll. Every other scenario
         // is static, so its second poll comes back with both collections
         // null — exactly what the resident app answers.
+        const growing = fixture.library.findIndex((m) => m.encode == null)
         const library = changing
-          ? fixture.library.map((m, i) => (i === 0 ? { ...m, size: (m.size ?? 0) + changingPoll } : m))
+          ? fixture.library.map((m, i) =>
+              i === growing ? { ...m, size: (m.size ?? 0) + changingPoll } : m,
+            )
           : fixture.library
-        res.setHeader('ETag', libraryTag)
         if (url.pathname === '/api/snapshot') {
+          // no ETag header, like the server: the tags are in the body. With one,
+          // the browser revalidated by itself after a reload and the page got
+          // `library: null` for a library it did not have (issue #767)
           const sent = sentTags(req)
           res.end(
             JSON.stringify({
@@ -321,6 +403,16 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
             return
           }
           res.end(JSON.stringify(found))
+          return
+        }
+        if (url.pathname === '/api/config') {
+          res.end(JSON.stringify({ ...serverShape.config, ...fixture.config }))
+          return
+        }
+        if (url.pathname === '/api/movie') {
+          const detail = movieDetail(library, fixture.plans, url.searchParams.get('path'), loadedAt)
+          if (!detail) res.statusCode = 404
+          res.end(JSON.stringify(detail ?? { detail: 'movie not found in the library' }))
           return
         }
         const key = ROUTES[url.pathname]
