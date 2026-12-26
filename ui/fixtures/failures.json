@@ -5,15 +5,83 @@
     "watcher_error": "the watcher did not start: ffmpeg not found on PATH",
     "worker": "stopped",
     "worker_error": "the job worker gave up: HandBrakeCLI not found",
+    "starting": false,
     "database": "/data/metadata.db",
-    "roots": ["/media"],
+    "roots": [
+      "/media"
+    ],
     "rss_mib": 44.9,
+    "recent_encodes": [],
     "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100",
     "paused": null,
     "encode_window": null,
     "reveal_available": false
   },
   "library": [
+    {
+      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
+      "name": "Anderer Titel (2021) 2160p WEB-DL",
+      "category": "Filme/Da",
+      "duration": "02:14:00",
+      "codec": "hevc",
+      "resolution": [3840, 2160],
+      "size": 8800000000,
+      "reclaimed_bytes": 0,
+      "hdr": false,
+      "missing": false,
+      "missing_since": null,
+      "encode": {
+        "preset": "VMAF>96",
+        "crf": 28,
+        "vmaf": 96.3,
+        "input_size": 8800000000,
+        "output_size": 3200000000,
+        "saved_percent": 63.6,
+        "encoder_preset": "5",
+        "encode_seconds": null,
+        "probe_count": 4,
+        "probe_seconds": null,
+        "tool_versions": "HandBrake 1.9.2; ffmpeg 7.1",
+        "generation": 1,
+        "input_bitrate": 5.3,
+        "output_bitrate": 1.9,
+        "outcome": "discarded",
+        "outcome_reason": "output lost 1 audio track(s)",
+        "encoded_at": "2026-11-14 09:12:00"
+      }
+    },
+    {
+      "path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv",
+      "name": "Ersetzter Titel (2018) 1080p WEB-DL",
+      "category": "Filme/Da",
+      "duration": "01:52:00",
+      "codec": "av1",
+      "resolution": [1920, 1080],
+      "size": 1700000000,
+      "reclaimed_bytes": 2900000000,
+      "hdr": false,
+      "missing": false,
+      "missing_since": null,
+      "encode": {
+        "preset": "VMAF>96",
+        "crf": 27,
+        "vmaf": 96.4,
+        "input_size": 4600000000,
+        "output_size": 1700000000,
+        "saved_percent": 63.0,
+        "encoder_preset": "5",
+        "encode_seconds": null,
+        "probe_count": 4,
+        "probe_seconds": null,
+        "tool_versions": "HandBrake 1.9.2; ffmpeg 7.1",
+        "generation": 1,
+        "input_bitrate": 5.3,
+        "output_bitrate": 2.0,
+        "outcome": "applied",
+        "outcome_reason": null,
+        "encoded_at": "2026-11-13 18:00:00"
+      }
+    },
     {
       "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv",
       "name": "Der verschwundene Film (2017) 1080p BluRay x264-GRP",
@@ -25,74 +93,99 @@
       "reclaimed_bytes": 0,
       "hdr": false,
       "missing": true,
-      "missing_since": "2026-11-12T03:00:00.000Z",
-      "encode": null
-    },
-    {
-      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "name": "Anderer Titel (2021) 2160p WEB-DL",
-      "category": "Filme/Da",
-      "duration": "02:14:00",
-      "codec": "hevc",
-      "resolution": [3840, 2160],
-      "size": 8800000000,
-      "reclaimed_bytes": 0,
-      "hdr": false,
+      "missing_since": "2026-11-14 11:30:00",
       "encode": null
     }
   ],
   "jobs": [
     {
-      "id": 1,
+      "id": 3,
       "kind": "encode",
       "state": "failed",
-      "created_at": "2026-11-14T11:00:00.000Z",
-      "started_at": "2026-11-14T11:00:01.000Z",
-      "finished_at": "2026-11-14T11:02:00.000Z",
-      "payload": { "paths": ["/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"], "watcher": true },
+      "payload": {
+        "paths": [
+          "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"
+        ],
+        "quality": true,
+        "watcher": true
+      },
       "result": null,
-      "error": "the source vanished mid-encode: [Errno 2] No such file or directory"
+      "error": "FileNotFoundError: the source vanished mid-encode",
+      "created_at": "2026-11-14 11:00:00",
+      "started_at": "2026-11-14 11:00:01",
+      "finished_at": "2026-11-14 11:02:00",
+      "result_omitted": false
     },
     {
       "id": 2,
       "kind": "scan",
       "state": "failed",
-      "created_at": "2026-11-14T10:30:00.000Z",
-      "started_at": "2026-11-14T10:30:01.000Z",
-      "finished_at": "2026-11-14T10:31:00.000Z",
-      "payload": { "paths": ["/media/Filme"] },
-      "result": { "outcomes": [{ "movie": "*", "state": "skipped", "error": "2 files vanished during the scan" }] },
-      "error": "2 files vanished during the scan"
+      "payload": {
+        "paths": [
+          "/media/Filme"
+        ]
+      },
+      "result": null,
+      "error": "OSError: 2 files vanished during the scan",
+      "created_at": "2026-11-14 10:30:00",
+      "started_at": "2026-11-14 10:30:01",
+      "finished_at": "2026-11-14 10:31:00",
+      "result_omitted": false
     },
     {
-      "id": 3,
+      "id": 1,
       "kind": "encode",
       "state": "done",
-      "created_at": "2026-11-14T09:00:00.000Z",
-      "started_at": "2026-11-14T09:00:01.000Z",
-      "finished_at": "2026-11-14T09:12:00.000Z",
-      "payload": { "paths": ["/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"], "watcher": true },
-      "result": {
-        "outcomes": [{
-          "movie": "Anderer Titel (2021) 2160p WEB-DL",
-          "state": "skipped",
-          "error": "the swap was declined: video verification failed (the encode is discarded)"
-        }]
+      "payload": {
+        "paths": [
+          "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"
+        ],
+        "quality": true,
+        "watcher": true
       },
-      "error": null
+      "result": {
+        "outcomes": [
+          {
+            "movie": "Anderer Titel (2021) 2160p WEB-DL.mkv",
+            "state": "skipped",
+            "input_size": 8800000000,
+            "output_size": null,
+            "crf": 28,
+            "vmaf": 96.3,
+            "error": "the swap was declined: output lost 1 audio track(s) (the encode is discarded)"
+          }
+        ],
+        "cancelled": false
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:00:00",
+      "started_at": "2026-11-14 09:00:01",
+      "finished_at": "2026-11-14 09:12:00",
+      "result_omitted": false
     }
   ],
-  "failures": { "ids": [2, 1], "newest": [
-      {"id": 2, "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv", "error": "the source vanished mid-encode: [Errno 2] No such file or directory"},
-      {"id": 1, "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv", "error": "the swap was declined: video verification failed (the encode is discarded)"}
-    ] },
+  "failures": {
+    "ids": [2, 1],
+    "newest": [
+      {
+        "id": 2,
+        "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv",
+        "error": "FileNotFoundError: the source vanished mid-encode"
+      },
+      {
+        "id": 1,
+        "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
+        "error": "the swap was declined: output lost 1 audio track(s) (the encode is discarded)"
+      }
+    ]
+  },
   "retained": [
     {
-      "source_path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "retained_path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv.shrinkray-original",
-      "size_before": 8800000000,
-      "size_after": 3200000000,
-      "created_at": "2026-11-13T18:00:00.000Z",
+      "source_path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv",
+      "retained_path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv.shrinkray-original",
+      "size_before": 4600000000,
+      "size_after": 1700000000,
+      "created_at": "2026-11-13 18:00:00",
       "present": true
     },
     {
@@ -100,45 +193,13 @@
       "retained_path": "/media/Filme/Weg/Ganz fort (2015) 1080p.mkv.shrinkray-original",
       "size_before": 4000000000,
       "size_after": 1500000000,
-      "created_at": "2026-11-10T09:00:00.000Z",
+      "created_at": "2026-11-10 09:00:00",
       "present": false
     }
   ],
   "config": {
-    "quality": { "target_vmaf": 96 },
     "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100"
   },
-  "movie": {
-    "file": {
-      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "name": "Anderer Titel (2021) 2160p WEB-DL",
-      "category": "Filme/Da",
-      "duration": "02:14:00",
-      "codec": "hevc",
-      "resolution": [3840, 2160],
-      "size": 8800000000,
-      "hdr": false,
-      "generation": 1
-    },
-    "history": [
-      {
-        "id": 1,
-        "preset": "p5",
-        "crf": 28,
-        "vmaf": 96.3,
-        "input_size": 8800000000,
-        "output_size": 3200000000,
-        "saved_percent": 63.6,
-        "encoder_preset": "p5",
-        "input_bitrate": 8800,
-        "output_bitrate": 3200,
-        "generation": 1,
-        "outcome": "discarded",
-        "outcome_reason": "the swap was declined: video verification failed",
-        "encoded_at": "2026-11-13T18:00:00.000Z"
-      }
-    ],
-    "plan": null
-  },
+  "plans": {},
   "events": []
 }

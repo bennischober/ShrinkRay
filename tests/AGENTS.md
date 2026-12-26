@@ -22,6 +22,7 @@ Flat by design: `tests/fixtures/` is the only subdirectory, and no `tests/engine
 | `test_server_status` | the `/api/status` watcher/worker fields and their liveness (#648/#649), the app queue/lock wiring, `JobRequest`'s `target_vmaf` validator (#596), and the boot swap recovery with its backlog ordering |
 | `test_vmaf_watchdog` | a silent `measure_vmaf` completing under a short stall watchdog, cancel still terminating it, an unspawnable binary raising the measure shape (#431/#458) |
 | `test_failures` | the open failures the dashboard lists (issue #799): which stage records one, what clears it, a file that is gone (the scan's prune, the watcher's passes) and the snapshot field |
+| `test_ui_fixtures` | the server half of the dashboard fixtures' contract (issue #767): `ui/fixtures/server-shape.json` equals the fields the routes and the job executors return; `ui/src/lib/fixtures.test.ts` holds the fixtures to the same file |
 | `test_reclaimed` | the dashboard's per-title reclaimed figure (issue #646): the in-place chain delta, output-directory rows, the #625/#647 exclusions and the 0 clamp on both library surfaces |
 | `test_replace`, `test_plans`, `test_misc`, `test_timestamps` | swap-in-place retention; plans table (`db` + `service`); scan-time conversions (`engine/scan.py`), `config` schema and encoder presets, subprocess timeouts; console log format |
 | `test_swap_outcome` | the recorded swap outcome (`applied`/`discarded`/`skipped`): a declined swap is not an encode, metrics exclude non-applied rows, the watcher's declines are recorded |

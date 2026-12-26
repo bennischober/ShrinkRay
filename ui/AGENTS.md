@@ -64,7 +64,16 @@ ui/
   503 / 401 on every route and the shell renders its loading state / token prompt
   against them. The mock validates the name against `FIXTURES` in `src/lib/fixtures.ts`
   before it touches the filesystem, so an unknown or traversing name is a 400, never
-  a file read. `npm run test:e2e` (Playwright, `e2e/`) renders every page at 320,
+  a file read. A fixture shows only what the server can send (issue #767):
+  `fixtures/server-shape.json` lists the server's fields, `tests/test_ui_fixtures.py`
+  compares it with the real routes and job executors, and
+  `src/lib/fixtures.test.ts` compares every scenario, as the mock serves it, with
+  the same file. After a schema change the first test is red until the shape file
+  follows, the second until the fixtures do. Times are written in the server's
+  format relative to `FIXTURE_NOW` (`fixtures/generated.ts`); the mock moves them
+  to the page's clock on each page load. `/api/movie` is built from the library
+  row and the fixture's `plans`, `/api/config` from the shape file's defaults and
+  the fixture's `config`. `npm run test:e2e` (Playwright, `e2e/`) renders every page at 320,
   390, 1024 and 1440 px in dark and light and fails on a page that scrolls sideways,
   an element outside the viewport, two text boxes drawn over each other, a console
   error, or a serious axe violation. axe sees the shell and the first rows of a

@@ -1,0 +1,50 @@
+{
+  "snapshot": ["failures", "jobs", "jobs_etag", "library", "library_etag", "status"],
+  "status": ["config_error", "database", "encode_window", "paused", "queue", "recent_encodes", "reveal_available", "roots", "rss_mib", "starting", "watcher", "watcher_error", "worker", "worker_error"],
+  "job": ["created_at", "error", "finished_at", "id", "kind", "payload", "result", "result_omitted", "started_at", "state"],
+  "failures": ["ids", "newest"],
+  "failure": ["error", "id", "path"],
+  "library": ["category", "codec", "duration", "encode", "hdr", "missing", "missing_since", "name", "path", "reclaimed_bytes", "resolution", "size"],
+  "encode": ["crf", "encode_seconds", "encoded_at", "encoder_preset", "generation", "input_bitrate", "input_size", "outcome", "outcome_reason", "output_bitrate", "output_size", "preset", "probe_count", "probe_seconds", "saved_percent", "tool_versions", "vmaf"],
+  "retained": ["created_at", "present", "retained_path", "size_after", "size_before", "source_path"],
+  "movie": ["file", "history", "plan"],
+  "movie_file": ["category", "codec", "duration", "generation", "hdr", "missing", "missing_since", "name", "path", "resolution", "scanned_at", "size"],
+  "movie_history": ["crf", "encode_seconds", "encoded_at", "encoder_preset", "file_name", "file_path", "generation", "id", "input_bitrate", "input_size", "outcome", "outcome_reason", "output_bitrate", "output_file", "output_size", "preset", "probe_count", "probe_encoder_preset", "probe_seconds", "saved_percent", "source_file", "tool_versions", "vmaf"],
+  "movie_plan": ["achieved_vmaf", "created_at", "crf", "encoder", "encoder_preset", "estimate_note", "estimated_size", "probe_encoder_preset", "probes", "skipped_reason", "stale", "target_vmaf"],
+  "scan_result": ["cancelled", "categories", "errors", "movies"],
+  "plan_result": ["cancelled", "plans"],
+  "plan_entries": [
+    ["crf", "estimated_size", "movie", "reason", "saved_percent", "state", "vmaf"],
+    ["crf", "estimated_size", "movie", "saved_percent", "state", "vmaf"],
+    ["error", "movie", "state"]
+  ],
+  "encode_result": ["cancelled", "outcomes"],
+  "encode_entries": [
+    ["crf", "error", "input_size", "movie", "output_size", "state", "vmaf"],
+    ["error", "movie", "state"],
+    ["movie", "state"]
+  ],
+  "stage_results": {
+    "decision": ["duration", "eligible", "reason"],
+    "crf-search": ["crf", "measured_at", "reason", "source", "vmaf"],
+    "encode": ["declined", "encoded", "error"]
+  },
+  "config": {
+    "file": {
+      "extensions": [".mkv"],
+      "output": {"separator": ";"}
+    },
+    "ffmpeg": {
+      "black_bars": {"MIN_WIDTH": 100, "MIN_HEIGHT": 100},
+      "crop_sample_count": 10
+    },
+    "handbrake": {"preset": "Fast 1080p30", "encoder": "svt_av1", "probe_encoder_preset": "5", "encoder_preset": "5", "max_threads": 0, "stall_minutes": 10.0, "audio_languages": [], "subtitle_languages": []},
+    "quality": {"target_vmaf": 96.0, "min_saving_percent": 15, "sample_every": 240.0, "sample_count": null, "sample_seconds": 4.0},
+    "resources": {"idle_priority": true},
+    "codec": {},
+    "app": {"auto_backlog": false, "encode_window_start": "", "encode_window_end": ""},
+    "eligibility": {"min_source_height": 1080, "min_source_width": 1920, "min_source_size_gb": 0.0, "candidate_codecs": []},
+    "language": "en",
+    "config_error": null
+  }
+}
