@@ -322,6 +322,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
 
         def fake_watch(roots, output, **kwargs):
             captured["submit"] = kwargs["submit"]
+            self.left_over = kwargs["left_over"]
 
         with mock.patch.object(watch_mod, "watch", side_effect=fake_watch):
             app_module.start_watch(self.state, [self.root], output_dir)
@@ -675,7 +676,12 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         ):
             _isolated_lock(stack, self.tmp.name)
             watch_mod.watch(
-                [self.root], None, stop_event=stop, db_file=self.state.db_file, submit=submit
+                [self.root],
+                None,
+                stop_event=stop,
+                db_file=self.state.db_file,
+                submit=submit,
+                left_over=self.left_over,
             )
         return scanned
 
@@ -716,6 +722,157 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
 
         self._watch_passes(lambda: self._run_next_job(decide))
         self.assertEqual(self._queued_files(), [str(alpha), str(beta)])
+
+    def _restart(self) -> None:
+        """The next start on the same database, before its worker and watcher run."""
+        self.state.shutdown()
+        self.state = app_module.AppState(self.state.db_file)
+        self.addCleanup(self.state.shutdown)
+        self.state.resume_interrupted_jobs()
+
+    def _fail(self, movie: Path) -> None:
+        raise ValueError("unexpected")
+
+    def test_the_files_a_resumed_folder_job_did_not_decide_are_queued(self) -> None:
+        """The watcher scanned the files before the restart, so the next start
+        takes them for known although no job has decided them."""
+        from shrinkray.tools.process import Cancelled
+
+        movies = [self._movie(name) for name in ("Alpha", "Beta", "Gamma")]
+        self._folder_job()
+
+        def stop(movie: Path) -> None:
+            self.state.request_shutdown()
+            raise Cancelled("stopped")
+
+        self._watch_passes(lambda: self._run_next_job(stop))
+        self._restart()
+        scanned = self._watch_passes(
+            lambda: self.assertEqual(self._watcher_jobs(), []),
+            lambda: self._run_next_job(self._fail),
+            lambda: None,
+        )
+        self.assertEqual(self._queued_files(), [str(movie) for movie in movies])
+        self.assertEqual(scanned, [], "a file with a row was probed again")
+
+    def test_the_files_of_a_job_that_waited_through_a_restart_are_queued(self) -> None:
+        """A full disk ends the job, which had not started before the restart."""
+        from shrinkray.tools.process import Cancelled
+
+        movies = [self._movie(name) for name in ("Alpha", "Beta", "Gamma")]
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+
+        def decide(movie: Path) -> None:
+            if movie == movies[1]:
+                raise Cancelled("disk full")
+
+        self._watch_passes(lambda: self._run_next_job(decide), lambda: None)
+        self.assertEqual(self._queued_files(), [str(movie) for movie in movies[1:]])
+
+    def test_a_folder_job_that_fails_before_the_watcher_starts_hands_over_its_files(self) -> None:
+        """The worker starts first, and a watcher can be started again later:
+        each one is told, and a file that got its job is not queued again."""
+        movies = [self._movie(name) for name in ("Alpha", "Beta")]
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+        self._run_next_job(self._fail)
+        self._watch_passes(lambda: None)
+        self._watch_passes(lambda: None)
+        self.assertEqual(self._queued_files(), [str(movie) for movie in movies])
+        self._run_next_job(self._fail)  # a file's own job is not repeated
+        self._run_next_job(self._fail)
+        self._watch_passes(lambda: None)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_an_incomplete_file_a_failed_job_left_is_reported_once(self) -> None:
+        self._movie("Alpha")
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+        self._run_next_job(self._fail)
+        sparse = watch_mod.Stability(young_for=0.0, incomplete="sparse")
+        with mock.patch.object(watch_mod, "check_stability", return_value=sparse) as check:
+            self._watch_passes(lambda: None, lambda: None)
+        self.assertEqual(check.call_count, 1)
+
+    def test_a_folder_job_that_fails_before_it_listed_hands_over_its_files(self) -> None:
+        movie = self._movie("Alpha")
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+        with mock.patch.object(jobs_mod, "resolve_movies", side_effect=ValueError("no list")):
+            self._run_next_job(lambda movie: None)
+        self._watch_passes(lambda: None)
+        self.assertEqual(self._queued_files(), [str(movie)])
+
+    def test_a_failed_folder_job_hands_over_no_file_an_earlier_run_decided(self) -> None:
+        """A backlog goes through the whole library at every start. A file
+        that was replaced since its last outcome is a new question, also when
+        the replacement has an old mtime."""
+        for name, decided in (
+            ("Alpha", "+1 hour"),
+            ("Beta", "+1 hour"),
+            ("Gamma", "+1 hour"),
+            ("Kappa", "+1 hour"),  # discarded: nothing stands for it
+            ("Omega", "-30 minutes"),  # replaced since, by a file an hour old
+        ):
+            movie = self._movie(name)
+            stat = movie.stat()
+            connection = self.state.connection
+            file_id = db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=movie,
+                    mtime=stat.st_mtime,
+                    size=stat.st_size,
+                    name=name,
+                    category=name,
+                    codec="h264",
+                    duration="00:01:00",
+                    duration_raw=60.0,
+                ),
+            )
+            row = db.add_skip(connection, file_id, "no size gain")
+            connection.execute(
+                "UPDATE encodes SET encoded_at = datetime('now', ?) WHERE id = ?", (decided, row)
+            )
+            if name == "Gamma":  # encoded into an output folder
+                db.complete_encode(connection, row, str(self.root.parent / "out.mkv"))
+            if name == "Kappa":
+                db.set_encode_output(connection, row, None, "changed")
+            connection.commit()
+        for ends_at in ("Alpha", "Beta"):
+            with self.subTest(ends_at=ends_at):
+                self._folder_job()
+                target = self.root / ends_at / "movie.mkv"
+
+                def decide(movie: Path, end: Path = target) -> None:
+                    if movie == end:
+                        raise ValueError("unexpected")
+
+                self._watch_passes(lambda run=decide: self._run_next_job(run))
+                self.assertEqual(
+                    self._queued_files(),
+                    [str(self.root / name / "movie.mkv") for name in (ends_at, "Kappa", "Omega")],
+                )
+                for job in self._watcher_jobs():
+                    self.state.queue.finish(self.state.queue.take_next() or job, {})
+
+    def test_a_job_that_fails_after_a_restart_queues_no_swapped_in_file(self) -> None:
+        self._movie("Alpha")
+        self._folder_job()
+        self._encode_next_job(lambda movie, output: output.write_bytes(b"y" * 50))
+        beta = self._movie("Beta")
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+        with mock.patch.object(jobs_mod, "_hold_while_paused", side_effect=ValueError("early")):
+            self._run_next_job(lambda movie: None)
+        self._watch_passes(lambda: None)
+        self.assertEqual(self._queued_files(), [str(beta)])
 
     def test_no_job_follows_a_folder_job_that_decided_its_files(self) -> None:
         self._movie("Alpha")
@@ -1018,6 +1175,26 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         for error in errors:
             self.assertIn("another encoder is already using", error)
         self.assertEqual(queued, [[str(movie)], [], []])
+
+    def test_a_busy_file_known_from_before_a_restart_gets_one_job_of_its_own(self) -> None:
+        from shrinkray.engine.lock import guard_encodes
+
+        movie = self._movie("Alpha")
+        self._folder_job()
+        self._watch_passes()
+        self._restart()
+
+        def encode(movie: Path, output: Path) -> None:
+            raise AssertionError("the folder is held")
+
+        def run() -> None:
+            with guard_encodes(movie.parent, holder="other"):
+                self._encode_next_job(encode)
+
+        self._watch_passes(
+            run, lambda: self.assertEqual(self._queued_files(), [str(movie)]), run, lambda: None
+        )
+        self.assertEqual(self._watcher_jobs(), [])
 
     def test_a_file_whose_folder_cannot_be_locked_is_a_recorded_failure(self) -> None:
         """Nobody holds the folder, so a second job would fail the same way:

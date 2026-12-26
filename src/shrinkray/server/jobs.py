@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -399,6 +399,9 @@ class JobQueue:
         # by path and as they were then
         self._settled: set[str] = set()
         self._declined: dict[Path, str] = {}
+        # and those that a job left undecided, for a watcher that takes them
+        # for known (`_hand_over`)
+        self._left: dict[Path, str] = {}
         # the cancelled encode jobs, True while their files are being listed
         self._declining: dict[int, bool] = {}
         self._connection_lock = connection_lock
@@ -495,6 +498,7 @@ class JobQueue:
         with self._lock:
             self._encodes[job.id] = (job, named)
             for path in named:
+                self._left.pop(path, None)  # it has a job of its own now
                 self._encodes_by_path.setdefault(path, {})[job.id] = job
 
     def _unindex_encode(self, job_id: int | None) -> None:
@@ -824,6 +828,7 @@ class JobQueue:
                 raise
         job.state = JobState.FAILED
         job.error = error
+        self._hand_over(job.id)
         with self._lock:
             self._unindex_encode(job.id)
         if self._bus is not None and job.id is not None:
@@ -866,6 +871,8 @@ class JobQueue:
                 job.state = previous_state
                 raise
         job.state = JobState.CANCELLED
+        if job.id not in self._declining:
+            self._hand_over(job.id)  # a full disk ended it, not the operator
         with self._lock:
             self._unindex_encode(job.id)
         if self._bus is not None and job.id is not None:
@@ -1020,6 +1027,57 @@ class JobQueue:
             self._decline(job_id)
         return cancelled is not None or event is not None
 
+    def _yet_to_decide(self, job_id: int) -> dict[Path, str]:
+        """The files that an encode job has still to decide, the one it is at included.
+
+        A job that has not listed its files yet has its folders walked.
+
+        Args:
+            job_id (int): The job, one that `encodes_over` knows.
+
+        Returns:
+            dict[Path, str]: Each file as it is now (`watch._identity`), but the
+                one the job is at as the job found it.
+
+        Raises:
+            OSError: A folder of the job cannot be read.
+            RuntimeError: A symlink loop, before Python 3.13.
+        """
+        from shrinkray.engine.scan import find_movies
+        from shrinkray.engine.watch import _identity
+
+        with self._lock:
+            job, named = self._encodes[job_id]
+        raw_output_dir = job.payload.get("output_dir")
+        output_dir = Path(raw_output_dir) if raw_output_dir else None
+        if _stale_output_folder(output_dir, self) is not None:
+            return {}  # it would have decided nothing
+        found: dict[Path, str] = {}
+        holder, ahead = self._taken_on
+        if holder == job_id:
+            # the copy first: a file the job reaches meanwhile is in it
+            files = list(ahead.copy())
+            at = self._deciding
+            if at is not None:
+                found[at[0]] = at[1]
+        else:
+            extensions = refresh_config().extensions
+            files = [
+                file
+                for path in named
+                for file in ([path] if path.is_file() else find_movies(path, extensions))
+            ]
+        for file in files:
+            if output_dir is not None and not any(
+                path == file or path in file.parents for path in named
+            ):
+                # a link's target outside the library, which a job with an
+                # output folder refuses: the watcher queues that file
+                continue
+            with contextlib.suppress(OSError):  # it vanished
+                found[file] = _identity(file)
+        return found
+
     def _decline(self, job_id: int) -> None:
         """Remembers the files that a cancelled encode job leaves undecided.
 
@@ -1034,41 +1092,11 @@ class JobQueue:
         Args:
             job_id (int): The cancelled job.
         """
-        from shrinkray.engine.scan import find_movies
-        from shrinkray.engine.watch import _identity
-
         with self._lock:
-            job, named = self._encodes[job_id]
-        raw_output_dir = job.payload.get("output_dir")
-        output_dir = Path(raw_output_dir) if raw_output_dir else None
+            job = self._encodes[job_id][0]
         try:
-            if _stale_output_folder(output_dir, self) is not None:
-                return  # it would have decided nothing
-            holder, ahead = self._taken_on
-            if holder == job_id:
-                # the copy first: a file the job reaches meanwhile is in it
-                files = list(ahead.copy())
-                at = self._deciding
-                if at is not None:
-                    self._declined[at[0]] = at[1]
-            else:
-                extensions = refresh_config().extensions
-                files = [
-                    file
-                    for path in named
-                    for file in ([path] if path.is_file() else find_movies(path, extensions))
-                ]
-            for file in files:
-                if output_dir is not None and not any(
-                    path == file or path in file.parents for path in named
-                ):
-                    # a link's target outside the library, which a job with an
-                    # output folder refuses: the watcher queues that file
-                    continue
-                with contextlib.suppress(OSError):  # it vanished
-                    self._declined[file] = _identity(file)
+            self._declined.update(self._yet_to_decide(job_id))
         except (OSError, RuntimeError) as e:
-            # a symlink loop raises RuntimeError before Python 3.13
             log_error(
                 f"Listing the files of the cancelled job #{job_id} failed: {e} => the watcher "
                 "may queue them again."
@@ -1078,6 +1106,88 @@ class JobQueue:
                 self._declining[job_id] = False
                 if job.state not in (JobState.QUEUED, JobState.RUNNING):
                     self._unindex_encode(job_id)
+
+    def _hand_over(self, job_id: int | None) -> None:
+        """Remembers the files that a failed or disk-ended encode job left undecided.
+
+        The watcher waits for a job only while it runs itself. After a restart
+        it takes a file with a row for known, and nothing would queue the file
+        when the job ends without it (issue #780). A folder job goes through
+        the whole library, so the files that an earlier run decided are left
+        out, or a full disk would queue a job for each of them. The file the
+        job ended at stays. The watcher's own one-file jobs hand over nothing:
+        such a file is queued again when it changes.
+
+        Args:
+            job_id (int | None): The ended job; one of another kind has nothing
+                to hand over.
+        """
+        with self._lock:
+            entry = self._encodes.get(job_id) if job_id is not None else None
+        if job_id is None or entry is None or entry[0].payload.get("watcher"):
+            return
+        try:
+            left = self._yet_to_decide(job_id)
+            at = self._deciding[0] if self._taken_on[0] == job_id and self._deciding else None
+            for path in self._decided_before(left):
+                if path != at:
+                    del left[path]
+        except (OSError, RuntimeError, sqlite3.Error) as e:
+            log_error(
+                f"Listing the files that job #{job_id} left undecided failed: {e} => the "
+                "watcher may not queue all of them."
+            )
+            return
+        with self._lock:
+            self._left.update(left)
+
+    def _decided_before(self, files: Iterable[Path]) -> list[Path]:
+        """The files whose last recorded outcome is newer than the file itself.
+
+        A skip carries no size or mtime of its file, so its time is compared
+        with the file's ctime, which a replacement moves also when it keeps an
+        old mtime. A doubt, such as an outcome in the same second, counts as
+        undecided and costs a job that finds nothing to do. An in-place encode
+        is not looked at: the watcher knows the swapped-in file by itself.
+
+        Args:
+            files (Iterable[Path]): The resolved paths to look at.
+
+        Returns:
+            list[Path]: The ones that need no new decision.
+        """
+        with self._conn_gate():
+            rows = self._connection.execute(
+                """
+                SELECT f.path, CAST(strftime('%s', e.encoded_at) AS INTEGER) AS decided_at
+                FROM files f JOIN encodes e
+                    ON e.id = (SELECT MAX(id) FROM encodes WHERE file_id = f.id)
+                WHERE e.outcome = 'skipped'
+                    OR (e.outcome = 'applied' AND e.output_file != f.path)
+                """
+            ).fetchall()
+        decided_at = {row["path"]: row["decided_at"] for row in rows}
+        decided: list[Path] = []
+        for path in files:
+            at = decided_at.get(str(path))
+            if at is None:
+                continue
+            with contextlib.suppress(OSError):  # it vanished
+                stat = path.stat()
+                if max(stat.st_ctime, stat.st_mtime) <= at:
+                    decided.append(path)
+        return decided
+
+    def left_over(self) -> set[str]:
+        """The files that encode jobs left undecided, for the watcher to queue.
+
+        Returns:
+            set[str]: Each file as it was then (`watch._identity`), without the
+                ones that need no job of their own since (`is_settled`).
+        """
+        with self._lock:
+            left = list(self._left.items())
+        return {identity for path, identity in left if not self.is_settled(path, identity)}
 
     def register_cancel_event(self, job_id: int, event: threading.Event) -> None:
         """Registers the cancel event of a running job.
@@ -1185,8 +1295,15 @@ class JobQueue:
                 because it is still being written or another encoder holds its
                 folder.
         """
-        if decided and self._deciding is not None:
-            self._settled.add(self._deciding[1])
+        if self._deciding is not None:
+            path, identity = self._deciding
+            if decided:
+                self._settled.add(identity)
+            else:
+                with self._lock:
+                    entry = self._encodes.get(self._taken_on[0] or 0)
+                    if entry is not None and not entry[0].payload.get("watcher"):
+                        self._left[path] = identity
         self._deciding = None
 
     def settle(self, movie: Path) -> None:

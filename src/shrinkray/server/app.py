@@ -2819,6 +2819,7 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
                 load_config=refresh_config,
                 record=record_watch_outcome,
                 submit=submit_watch_candidate,
+                left_over=state.queue.left_over,
                 extensions=list(refresh_config().extensions),
             )
         except Exception as e:

@@ -1065,6 +1065,7 @@ def watch(
     load_config: Callable[[], "Conf"] | None = None,
     record: Callable[[Path, QualityResult, Path | None], int | None] | None = None,
     submit: Callable[[Path], bool] | None = None,
+    left_over: Callable[[], set[str]] | None = None,
     extensions: list[str] | None = None,
 ) -> None:
     """Watches the inbox and encodes newly arrived movies.
@@ -1128,6 +1129,11 @@ def watch(
             queue (issue #231). True: the watcher is done with the file. False:
             a job that covers the file has not decided it yet, so the next pass
             asks again (issue #780). None: the watcher encodes itself.
+        left_over (Callable[[], set[str]] | None): Asked at every pass for the
+            files ("path:mtime:size") that a job of the queue ended without
+            deciding. The watcher hands them to `submit` once more, also when
+            the database made it take them for known (issue #780). None: the
+            watcher relies on its own memory.
     """
 
     # no provider: no language filter, the strict 1:1 behaviour the docstring
@@ -1169,6 +1175,8 @@ def watch(
     # scanned files that wait for the job that covers them (issue #780): not
     # known, because that job may end before it reaches them
     covered: set[str] = set()
+    # what `left_over` named already: each file goes back to `submit` once
+    returned: set[str] = set()
     lock_file = WATCH_LOCK_FILE
     sleep_interval = poll_interval
 
@@ -1301,6 +1309,14 @@ def watch(
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
+                if left_over is not None:
+                    # these have a row, which a start takes for decided, but the
+                    # job that covered them ended first; they need no new scan
+                    left = left_over() - returned
+                    returned |= left
+                    again = left & known
+                    known -= again
+                    covered |= again
                 if db_file is not None:
                     # a swap (the job worker's, or a one-shot run's with this
                     # database) gave its file a new identity: ShrinkRay's own

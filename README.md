@@ -625,8 +625,11 @@ Example [config.json](config.json):
 > being written when the job reached it, is queued by the watcher. So is, once, a file the job
 > skipped because another encoder was using its folder. A job that a shutdown interrupts keeps its
 > files, because the next start resumes it. If that encode fails, or a full
-> disk ends it, the watcher queues the files it had not decided. An encode job you cancel is not
-> taken up again: until the server restarts, the watcher leaves the files that job had still to
+> disk ends it, the watcher queues the files it had not decided, also when the job was already
+> waiting or running before a restart; files that an earlier run has decided and that did not
+> change are left out. (If the server stops after such an end and before the watcher's next pass,
+> those files wait for a start with `app.auto_backlog` on, or for a change.)
+> An encode job you cancel is not taken up again: until the server restarts, the watcher leaves the files that job had still to
 > decide alone, unless they change after the cancel. After an in-place swap the new file's size,
 > time and probe are recorded at once, so the watcher knows the output and does not queue it again.
 >
