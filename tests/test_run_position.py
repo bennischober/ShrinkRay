@@ -54,8 +54,8 @@ class StatusCase(unittest.TestCase):
 
 
 class TestTheRunPosition(StatusCase):
-    def run_queue(self, at_file: Any = None) -> list[tuple[Any, list[dict]]]:
-        """Runs every queued job; each file is left alone as not settled.
+    def run_queue(self, at_file: Any = None, jobs: int = -1) -> list[tuple[Any, list[dict]]]:
+        """Runs the queued jobs, all or the next ``jobs``; each file is left alone.
 
         Returns per file the status' position and the positions its events sent.
         """
@@ -72,7 +72,8 @@ class TestTheRunPosition(StatusCase):
             return Stability(young_for=1.0, incomplete=None)
 
         with mock.patch.object(watch_mod, "check_stability", side_effect=unsettled):
-            while job := self.state.queue.take_next():
+            while jobs and (job := self.state.queue.take_next()):
+                jobs -= 1
                 self.state.worker._execute(job)
         return seen
 
@@ -112,6 +113,34 @@ class TestTheRunPosition(StatusCase):
         # the next arrival starts a new run
         self.watcher_job(self.movie("d.mkv"))
         self.assertEqual([(run["done"], run["total"]) for run, _ in self.run_queue()], [(0, 1)])
+
+    def test_a_cancel_of_every_waiting_film_ends_the_watchers_run(self) -> None:
+        jobs = [self.watcher_job(self.movie(name)) for name in ("a.mkv", "b.mkv", "c.mkv")]
+        self.run_queue(jobs=1)
+        for job in jobs[1:]:
+            self.assertTrue(self.state.queue.cancel(job.id or 0))
+        for name in ("d.mkv", "e.mkv"):
+            self.watcher_job(self.movie(name))
+        self.assertEqual(
+            [(run["done"], run["total"]) for run, _ in self.run_queue()], [(0, 2), (1, 2)]
+        )
+
+    def test_a_cancel_of_the_waiting_films_keeps_the_count_of_the_one_at_work(self) -> None:
+        for moment in ("taken", "at its file"):
+            with self.subTest(moment=moment):
+                jobs = [self.watcher_job(self.movie(name)) for name in ("a.mkv", "b.mkv", "c.mkv")]
+                self.run_queue(jobs=1)
+                if moment == "taken":
+                    taken = self.state.queue.take_next()
+                    assert taken is not None
+                    self.state.queue.cancel(jobs[2].id or 0)
+                    with mock.patch.object(
+                        self.state.queue, "take_next", side_effect=[taken, None]
+                    ):
+                        seen = self.run_queue()
+                else:
+                    seen = self.run_queue(lambda _: self.state.queue.cancel(jobs[2].id or 0))
+                self.assertEqual([(run["done"], run["total"]) for run, _ in seen], [(1, 2)])
 
     def test_a_pause_says_where_the_run_stands(self) -> None:
         for name in ("a.mkv", "b.mkv"):

@@ -402,6 +402,8 @@ class JobQueue:
         # the watcher's one-file jobs ended since none of them was waiting:
         # together with those still queued they are one run to the operator
         self._watched_done = 0
+        # set as a watcher job leaves the queue, so it is never seen in neither
+        self._watched_at_work = False
         self._load_pending()
 
     def _conn_gate(self) -> "contextlib.AbstractContextManager[None]":
@@ -492,7 +494,8 @@ class JobQueue:
 
         The watcher queues one job per file (issue #231), so its jobs are
         counted together: the files of those that ended since none was
-        waiting, the one at work and those still queued.
+        waiting, the one at work and those still queued. Cancelling the last
+        waiting one with none at work ends the run too.
 
         Returns:
             dict[str, int] | None: ``job_id``, ``done`` and ``total``, or None
@@ -517,6 +520,7 @@ class JobQueue:
         with self._lock:
             self._position = None
             if "watcher" in job.payload:
+                self._watched_at_work = False
                 self._watched_done = self._watched_done + 1 if self._watched_waiting() else 0
 
     def _watched_waiting(self) -> set[str]:
@@ -626,6 +630,8 @@ class JobQueue:
                 raise
         with self._lock:
             self._pending.remove(job)
+            if "watcher" in job.payload:
+                self._watched_at_work = True
         return job
 
     def report_progress(self, job: Job, progress: dict) -> None:
@@ -966,6 +972,11 @@ class JobQueue:
                 with self._lock:
                     if cancelled in self._pending:
                         self._pending.remove(cancelled)
+                    # the last watcher job gone without one at work ends the run
+                    if not self._watched_at_work and not any(
+                        "watcher" in job.payload for job in self._pending
+                    ):
+                        self._watched_done = 0
         if cancelled is not None:
             return True
         if event is not None:
