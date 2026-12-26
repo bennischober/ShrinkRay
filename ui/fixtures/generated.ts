@@ -1,14 +1,16 @@
 import type { FileFailure, Job, JobKind, JobState, Movie, MoviePlan } from '../src/lib/api.js'
 import type { Fixture } from '../src/lib/fixtures.js'
+import crfSearches from './crf-searches.json' with { type: 'json' }
 
 /** Scale scenarios are generated, not committed (issue #628): 20 000 titles of
  * invented JSON is megabytes of repository for no extra coverage, and a generator
  * keeps the shape in one place. Everything is invented — no personal data.
  *
  * One workload, told once (issue #767): a title's state (`stateOf`) decides its
- * library row, the finished job that brought it there, its stored plan and its
- * failure, so no page can contradict another. The fields are the server's
- * (`server-shape.json`). */
+ * library row, the finished job that brought it there with its stage rows, its
+ * stored plan and its failure, so no page can contradict another. The fields are
+ * the server's (`server-shape.json`), and so are the CRF searches
+ * (`crf-searches.json`). */
 
 /** The instant every fixture is written at. `fixtureMock.ts` moves it to the
  * moment the page loads, so a fixture says the same on every run ("3 min ago")
@@ -33,8 +35,35 @@ const SEARCHED_MINUTES = 10
 /** How many titles wait in the queue: the ones after title 0, which runs. */
 const QUEUED = 40
 
+/** What a finished job took, and the last part of it that was the encode. The
+ * decision ends after two seconds, the search with the encode's begin. */
+const JOB_SECONDS = 120
+const ENCODE_SECONDS = 60
+const DECISION_SECONDS = 2
+
 const TRACK_LOST = 'output lost 1 audio track(s)'
-const SEARCH = { crf: 24, vmaf: 96.6 }
+/** HandBrake's own last words: a non-zero exit is a `failed` outcome of a job
+ * that ends `done`. */
+const HANDBRAKE_FAILED = 'Encode failed (error 3).\nHandBrake has exited.'
+/** What ends the job itself: an error the engine does not expect, here from
+ * writing the encode's record. */
+const CRASH = { type: 'OperationalError', message: 'database is locked' }
+
+interface Search {
+  crf: number
+  vmaf: number
+  probes: { crf: number; vmaf: number }[]
+}
+
+/** The CRF search that ends on a CRF: the server's own probes, in its order. */
+function searchFor(chosen: keyof typeof crfSearches): Search {
+  const probes = crfSearches[chosen].map(([crf, vmaf]) => ({ crf, vmaf }))
+  return { ...probes.find((probe) => probe.crf === Number(chosen))!, probes }
+}
+const SEARCH = searchFor('24')
+const NO_GAIN = searchFor('18')
+const DECLINED = searchFor('31')
+const ENCODED = [searchFor('28'), searchFor('32')]
 
 /** What has happened to a title, in the order the titles were taken up. */
 type TitleState =
@@ -61,10 +90,11 @@ function stateOf(index: number, finished: number): TitleState {
 /** The folder job took the finished titles in order: how long ago this one's
  * job ended. */
 const endedMinutesAgo = (index: number, finished: number): number =>
-  RUN_MINUTES + 1 + (QUEUED + finished - index)
+  RUN_MINUTES + 1 + ((QUEUED + finished - index) * JOB_SECONDS) / 60
 
 /** How long ago the finished jobs were queued, all at once. */
-const queuedMinutesAgo = (finished: number): number => RUN_MINUTES + finished + 10
+const queuedMinutesAgo = (finished: number): number =>
+  RUN_MINUTES + (finished * JOB_SECONDS) / 60 + 10
 
 /** Every other encoded title was swapped in by an earlier run; its job here
  * found it already encoded. */
@@ -76,12 +106,11 @@ const recordedMinutesAgo = (index: number, finished: number): number =>
   endedMinutesAgo(index, finished) +
   (stateOf(index, finished) === 'encoded' && encodedEarlier(index) ? queuedMinutesAgo(finished) : 0)
 
-/** What the CRF search of a title settled on. */
-function searchResult(index: number, state: TitleState): { crf: number; vmaf: number } {
-  if (state === 'no-gain') return { crf: 18, vmaf: 96.1 }
-  if (state === 'encoded' || state === 'declined') {
-    return { crf: 28 + (index % 6), vmaf: 96 + (index % 6) / 10 }
-  }
+/** The CRF search of a title. */
+function searchResult(index: number, state: TitleState): Search {
+  if (state === 'no-gain') return NO_GAIN
+  if (state === 'declined') return DECLINED
+  if (state === 'encoded') return ENCODED[encodedEarlier(index) ? 1 : 0]
   return SEARCH
 }
 
@@ -91,10 +120,10 @@ function sizes(index: number): { input_size: number; output_size: number } {
 }
 
 /** The last encode record of a title, as the snapshot's library row has it. */
-function encodeRecord(index: number, finished: number, timed: boolean): Movie['encode'] {
+function encodeRecord(index: number, finished: number): Movie['encode'] {
   const state = stateOf(index, finished)
   const encoded_at = minutesAgo(recordedMinutesAgo(index, finished))
-  const { crf, vmaf } = searchResult(index, state)
+  const { crf, vmaf, probes } = searchResult(index, state)
   if (state === 'hdr' || state === 'no-gain') {
     // a skip marker: `db.add_skip` writes zero sizes and no measurements of an
     // encode that never ran
@@ -129,12 +158,11 @@ function encodeRecord(index: number, finished: number, timed: boolean): Movie['e
     output_size,
     saved_percent: (1 - output_size / input_size) * 100,
     encoder_preset: '5',
-    // a record without a duration is one from before the server measured it
-    encode_seconds: timed ? 60 : null,
+    encode_seconds: ENCODE_SECONDS,
     // the encode took the CRF from the stored plan of its job's own search
     // (issue #602): the plan's probes, and no time spent on probing again
-    probe_count: 2,
-    probe_seconds: timed ? 0 : null,
+    probe_count: probes.length,
+    probe_seconds: 0,
     tool_versions: 'HandBrake 1.9.2; ffmpeg 7.1',
     generation: 1,
     input_bitrate: 9.4,
@@ -145,7 +173,7 @@ function encodeRecord(index: number, finished: number, timed: boolean): Movie['e
   }
 }
 
-function movie(index: number, finished: number, nasty: boolean, timed: boolean): Movie {
+function movie(index: number, finished: number, nasty: boolean): Movie {
   const genre = GENRES[index % GENRES.length]
   const name = nasty
     ? `Titel ${index} — 東京 · فيلم · 🎬 · ${'x'.repeat(index % 120)}`
@@ -166,7 +194,7 @@ function movie(index: number, finished: number, nasty: boolean, timed: boolean):
     hdr: state === 'hdr' || state === 'planned-hdr',
     missing: false,
     missing_since: null,
-    encode: encodeRecord(index, finished, timed),
+    encode: encodeRecord(index, finished),
   }
 }
 
@@ -179,7 +207,8 @@ function planResult(index: number, file: Movie, hdr: boolean): Record<string, un
     ? { state: 'skip', crf: null, vmaf: null, estimated_size: 0, saved_percent: 0, reason: 'hdr not supported' }
     : {
         state: 'encode',
-        ...SEARCH,
+        crf: SEARCH.crf,
+        vmaf: SEARCH.vmaf,
         estimated_size: output_size,
         saved_percent: (1 - output_size / input_size) * 100,
       }
@@ -206,7 +235,7 @@ function encodeResult(index: number, finished: number, file: Movie): Record<stri
       output_size: null,
       error: `the swap was declined: ${TRACK_LOST} (the encode is discarded)`,
     },
-    failed: { state: 'failed', ...measured, output_size: 0, error: 'HandBrakeCLI exited with code 1' },
+    failed: { state: 'failed', ...measured, output_size: 0, error: HANDBRAKE_FAILED },
   }
   return {
     outcomes: [{ movie: fileName(file.path), ...entries[stateOf(index, finished)] }],
@@ -230,8 +259,9 @@ function job(id: number, kind: JobKind, state: JobState, payload: Job['payload']
   }
 }
 
-/** The watcher's job that brought a finished title to its state. The job ids
- * grow with time, like the server's. */
+/** The job that brought a finished title to its state: the watcher's, or a plan
+ * someone asked for (the watcher submits encodes only). The job ids grow with
+ * time, like the server's. */
 function finishedJob(index: number, finished: number, file: Movie): Job {
   const state = stateOf(index, finished)
   const planned = state === 'planned' || state === 'planned-hdr'
@@ -241,18 +271,73 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
     index - QUEUED,
     planned ? 'plan' : 'encode',
     crashed ? 'failed' : 'done',
-    { paths: [file.path], quality: true, watcher: true },
+    { paths: [file.path], quality: true, ...(planned ? {} : { watcher: true }) },
     {
       created_at: minutesAgo(queuedMinutesAgo(finished)),
-      started_at: minutesAgo(ended + 1),
+      started_at: minutesAgo(ended + JOB_SECONDS / 60),
       finished_at: minutesAgo(ended),
       result: crashed
         ? null
         : planned
           ? planResult(index, file, state === 'planned-hdr')
           : encodeResult(index, finished, file),
-      error: crashed ? 'RuntimeError: HandBrakeCLI exited with code 1' : null,
+      error: crashed ? `${CRASH.type}: ${CRASH.message}` : null,
     },
+  )
+}
+
+/** The length of a title in seconds, as the decision reports it. */
+function seconds(file: Movie): number {
+  const [h, m, s] = file.duration!.split(':').map(Number)
+  return h * 3600 + m * 60 + s
+}
+
+/** The stage rows a finished job wrote for its title, one per stage it reached:
+ * a gate ends the work after the decision, a plan or a search without a gain
+ * before the encode. The last one ends with the job. */
+function finishedStages(firstId: number, index: number, finished: number, file: Movie): Job[] {
+  const state = stateOf(index, finished)
+  // recognized before the first stage
+  if (state === 'encoded' && encodedEarlier(index)) return []
+  const pipeline = state === 'planned' || state === 'planned-hdr' ? 'plan' : 'encode'
+  const hdr = state === 'hdr' || state === 'planned-hdr'
+  const { crf, vmaf } = searchResult(index, state)
+  const stages: { kind: JobKind; result: Record<string, unknown> | null }[] = [
+    {
+      kind: 'decision',
+      result: { eligible: !hdr, reason: hdr ? 'hdr not supported' : null, duration: seconds(file) },
+    },
+  ]
+  if (!hdr) {
+    const reason = state === 'no-gain' ? 'no size gain' : null
+    stages.push({ kind: 'crf-search', result: { crf, vmaf, reason, source: 'measured', measured_at: null } })
+    if (pipeline === 'encode' && reason === null) {
+      stages.push({
+        kind: 'encode',
+        result:
+          state === 'crashed'
+            ? null
+            : {
+                encoded: state !== 'failed',
+                declined: state === 'declined',
+                error: state === 'failed' ? HANDBRAKE_FAILED : null,
+              },
+      })
+    }
+  }
+  const ended = endedMinutesAgo(index, finished) * 60
+  const started = ended + JOB_SECONDS
+  const begins = [started, started - DECISION_SECONDS, ended + ENCODE_SECONDS]
+  const at = (secondsAgo: number): string => minutesAgo(secondsAgo / 60)
+  return stages.map(({ kind, result }, i) =>
+    job(firstId + i, kind, result ? 'done' : 'failed', { paths: [file.path], pipeline }, {
+      created_at: at(begins[i]),
+      started_at: at(begins[i]),
+      finished_at: at(i === stages.length - 1 ? ended : begins[i + 1]),
+      result,
+      // the row of a stage has the message without the error's type
+      error: result ? null : CRASH.message,
+    }),
   )
 }
 
@@ -262,12 +347,12 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
 function storedPlan(index: number, finished: number): MoviePlan | null {
   const state = stateOf(index, finished)
   if (state === 'untouched' || state === 'hdr') return null
-  const planned = state === 'planned' || state === 'planned-hdr'
+  const encodes = ['encoded', 'declined', 'failed', 'crashed'].includes(state)
   const created_at = minutesAgo(
     state === 'running'
       ? SEARCHED_MINUTES
-      : // an encode job stores the plan before it encodes, a plan job at its end
-        recordedMinutesAgo(index, finished) + (planned ? 0 : 1),
+      : // stored when the search ends: before the encode, or at the end of the job
+        recordedMinutesAgo(index, finished) + (encodes ? ENCODE_SECONDS / 60 : 0),
   )
   if (state === 'encoded') {
     // the server predicts nothing for its own output format (issue #650)
@@ -287,7 +372,7 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
     }
   }
   const hdr = state === 'planned-hdr'
-  const { crf, vmaf } = searchResult(index, state)
+  const { crf, vmaf, probes } = searchResult(index, state)
   const skipped_reason = hdr ? 'hdr not supported' : state === 'no-gain' ? 'no size gain' : null
   return {
     crf: hdr ? null : crf,
@@ -302,12 +387,7 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
     target_vmaf: 96,
     stale: false,
     // measured by this search, so without the time of an earlier measurement
-    probes: hdr
-      ? []
-      : [
-          { crf: crf + 6, vmaf: 94.8, measured_at: null, cached: false },
-          { crf, vmaf, measured_at: null, cached: false },
-        ],
+    probes: hdr ? [] : probes.map((probe) => ({ ...probe, measured_at: null, cached: false })),
     estimate_note: null,
   }
 }
@@ -339,7 +419,7 @@ function liveJobs(firstId: number, files: readonly Movie[]): Job[] {
       created_at: minutesAgo(ends[0]),
       started_at: minutesAgo(ends[0]),
       finished_at: minutesAgo(ends[1]),
-      result: { ...SEARCH, reason: null, source: 'measured', measured_at: null },
+      result: { crf: SEARCH.crf, vmaf: SEARCH.vmaf, reason: null, source: 'measured', measured_at: null },
     }),
     job(firstId + QUEUED + 3, 'encode', 'running', stagePayload, {
       created_at: minutesAgo(ends[1]),
@@ -367,26 +447,34 @@ function progressEvents(jobId: number, file: Movie, total: number): unknown[] {
     },
     ...detail,
   })
-  const probe = (index: number, crf: number, vmaf: number) => ({
-    index,
-    count: 4,
+  const probes = SEARCH.probes.map(({ crf, vmaf }, i) => ({
+    index: i + 1,
+    // unknown while the search runs
+    count: null,
     crf,
     vmaf,
     predicted_bytes: null,
     passed: vmaf >= 96,
     cached: false,
     measured_at: null,
-  })
+  }))
   const encode = { fps: 12.3, avg_fps: 12.1, eta_seconds: 60 }
   return [
     event('decision'),
     event('bars'),
     event('samples', { sample: { index: 1, count: 1 } }),
-    event('crf-search', { target_vmaf: 96, probe: probe(1, 30, 94.8) }),
-    event('crf-search', { target_vmaf: 96, probe: probe(2, SEARCH.crf, SEARCH.vmaf) }),
+    ...probes.map((probe) => event('crf-search', { target_vmaf: 96, probe })),
+    // the last probe again, now with the count, beside the decision
     event('crf-search', {
       target_vmaf: 96,
-      chosen: { ...SEARCH, predicted_bytes: sizes(0).output_size, reason: null, source: 'measured' },
+      probe: { ...probes.at(-1), count: probes.length },
+      chosen: {
+        crf: SEARCH.crf,
+        vmaf: SEARCH.vmaf,
+        predicted_bytes: null,
+        reason: null,
+        source: 'measured',
+      },
       source: 'measured',
       measured_at: null,
     }),
@@ -399,16 +487,20 @@ interface Scale {
   titles: number
   finished: number
   nasty?: (index: number) => boolean
-  /** whether the encode records carry durations, which give the queue its pace */
-  timed?: boolean
 }
 
-function workload({ titles, finished, nasty = () => false, timed = false }: Scale): Fixture {
-  const files = Array.from({ length: titles }, (_, i) => movie(i, finished, nasty(i), timed))
+function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
+  const files = Array.from({ length: titles }, (_, i) => movie(i, finished, nasty(i)))
   const done = files.slice(QUEUED + 1, QUEUED + 1 + finished)
   const history = done.map((file, i) => finishedJob(QUEUED + 1 + i, finished, file))
-  const live = liveJobs(finished + 1, files)
-  const jobs = [...history, ...live].reverse()
+  // the runs were queued at once, so the rows of their stages come after them
+  const stages: Job[] = []
+  for (const [i, file] of done.entries()) {
+    stages.push(...finishedStages(finished + 1 + stages.length, QUEUED + 1 + i, finished, file))
+  }
+  const folderId = finished + stages.length + 1
+  const live = liveJobs(folderId, files)
+  const jobs = [...history, ...stages, ...live].reverse()
 
   // the newest encode first
   const applied = done
@@ -469,24 +561,21 @@ function workload({ titles, finished, nasty = () => false, timed = false }: Scal
     })),
     config: {},
     plans,
-    events: progressEvents(finished + 1, files[0], files.filter((f) => f.category === 'Filme').length),
+    events: progressEvents(folderId, files[0], files.filter((f) => f.category === 'Filme').length),
   }
 }
 
-const BUSY: Scale = { titles: 2_000, finished: 300 }
-
 /** `busy`: one file mid-encode, 40 queued files, 300 finished jobs with mixed
- * outcomes and a 2 000-title library. */
+ * outcomes and a 2 000-title library. The newest encodes took 60 s each, so the
+ * queue outlook has a pace (issue #631). */
 export function busy(): Fixture {
-  return workload(BUSY)
+  return workload({ titles: 2_000, finished: 300 })
 }
 
-/** `busy-history`: the busy stream plus a measured encode history (five
- * newest real encodes at 60 s each) and a 2 h encoder ETA, so the queue
- * outlook shows a rough time and the summary a `finishes ≈ HH:MM` line
- * (issue #631). */
+/** `busy-history`: the busy stream with a 2 h encoder ETA, so the summary shows
+ * a `finishes ≈ HH:MM` line (issue #631). */
 export function busyHistory(): Fixture {
-  const fixture = workload({ ...BUSY, timed: true })
+  const fixture = busy()
   return {
     ...fixture,
     events: fixture.events.map((event) => {

@@ -69,7 +69,9 @@ ui/
   compares it with the real routes and job executors, and
   `src/lib/fixtures.test.ts` compares every scenario, as the mock serves it, with
   the same file. After a schema change the first test is red until the shape file
-  follows, the second until the fixtures do. Times are written in the server's
+  follows, the second until the fixtures do. Every CRF search a fixture shows is one
+  of `fixtures/crf-searches.json`, which the same Python test replays through the
+  server's `bisect_crf`. Times are written in the server's
   format relative to `FIXTURE_NOW` (`fixtures/generated.ts`); the mock moves them
   to the page's clock on each page load. `/api/movie` is built from the library
   row and the fixture's `plans`, `/api/config` from the shape file's defaults and

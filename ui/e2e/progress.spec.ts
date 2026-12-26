@@ -68,7 +68,7 @@ test('the same running file shows the same progress on all four pages (issue #63
   await page.goto('/?fixture=busy#/overview', { waitUntil: 'load' })
   const probes = page.locator('[data-work-progress] .probes').first()
   await expect(probes).toBeVisible({ timeout: 60_000 })
-  await expect(probes).toContainText('CRF 30')
+  await expect(probes).toContainText('CRF 25')
   await expect(probes).toContainText('below target')
   await expect(probes).toContainText('CRF 24')
   await expect(page.locator('[data-chosen]')).toContainText('Found CRF 24')
@@ -83,11 +83,11 @@ test('the queue outlook states the files waiting and a rough time only with hist
   test.setTimeout(120_000)
   await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
 
-  // no measured history: the files waiting, never a fabricated time
-  await page.goto('/?fixture=busy#/overview', { waitUntil: 'load' })
+  // no applied encode yet: the file waiting, never a fabricated time
+  await page.goto('/?fixture=overlap-probe#/overview', { waitUntil: 'load' })
   const noHistory = page.locator('[data-queue-outlook]').first()
   await expect(noHistory).toBeVisible({ timeout: 60_000 })
-  await expect(noHistory).toContainText('40 files waiting')
+  await expect(noHistory).toContainText('1 file waiting')
   await expect(noHistory).not.toContainText('roughly')
 
   // measured history: the newest five real encodes give a rough time
@@ -115,7 +115,7 @@ test('a cached probe replay is visibly reused (issue #631)', async ({ page }, te
   await expect(reused).toContainText('reused from the plan cache (measured')
   const probes = page.locator('[data-work-progress] .probes').first()
   await expect(probes).toBeVisible()
-  await expect(probes).toContainText('CRF 30')
+  await expect(probes).toContainText('CRF 25')
   await expect(page.locator('[data-work-summary]').first()).toContainText('reused')
   await page.screenshot({
     path: `test-results/screenshots/progress-reused-${testInfo.project.name}.png`,

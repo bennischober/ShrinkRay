@@ -5,7 +5,8 @@ reads. This module builds each payload through the server's own routes and
 executors and compares its fields with that file; `ui/src/lib/fixtures.test.ts`
 compares every fixture with the same file. A field added to, or removed from,
 the server is red here until the file follows, and the fixtures are red until
-they follow the file.
+they follow the file. `ui/fixtures/crf-searches.json` is held to the server's CRF
+search in the same way.
 """
 
 import json
@@ -24,11 +25,14 @@ import shrinkray.server.app as app_module
 from shrinkray import db
 from shrinkray.config import ConfigModel
 from shrinkray.engine.plan import QualityResult
+from shrinkray.engine.search import DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF, bisect_crf
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
 
-SHAPE_FILE = Path(__file__).resolve().parents[1] / "ui" / "fixtures" / "server-shape.json"
+FIXTURES = Path(__file__).resolve().parents[1] / "ui" / "fixtures"
+SHAPE_FILE = FIXTURES / "server-shape.json"
+SEARCHES_FILE = FIXTURES / "crf-searches.json"
 
 
 def _shapes(entries: list[dict]) -> list[list[str]]:
@@ -223,6 +227,30 @@ class TestTheFixturesShape(unittest.TestCase):
             f"the server's payloads changed: bring ui/fixtures/{SHAPE_FILE.name} in line, "
             "then the fixtures that `npm run test` in ui/ reports",
         )
+
+    def test_the_searches_are_the_ones_the_server_makes(self) -> None:
+        searches = json.loads(SEARCHES_FILE.read_text(encoding="utf-8"))
+        self.assertTrue(searches)
+        for chosen, probes in searches.items():
+            with self.subTest(crf=chosen):
+                scores = dict(probes)
+                probed: list[int] = []
+
+                def score(
+                    crf: int,
+                    scores: dict[int, float] = scores,
+                    probed: list[int] = probed,
+                ) -> float:
+                    probed.append(crf)
+                    return scores[crf]
+
+                self.assertEqual(
+                    bisect_crf(score, *DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF), int(chosen)
+                )
+                self.assertEqual(probed, [crf for crf, _ in probes])
+                # a higher CRF never scores better
+                by_crf = [scores[crf] for crf in sorted(scores)]
+                self.assertEqual(by_crf, sorted(by_crf, reverse=True))
 
 
 if __name__ == "__main__":

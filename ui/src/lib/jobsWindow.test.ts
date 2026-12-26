@@ -3,6 +3,7 @@ import { jobsWindow } from '../../fixtureMock.js'
 import { busy } from '../../fixtures/generated.js'
 import type { FileFailures, Job } from './api'
 import { fixtureMockClient } from './fixtureMockClient'
+import { isStageRow } from './format'
 
 /** The fixture mock's jobs window (issue #799): the mock must answer the
  * way the resident app's `all_jobs` does after the fix — real (non-stage)
@@ -150,19 +151,26 @@ describe('fixtureMock honours the jobs limit (issue #799)', () => {
   it('the snapshot route slices with the window rule, not first-N', () => {
     const response = fixtureMockClient()('/api/snapshot?fixture=busy&jobs_limit=5')
     const body = JSON.parse(response.body!) as { jobs: Job[]; failures: FileFailures }
-    const ids = body.jobs.map((j) => j.id as number)
-    // busy carries 300 finished rows (1-300), the running folder job (301), 40
-    // queued rows (302-341) and the running file's stage rows: two finished
-    // (342, 343) and one running (344). At limit 5 the window is the five newest
-    // finished runs, and the live and the young stage rows ride along
-    expect(body.jobs.length).toBe(49)
-    for (let id = 296; id <= 300; id += 1) expect(ids).toContain(id)
-    expect(ids).not.toContain(295)
-    expect(ids).toContain(301)
-    expect(ids).toContain(344)
+    const all = busy().jobs
+    const folder = all.find((j) => j.state === 'running' && !isStageRow(j))!
+    const newest = (rows: typeof all) => rows.slice(0, 5).map((j) => j.id)
+    const finished = all.filter((j) => j.state !== 'running' && j.state !== 'queued')
+    const runs = finished.filter((j) => !isStageRow(j))
+    // busy carries finished runs, the watcher's and others, their stage rows,
+    // the running folder job, 40 queued rows and the running file's stage row.
+    // At limit 5 the window is the five newest of each finished group, and the
+    // live rows ride along
+    const expected = [
+      ...newest(runs.filter((j) => j.payload.watcher == null)),
+      ...newest(runs.filter((j) => j.payload.watcher != null)),
+      ...newest(finished.filter(isStageRow)),
+      ...all.filter((j) => j.state === 'running' || j.state === 'queued').map((j) => j.id),
+    ]
+    expect(expected).toHaveLength(5 + 5 + 5 + 42)
+    expect(body.jobs.map((j) => j.id)).toEqual(expected.sort((x, y) => y! - x!))
     // the fixture's own array starts with the stage rows: a naive first-N slice
     // would have answered them and never the running folder job
-    expect(busy().jobs.slice(0, 5).map((j) => j.id)).toEqual([344, 343, 342, 341, 340])
+    expect(newest(all)).not.toContain(folder.id)
     // the open failures do not come from the window
     expect(body.failures.ids.length).toBeGreaterThan(5)
   })
@@ -170,9 +178,9 @@ describe('fixtureMock honours the jobs limit (issue #799)', () => {
   it('the jobs route answers through the same window rule', () => {
     const response = fixtureMockClient()('/api/jobs?fixture=busy&limit=3')
     const body = JSON.parse(response.body!) as Job[]
-    // 3 newest finished runs + the 42 live rows (folder, queue, stage) + the 2
-    // finished stage rows
-    expect(body.length).toBe(47)
-    expect(body.map((j) => j.id as number)).toContain(301)
+    // the 3 newest of the watcher's finished runs, of the others and of the
+    // finished stage rows + the 42 live rows (folder, queue, stage)
+    expect(body.length).toBe(3 + 3 + 3 + 42)
+    expect(body.some((j) => j.state === 'running' && !isStageRow(j))).toBe(true)
   })
 })

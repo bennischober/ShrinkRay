@@ -2,7 +2,7 @@
   "status": {
     "queue": [
       {
-        "id": 5,
+        "id": 15,
         "kind": "encode",
         "state": "queued",
         "payload": {
@@ -32,7 +32,20 @@
       "\\\\ZERBERUS\\Media"
     ],
     "rss_mib": 51.4,
-    "recent_encodes": [],
+    "recent_encodes": [
+      {
+        "encode_seconds": 3890,
+        "input_size": 3400000000
+      },
+      {
+        "encode_seconds": 4310,
+        "input_size": 4200000000
+      },
+      {
+        "encode_seconds": 2990,
+        "input_size": 2400000000
+      }
+    ],
     "config_error": null,
     "paused": null,
     "encode_window": null,
@@ -124,14 +137,14 @@
       "encode": {
         "preset": "VMAF>96",
         "crf": 30,
-        "vmaf": 96.1,
+        "vmaf": 96.3,
         "input_size": 2400000000,
         "output_size": 900000000,
         "saved_percent": 62.5,
         "encoder_preset": "5",
-        "encode_seconds": null,
-        "probe_count": 4,
-        "probe_seconds": null,
+        "encode_seconds": 2990,
+        "probe_count": 6,
+        "probe_seconds": 0,
         "tool_versions": "HandBrake 1.9.2; ffmpeg 7.1",
         "generation": 1,
         "input_bitrate": 5.3,
@@ -156,14 +169,14 @@
       "encode": {
         "preset": "VMAF>96",
         "crf": 30,
-        "vmaf": 96.2,
+        "vmaf": 96.3,
         "input_size": 4200000000,
         "output_size": 1400000000,
         "saved_percent": 66.7,
         "encoder_preset": "5",
-        "encode_seconds": null,
-        "probe_count": 4,
-        "probe_seconds": null,
+        "encode_seconds": 4310,
+        "probe_count": 6,
+        "probe_seconds": 0,
         "tool_versions": "HandBrake 1.9.2; ffmpeg 7.1",
         "generation": 1,
         "input_bitrate": 5.3,
@@ -249,9 +262,9 @@
         "output_size": 1200000000,
         "saved_percent": 64.7,
         "encoder_preset": "5",
-        "encode_seconds": null,
-        "probe_count": 4,
-        "probe_seconds": null,
+        "encode_seconds": 3890,
+        "probe_count": 6,
+        "probe_seconds": 0,
         "tool_versions": "HandBrake 1.9.2; ffmpeg 7.1",
         "generation": 1,
         "input_bitrate": 5.3,
@@ -264,7 +277,7 @@
   ],
   "jobs": [
     {
-      "id": 5,
+      "id": 15,
       "kind": "encode",
       "state": "queued",
       "payload": {
@@ -282,9 +295,74 @@
       "result_omitted": false
     },
     {
-      "id": 4,
+      "id": 14,
       "kind": "encode",
-      "state": "failed",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "encoded": false,
+        "declined": false,
+        "error": "Encode failed (error 3).\nHandBrake has exited."
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:11:00",
+      "started_at": "2026-11-14 11:11:00",
+      "finished_at": "2026-11-14 11:11:30",
+      "result_omitted": false
+    },
+    {
+      "id": 13,
+      "kind": "crf-search",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "crf": 27,
+        "vmaf": 96.2,
+        "reason": null,
+        "source": "measured",
+        "measured_at": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:10:05",
+      "started_at": "2026-11-14 11:10:05",
+      "finished_at": "2026-11-14 11:11:00",
+      "result_omitted": false
+    },
+    {
+      "id": 12,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "eligible": true,
+        "reason": null,
+        "duration": 7980
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:10:03",
+      "started_at": "2026-11-14 11:10:03",
+      "finished_at": "2026-11-14 11:10:05",
+      "result_omitted": false
+    },
+    {
+      "id": 11,
+      "kind": "encode",
+      "state": "done",
       "payload": {
         "paths": [
           "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv"
@@ -292,15 +370,49 @@
         "quality": true,
         "watcher": true
       },
-      "result": null,
-      "error": "RuntimeError: HandBrakeCLI exited with code 1",
+      "result": {
+        "outcomes": [
+          {
+            "movie": "Schrägstrich im Windows Laufwerk (2024) 1080p.mkv",
+            "state": "failed",
+            "input_size": 3700000000,
+            "output_size": 0,
+            "crf": 27,
+            "vmaf": 96.2,
+            "error": "Encode failed (error 3).\nHandBrake has exited."
+          }
+        ],
+        "cancelled": false
+      },
+      "error": null,
       "created_at": "2026-11-14 11:10:00",
       "started_at": "2026-11-14 11:10:03",
       "finished_at": "2026-11-14 11:11:30",
       "result_omitted": false
     },
     {
-      "id": 3,
+      "id": 10,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "\\\\ZERBERUS\\Media\\Filme\\Netzwerkfreigabe mit Umlauten ÄÖÜ (1999) 1080p.mkv"
+        ],
+        "pipeline": "plan"
+      },
+      "result": {
+        "eligible": false,
+        "reason": "hdr not supported",
+        "duration": 7920
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:00:02",
+      "started_at": "2026-11-14 11:00:02",
+      "finished_at": "2026-11-14 11:00:40",
+      "result_omitted": false
+    },
+    {
+      "id": 9,
       "kind": "plan",
       "state": "done",
       "payload": {
@@ -330,7 +442,93 @@
       "result_omitted": false
     },
     {
-      "id": 2,
+      "id": 8,
+      "kind": "encode",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "encoded": true,
+        "declined": false,
+        "error": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:50:00",
+      "started_at": "2026-11-14 09:50:00",
+      "finished_at": "2026-11-14 10:55:00",
+      "result_omitted": false
+    },
+    {
+      "id": 7,
+      "kind": "crf-search",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "crf": 28,
+        "vmaf": 96.8,
+        "reason": null,
+        "source": "measured",
+        "measured_at": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:32:07",
+      "started_at": "2026-11-14 09:32:07",
+      "finished_at": "2026-11-14 09:50:00",
+      "result_omitted": false
+    },
+    {
+      "id": 6,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "eligible": true,
+        "reason": null,
+        "duration": 7860
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:32:05",
+      "started_at": "2026-11-14 09:32:05",
+      "finished_at": "2026-11-14 09:32:07",
+      "result_omitted": false
+    },
+    {
+      "id": 5,
+      "kind": "encode",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "encoded": true,
+        "declined": false,
+        "error": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 08:20:00",
+      "started_at": "2026-11-14 08:20:00",
+      "finished_at": "2026-11-14 09:32:00",
+      "result_omitted": false
+    },
+    {
+      "id": 4,
       "kind": "encode",
       "state": "done",
       "payload": {
@@ -360,6 +558,50 @@
       "result_omitted": false
     },
     {
+      "id": 3,
+      "kind": "crf-search",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "crf": 30,
+        "vmaf": 96.3,
+        "reason": null,
+        "source": "measured",
+        "measured_at": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 08:00:07",
+      "started_at": "2026-11-14 08:00:07",
+      "finished_at": "2026-11-14 08:20:00",
+      "result_omitted": false
+    },
+    {
+      "id": 2,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "eligible": true,
+        "reason": null,
+        "duration": 7800
+      },
+      "error": null,
+      "created_at": "2026-11-14 08:00:05",
+      "started_at": "2026-11-14 08:00:05",
+      "finished_at": "2026-11-14 08:00:07",
+      "result_omitted": false
+    },
+    {
       "id": 1,
       "kind": "encode",
       "state": "done",
@@ -377,7 +619,7 @@
             "input_size": 4200000000,
             "output_size": 1400000000,
             "crf": 30,
-            "vmaf": 96.2,
+            "vmaf": 96.3,
             "error": null
           }
         ],
@@ -398,7 +640,7 @@
       {
         "id": 1,
         "path": "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv",
-        "error": "RuntimeError: HandBrakeCLI exited with code 1"
+        "error": "Encode failed (error 3).\nHandBrake has exited."
       }
     ]
   },
@@ -499,8 +741,26 @@
       "stale": false,
       "probes": [
         {
-          "crf": 32,
-          "vmaf": 94.1,
+          "crf": 42,
+          "vmaf": 93.7,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 25,
+          "vmaf": 96.6,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 33,
+          "vmaf": 95.2,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 29,
+          "vmaf": 95.9,
           "measured_at": null,
           "cached": false
         },
