@@ -27,6 +27,7 @@ from shrinkray.config import (
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
 )
+from shrinkray.db import OUTPUT_NOT_SMALLER
 from shrinkray.engine.crop import (
     CROP_DETECT_LIMIT as CROP_DETECT_LIMIT,
 )
@@ -1776,7 +1777,7 @@ def encode_with_quality(
                 f"skipped: the encode did not shrink the file "
                 f"({final_input_size} -> {final_output_size} bytes)"
             ),
-            skipped_reason="output not smaller",
+            skipped_reason=OUTPUT_NOT_SMALLER,
             input_size=identity.size,
             input_mtime=identity.mtime,
             encoder_preset=encoder_preset,

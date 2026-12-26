@@ -40,6 +40,7 @@ from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
 
 if TYPE_CHECKING:
+    from shrinkray.engine.plan import Decision
     from shrinkray.service import MirroredLayout
 
 # how many terminated (done/failed/cancelled) job rows the history keeps.
@@ -68,6 +69,9 @@ ProgressCallback = Callable[[dict], None]
 # and the history window stops serving them too. What failed in them stays known
 # without them (db.record_failure).
 STAGE_RETENTION_HOURS = 24
+
+# how an outcome says that an earlier job had left the file alone (issue #780)
+ALREADY_DECIDED = "already decided: "
 
 # how often the cancel-request poller looks at the data folder. It is its own
 # thread because the worker's idle loop does not turn during a running encode:
@@ -1867,6 +1871,105 @@ def execute_encode(
     return outcomes
 
 
+def _decide(movie: Path, config: "Conf") -> "Decision":
+    """Runs an encode job's eligibility gates for one file.
+
+    Args:
+        movie (Path): The movie file.
+        config (Conf): The settings in effect for this file.
+
+    Returns:
+        Decision: The gates' verdict.
+    """
+    from shrinkray.engine.plan import decide_quality
+
+    sample_every, sample_count, sample_seconds = config.probe_settings()
+    return decide_quality(
+        movie,
+        min_source_height=config.min_source_height,
+        min_source_width=config.min_source_width,
+        min_source_size_gb=config.min_source_size_gb,
+        candidate_codecs=tuple(config.candidate_codecs),
+        sample_every=sample_every,
+        sample_count=sample_count,
+        sample_seconds=sample_seconds,
+    )
+
+
+def _stored_plan(
+    connection: sqlite3.Connection,
+    movie: Path,
+    decision: "Decision",
+    config: "Conf",
+    payload: dict,
+) -> sqlite3.Row | None:
+    """Returns the plan measured for an eligible file under the job's settings.
+
+    Args:
+        connection (sqlite3.Connection): The worker's database connection.
+        movie (Path): The movie file.
+        decision (Decision): The gates' verdict.
+        config (Conf): The settings in effect for this file.
+        payload (dict): The job's payload.
+
+    Returns:
+        sqlite3.Row | None: The plan row, or None when nothing valid is stored.
+    """
+    from shrinkray.engine.plan import stored_plan_row
+
+    return stored_plan_row(
+        movie,
+        decision,
+        target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+        min_saving_percent=config.min_saving_percent,
+        probe_encoder_preset=payload.get(
+            "probe_encoder_preset", config.handbrake_probe_encoder_preset
+        ),
+        crop_sample_count=config.crop_sample_count,
+        db_file=_db_file_of(connection),
+    )
+
+
+def _decided_skip(
+    connection: sqlite3.Connection, movie: Path, config: "Conf", payload: dict
+) -> str | None:
+    """Looks up whether a file was already left alone for good (issue #780).
+
+    The recorded verdict must be about these bytes and still hold under the
+    current settings. The gates run again for that, because no record keeps
+    their thresholds; they read the file's headers and measure nothing.
+
+    Args:
+        connection (sqlite3.Connection): The worker's database connection.
+        movie (Path): The movie file.
+        config (Conf): The settings in effect for this file.
+        payload (dict): The job's payload.
+
+    Returns:
+        str | None: The reason it was left alone, or None when it has to be
+            decided now.
+    """
+    try:
+        skip = db.recorded_skip(connection, movie)
+        if skip is None:
+            return None
+        decision = _decide(movie, config)
+    except (RuntimeError, OSError):
+        # not decided: the stages that follow meet the same error and report it
+        return None
+    reason = str(skip["outcome_reason"])
+    if not decision.eligible:
+        return reason if decision.skipped_reason == reason else None
+    stored = _stored_plan(connection, movie, decision, config, payload)
+    if stored is None:
+        return None
+    if reason == db.OUTPUT_NOT_SMALLER:
+        # a finished encode showed it, at a speed preset the plan does not name
+        preset = payload.get("encoder_preset", config.handbrake_encoder_preset)
+        return reason if skip["encoder_preset"] == preset else None
+    return reason if stored["skipped_reason"] == reason else None
+
+
 def _encode_measured(
     job: Job,
     connection: sqlite3.Connection,
@@ -1915,10 +2018,8 @@ def _encode_measured(
     )
     from shrinkray.engine.pipeline import encode_with_quality
     from shrinkray.engine.plan import (
-        decide_quality,
         search_quality,
         skipped_result,
-        stored_plan_row,
     )
     from shrinkray.engine.watch import check_stability
     from shrinkray.service import (
@@ -2068,6 +2169,20 @@ def _encode_measured(
 
         sample_every, sample_count, sample_seconds = config.probe_settings()
         if queue is not None:
+            decided = (
+                None
+                if payload.get("overwrite")
+                else _decided_skip(connection, movie, config, payload)
+            )
+            if decided is not None:
+                outcomes.append(
+                    {
+                        "movie": movie.name,
+                        "state": "skipped",
+                        "error": f"{ALREADY_DECIDED}{decided}",
+                    }
+                )
+                continue
             decision_row = at_work.stage = queue.stage(
                 JobKind.DECISION, {"paths": [str(movie)], "pipeline": "encode"}
             )
@@ -2080,16 +2195,7 @@ def _encode_measured(
                 )
             )
             try:
-                decision = decide_quality(
-                    movie,
-                    min_source_height=config.min_source_height,
-                    min_source_width=config.min_source_width,
-                    min_source_size_gb=config.min_source_size_gb,
-                    candidate_codecs=tuple(config.candidate_codecs),
-                    sample_every=sample_every,
-                    sample_count=sample_count,
-                    sample_seconds=sample_seconds,
-                )
+                decision = _decide(movie, config)
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
                 db.record_failure(connection, movie, str(e))
@@ -2106,13 +2212,20 @@ def _encode_measured(
             if not decision.eligible:
                 # a gate skip is recorded exactly as before the split: the skip
                 # verdict rides the encodes row through the same recorder
+                verdict = skipped_result(decision, payload.get("target_vmaf", config.target_vmaf))
                 skipped = record_quality_results(
                     connection,
                     movie,
-                    skipped_result(decision, payload.get("target_vmaf", config.target_vmaf)),
+                    verdict,
                     config,
                     final_output=movie if in_place else None,
                 )
+                # the plan says about which bytes: the next job for this file
+                # finds it decided (issue #780). Best-effort like the search's
+                try:
+                    record_plan(connection, movie, verdict, config)
+                except (RuntimeError, FileNotFoundError) as e:
+                    log(f"could not record the plan for '{movie.name}': {e}")
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": skipped.error})
                 continue
             search_row = at_work.stage = queue.stage(
@@ -2123,17 +2236,7 @@ def _encode_measured(
             # measured these bytes and these settings (issue #602's
             # no-double-probe rule): the search stage reports the reuse
             # and the encode boundary below reuses the same plan.
-            stored = stored_plan_row(
-                movie,
-                decision,
-                target_vmaf=payload.get("target_vmaf", config.target_vmaf),
-                min_saving_percent=config.min_saving_percent,
-                probe_encoder_preset=payload.get(
-                    "probe_encoder_preset", config.handbrake_probe_encoder_preset
-                ),
-                crop_sample_count=config.crop_sample_count,
-                db_file=_db_file_of(connection),
-            )
+            stored = _stored_plan(connection, movie, decision, config, payload)
             if stored is not None:
                 queue.finish_stage(
                     search_row,
@@ -2906,7 +3009,9 @@ class JobWorker:
                 cancelled bucket reads interrupted (issue #622).
 
         Returns:
-            str: A short summary like ``6 to encode, 2 skipped, 0 failed``.
+            str: A short summary like ``6 to encode, 2 skipped, 0 failed``. A
+                file that an earlier job had decided counts as skipped, and the
+                summary says how many those are (issue #780).
         """
         items = result.get("plans") or result.get("outcomes") or []
         if not items:
@@ -2915,15 +3020,22 @@ class JobWorker:
             if movies is not None:
                 return f"{movies} scanned, {len(errors)} errors"
             return ""
-        encode_like = sum(
-            1 for x in items if x.get("state") in ("encode", "encoded", "already_encoded")
+        encode_like = sum(1 for x in items if x.get("state") in ("encode", "encoded"))
+        decided = sum(
+            1
+            for x in items
+            if x.get("state") == "already_encoded"
+            or (x.get("error") or "").startswith(ALREADY_DECIDED)
         )
-        skipped = sum(1 for x in items if x.get("state") in ("skip", "skipped"))
+        skipped = sum(1 for x in items if x.get("state") in ("skip", "skipped", "already_encoded"))
         failed = sum(1 for x in items if x.get("state") in ("error", "failed"))
         cancelled = sum(1 for x in items if x.get("state") == "cancelled")
         if "plans" in result:
             summary = f"{encode_like} to encode, {skipped} skipped, {failed} failed"
         else:
-            summary = f"{encode_like} encoded, {skipped} skipped, {failed} failed"
+            summary = f"{encode_like} encoded, {skipped} skipped"
+            if decided:
+                summary += f" ({decided} already decided)"
+            summary += f", {failed} failed"
         word = "interrupted" if interrupted else "cancelled"
         return summary + (f", {cancelled} {word}" if cancelled else "")

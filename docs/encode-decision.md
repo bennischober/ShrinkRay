@@ -336,6 +336,15 @@ delete the AV1 output and rename the retained `<name>.shrinkray-original` back â
 passes a bare existence check, the surfaces keep claiming savings that are no
 longer on disk, and the file silently drops out of the pipeline for good.
 
+An encode job also leaves a file alone that an earlier job **skipped** (outcome
+`skipped`, "already decided: <reason>", issue #780): the newest record is a skip, the
+stored plan names the same reason for exactly the file's size and modification time
+(or, for `output not smaller`, is the plan that encode followed, at the same final preset),
+no failure of the file is open, and the reason still holds under the current settings.
+For the last point the gates run again on the file's headers, and a measured verdict
+needs a valid stored plan (`plan-reuse.md`). Nothing is encoded, measured or written.
+With `overwrite` in the job's payload the look-up is left out.
+
 The same rule governs the surfaces that present an encode as the file's CURRENT
 state: `/api/snapshot` and `/api/library` hide an applied encode from a library
 entry when the row claims the file's own path (`output_file` = the entry's path)

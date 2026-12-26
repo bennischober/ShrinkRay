@@ -1216,11 +1216,11 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
 
 
 @contextlib.contextmanager
-def _failure_write(connection: sqlite3.Connection) -> Iterator[None]:
-    """Commits a write to the failure table, or rolls it back.
+def shared_write(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commits a write on a shared connection, or rolls it back.
 
-    The worker writes here while the routes and the watcher's enqueue use the
-    same connection, so the write holds their lock. A refused write must not
+    The worker writes through it while the routes and the watcher's enqueue use
+    the same connection, so the write holds their lock. A refused write must not
     leave its transaction open: it would keep the next read's snapshot, and every
     later write on the connection would fail at once, for as long as the server
     runs (issue #660).
@@ -1272,7 +1272,7 @@ def record_failure(
     if _storable(resolved) is None:
         log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
         return
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
             "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
@@ -1285,6 +1285,36 @@ def record_failure(
                 path_empty,
             ),
         )
+
+
+def _failure_paths(path: Path) -> tuple[str | None, str | None]:
+    """The paths a file's failure can stand under (see `clear_failure`).
+
+    Args:
+        path (Path): The movie file.
+
+    Returns:
+        tuple[str | None, str | None]: The target's path and the link's own;
+            None for a name the database cannot hold.
+    """
+    own = os.path.join(os.path.realpath(path.parent), path.name)
+    return _storable(os.path.realpath(path)), _storable(own)
+
+
+def _has_open_failure(connection: sqlite3.Connection, path: Path) -> bool:
+    """Whether the file's last failure is still open.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        bool: True when nothing has settled it.
+    """
+    row = connection.execute(
+        "SELECT 1 FROM failures WHERE path IN (?, ?)", _failure_paths(path)
+    ).fetchone()
+    return row is not None
 
 
 def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool = False) -> None:
@@ -1300,11 +1330,10 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
         planned (bool): Only a plan was made, which says nothing about an
             encode that failed.
     """
-    paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
-    with _failure_write(connection):
+    with shared_write(connection):
         settled = connection.execute(
             "SELECT id FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
-            (*map(_storable, paths), planned),
+            (*_failure_paths(path), planned),
         ).fetchall()
         # mostly none: a run over a finished library asks for every file, and a
         # DELETE takes the write lock for nothing
@@ -1320,7 +1349,7 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
         failure_id (int): The failure's id. Not the file's path, which can lead
             elsewhere by now.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
 
 
@@ -1336,7 +1365,7 @@ def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -
         connection (sqlite3.Connection): The database connection.
         roots (list[Path]): The watched folders, resolved.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         for row in connection.execute("SELECT id, path FROM failures").fetchall():
             if not any(_is_below(row["path"], str(root)) for root in roots):
                 connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))
@@ -1555,6 +1584,7 @@ def add_skip(
     reason: str,
     chosen_crf: int | None = None,
     achieved_vmaf: float | None = None,
+    encoder_preset: str | None = None,
 ) -> int:
     """Records a skipped movie in the encode history.
 
@@ -1568,6 +1598,8 @@ def add_skip(
         reason (str): Why the movie was skipped, e.g. 'no size gain'.
         chosen_crf (int | None): The CRF used in the probe, if any.
         achieved_vmaf (float | None): The VMAF measured in the probe, if any.
+        encoder_preset (str | None): The final encode's speed preset, which a
+            skip after a finished encode depends on (issue #780).
 
     Returns:
         int: The encode row id.
@@ -1582,6 +1614,7 @@ def add_skip(
         0.0,
         chosen_crf=chosen_crf,
         achieved_vmaf=achieved_vmaf,
+        encoder_preset=encoder_preset,
         outcome="skipped",
         outcome_reason=reason,
     )
@@ -1616,6 +1649,88 @@ def get_latest_encode_output(connection: sqlite3.Connection, file_id: int) -> Pa
     if latest is None or latest["output_size"] <= 0 or not latest["output_file"]:
         return None
     return Path(latest["output_file"])
+
+
+# the reason of a skip that a finished encode showed, not the search before it
+OUTPUT_NOT_SMALLER = "output not smaller"
+
+
+def recorded_skip(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the skip that was decided last, when it is about the file's bytes.
+
+    The skip marker does not say about which size and modification time it was
+    decided; the stored plan does. It names the same reason, or it is the plan
+    whose encode then did not shrink the file. A file with an open failure is
+    not decided: something went wrong since.
+
+    The skip holds for the settings it was made under; the caller checks them
+    (issue #780).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        sqlite3.Row | None: The skip's encode row, or None when the file
+            changed, failed or was never skipped.
+
+    Raises:
+        OSError: When the file cannot be stat'ed.
+    """
+    row = get_file_by_path(connection, path.resolve())
+    latest = get_latest_encode(connection, int(row["id"])) if row is not None else None
+    if latest is None or latest["outcome"] != "skipped" or _has_open_failure(connection, path):
+        return None
+    found = path.stat()
+    plan = connection.execute(
+        """
+        SELECT p.skipped_reason, p.chosen_crf, p.created_at
+        FROM plans p JOIN files f ON f.id = p.file_id
+        WHERE f.path = ? AND p.input_mtime = ? AND p.input_size = ?
+        """,
+        (str(path), found.st_mtime, found.st_size),
+    ).fetchone()
+    if plan is None:
+        return None
+    if latest["outcome_reason"] == OUTPUT_NOT_SMALLER:
+        followed = (
+            plan["skipped_reason"] is None
+            and plan["chosen_crf"] == latest["chosen_crf"]
+            and plan["created_at"] <= latest["encoded_at"]
+        )
+        return latest if followed else None
+    return latest if plan["skipped_reason"] == latest["outcome_reason"] else None
+
+
+def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:
+    """Whether the file is an output that a swap put at its path (issue #780).
+
+    The ledger names the path and the output's size, and the file's row, which
+    the swap rewrote, its modification time. The row alone is not enough: any
+    scan writes one, also for a file that nothing has decided.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+
+    Returns:
+        bool: True when the file is that output, unchanged.
+
+    Raises:
+        OSError: When the file cannot be stat'ed.
+    """
+    resolved, own = _storable(str(path.resolve())), _storable(str(path))
+    if resolved is None or own is None:
+        return False  # the database holds no such name, so no swap recorded it
+    found = path.stat()
+    row = connection.execute(
+        """
+        SELECT 1 FROM files f JOIN retained r ON r.size_after = f.size
+        WHERE f.path = ? AND f.mtime = ? AND f.size = ? AND r.source_path IN (?, ?)
+        """,
+        (resolved, found.st_mtime, found.st_size, own, resolved),
+    ).fetchone()
+    return row is not None
 
 
 def latest_ancestry(

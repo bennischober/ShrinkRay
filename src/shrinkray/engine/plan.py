@@ -182,7 +182,7 @@ def _lookup_plan(
     connection: sqlite3.Connection | None = None
     try:
         connection = _db.connect(db_file)
-        return _db.get_valid_plan(
+        plan = _db.get_valid_plan(
             connection,
             input_file,
             encoder=encoder,
@@ -196,6 +196,9 @@ def _lookup_plan(
             vmaf_recipe=vmaf_recipe,
             min_saving_percent=min_saving_percent,
         )
+        # a file that comes here has passed the gates, so a plan without a
+        # measurement is a gate's verdict from other settings (issue #780)
+        return plan if plan is not None and plan["vmaf_recipe"] else None
     except (OSError, sqlite3.Error) as e:
         # a damaged or unopenable metadata.db must not stop the job: no
         # reuse, the caller probes (issue #507, the #486 rule)
