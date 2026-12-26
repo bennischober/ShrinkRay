@@ -338,11 +338,15 @@ longer on disk, and the file silently drops out of the pipeline for good.
 
 An encode job also leaves a file alone that an earlier job **skipped** (outcome
 `skipped`, "already decided: <reason>", issue #780): the newest record is a skip, the
-stored plan names the same reason for exactly the file's size and modification time
-(or, for `output not smaller`, is the plan that encode followed, at the same final preset),
+stored plan names the same reason for exactly the file's size and modification time,
 no failure of the file is open, and the reason still holds under the current settings.
 For the last point the gates run again on the file's headers, and a measured verdict
-needs a valid stored plan (`plan-reuse.md`). Nothing is encoded, measured or written.
+needs a valid stored plan (`plan-reuse.md`). For `output not smaller` that plan says
+"encode", and the encode it asks for now must be the one that was made: same size and
+modification time, CRF, encoder, final preset, crop, and audio and subtitle languages
+(`encodes.encode_fingerprint`). A skip recorded before that column existed (schema 24)
+names none, so its file is encoded once more.
+Nothing is encoded, measured or written.
 With `overwrite` in the job's payload the look-up is left out.
 
 The same rule governs the surfaces that present an encode as the file's CURRENT

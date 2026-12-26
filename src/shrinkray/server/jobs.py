@@ -1562,9 +1562,10 @@ def execute_plan(
                 },
             )
             if not decision.eligible:
-                # a gate skip is still recorded (issue #602): the skip verdict
-                # rides the plans row so a later encode reuses it instead of
-                # re-probing the file. Best-effort, exactly as before.
+                # a gate skip is still recorded (issue #602): the plans row
+                # says why the file is left and which bytes that is about. A
+                # later encode asks the gates again (db.get_valid_plan).
+                # Best-effort, exactly as before.
                 from shrinkray.service import record_plan
 
                 try:
@@ -1949,6 +1950,9 @@ def _decided_skip(
         str | None: The reason it was left alone, or None when it has to be
             decided now.
     """
+    from shrinkray.engine.identity import RunIdentity
+    from shrinkray.engine.plan import _plan_crop, encode_fingerprint
+
     try:
         skip = db.recorded_skip(connection, movie)
         if skip is None:
@@ -1964,9 +1968,17 @@ def _decided_skip(
     if stored is None:
         return None
     if reason == db.OUTPUT_NOT_SMALLER:
-        # a finished encode showed it, at a speed preset the plan does not name
-        preset = payload.get("encoder_preset", config.handbrake_encoder_preset)
-        return reason if skip["encoder_preset"] == preset else None
+        # a finished encode showed it: does the plan ask for the same one?
+        next_encode = encode_fingerprint(
+            RunIdentity(size=stored["input_size"], mtime=stored["input_mtime"]),
+            crf=stored["chosen_crf"],
+            encoder=decision.encoder,
+            encoder_preset=payload.get("encoder_preset", config.handbrake_encoder_preset),
+            crop=_plan_crop(stored),
+            audio_languages=config.handbrake_audio_languages,
+            subtitle_languages=config.handbrake_subtitle_languages,
+        )
+        return reason if skip["encode_fingerprint"] == next_encode else None
     return reason if stored["skipped_reason"] == reason else None
 
 

@@ -83,6 +83,9 @@ from shrinkray.engine.plan import (
     allowed_codecs as allowed_codecs,
 )
 from shrinkray.engine.plan import (
+    encode_fingerprint,
+)
+from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
 )
 from shrinkray.engine.plan import (
@@ -1790,6 +1793,15 @@ def encode_with_quality(
             plan_created_at=plan_created_at,
             hdr=hdr,
             encoder=effective_encoder,
+            encode_fingerprint=encode_fingerprint(
+                identity,
+                crf=crf,
+                encoder=effective_encoder,
+                encoder_preset=encoder_preset,
+                crop=crop,
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+            ),
         )
     # the 1:1 promise's check (issue #240): every audio and subtitle track
     # the encode must keep survives it. A lost track is reported in the

@@ -363,8 +363,8 @@ def record_plan(
     """Persists a plan decision for one movie (the encode-path "quicksave").
 
     Stores the LATEST decision per file (upsert): the chosen CRF with its
-    sample-based VMAF, or the skip verdict — both short-circuit a later
-    encode's probing when the fingerprint matches.
+    sample-based VMAF, or the skip verdict. A measured decision
+    short-circuits a later encode's probing when the fingerprint matches.
 
     Args:
         connection: The database connection.
@@ -377,7 +377,8 @@ def record_plan(
         row yet (plans are keyed by the scanned library; an unscanned
         movie's plan is not reusable anyway).
     """
-    row = db.get_file_by_path(connection, movie)
+    # the row of a link's target, as every scan stores it
+    row = db.get_file_by_path(connection, movie.resolve())
     if row is None:
         db.clear_failure(connection, movie, planned=True)
         return None
@@ -565,7 +566,7 @@ def save_skip(
     reason: str,
     chosen_crf: int | None = None,
     achieved_vmaf: float | None = None,
-    encoder_preset: str | None = None,
+    encode_fingerprint: str | None = None,
 ) -> None:
     """Stores a skip record for the given movie in the database.
 
@@ -579,10 +580,11 @@ def save_skip(
         reason (str): Why the movie was skipped.
         chosen_crf (int | None): The best CRF the search reached.
         achieved_vmaf (float | None): The VMAF measured there.
-        encoder_preset (str | None): The final encode's speed preset.
+        encode_fingerprint (str | None): What the finished encode was made
+            from and with, when its size was the reason.
     """
     file_id = ensure_file_row(connection, movie)
-    db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf, encoder_preset)
+    db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf, encode_fingerprint)
     db.clear_failure(connection, movie)
 
 
@@ -1686,7 +1688,7 @@ def record_quality_results(
             result.skipped_reason,
             result.chosen_crf,
             result.achieved_vmaf,
-            result.encoder_preset,
+            result.encode_fingerprint,
         )
         return EncodeOutcome(movie=str(movie), skipped=True, error=result.error)
     return EncodeOutcome(movie=str(movie), error=result.error)

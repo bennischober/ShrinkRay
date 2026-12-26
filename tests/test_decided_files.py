@@ -17,8 +17,10 @@ from unittest import mock
 from shrinkray import db, service
 from shrinkray.config import load_config
 from shrinkray.engine import watch as watch_mod
+from shrinkray.engine.encoders import encoder_for
+from shrinkray.engine.identity import capture_run_identity
 from shrinkray.engine.pipeline import Cancelled
-from shrinkray.engine.plan import QualityResult
+from shrinkray.engine.plan import QualityResult, encode_fingerprint
 from shrinkray.server import jobs
 from shrinkray.tools.vmaf import vmaf_recipe
 from tests.test_watch import _watch_scan_data
@@ -68,10 +70,14 @@ class TestTheSecondJobForAFile(unittest.TestCase):
         stack.enter_context(
             mock.patch("shrinkray.engine.scan.process_movie", side_effect=_scan_data)
         )
+        self._scan()
+
+    def _scan(self) -> None:
+        """Stores the file's row, as the watcher does before it queues the file."""
         db.upsert_file(
             self.connection,
             db.MovieRecord(
-                path=self.movie,
+                path=self.movie.resolve(),
                 mtime=self.movie.stat().st_mtime,
                 size=self.movie.stat().st_size,
                 name="movie",
@@ -176,34 +182,112 @@ class TestTheSecondJobForAFile(unittest.TestCase):
         self._assert_already_decided(result, "source codec not a candidate")
         self.assertEqual(self._records(), before)
 
-    def test_an_encode_that_did_not_shrink_the_file_is_not_repeated(self) -> None:
-        """The most expensive verdict: the search said yes, the encode no."""
+    def _grown_encodes(self) -> list[tuple[str, list[str]]]:
+        """The search says yes, and each encode then does not shrink the file.
+
+        Returns the final preset and the audio filter of every encode that ran.
+        """
 
         def worth_an_encode(decision, **kwargs):
             result = self._no_size_gain(decision, **kwargs)
             result.success, result.skipped_reason, result.error = True, None, None
             return result
 
-        encodes = []
+        encodes: list[tuple[str, list[str]]] = []
 
-        def grown(movie, output, *, encoder_preset, **kwargs):
-            encodes.append(encoder_preset)
+        def grown(movie, output, *, encoder_preset, audio_languages, subtitle_languages, **kwargs):
+            encodes.append((encoder_preset, audio_languages))
             result = self._encode_boundary(movie, output, **kwargs)
             result.skipped_reason, result.chosen_crf = db.OUTPUT_NOT_SMALLER, 30
-            result.encoder_preset = encoder_preset
+            result.encode_fingerprint = encode_fingerprint(
+                capture_run_identity(movie),
+                crf=30,
+                encoder=encoder_for(8),
+                encoder_preset=encoder_preset,
+                crop=None,
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+            )
             return result
 
         self.search.side_effect = worth_an_encode
-        with mock.patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=grown):
-            self._folder_job()
-            before = self._records()
-            result = self._file_job()
-            self.assertEqual(len(encodes), 1)
-            self._assert_already_decided(result, db.OUTPUT_NOT_SMALLER)
-            self.assertEqual(self._records(), before)
-            # another final preset gives another file
-            self._run(self.movie, watcher=True, encoder_preset="9")
-        self.assertEqual(encodes[1:], ["9"])
+        patcher = mock.patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=grown)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return encodes
+
+    def test_an_encode_that_did_not_shrink_the_file_is_not_repeated(self) -> None:
+        """The most expensive verdict: the search said yes, the encode no."""
+        encodes = self._grown_encodes()
+        self._folder_job()
+        before = self._records()
+        result = self._file_job()
+        self.assertEqual(len(encodes), 1)
+        self._assert_already_decided(result, db.OUTPUT_NOT_SMALLER)
+        self.assertEqual(self._records(), before)
+
+    def test_other_encode_fingerprint_repeat_that_encode(self) -> None:
+        """They change the output's size, and that size was the verdict."""
+        encodes = self._grown_encodes()
+        self._folder_job()
+        self._run(self.movie, watcher=True, encoder_preset="9")
+        self.assertEqual([preset for preset, _ in encodes[1:]], ["9"])
+        for key in ("handbrake_audio_languages", "handbrake_subtitle_languages"):
+            with self.subTest(key=key):
+                self._file_job()  # decided under the settings before the change
+                done = len(encodes)
+                self.config = copy.copy(self.config)
+                setattr(self.config, key, ["eng"])
+                self._file_job()
+                self.assertEqual(len(encodes), done + 1)
+                self._assert_already_decided(self._file_job(), db.OUTPUT_NOT_SMALLER)
+
+    def _plan_job(self) -> None:
+        # what is recorded so far is older than the plans that follow
+        self.connection.execute("UPDATE encodes SET encoded_at = '2020-01-01 00:00:00'")
+        self.connection.commit()
+        job = self.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": [str(self.root)], "quality": True})
+        )
+        jobs.execute_plan(job, self.connection, threading.Event(), queue=self.queue)
+
+    def test_a_plan_job_in_between_does_not_repeat_that_encode(self) -> None:
+        """Every start with `auto_backlog` plans the library before it encodes,
+        and the plan job writes the file's plan anew."""
+        encodes = self._grown_encodes()
+        self._folder_job()
+        self._plan_job()
+        self.assertEqual(self.search.call_count, 2)
+        self._assert_already_decided(self._folder_job(), db.OUTPUT_NOT_SMALLER)
+        self.assertEqual(len(encodes), 1)
+
+    def test_a_new_plan_does_not_lend_that_verdict_to_a_changed_file(self) -> None:
+        """The plan is about the new bytes, the encode was about the old ones."""
+        encodes = self._grown_encodes()
+        self._folder_job()
+        self.movie.write_bytes(b"y" * 80)
+        os.utime(self.movie, (2_000_000, 2_000_000))
+        self._plan_job()
+        self._file_job()
+        self.assertEqual(len(encodes), 2)
+
+    def test_a_link_and_its_target_are_one_file(self) -> None:
+        """The folder job lists the target, the watcher names the link."""
+        target = Path(self.tmp.name).resolve() / "elsewhere" / "movie.mkv"
+        target.parent.mkdir()
+        self.movie.rename(target)
+        try:
+            self.movie.symlink_to(target)
+        except OSError as e:
+            self.skipTest(f"no symbolic links here: {e}")
+        for first, second in ((self._folder_job, self._file_job), (self._file_job,) * 2):
+            with self.subTest(first=first.__name__):
+                self.connection.execute("DELETE FROM files")
+                self._scan()
+                self.search.reset_mock()
+                first()
+                self._assert_already_decided(second(), "no size gain")
+                self.search.assert_called_once()
 
     def test_a_changed_file_is_decided_again(self) -> None:
         for change in ("time", "size"):

@@ -11,11 +11,13 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from shrinkray import db, service
+from shrinkray.config import load_config
 from shrinkray.engine import crop as engine_crop
 from shrinkray.engine import pipeline as engine_pipeline
 from shrinkray.engine import plan as engine_plan
 from shrinkray.engine import samples as engine_samples
 from shrinkray.engine import search as engine_search
+from shrinkray.engine.identity import capture_run_identity
 from shrinkray.engine.plan import SOURCE_CODECS
 from shrinkray.tools import ffprobe as tools_ffprobe
 from shrinkray.tools import handbrake as tools_handbrake
@@ -485,7 +487,7 @@ class TestPlanReuse(unittest.TestCase):
             skipped_reason=overrides.pop("skipped_reason", None),
             encoder_preset="3",
             probe_encoder_preset="5",
-            crop=None,
+            crop=overrides.pop("crop", None),
             crf_range=overrides.pop("crf_range", engine_search.DEFAULT_CRF_RANGE),
             sample_count=engine_search.sample_count_for(240.0, engine_plan.DEFAULT_SAMPLE_EVERY),
             sample_seconds=engine_plan.DEFAULT_SAMPLE_SECONDS,
@@ -543,8 +545,7 @@ class TestPlanReuse(unittest.TestCase):
 
     def test_a_threshold_change_invalidates_a_measured_plan(self) -> None:
         """The threshold is part of the fingerprint (issue #316): a plan
-        decided under 15 is not the answer under 25 - the encode re-probes.
-        A gate skip row (no measurement) stays valid under any threshold."""
+        decided under 15 is not the answer under 25 - the encode re-probes."""
         movie = self._movie()
         self._store_plan(movie, min_saving_percent=15)
         with (
@@ -556,21 +557,22 @@ class TestPlanReuse(unittest.TestCase):
             _result, _ = self._encode(movie, min_saving_percent=25)
         fake_probe.assert_called()  # the threshold mismatch forces a re-probe
 
-    def test_a_gate_skip_row_survives_a_threshold_change(self) -> None:
-        """A plan that skipped at a gate (never measured) has no size verdict,
-        so its row is threshold-independent and stays reusable."""
+    def test_a_gates_stored_verdict_does_not_reject_a_file_that_passed(self) -> None:
+        """The look-up comes after the gates (issue #780): a stored verdict of a
+        gate is from other settings and must not end the encode."""
         movie = self._movie()
-        # a gate-skip row carries no measurement (achieved_vmaf None): the
-        # threshold exemption keys on it
-        self._store_plan(movie, success=False, skipped_reason="too short", achieved_vmaf=None)
+        self._store_plan(
+            movie, success=False, skipped_reason="too short", achieved_vmaf=None, vmaf_recipe=None
+        )
         with (
             patch.object(
                 engine_pipeline, "_probe_movie", return_value=(20, 95.47, [], None)
             ) as fake_probe,
             patch.object(engine_search, "_tool_versions", return_value="hb 1.0"),
         ):
-            _result, _ = self._encode(movie, min_saving_percent=25)
-        fake_probe.assert_not_called()  # the gate skip is reused under any threshold
+            result, _ = self._encode(movie)
+        fake_probe.assert_called_once()
+        self.assertTrue(result.success)
 
     def test_valid_plan_skips_probing_and_encodes_planned_crf(self):
         movie = self._movie()
@@ -752,7 +754,7 @@ class TestPlanReuse(unittest.TestCase):
         self.assertEqual(result.chosen_crf, 20)
         self.assertEqual(result.crf_source, "probe")
 
-    def _encode_growing(self, movie: Path, factor: float = 1.5):
+    def _encode_growing(self, movie: Path, factor: float = 1.5, **kwargs):
         """Runs _encode with a fake final encode that writes a LARGER file.
 
         The engine's size gate is the thing under test, so the fake must
@@ -791,7 +793,9 @@ class TestPlanReuse(unittest.TestCase):
             patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
             patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode_command),
         ):
-            result = engine_pipeline.encode_with_quality(movie, output, db_file=self.db_file)
+            result = engine_pipeline.encode_with_quality(
+                movie, output, db_file=self.db_file, **kwargs
+            )
         return result, output
 
     def test_a_grown_encode_is_a_failure_not_a_success(self):
@@ -803,6 +807,30 @@ class TestPlanReuse(unittest.TestCase):
         result, _output = self._encode_growing(movie, factor=1.5)
         self.assertFalse(result.success)
         self.assertEqual(result.skipped_reason, "output not smaller")
+
+    def test_a_grown_encode_names_what_it_was_made_from_and_with(self):
+        """The verdict holds for these bytes and settings only (issue #780)."""
+        movie = self._movie()
+        self._store_plan(movie, crop=(140, 140, 0, 0))
+        settings = {
+            "encoder_preset": "4",
+            "audio_languages": ["eng"],
+            "subtitle_languages": ["deu"],
+        }
+        result, _ = self._encode_growing(movie, factor=1.5, **settings)
+        self.assertEqual(
+            result.encode_fingerprint,
+            engine_plan.encode_fingerprint(
+                capture_run_identity(movie),
+                crf=21,
+                encoder="svt_av1",
+                crop=(140, 140, 0, 0),
+                **settings,
+            ),
+        )
+        service.record_quality_results(self.connection, movie, result, load_config())
+        row = self.connection.execute("SELECT outcome, encode_fingerprint FROM encodes").fetchone()
+        self.assertEqual(tuple(row), ("skipped", result.encode_fingerprint))
 
     def test_a_grown_encode_names_both_sizes(self):
         """The reason must carry the numbers, so the operator can see how far
@@ -1113,6 +1141,7 @@ class TestProbeCache(unittest.TestCase):
                 "crf_range": (14, 32),
                 "sample_count": 3,
                 "sample_seconds": 10.0,
+                "vmaf_recipe": "recipe",
             }
             db.save_plan(
                 connection,
@@ -1125,6 +1154,7 @@ class TestProbeCache(unittest.TestCase):
                 estimated_size=None,
                 input_mtime=stat.st_mtime,
                 input_size=stat.st_size,
+                vmaf_recipe="recipe",
                 vmaf_statistic="min",
                 crf_low=14,
                 crf_high=32,
@@ -1306,12 +1336,11 @@ class TestProbeCache(unittest.TestCase):
             self.assertIsNone(db.get_probe_entry(connection, uhd_key))
             connection.close()
 
-    def test_a_gate_skip_stays_reusable_without_a_recipe(self):
-        """Issue #308's review: a GATE skip (too short, resolution, size, codec)
-        never runs a VMAF measurement, so its plan row carries no recipe. The
-        lookup must still reuse it - requiring a recipe there would re-derive every
-        gate skip on every run, a cache regression the measured-plan rule must not
-        cause. A MEASURED plan still rejects a different recipe.
+    def test_only_a_measured_plan_is_valid(self):
+        """A gate's verdict (too short, resolution, size, codec) measured nothing
+        and carries no recipe. Whoever asks for a plan has passed the gates, so
+        such a verdict comes from other settings (issue #780). A measured plan
+        is valid under its own recipe only (issue #308).
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -1360,16 +1389,11 @@ class TestProbeCache(unittest.TestCase):
                 movie.stat().st_size,
                 **save,
             )
-            hit = db.get_valid_plan(
-                connection,
-                movie,
-                vmaf_recipe=tools_vmaf.vmaf_recipe().fingerprint(),
-                **lookup,
-            )
-            self.assertIsNotNone(hit, "a gate skip must stay reusable")
-            self.assertEqual(hit["skipped_reason"], "too short")
+            for recipe in (tools_vmaf.vmaf_recipe().fingerprint(), ""):
+                self.assertIsNone(
+                    db.get_valid_plan(connection, movie, vmaf_recipe=recipe, **lookup)
+                )
 
-            # a MEASURED plan still keys on the recipe
             db.save_plan(
                 connection,
                 file_id,
@@ -3256,6 +3280,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                 sample_count=3,
                 sample_seconds=10.0,
                 crop_sample_count=3,
+                vmaf_recipe="recipe",
             )
             common = {
                 "encoder": "svt_av1",
@@ -3264,6 +3289,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                 "crf_range": (14, 32),
                 "sample_count": 3,
                 "sample_seconds": 10.0,
+                "vmaf_recipe": "recipe",
             }
             self.assertIsNotNone(
                 db.get_valid_plan(connection, movie, **common, crop_sample_count=3)
