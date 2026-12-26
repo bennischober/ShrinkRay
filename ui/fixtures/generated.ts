@@ -28,6 +28,8 @@ const SOURCE_CODECS = ['h264', 'hevc', 'vp9']
 
 /** How long the running file has been in work; the history ends before that. */
 const RUN_MINUTES = 30
+/** How long ago its CRF search ended and its encode began. */
+const SEARCHED_MINUTES = 10
 /** How many titles wait in the queue: the ones after title 0, which runs. */
 const QUEUED = 40
 
@@ -61,6 +63,28 @@ function stateOf(index: number, finished: number): TitleState {
 const endedMinutesAgo = (index: number, finished: number): number =>
   RUN_MINUTES + 1 + (QUEUED + finished - index)
 
+/** How long ago the finished jobs were queued, all at once. */
+const queuedMinutesAgo = (finished: number): number => RUN_MINUTES + finished + 10
+
+/** Every other encoded title was swapped in by an earlier run; its job here
+ * found it already encoded. */
+const encodedEarlier = (index: number): boolean => index % 6 === 4
+
+/** How long ago the encode or skip of a title was recorded: at the end of its
+ * job, or in the earlier run, which was over before that job was queued. */
+const recordedMinutesAgo = (index: number, finished: number): number =>
+  endedMinutesAgo(index, finished) +
+  (stateOf(index, finished) === 'encoded' && encodedEarlier(index) ? queuedMinutesAgo(finished) : 0)
+
+/** What the CRF search of a title settled on. */
+function searchResult(index: number, state: TitleState): { crf: number; vmaf: number } {
+  if (state === 'no-gain') return { crf: 18, vmaf: 96.1 }
+  if (state === 'encoded' || state === 'declined') {
+    return { crf: 28 + (index % 6), vmaf: 96 + (index % 6) / 10 }
+  }
+  return SEARCH
+}
+
 function sizes(index: number): { input_size: number; output_size: number } {
   const input_size = 800_000_000 + index * 1_000_000
   return { input_size, output_size: Math.round(input_size * (0.4 + (index % 5) / 20)) }
@@ -69,15 +93,16 @@ function sizes(index: number): { input_size: number; output_size: number } {
 /** The last encode record of a title, as the snapshot's library row has it. */
 function encodeRecord(index: number, finished: number, timed: boolean): Movie['encode'] {
   const state = stateOf(index, finished)
-  const encoded_at = minutesAgo(endedMinutesAgo(index, finished))
+  const encoded_at = minutesAgo(recordedMinutesAgo(index, finished))
+  const { crf, vmaf } = searchResult(index, state)
   if (state === 'hdr' || state === 'no-gain') {
     // a skip marker: `db.add_skip` writes zero sizes and no measurements of an
     // encode that never ran
     const reason = state === 'hdr' ? 'hdr not supported' : 'no size gain'
     return {
       preset: `skipped (${reason})`,
-      crf: state === 'hdr' ? null : 18,
-      vmaf: state === 'hdr' ? null : 96.1,
+      crf: state === 'hdr' ? null : crf,
+      vmaf: state === 'hdr' ? null : vmaf,
       input_size: 0,
       output_size: 0,
       saved_percent: 0,
@@ -98,16 +123,18 @@ function encodeRecord(index: number, finished: number, timed: boolean): Movie['e
   const { input_size, output_size } = sizes(index)
   return {
     preset: 'VMAF>96',
-    crf: 28 + (index % 6),
-    vmaf: 96 + (index % 6) / 10,
+    crf,
+    vmaf,
     input_size,
     output_size,
     saved_percent: (1 - output_size / input_size) * 100,
     encoder_preset: '5',
     // a record without a duration is one from before the server measured it
     encode_seconds: timed ? 60 : null,
-    probe_count: 4,
-    probe_seconds: timed ? 12 : null,
+    // the encode took the CRF from the stored plan of its job's own search
+    // (issue #602): the plan's probes, and no time spent on probing again
+    probe_count: 2,
+    probe_seconds: timed ? 0 : null,
     tool_versions: 'HandBrake 1.9.2; ffmpeg 7.1',
     generation: 1,
     input_bitrate: 9.4,
@@ -164,9 +191,8 @@ function encodeResult(index: number, finished: number, file: Movie): Record<stri
   const { input_size, output_size } = sizes(index)
   const measured = { input_size, crf: file.encode?.crf ?? SEARCH.crf, vmaf: file.encode?.vmaf ?? SEARCH.vmaf }
   const entries: Partial<Record<TitleState, Record<string, unknown>>> = {
-    // every other encoded title was swapped in by an earlier run
     encoded:
-      index % 6 === 4
+      encodedEarlier(index)
         ? { state: 'already_encoded' }
         : { state: 'encoded', ...measured, output_size, error: null },
     hdr: {
@@ -217,7 +243,7 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
     crashed ? 'failed' : 'done',
     { paths: [file.path], quality: true, watcher: true },
     {
-      created_at: minutesAgo(RUN_MINUTES + finished + 10),
+      created_at: minutesAgo(queuedMinutesAgo(finished)),
       started_at: minutesAgo(ended + 1),
       finished_at: minutesAgo(ended),
       result: crashed
@@ -230,24 +256,57 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
   )
 }
 
-/** The plan `/api/movie` serves for a title that was searched and not encoded. */
-function storedPlan(index: number, hdr: boolean, createdAt: string): MoviePlan {
+/** The plan `/api/movie` serves for a title, or null where none was stored.
+ * Every CRF search stores one and nothing removes it, so a title keeps it
+ * whatever came after the search. A gate skip stores one only in a plan job. */
+function storedPlan(index: number, finished: number): MoviePlan | null {
+  const state = stateOf(index, finished)
+  if (state === 'untouched' || state === 'hdr') return null
+  const planned = state === 'planned' || state === 'planned-hdr'
+  const created_at = minutesAgo(
+    state === 'running'
+      ? SEARCHED_MINUTES
+      : // an encode job stores the plan before it encodes, a plan job at its end
+        recordedMinutesAgo(index, finished) + (planned ? 0 : 1),
+  )
+  if (state === 'encoded') {
+    // the server predicts nothing for its own output format (issue #650)
+    return {
+      crf: null,
+      achieved_vmaf: null,
+      skipped_reason: 'already AV1 (the output format)',
+      estimated_size: null,
+      created_at,
+      encoder: null,
+      encoder_preset: null,
+      probe_encoder_preset: null,
+      target_vmaf: null,
+      stale: false,
+      probes: [],
+      estimate_note: null,
+    }
+  }
+  const hdr = state === 'planned-hdr'
+  const { crf, vmaf } = searchResult(index, state)
+  const skipped_reason = hdr ? 'hdr not supported' : state === 'no-gain' ? 'no size gain' : null
   return {
-    crf: hdr ? null : SEARCH.crf,
-    achieved_vmaf: hdr ? null : SEARCH.vmaf,
-    skipped_reason: hdr ? 'hdr not supported' : null,
-    estimated_size: hdr ? 0 : sizes(index).output_size,
-    created_at: createdAt,
+    crf: hdr ? null : crf,
+    achieved_vmaf: hdr ? null : vmaf,
+    skipped_reason,
+    // only a predicted encode has a size
+    estimated_size: skipped_reason ? null : sizes(index).output_size,
+    created_at,
     encoder: 'svt_av1',
     encoder_preset: '5',
     probe_encoder_preset: '5',
     target_vmaf: 96,
     stale: false,
+    // measured by this search, so without the time of an earlier measurement
     probes: hdr
       ? []
       : [
-          { crf: 30, vmaf: 94.8, measured_at: createdAt, cached: false },
-          { ...SEARCH, measured_at: createdAt, cached: false },
+          { crf: crf + 6, vmaf: 94.8, measured_at: null, cached: false },
+          { crf, vmaf, measured_at: null, cached: false },
         ],
     estimate_note: null,
   }
@@ -257,7 +316,7 @@ function storedPlan(index: number, hdr: boolean, createdAt: string): MoviePlan {
  * behind it, and the stage rows of the file it has in work (#602). */
 function liveJobs(firstId: number, files: readonly Movie[]): Job[] {
   const stagePayload = { paths: [files[0].path], pipeline: 'encode' }
-  const ends = [RUN_MINUTES - 1, 10]
+  const ends = [RUN_MINUTES - 1, SEARCHED_MINUTES]
   return [
     // the folder job names the folder, never a title: its single payload path is
     // a directory, so the row shows it unlinked (issue #703)
@@ -351,17 +410,19 @@ function workload({ titles, finished, nasty = () => false, timed = false }: Scal
   const live = liveJobs(finished + 1, files)
   const jobs = [...history, ...live].reverse()
 
-  const applied = done.filter((file) => file.encode?.outcome === 'applied').reverse()
+  // the newest encode first
+  const applied = done
+    .filter((file) => file.encode?.outcome === 'applied')
+    .sort((a, b) => (a.encode!.encoded_at! < b.encode!.encoded_at! ? 1 : -1))
 
   const failed: FileFailure[] = []
-  const plans: Record<string, MoviePlan> = { [files[0].path]: storedPlan(0, false, minutesAgo(10)) }
+  const plans: Record<string, MoviePlan> = {}
+  for (const [index, file] of files.entries()) {
+    const plan = storedPlan(index, finished)
+    if (plan) plans[file.path] = plan
+  }
   for (const [i, file] of done.entries()) {
-    const index = QUEUED + 1 + i
-    const state = stateOf(index, finished)
-    if (state === 'planned' || state === 'planned-hdr') {
-      const createdAt = minutesAgo(endedMinutesAgo(index, finished))
-      plans[file.path] = storedPlan(index, state === 'planned-hdr', createdAt)
-    }
+    const state = stateOf(QUEUED + 1 + i, finished)
     // a declined swap is lost work, so the server lists it with the failures
     const result = history[i].result as { outcomes?: { error?: string }[] } | null
     const error = history[i].error ?? result?.outcomes?.[0].error
@@ -388,7 +449,7 @@ function workload({ titles, finished, nasty = () => false, timed = false }: Scal
       ),
       config_error: null,
       paused: null,
-      encode_window: 'open',
+      encode_window: null,
       reveal_available: false,
     },
     // the server's order: category, then name
@@ -438,12 +499,28 @@ export function busyHistory(): Fixture {
 
 /** `busy-cached`: the busy stream with every probe reused from the probe cache
  * (cached=true, measured_at), so the UI must say "reused" instead of a fresh
- * search (maintainer 2026-11-14, issue #631). */
+ * search (maintainer 2026-11-14, issue #631). The events, the search's stage
+ * row and the stored plan come from the same probes, so all three say it. */
 export function busyCached(): Fixture {
   const fixture = busy()
   const measuredAt = minutesAgo(228)
+  const search = fixture.jobs.find((row) => row.kind === 'crf-search')!
+  const [path] = search.payload.paths as string[]
+  const plan = fixture.plans[path]
   return {
     ...fixture,
+    jobs: fixture.jobs.map((row) =>
+      row === search
+        ? { ...row, result: { ...row.result, source: 'cache', measured_at: measuredAt } }
+        : row,
+    ),
+    plans: {
+      ...fixture.plans,
+      [path]: {
+        ...plan,
+        probes: plan.probes?.map((probe) => ({ ...probe, cached: true, measured_at: measuredAt })),
+      },
+    },
     events: fixture.events.map((event) => {
       const frame = event as {
         stage?: string

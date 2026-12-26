@@ -200,6 +200,87 @@
   "config": {
     "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100"
   },
-  "plans": {},
+  "plans": {
+    "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv": {
+      "crf": 28,
+      "achieved_vmaf": 96.3,
+      "skipped_reason": null,
+      "estimated_size": 3200000000,
+      "created_at": "2026-11-14 09:04:00",
+      "encoder": "svt_av1",
+      "encoder_preset": "5",
+      "probe_encoder_preset": "5",
+      "target_vmaf": 96,
+      "stale": false,
+      "probes": [
+        {
+          "crf": 32,
+          "vmaf": 94.6,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 26,
+          "vmaf": 97.0,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 29,
+          "vmaf": 95.8,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 28,
+          "vmaf": 96.3,
+          "measured_at": null,
+          "cached": false
+        }
+      ],
+      "estimate_note": null
+    },
+    "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv": {
+      "crf": null,
+      "achieved_vmaf": null,
+      "skipped_reason": "already AV1 (the output format)",
+      "estimated_size": null,
+      "created_at": "2026-11-13 17:20:00",
+      "encoder": null,
+      "encoder_preset": null,
+      "probe_encoder_preset": null,
+      "target_vmaf": null,
+      "stale": false,
+      "probes": [],
+      "estimate_note": null
+    },
+    "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv": {
+      "crf": 27,
+      "achieved_vmaf": 96.2,
+      "skipped_reason": null,
+      "estimated_size": 1300000000,
+      "created_at": "2026-11-14 11:01:00",
+      "encoder": "svt_av1",
+      "encoder_preset": "5",
+      "probe_encoder_preset": "5",
+      "target_vmaf": 96,
+      "stale": true,
+      "probes": [
+        {
+          "crf": 32,
+          "vmaf": 94.1,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 27,
+          "vmaf": 96.2,
+          "measured_at": null,
+          "cached": false
+        }
+      ],
+      "estimate_note": null
+    }
+  },
   "events": []
 }

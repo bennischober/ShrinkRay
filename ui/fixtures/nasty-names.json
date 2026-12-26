@@ -434,7 +434,7 @@
       "crf": null,
       "achieved_vmaf": null,
       "skipped_reason": "hdr not supported",
-      "estimated_size": 0,
+      "estimated_size": null,
       "created_at": "2026-11-14 11:00:40",
       "encoder": "svt_av1",
       "encoder_preset": "5",
@@ -442,6 +442,75 @@
       "target_vmaf": 96,
       "stale": false,
       "probes": [],
+      "estimate_note": null
+    },
+    "/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv": {
+      "crf": null,
+      "achieved_vmaf": null,
+      "skipped_reason": "already AV1 (the output format)",
+      "estimated_size": null,
+      "created_at": "2026-11-13 19:10:00",
+      "encoder": null,
+      "encoder_preset": null,
+      "probe_encoder_preset": null,
+      "target_vmaf": null,
+      "stale": false,
+      "probes": [],
+      "estimate_note": null
+    },
+    "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv": {
+      "crf": null,
+      "achieved_vmaf": null,
+      "skipped_reason": "already AV1 (the output format)",
+      "estimated_size": null,
+      "created_at": "2026-11-14 08:20:00",
+      "encoder": null,
+      "encoder_preset": null,
+      "probe_encoder_preset": null,
+      "target_vmaf": null,
+      "stale": false,
+      "probes": [],
+      "estimate_note": null
+    },
+    "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv": {
+      "crf": null,
+      "achieved_vmaf": null,
+      "skipped_reason": "already AV1 (the output format)",
+      "estimated_size": null,
+      "created_at": "2026-11-14 09:50:00",
+      "encoder": null,
+      "encoder_preset": null,
+      "probe_encoder_preset": null,
+      "target_vmaf": null,
+      "stale": false,
+      "probes": [],
+      "estimate_note": null
+    },
+    "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv": {
+      "crf": 27,
+      "achieved_vmaf": 96.2,
+      "skipped_reason": null,
+      "estimated_size": 1500000000,
+      "created_at": "2026-11-14 11:11:00",
+      "encoder": "svt_av1",
+      "encoder_preset": "5",
+      "probe_encoder_preset": "5",
+      "target_vmaf": 96,
+      "stale": false,
+      "probes": [
+        {
+          "crf": 32,
+          "vmaf": 94.1,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 27,
+          "vmaf": 96.2,
+          "measured_at": null,
+          "cached": false
+        }
+      ],
       "estimate_note": null
     }
   },

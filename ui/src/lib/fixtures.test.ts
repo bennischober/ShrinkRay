@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import serverShape from '../../fixtures/server-shape.json' with { type: 'json' }
-import type { Job, JobOutcome, MovieDetail, RetainedFile, Snapshot } from './api'
+import type { Config, Job, JobOutcome, MovieDetail, RetainedFile, Snapshot } from './api'
 import { jobPaths } from './api'
 import { fixtureMockClient } from './fixtureMockClient'
 import { FIXTURES } from './fixtures'
@@ -17,13 +17,19 @@ const WITHOUT_DATA: readonly string[] = ['offline', 'locked']
 
 /** A page that opened the scenario: every request answers from it. */
 function open(name: string): <T>(route: string) => T {
-  const request = fixtureMockClient()
-  request(`/?fixture=${name}`)
+  const request = client(name)
   return <T>(route: string): T => {
     const response = request(route)
     expect(response.statusCode, route).toBe(200)
     return JSON.parse(response.body!) as T
   }
+}
+
+/** The same for a request whose answer is no JSON: the event stream. */
+function client(name: string): ReturnType<typeof fixtureMockClient> {
+  const request = fixtureMockClient()
+  request(`/?fixture=${name}`)
+  return request
 }
 
 const fields = (value: object): string[] => Object.keys(value).sort()
@@ -141,6 +147,106 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
       expectFields(detail.history, [serverShape.movie_history], 'history record')
       expect(detail.history.at(-1)?.outcome).toBe(movie.encode?.outcome)
       if (detail.plan) expect(fields(detail.plan)).toEqual(serverShape.movie_plan)
+    }
+  })
+})
+
+describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the story of fixture %s', (name) => {
+  const get = open(name)
+  const snapshot = get<Snapshot>('/api/snapshot?jobs_limit=100000')
+  const jobs = snapshot.jobs!
+  const library = snapshot.library!
+  const runs = jobs.filter((job) => !isStageRow(job))
+  const planOf = (path: string) =>
+    get<MovieDetail>(`/api/movie?path=${encodeURIComponent(path)}`).plan
+  const jobOf = new Map(
+    runs.filter((job) => job.kind === 'encode' && job.finished_at).map((job) => [jobPaths(job)[0], job]),
+  )
+
+  it('keeps the plan of every title whose CRF search ran, whatever came after it', () => {
+    for (const movie of library) {
+      const { encode, path } = movie
+      const job = jobOf.get(path)
+      const outcome = job && entriesOf(job)[0]
+      // a gate skip of an encode job never searched, and stores no plan
+      const searched =
+        encode?.outcome === 'skipped'
+          ? encode.outcome_reason === 'no size gain'
+          : encode != null || job?.state === 'failed' || outcome?.state === 'failed'
+      if (!searched) continue
+      const plan = planOf(path)
+      expect(plan, path).toBeTruthy()
+      // a plan is stale once its file is gone
+      expect(plan!.stale, path).toBe(movie.missing)
+      if (encode?.outcome === 'applied') {
+        // the server never predicts for its own output (issue #650)
+        expect(plan, path).toMatchObject({
+          crf: null,
+          estimated_size: null,
+          skipped_reason: 'already AV1 (the output format)',
+          encoder: null,
+          target_vmaf: null,
+          probes: [],
+        })
+      } else {
+        const crf = encode?.crf ?? outcome?.crf ?? plan!.crf
+        expect(plan!.crf, path).toBe(crf)
+        expect(plan!.skipped_reason, path).toBe(encode?.outcome === 'skipped' ? 'no size gain' : null)
+        expect(plan!.probes!.map((probe) => probe.crf), path).toContain(crf)
+        if (encode?.probe_count) expect(plan!.probes, path).toHaveLength(encode.probe_count)
+      }
+      if (encode?.encoded_at) {
+        expect(time(plan!.created_at!), path).toBeLessThanOrEqual(time(encode.encoded_at))
+      }
+    }
+  })
+
+  it('has a plan for every file a plan job decided, with a size only for a predicted encode', () => {
+    const decided = runs.filter((job) => job.kind === 'plan' && job.state === 'done').flatMap(jobPaths)
+    for (const path of decided) expect(planOf(path), path).toBeTruthy()
+    const searched = [...jobOf.keys()].filter((path) => library.some((movie) => movie.path === path))
+    for (const path of [...decided, ...searched]) {
+      const plan = planOf(path)
+      if (plan) expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+    }
+  })
+
+  it('has an encode window state only when a window is configured', () => {
+    const { app } = get<Config>('/api/config') as { app: { encode_window_start: string } }
+    expect(snapshot.status.encode_window === null).toBe(app.encode_window_start === '')
+  })
+
+  it('finds a title already encoded only when its encode is older than the job', () => {
+    const byPath = new Map(library.map((movie) => [movie.path, movie]))
+    const kept = new Map(get<RetainedFile[]>('/api/retained').map((file) => [file.source_path, file]))
+    for (const [path, job] of jobOf) {
+      if (entriesOf(job)[0]?.state !== 'already_encoded') continue
+      expect(time(byPath.get(path)!.encode!.encoded_at!), path).toBeLessThan(time(job.created_at!))
+      expect(time(kept.get(path)!.created_at), path).toBeLessThan(time(job.created_at!))
+    }
+    // the server lists the newest original first
+    const created = [...kept.values()].map((file) => time(file.created_at))
+    expect([...created].sort((a, b) => b - a)).toEqual(created)
+  })
+
+  it('says the same about a search in its stage row, its events and its plan', () => {
+    const { body } = client(name)('/api/events')
+    const events = (body ?? '')
+      .split('\n\n')
+      .flatMap((frame) => (frame ? [JSON.parse(frame.slice('data: '.length))] : []))
+    for (const row of jobs.filter((job) => isStageRow(job) && job.kind === 'crf-search' && job.result)) {
+      const result = row.result as unknown as { source: string; measured_at: string | null }
+      const said = events.filter((event) => event.stage_job_id === row.id && event.chosen)
+      expect(said.length).toBeGreaterThan(0)
+      for (const event of said) {
+        expect([event.source, event.chosen.source]).toEqual([result.source, result.source])
+        expect(event.measured_at === null).toBe(result.measured_at === null)
+      }
+      const cached = result.source === 'cache'
+      for (const probe of planOf(jobPaths(row)[0])!.probes!) {
+        // a probe measured in this search has no time of an earlier measurement
+        expect([probe.cached, probe.measured_at]).toEqual([cached, result.measured_at])
+      }
     }
   })
 })

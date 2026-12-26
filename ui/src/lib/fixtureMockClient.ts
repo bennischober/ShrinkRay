@@ -45,8 +45,12 @@ function request(handler: MiddlewareHandler, url: string): MockResponse {
     end: (body?: string) => {
       response.body = body
     },
+    // the event stream: written to and left open
+    write: (chunk: string) => {
+      response.body = (response.body ?? '') + chunk
+    },
   }
-  handler({ url, headers: {} }, res, () => {
+  handler({ url, headers: {}, on: () => {} }, res, () => {
     if (url.startsWith('/api/')) throw new Error(`next() called for ${url}`)
   })
   return response
