@@ -535,6 +535,36 @@ def try_encode_slot(directory: Path, holder: str) -> Iterator[ClaimRefused | Non
         release_encode_slot(lock, token)
 
 
+def holder_reason(directory: Path) -> str | None:
+    """Returns the busy message when a live encoder holds a folder's slot.
+
+    The read-only check `encode --dry-run` uses (issue #839 review round 1,
+    finding 3): it reads the lock file's heartbeat (its mtime) without
+    creating, stealing or touching it. A lock whose last heartbeat is inside
+    the stale window is a live holder - the same answer `acquire_encode_slot`
+    gives a rival (`_busy_message`, so the words match a real run's); a stale
+    lock would be taken over, so the folder is not held. A lock that cannot be
+    inspected has no readable answer from disk: this returns None and the
+    caller classifies the folder from its files (a real run reports that lock
+    as failed, not held).
+
+    Args:
+        directory (Path): The directory to check.
+
+    Returns:
+        str | None: The busy message naming the holder, or None when no live
+            encoder holds the slot.
+    """
+    lock = _lock_path(directory)
+    try:
+        silence = _silence_seconds(lock)
+    except LockUnreadableError:
+        return None
+    if silence is None or silence >= _LOCK_STALE_SECONDS:
+        return None
+    return _busy_message(directory, lock, silence)
+
+
 def _recover_held_folder(folder: Path) -> RecoveryReport:
     """Puts back the interrupted swaps in a folder this run now holds.
 
