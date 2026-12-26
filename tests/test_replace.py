@@ -322,6 +322,40 @@ class TestTheSwapRecordsTheSwappedInFilesIdentity(unittest.TestCase):
         self.assertEqual(len(db.list_retained(self.connection)), 1)
         self.assertEqual(self.connection.execute("SELECT 1").fetchone()[0], 1)
 
+    def test_the_identity_write_holds_the_connections_lock(self) -> None:
+        """The worker shares its connection with the routes and the watcher's
+        enqueue: a write (or its rollback) outside the lock mixes with theirs."""
+        import threading
+
+        from tests.test_scan_stability import _probe_data
+
+        free: list = []
+
+        def try_lock() -> None:
+            got = self.connection.lock.acquire(blocking=False)
+            free.append(got)
+            if got:
+                self.connection.lock.release()
+
+        def ask(*args) -> None:
+            other = threading.Thread(target=try_lock)
+            other.start()
+            other.join()
+
+        def probe(path, config):
+            ask()
+            return _probe_data(path.name)
+
+        with (
+            patch("shrinkray.engine.scan.get_data", side_effect=probe),
+            patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+            patch("shrinkray.db.upsert_file", side_effect=ask),
+        ):
+            self._swap()
+        # free during the probe (a disk that hangs must not block the
+        # dashboard), held during the write
+        self.assertEqual(free, [True, False])
+
     def test_a_failed_probe_is_logged_and_the_swap_stands(self) -> None:
         """A probe that cannot read the output (process_movie returns an
         error) logs and leaves the row as it was - the swap already happened."""

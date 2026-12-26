@@ -1216,10 +1216,10 @@ def get_cached_records(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]
 
 
 @contextlib.contextmanager
-def _failure_write(connection: sqlite3.Connection) -> Iterator[None]:
-    """Commits a write to the failure table, or rolls it back.
+def shared_write(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commits a write on a shared connection, or rolls it back.
 
-    The worker writes here while the routes and the watcher's enqueue use the
+    The worker writes through it while the routes and the watcher's enqueue use the
     same connection, so the write holds their lock. A refused write must not
     leave its transaction open: it would keep the next read's snapshot, and every
     later write on the connection would fail at once, for as long as the server
@@ -1272,7 +1272,7 @@ def record_failure(
     if _storable(resolved) is None:
         log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
         return
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute(
             "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
             "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
@@ -1301,7 +1301,7 @@ def clear_failure(connection: sqlite3.Connection, path: Path, *, planned: bool =
             encode that failed.
     """
     paths = (os.path.realpath(path), os.path.join(os.path.realpath(path.parent), path.name))
-    with _failure_write(connection):
+    with shared_write(connection):
         settled = connection.execute(
             "SELECT id FROM failures WHERE path IN (?, ?) AND NOT (? AND encode_failed)",
             (*map(_storable, paths), planned),
@@ -1320,7 +1320,7 @@ def drop_failure(connection: sqlite3.Connection, failure_id: int) -> None:
         failure_id (int): The failure's id. Not the file's path, which can lead
             elsewhere by now.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         connection.execute("DELETE FROM failures WHERE id = ?", (failure_id,))
 
 
@@ -1336,7 +1336,7 @@ def drop_unwatched_failures(connection: sqlite3.Connection, roots: list[Path]) -
         connection (sqlite3.Connection): The database connection.
         roots (list[Path]): The watched folders, resolved.
     """
-    with _failure_write(connection):
+    with shared_write(connection):
         for row in connection.execute("SELECT id, path FROM failures").fetchall():
             if not any(_is_below(row["path"], str(root)) for root in roots):
                 connection.execute("DELETE FROM failures WHERE id = ?", (row["id"],))

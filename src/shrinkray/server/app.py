@@ -2660,19 +2660,20 @@ def _watch_output_folder() -> Path | None:
     return resolved
 
 
-def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
-    """Whether a queued encode job already covers this file (issue #780).
+def _encode_job_covers(queue: JobQueue, movie: Path) -> bool:
+    """Whether a queued or running encode job decides this file (issue #780).
 
-    A QUEUED encode job naming the file or a folder above it decides the file
-    itself when it starts, so the watcher queues nothing beside it. A RUNNING
-    job covers nothing: its movie list was resolved once at start, so a file
-    that arrived since is not in it and the watcher must queue it (invariant
-    9). Only `paths` is read - the `roots` key a per-file job carries (issue
-    #775) names the watched folders and would cover every new file forever.
-    A job whose output setting this start refuses (`_stale_output_folder`,
-    issue #775) skips every file and covers nothing either.
+    A QUEUED job lists its files when it starts, so it decides every file it
+    names or that lies below a folder it names. A RUNNING job has made its
+    list: it decides a file only if the list holds it as it is now, and a file
+    that arrived or changed since is the watcher's to queue (invariant 9).
+    Only `paths` is read - the `roots` key a per-file job carries (issue #775)
+    names the watched folders and would cover every new file forever. A job
+    whose output setting this start refuses (`_stale_output_folder`) skips
+    every file and covers nothing.
+
     A library symlink whose target lies outside every watched root is covered
-    through the path the walk found - but only by an in-place job: its scan
+    through the path the walk found, but only by an in-place job: its scan
     resolves the link and swaps into that target, whereas a job with an
     output folder mirrors the library and refuses a target outside the root,
     so such a file is left to the watcher's own per-file job.
@@ -2682,16 +2683,18 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
         movie (Path): The file the watcher discovered.
 
     Returns:
-        bool: True when a queued encode job already covers the file.
+        bool: True when an encode job already covers the file.
     """
     direct = movie.parent.resolve() / movie.name
     target = movie.resolve()
     for job in queue.queued_jobs():
-        if job.kind is not JobKind.ENCODE or job.state is not JobState.QUEUED:
+        if job.kind is not JobKind.ENCODE:
             continue
         raw_output_dir = job.payload.get("output_dir")
         job_output_dir = Path(raw_output_dir) if isinstance(raw_output_dir, str) else None
         if _stale_output_folder(job_output_dir, queue) is not None:
+            continue
+        if job.state is JobState.RUNNING and not queue.has_taken_on(job.id, movie):
             continue
         paths = job.payload.get("paths")
         if not isinstance(paths, list):
@@ -2791,13 +2794,10 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         inside the library, which a read-only mount refuses. It carries the
         watched roots too: the payload names one file, and the job mirrors
         it below the roots' common folder and refuses a target inside any
-        of them (issue #775). A queued encode job that already covers the
-        file decides it, and the watcher queues nothing beside it (issue
-        #780).
+        of them (issue #775). An encode job that already covers the file
+        decides it, and the watcher queues nothing beside it (issue #780).
         """
-        if _queued_encode_covers(state.queue, movie):
-            # the boot backlog's encode over the roots is still waiting in the
-            # queue and will read this file when it starts: no second job
+        if _encode_job_covers(state.queue, movie):
             return False
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}

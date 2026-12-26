@@ -383,6 +383,10 @@ class JobQueue:
         # dropped or never checked (unset, unmounted, now overlapping a
         # root), so execute_encode refuses a job naming another one.
         self.output_folder: Path | None = None
+        # the running encode job and the files it will decide (issue #780):
+        # written by the worker, read by the watcher's enqueue, so it is
+        # replaced as a whole and never changed in place
+        self._taken_on: tuple[int | None, frozenset[str]] = (None, frozenset())
         self._connection_lock = connection_lock
         self._lock = threading.Lock()
         self._pending: list[Job] = []
@@ -976,6 +980,49 @@ class JobQueue:
         self._wake.clear()
         return woken
 
+    def take_on(self, job_id: int | None, movies: list[Path]) -> None:
+        """Remembers the files that the running encode job listed (issue #780).
+
+        A file whose last write is too recent is left out: the job skips it
+        as incomplete, and the watcher decides it once it has settled.
+
+        Args:
+            job_id (int | None): The running job.
+            movies (list[Path]): What it listed; added to its earlier lists.
+        """
+        from shrinkray.engine.watch import _identity, check_stability
+
+        listed = set()
+        for movie in movies:
+            try:
+                # the identity first: a write between the two calls makes the
+                # file young, so no newer content is taken for listed
+                key = _identity(movie)
+                if check_stability(movie).young_for == 0:
+                    listed.add(key)
+            except OSError:
+                continue  # it vanished: nothing to cover
+        held = self._taken_on[1] if self._taken_on[0] == job_id else frozenset()
+        self._taken_on = (job_id, held | listed)
+
+    def has_taken_on(self, job_id: int | None, movie: Path) -> bool:
+        """Whether the running encode job listed this file as it is now.
+
+        Args:
+            job_id (int | None): The running job.
+            movie (Path): The file.
+
+        Returns:
+            bool: False also when the file changed since, or has vanished.
+        """
+        from shrinkray.engine.watch import _identity
+
+        holder, listed = self._taken_on
+        try:
+            return holder == job_id and _identity(movie) in listed
+        except OSError:
+            return False
+
     def queued_jobs(self) -> list[Job]:
         """Returns the pending backlog: every queued and running job, oldest first.
 
@@ -1167,6 +1214,7 @@ def resolve_movies(
     connection: sqlite3.Connection | None = None,
     exclude: Path | None = None,
     db_file: Path | None = None,
+    on_listed: Callable[[list[Path]], None] | None = None,
 ) -> list[Path]:
     """Resolves the payload's movies: scan directories, pass files through.
 
@@ -1184,11 +1232,13 @@ def resolve_movies(
         db_file (Path | None): The database file, read per movie to project
             an existing timeline crop summary into the scan's flag (issue
             #181); None derives it from the connection.
+        on_listed (Callable | None): Told each payload path's files before
+            they are probed, which can take long (issue #780).
 
     Returns:
         list[Path]: The movie files.
     """
-    from shrinkray.engine.scan import scan_movies
+    from shrinkray.engine.scan import find_movies, scan_movies
 
     movies: list[Path] = []
     seen: set[Path] = set()
@@ -1196,7 +1246,12 @@ def resolve_movies(
         if path.is_file():
             # single movie file (per-movie action) => pass through directly
             candidates = [path]
+            if on_listed is not None:
+                on_listed(candidates)
         else:
+            listed = find_movies(path, config.extensions, exclude=exclude)
+            if on_listed is not None:
+                on_listed(listed)
             # the crop-cache projection needs the db FILE: the connection may
             # be None here (a stateless scan), and _db_file_of needs one
             derived = db_file if db_file is not None else None
@@ -1207,6 +1262,8 @@ def resolve_movies(
                 config,
                 connection=connection,
                 exclude=exclude,
+                files=listed,
+                walked=True,
                 db_file=derived,
             )
             candidates = part_movies
@@ -1961,7 +2018,12 @@ def _encode_measured(
             db.record_failure(connection, path, refused, path_empty=True)
             outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
     movies = resolve_movies(
-        payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
+        payload,
+        config,
+        connection=connection,
+        exclude=output_dir,
+        db_file=_db_file_of(connection),
+        on_listed=partial(queue.take_on, job.id) if queue is not None else None,
     )
 
     total = len(movies)

@@ -284,13 +284,13 @@ class TestWatcherSubmitsToTheQueue(unittest.TestCase):
 
 
 class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
-    """Issue #780: a file a queued folder job covers is not queued again.
+    """Issue #780: a file a queued or running folder job covers is not queued again.
 
     On first start the boot backlog queues scan, plan and encode over the
     roots while the watcher independently queued one encode job per discovered
-    file, so every file ran twice. Only a QUEUED encode job covers a file: a
-    RUNNING one resolved its movie list at start, so a file arriving mid-run
-    must be queued by the watcher exactly once (invariant 9).
+    file, so every file ran twice. A RUNNING job covers only the files it
+    listed at its start, so a file arriving mid-run must be queued by the
+    watcher exactly once (invariant 9).
     """
 
     def setUp(self) -> None:
@@ -372,8 +372,8 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         )
 
     def test_a_file_arriving_while_a_folder_job_runs_is_queued_exactly_once(self) -> None:
-        """Acceptance (4): a running folder job suppresses nothing - its movie
-        list was resolved at start, so the watcher queues the new file once."""
+        """Acceptance (4): a running folder job made its movie list at its
+        start, so the watcher queues a file that is not in it once."""
         folder = self.state.queue.enqueue(
             jobs_mod.Job(
                 kind=jobs_mod.JobKind.ENCODE,
@@ -391,6 +391,91 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         self.assertEqual(len(watcher_jobs), 1, watcher_jobs)
         self.assertEqual(watcher_jobs[0].kind, jobs_mod.JobKind.ENCODE)
         self.assertEqual(watcher_jobs[0].payload["paths"], [str(movie)])
+
+    def _run_folder_job(self, during, payload: dict | None = None) -> None:
+        """Runs a folder encode job on the worker and calls `during` while the
+        job works on its files, with every decision faked to a skip."""
+        job = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload=payload or {"paths": [str(self.root)], "quality": True},
+            )
+        )
+        taken = self.state.queue.take_next()
+        assert taken is not None
+        self.assertEqual(taken.id, job.id)
+        called: list = []
+
+        def hold(connection, cancel, progress, movie):
+            if not called:
+                called.append(movie)
+                during()
+            cancel.set()
+
+        from tests.test_watch import _watch_scan_data
+
+        with (
+            mock.patch.object(jobs_mod, "_hold_while_paused", side_effect=hold),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            self.state.worker._execute(taken)
+        self.assertEqual(len(called), 1, "the job never reached a file")
+
+    def test_a_running_folder_job_covers_the_files_it_listed(self) -> None:
+        """Acceptance (1), "queued or running": the watcher first looks while
+        the job already runs (it was paused, or the encode window opened), and
+        queues neither file the job took on."""
+        self._movie("Alpha")
+        self._movie("Beta")
+
+        def during() -> None:
+            # a watcher that started before the job's scan wrote its rows: a
+            # fresh start would know both files from the table
+            with mock.patch.object(watch_mod, "_known_identities_from_db", return_value=set()):
+                self._watch_pass(self._watch_submit())
+
+        self._run_folder_job(during)
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_running_folder_job_does_not_cover_what_came_after_its_list(self) -> None:
+        """A file that arrived, or changed, after the running job listed its
+        files is queued: the job never reads it, or has read it already."""
+        changed = self._movie("Alpha")
+        self._movie("Beta")
+        arrived: list[Path] = []
+
+        def during() -> None:
+            changed.write_bytes(b"y" * 140)
+            old = time.time() - 3600
+            os.utime(changed, (old, old))
+            arrived.append(self._movie("Gamma"))
+            self._watch_pass(self._watch_submit())
+
+        self._run_folder_job(during)
+        self.assertEqual(
+            sorted(job.payload["paths"][0] for job in self._watcher_jobs()),
+            sorted([str(changed), str(arrived[0])]),
+        )
+
+    def test_a_running_folder_job_does_not_cover_a_file_it_found_unfinished(self) -> None:
+        """The job skips a file that is still being written and says a later
+        pass decides it, so that pass must not count it as covered."""
+        self._movie("Alpha")
+        young = self._movie("Young")
+        written = time.time() - 10
+        os.utime(young, (written, written))
+
+        def during() -> None:
+            # the quiet window has passed since: same mtime, same size
+            with mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0):
+                self._watch_pass(self._watch_submit())
+
+        self._run_folder_job(during)
+        self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(young)]])
 
     def test_a_queued_encode_over_the_folder_covers_a_nested_file(self) -> None:
         """The folder job's `paths` key names its root; a file below that root
@@ -674,6 +759,63 @@ class TestARunningWatcherSeesASwappedFilesNewIdentity(unittest.TestCase):
             )
         self.assertEqual(len(waits), 2, waits)
         self.assertEqual(submitted, [], "a swap's output was queued again")
+
+    def test_a_file_another_run_scanned_is_still_queued(self) -> None:
+        """A scan is no decision: a `plan --db` or `encode --db` run catalogs
+        a file while the watcher holds back (paused, or outside the encode
+        window). The log says "Files stay eligible", so the next pass queues
+        the file - only a swap's own output is known from its row."""
+        from tests.test_watch import _watch_scan_data
+
+        movie = self.root / "Filme" / "arrival.mkv"
+        movie.parent.mkdir()
+        submitted: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 1:
+                movie.write_bytes(b"x" * 100)
+                old = time.time() - 3600
+                os.utime(movie, (old, old))
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=movie,
+                        mtime=movie.stat().st_mtime,
+                        size=movie.stat().st_size,
+                        name="arrival",
+                        category="Filme",
+                        codec="h264",
+                        duration="00:01:00",
+                        duration_raw=60.0,
+                    ),
+                )
+            else:
+                (stop_event or stop).set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: (submitted.append(candidate), True)[1],
+            )
+        self.assertEqual(submitted, [movie], "a scanned file was taken for a decided one")
 
     def test_a_stat_only_row_does_not_hide_the_file_once_it_settles(self) -> None:
         """Issue #780 round 1: pass 1 sees the file young (the witness keeps it

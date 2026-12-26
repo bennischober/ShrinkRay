@@ -617,10 +617,10 @@ Example [config.json](config.json):
 > does not stack a second
 > copy: an identical pending job (same kind and payload) is kept, not enqueued again
 > (issue #626), and finished files are not re-encoded either, because the database already
-> records them as done. The watcher queues no file a queued encode job already covers
-> (issue #780): on a fresh start the backlog's encode decides each file once, while a file
-> that arrives during a running folder job is queued by the watcher - that job's file list
-> was fixed when it started. After an in-place swap the new file's size, time and probe are
+> records them as done. The watcher queues no file that a queued or running encode job already
+> covers (issue #780): on a fresh start the backlog's encode decides each file once, while a file
+> that arrives or changes during a running folder job is queued by the watcher - that job's file
+> list was fixed when it started. After an in-place swap the new file's size, time and probe are
 > recorded at once, so the watcher knows the output and does not queue it again.
 >
 > A job a shutdown interrupted does not depend on this switch: every start re-queues the same

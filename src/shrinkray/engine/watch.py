@@ -276,6 +276,46 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     return known
 
 
+def _swapped_identities_from_db(db_file: Path) -> set[str]:
+    """The identities of the files that a swap put into the library (issue #780).
+
+    What a running watcher adds to its memory on every pass. Only the swap's
+    own output: any other row says that a file was scanned, not that something
+    decides it. A `plan --db` or `encode --db` run writes such rows for files
+    the watcher holds back (paused, or outside the encode window), and taking
+    them for known would mean that nothing ever queues them.
+
+    Args:
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        set[str]: "path:mtime:size" keys, one per swapped-in file whose row
+            still describes the output (its size is the one the swap recorded).
+    """
+    from shrinkray import db
+
+    known: set[str] = set()
+    connection = db.connect(db_file)
+    try:
+        for swap in connection.execute(
+            "SELECT DISTINCT source_path, size_after FROM retained"
+        ).fetchall():
+            try:
+                path = Path(swap["source_path"]).resolve()
+            except (OSError, RuntimeError):
+                # a symlink loop raises RuntimeError before Python 3.13
+                continue
+            row = connection.execute(
+                "SELECT mtime, size FROM files WHERE path = ? AND size = ?",
+                (str(path), swap["size_after"]),
+            ).fetchone()
+            if row is not None:
+                known.add(f"{path}:{row['mtime']}:{row['size']}")
+    finally:
+        connection.close()
+    return known
+
+
 def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
     """Drops the open failures of files that are gone, or back (issue #799).
 
@@ -1255,18 +1295,14 @@ def watch(
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
                 if db_file is not None:
-                    # the files table is the memory shared with the rest of
-                    # the app (issue #780): a swap records the output's new
-                    # identity there, a backlog scan writes its rows - a
-                    # running watcher must see both on its next pass. UNION,
-                    # never a replacement: `known` also holds identities that
-                    # never reach the files table (a stalled download, a file
-                    # decide() skipped)
+                    # a swap (the job worker's, or a one-shot run's with this
+                    # database) gave its file a new identity: ShrinkRay's own
+                    # output is not a new arrival (issue #780)
                     try:
-                        known |= _known_identities_from_db(db_file)
-                    except (OSError, RuntimeError, sqlite3.Error) as e:
+                        known |= _swapped_identities_from_db(db_file)
+                    except (OSError, sqlite3.Error) as e:
                         log_error(
-                            f"Reading the scanned library's identities failed: {e}"
+                            f"Reading the swapped files' identities failed: {e}"
                             " => retried next pass."
                         )
                 candidates = [

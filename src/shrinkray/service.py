@@ -220,8 +220,6 @@ def swap_encode_into_place(
             # a failed probe or write (a full disk, a locked db) costs the
             # row's freshness, never the completed swap (issue #780)
             log_error(f"Recording '{source.name}' after the swap failed: {e}")
-            with contextlib.suppress(sqlite3.Error):
-                connection.rollback()
     output.unlink(missing_ok=True)
     return SwapOutcome(
         replaced=True,
@@ -251,18 +249,19 @@ def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> Non
         source: The library file the output replaced.
     """
     movie = source.resolve()
-    row = connection.execute(
-        "SELECT name, category FROM files WHERE path = ?", (str(movie),)
-    ).fetchone()
     data, error = process_movie(movie, movie.parent.parent, load_config(), settled=True)
     if data is None:
         log_error(f"Recording '{movie.name}' after the swap failed: {error}")
         return
-    if row is not None:
-        # the swap changed the file's bytes, not its place in the catalog
-        data["name"] = row["name"] or data["name"]
-        data["category"] = row["category"] or data["category"]
-    db.upsert_file(connection, movie_record_from_data(movie, data))
+    with db.shared_write(connection):
+        row = connection.execute(
+            "SELECT name, category FROM files WHERE path = ?", (str(movie),)
+        ).fetchone()
+        if row is not None:
+            # the swap changed the file's bytes, not its place in the catalog
+            data["name"] = row["name"] or data["name"]
+            data["category"] = row["category"] or data["category"]
+        db.upsert_file(connection, movie_record_from_data(movie, data))
 
 
 def _encode_discarded(
