@@ -92,7 +92,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
   (`engine.pause.current_pause`), `space_wait_free_bytes`
   (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
-  space) and `in_container` (`true` or `null`, never `false`).
+  space; sent as `null` during a pause or outside the time window, which do not
+  wake the watcher) and `in_container` (`true` or `null`, never `false`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
   this recency list; `/api/library` is category/name-ordered and must never be the

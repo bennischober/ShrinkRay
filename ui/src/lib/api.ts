@@ -399,7 +399,8 @@ export interface Status {
    * encode running now started. null while nothing is paused, or unknown */
   paused_since?: string | null
   /** the free bytes on the disk the watcher checks, sent only while it waits
-   * for space there (issue #921): as of its last look, null otherwise */
+   * for space there (issue #921): as of its last look, null otherwise, also
+   * during a pause or outside the time window */
   space_wait_free_bytes?: number | null
   /** true when the server runs in a Docker or Podman container; else null,
    * never false: a missing marker is no proof that it does not */

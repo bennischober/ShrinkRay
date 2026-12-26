@@ -1105,13 +1105,16 @@ def _hold_fields(s: "AppState") -> dict:
     if pause is not None and pause.since is not None:
         # the jobs table's `datetime('now')` shape, like every other time sent
         since = datetime.fromtimestamp(pause.since, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # a pause or a closing window does not wake the watcher, so its last look
+    # at the disk can be older than what holds it back now
+    held = pause is not None or _encode_window_state() == "closed"
     return {
         # why no new file starts (the operator's pause or a manual encode,
         # issue #250), or None while the app works normally
         "paused": None if pause is None else pause.reason,
         "paused_by": None if pause is None else pause.by,
         "paused_since": since,
-        "space_wait_free_bytes": watch_mod.SPACE_WAIT_FREE_BYTES,
+        "space_wait_free_bytes": None if held else watch_mod.SPACE_WAIT_FREE_BYTES,
         # only a marker proves it; without one nothing does, so never False
         "in_container": True if any(m.exists() for m in _CONTAINER_MARKERS) else None,
     }

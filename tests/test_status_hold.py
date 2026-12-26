@@ -145,6 +145,24 @@ class TestTheWaitForSpace(StatusCase):
         self.assertEqual(seen, [5, None])
 
 
+class TestAWaitThatAPauseOrTheWindowOvertook(StatusCase):
+    """The watcher's last look is older than what holds it back now."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        waiting = mock.patch.object(watch_mod, "SPACE_WAIT_FREE_BYTES", 5)
+        waiting.start()
+        self.addCleanup(waiting.stop)
+
+    def test_a_pause_since_the_last_look_sends_no_wait(self) -> None:
+        pause.set_operator_paused(self.root, True)
+        self.assert_fields(paused_by="operator", space_wait_free_bytes=None)
+
+    def test_a_window_closed_since_the_last_look_sends_no_wait(self) -> None:
+        with mock.patch.object(app_module, "_encode_window_state", return_value="closed"):
+            self.assert_fields(encode_window="closed", space_wait_free_bytes=None)
+
+
 class TestTheContainerField(StatusCase):
     def test_a_marker_file_says_container(self) -> None:
         marker = self.root / ".dockerenv"

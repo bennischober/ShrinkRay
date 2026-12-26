@@ -154,6 +154,20 @@ In the tables, **Source** names the field as `ui/src/lib/api.ts` types it: `stat
 
 The last part is what follows the last `/`; in a path without `/` (a server on Windows), what follows the last `\`.
 
+**Commands.** Every command this file has the dashboard show is for the container. `status.in_container` is `true` when the server found the file Docker or Podman puts in each container. Without it nothing proves either way, so the field is empty, never `false`. The page goes by the last status it got; a page that never got one treats the value as empty. While it is empty the page shows no command, nor the sentence about another container name. The access key page is the one exception: it never has a status, so it always shows its command. Elsewhere:
+
+| Where | While `status.in_container` is empty |
+|---|---|
+| The command under an Overview state | left out together with its lead |
+| "What to check", server answers with an error, step 3 | "If it stays, look at what ShrinkRay reports, on the server." |
+| "What to check", no films, step 3 | "Can ShrinkRay read the folder? Look at it in a terminal on the server. It should list your films." |
+| `docker restart shrinkray` under an error | the command is left out; the sentence that says to restart stays |
+| Film not in its place | in place of the lead and the command: "To put the original back, on the server, take .shrinkray-original off the end of its name." The sentence about Technical details stays |
+| The page of one film and Originals, bringing an original back | in place of the sentence that says to paste the command, or of "To bring it back:": "To bring it back, on the server, give the original its old name in place of the smaller version." When it may be the only copy: "To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name." The sentences around it stay, without "It removes the smaller version and gives the original its old name." |
+| Originals, the box | the sentence that leads to the command and "The list also contains originals that may be the only copy." are left out; "Each original sits beside its film and has .shrinkray-original at the end of its name." stays while there are originals |
+| Settings, under the heading | "Settings are read-only here. To change one, open `shrinkray setup` in a terminal on your server." |
+| Settings, "Originals are kept until you delete them" | "This command lists them." and the command are left out |
+
 ### Overview
 
 In this order: the state with the running film, a command if one helps, errors, the space story, how far the collection is, new in your folder, up next, finished last. A section without content is left out. With no contact, a server that answers with an error, no films or on the first day, the sections named in the table replace everything below the state. The errors stay above them on the first day and with no films, so that a failed run is never hidden.
@@ -180,7 +194,7 @@ The commands:
 | Server answers with an error (not drawn) | "To see what ShrinkRay reports, type this on your server:" | `docker logs --tail 50 shrinkray` |
 | No films | "To see what is in the folder, type this on your server:" | `docker exec shrinkray ls /media` (the first of `status.roots`, quoted like the restore command) |
 
-Under the first command of a page: "If your container has another name, use that in place of the first “shrinkray”." The commands are for the container. `status.in_container` is `true` when the server found the file Docker or Podman puts in each container. Without it nothing proves either way, so the field is empty, never `false`. The page then leaves out each command of the table above together with its lead, and this sentence; step 3 of "What to check" reads "If it stays, look at what ShrinkRay reports, on the server." for a server that answers with an error, and "Can ShrinkRay read the folder? Look at it in a terminal on the server. It should list your films." for no films. The page goes by the last status it got; a page that never got one treats the value as empty.
+Under the first command of a page: "If your container has another name, use that in place of the first “shrinkray”." Without `status.in_container`, see "On every page".
 
 **What to check**, no contact: 1. "Is your phone or computer on your home network?" 2. "Is the server switched on? Your other services on it should open too." 3. "If both are fine, start ShrinkRay again in a terminal on the server." Then: "Your films don’t depend on this page. An unfinished conversion never replaces a film." This page tries again by itself; once a poll is answered, the state changes.
 
@@ -225,7 +239,7 @@ Several conditions can be true at once: a film goes on being converted after the
 8. Started by hand.
 9. Scanning. It comes before "No films", because the list is empty until the first scan has ended.
 10. Preparing. It comes before the time window for the same reason as a film at work: the job is already running.
-11. Disk almost full. It comes before "No films", because a film that arrives now is not in the list yet. It never meets a pause or a closed window: the watcher checks the disk only when neither holds it back.
+11. Disk almost full. It comes before "No films", because a film that arrives now is not in the list yet. It never meets a pause or a closed window: the server sends `status.space_wait_free_bytes` as empty during both.
 12. No films.
 13. Outside the time window. It comes before "All done", because ShrinkRay does not look for new films while the window is closed.
 14. All done, with errors "Idle with errors".
