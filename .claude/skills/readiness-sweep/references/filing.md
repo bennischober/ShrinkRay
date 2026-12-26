@@ -47,7 +47,7 @@ One file per issue in `<workspace>/drafts/`, named `NN-short-slug.md`, starting 
 
 ```
 title: The Jobs page shows a finished run as running after a restart
-labels: bug, ui
+labels: bug,area: dashboard,impact: misleading
 ```
 
 Then the body, in this order (AGENTS.md, "Write issues someone else can pick up" - `gh issue create` bypasses the repository's forms, so the issue carries them itself). One line per paragraph; no hand-wrapped lines.
@@ -60,7 +60,13 @@ Then the body, in this order (AGENTS.md, "Write issues someone else can pick up"
 - **Acceptance criteria.** What must be true for this to be closed - checkable by the next sweep, because the next sweep will check exactly these.
 - **Hypothesis.** The suspected cause with file and line, labelled as a hypothesis, and what was done to test it.
 
-The title states the defect or the need, not the solution. Labels come from the repository's set (`gh label list`): `bug`, `blocker`, `ui`, `docs`, `security` (hardening only, nothing exploitable - see below), `performance`, `quality`, `scanner`, `db`, `correctness`, `needs-decision`.
+The title states the defect or the need, not the solution. Labels come from the repository's set (`gh label list --limit 200`; without the limit it shows only 30), separated by commas without a space after them:
+
+- **One type:** `bug` (the product itself), `enhancement`, `docs`, `tooling` (development scripts, CI, workflows), `test`, `spike` or `refactor`.
+- **The area, for anything about the product:** `area: dashboard`, `area: setup`, `area: cli`, `area: server` (watcher, job queue, API), `area: swap` (replace, retain, recover), `area: encode` (gates, plan, CRF search, crop), `area: scan`, `area: db` or `area: container`. Two only when the defect really sits in both.
+- **One impact, for every `bug`, the worst that applies:** `impact: data` (a library file or stored record is wrong, missing, or rewritten when it should not be), `impact: run-stops` (one problem ends a whole run or command), `impact: misleading` (something false is shown, recorded or reported) or `impact: minor`.
+- **Where they apply:** `needs-decision`, `blocker`, `performance`, `security` (hardening only, nothing exploitable - see below).
+- **`old-ui`, while that label exists:** a defect of a dashboard page the new dashboard replaces ([#624](https://github.com/bennischober/ShrinkRay/issues/624)) gets it as well, because those pages are not fixed on their own. Leave it off when the cause is the server or the shared layer (`api.ts`, `progress.svelte.ts`, the formatters, the fixtures). A defect that could mislead an operator into losing files keeps the label, and the issue says in its first line that it may be an exception to the freeze: the maintainer decides that by removing the label.
 
 Never include a film title, a file or folder name from the library, a token, a user name, an e-mail address or a local path. Describe media by properties: size, resolution, codec, bit depth, track count, whether it has bars or grain. AGENTS.md's invariant 2 also bars naming certain kinds of third-party products anywhere - read it before describing an operator's setup.
 
