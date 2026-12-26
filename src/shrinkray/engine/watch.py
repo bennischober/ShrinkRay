@@ -981,6 +981,11 @@ WATCHER_ERROR: str | None = None
 # there (issue #921): as of its last look, None whenever it is not waiting
 SPACE_WAIT_FREE_BYTES: int | None = None
 
+# whether a watch pass has listed every folder and looked at every file since
+# the watcher started (issue #922): until then an empty library may only be
+# one not yet listed
+FIRST_SCAN_DONE = False
+
 # the descriptor the OS lock is held on (issue #648): the lock lives on the
 # open file description, so the descriptor stays open for the process
 # lifetime and the OS releases the lock when the process dies
@@ -1159,7 +1164,8 @@ def watch(
                 f"must not live inside the inbox): inbox='{roots[0]}', output='{output_dir}'"
             )
 
-    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES
+    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE
+    FIRST_SCAN_DONE = False
     try:
         acquired = acquire_lock(lock_file)
     except OSError as e:
@@ -1501,6 +1507,10 @@ def watch(
                         # the submit/enqueue call (its sqlite write).
                         log_error(f"Encoding '{movie.name}' failed: {e} => the watcher continues.")
                         continue
+
+                else:
+                    # no break: every folder was listed and every file looked at
+                    FIRST_SCAN_DONE = True
 
                 sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
                 if once:

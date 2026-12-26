@@ -170,6 +170,10 @@ export interface ProgressProbe {
   vmaf: number | null
   predicted_bytes: number | null
   passed: boolean | null
+  /** the test piece at work at this CRF, from 1, and how many there are; on
+   * the events sent while a probe runs */
+  sample?: number
+  samples?: number
   /** true when every sample came from probe_cache instead of being encoded now */
   cached?: boolean
   /** the original measurement time of a cached probe */
@@ -354,8 +358,26 @@ export interface RetainedFile {
   present: boolean
 }
 
+/** Where the running run stands, counted in files (issue #922). The watcher
+ * queues one job per file, and its jobs count as one run, which grows as it
+ * finds files. The files still waiting after the one at work are
+ * `total - done - 1`. */
+export interface RunPosition {
+  /** the job at work, a `running` row of `Status.queue` */
+  job_id: number
+  /** files of the run finished before the one at work */
+  done: number
+  total: number
+}
+
 export interface Status {
   queue: Job[]
+  /** null while no plan or encode job has a file at work: nothing runs, the
+   * folder is scanned, or the job is still listing its files */
+  run?: RunPosition | null
+  /** whether the watcher has looked through every watched folder once since
+   * the start; until then an empty library may only be one not yet listed */
+  first_scan_done?: boolean
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null
    * while it runs. Stopped with null also means not started yet: at every

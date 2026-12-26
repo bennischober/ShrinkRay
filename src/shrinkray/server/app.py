@@ -1160,6 +1160,8 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     alive, fatal = _worker_state(s)
     return {
         "queue": [j.to_dict() for j in running],
+        "run": s.queue.run_position(),
+        "first_scan_done": watch_mod.FIRST_SCAN_DONE,
         "watcher": "running" if _watcher_running(s) else "stopped",
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
@@ -1432,6 +1434,8 @@ def snapshot(
     return {
         "status": {
             "queue": [j.to_dict() for j in data["running"]],
+            "run": s.queue.run_position(),
+            "first_scan_done": watch_mod.FIRST_SCAN_DONE,
             "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs

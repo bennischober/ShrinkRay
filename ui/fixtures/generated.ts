@@ -590,6 +590,9 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
   return {
     status: {
       queue: live.filter((j) => j.state === 'queued' || j.state === 'running'),
+      // the folder job's first title is the one at work
+      run: { job_id: folderId, done: 0, total: files.filter((f) => f.category === 'Filme').length },
+      first_scan_done: true,
       watcher: 'running',
       watcher_error: null,
       worker: 'running',

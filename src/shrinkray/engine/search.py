@@ -491,6 +491,9 @@ def probe_crf(
                         "vmaf": None,
                         "predicted_bytes": None,
                         "passed": None,
+                        # the test piece at work at this CRF (issue #922)
+                        "sample": index + 1,
+                        "samples": len(samples),
                     },
                     detail=f"sample {index + 1}/{len(samples)} (CRF {crf})",
                 )

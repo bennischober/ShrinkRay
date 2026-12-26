@@ -10,6 +10,8 @@
             "/media/Filme/Probe Titel (2020).mkv"
           ],
           "quality": true,
+          "run": {"job_id": 8, "done": 0, "total": 2},
+          "first_scan_done": true,
           "watcher": true
         },
         "result": null,
@@ -493,7 +495,7 @@
       "stage": "decision",
       "run": {
         "done": 0,
-        "total": 1
+        "total": 2
       },
       "file": {
         "movie": "Probe Titel (2020).mkv",
@@ -511,7 +513,7 @@
       "stage": "crf-search",
       "run": {
         "done": 0,
-        "total": 1
+        "total": 2
       },
       "file": {
         "movie": "Probe Titel (2020).mkv",
@@ -611,7 +613,7 @@
       "stage": "encode",
       "run": {
         "done": 0,
-        "total": 1
+        "total": 2
       },
       "file": {
         "movie": "Probe Titel (2020).mkv",

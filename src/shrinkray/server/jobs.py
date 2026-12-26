@@ -396,6 +396,12 @@ class JobQueue:
         # whose unwind is still running when a shutdown lands stays cancelled
         self._operator_cancelled: set[int] = set()
         self._wake = threading.Event()
+        # where the running run stands (issue #922): the job, its files
+        # finished and its files in all; None while nothing has a file
+        self._position: tuple[Job, int, int] | None = None
+        # the watcher's one-file jobs ended since none of them was waiting:
+        # together with those still queued they are one run to the operator
+        self._watched_done = 0
         self._load_pending()
 
     def _conn_gate(self) -> "contextlib.AbstractContextManager[None]":
@@ -469,6 +475,58 @@ class JobQueue:
             self._pending.append(job)
         self._wake.set()
         return job
+
+    def at_file(self, job: Job, done: int, total: int) -> None:
+        """Notes which file of its list the running folder job has reached.
+
+        Args:
+            job (Job): The running job.
+            done (int): Files the job has finished.
+            total (int): Files in the job.
+        """
+        with self._lock:
+            self._position = (job, done, total)
+
+    def run_position(self) -> dict[str, int] | None:
+        """Returns where the running run stands, counted in files.
+
+        The watcher queues one job per file (issue #231), so its jobs are
+        counted together: the files of those that ended since none was
+        waiting, the one at work and those still queued.
+
+        Returns:
+            dict[str, int] | None: ``job_id``, ``done`` and ``total``, or None
+                while no job has a file at work.
+        """
+        with self._lock:
+            if self._position is None:
+                return None
+            job, done, total = self._position
+            if "watcher" in job.payload:
+                # its own file, queued again while it runs, is not one more
+                waiting = self._watched_waiting() - {str(p) for p in payload_paths(job.payload)}
+                done, total = self._watched_done, self._watched_done + 1 + len(waiting)
+        return {"job_id": job.id or 0, "done": done, "total": total}
+
+    def end_run(self, job: Job) -> None:
+        """Forgets the ended job's position; a watcher job counts into its run.
+
+        Args:
+            job (Job): The job that ended.
+        """
+        with self._lock:
+            self._position = None
+            if "watcher" in job.payload:
+                self._watched_done = self._watched_done + 1 if self._watched_waiting() else 0
+
+    def _watched_waiting(self) -> set[str]:
+        """The files the queued watcher jobs name (the caller holds _lock)."""
+        return {
+            path
+            for job in self._pending
+            if job.state is JobState.QUEUED and "watcher" in job.payload
+            for path in map(str, payload_paths(job.payload))
+        }
 
     def stage(self, kind: JobKind, payload: dict) -> Job:
         """Records one per-file stage row a running folder job executes.
@@ -1241,11 +1299,30 @@ def _db_file_of(connection: sqlite3.Connection) -> Path:
     return Path(row[2]) if row and row[2] else Path("metadata.db")
 
 
+def _run_counts(queue: "JobQueue | None", done: int, total: int) -> tuple[int, int]:
+    """The run's position for a progress event: the queue's, else the job's.
+
+    Args:
+        queue (JobQueue | None): The queue, or None for a direct executor call.
+        done (int): Files the job has finished.
+        total (int): Files in the job.
+
+    Returns:
+        tuple[int, int]: Files finished and files in the run.
+    """
+    position = queue.run_position() if queue is not None else None
+    if position is None:
+        return done, total
+    return position["done"], position["total"]
+
+
 def _hold_while_paused(
     connection: sqlite3.Connection,
     cancel: threading.Event,
     progress: ProgressCallback | None,
     movie: Path,
+    done: int,
+    total: int,
 ) -> None:
     """Holds a plan or encode job before its next movie while paused.
 
@@ -1258,6 +1335,8 @@ def _hold_while_paused(
         cancel (threading.Event): A cancel ends the wait.
         progress (ProgressCallback | None): Told why the job waits.
         movie (Path): The movie that waits.
+        done (int): Files of the run finished before it.
+        total (int): Files in the run.
     """
     from shrinkray.engine.pause import wait_while_paused
 
@@ -1267,6 +1346,7 @@ def _hold_while_paused(
                 progress_event(
                     "paused",
                     file=file_state(movie.name, str(movie), "paused"),
+                    run={"done": done, "total": total},
                     detail=reason,
                 )
             )
@@ -1471,7 +1551,9 @@ def execute_plan(
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
-        _hold_while_paused(connection, cancel, progress, movie)
+        if queue is not None:
+            queue.at_file(job, index, total)
+        _hold_while_paused(connection, cancel, progress, movie, index, total)
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2088,7 +2170,13 @@ def _encode_measured(
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
-        _hold_while_paused(connection, cancel, progress, movie)
+        # before any way out of this file: a skipped file moves the run too.
+        # A watcher job counts its run over the queue, so it is read per event
+        done, of = index, total
+        if queue is not None:
+            queue.at_file(job, index, total)
+            done, of = _run_counts(queue, index, total)
+        _hold_while_paused(connection, cancel, progress, movie, done, of)
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2170,7 +2258,7 @@ def _encode_measured(
             done: int = index,
             total_files: int = total,
         ) -> None:
-            event = with_run(data, done, total_files)
+            event = with_run(data, *_run_counts(queue, done, total_files))
             row = row_ref[0]
             if row is not None and row.id is not None:
                 event["stage_job_id"] = row.id
@@ -2563,11 +2651,12 @@ def _encode_measured(
             db.record_failure(connection, source, reason, encode_failed=True)
         at_work.move_to(None)
         if progress:
+            done, of = _run_counts(queue, index, total)
             progress(
                 progress_event(
                     "encode",
                     file=file_state(movie.name, str(movie), "encode"),
-                    run={"done": index + 1, "total": total},
+                    run={"done": done + 1, "total": of},
                     detail=f"{movie.name}: {entry['state']}",
                 )
             )
@@ -3002,6 +3091,7 @@ class JobWorker:
                 self._end(partial(self.queue.finish, job, result))
         finally:
             self._running_cancel = None
+            self.queue.end_run(job)
             self.queue.unregister_cancel_event(job.id)
             # one end line per job, whatever the outcome (issue #471): the
             # duration is measured, never subtracted from console stamps; the

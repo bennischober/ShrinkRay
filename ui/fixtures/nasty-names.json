@@ -10,6 +10,8 @@
             "/media/Filme/Asien/東京物語 (1953) 1080p BluRay x264-GRP.mkv"
           ],
           "quality": true,
+          "run": null,
+          "first_scan_done": true,
           "watcher": true
         },
         "result": null,
