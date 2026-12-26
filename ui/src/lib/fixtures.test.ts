@@ -5,7 +5,7 @@ import type { Config, Job, JobOutcome, MovieDetail, RetainedFile, Snapshot } fro
 import { jobPaths } from './api'
 import { fixtureMockClient } from './fixtureMockClient'
 import { FIXTURES } from './fixtures'
-import { isStageRow } from './format'
+import { durationFromClock, isStageRow } from './format'
 
 /** The fixtures against the server (issue #767). A fixture that shows what the
  * server cannot send makes a UI defect and fixture noise look the same.
@@ -103,6 +103,14 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     expect(runs.filter((job) => job.payload.quality !== true)).toEqual([])
   })
 
+  it("lists the library in the server's order: category, then name", () => {
+    const order = library.map((movie) => [movie.category ?? '', movie.name])
+    const sorted = [...order].sort(([a, x], [b, y]) =>
+      a === b ? (x < y ? -1 : x > y ? 1 : 0) : a < b ? -1 : 1,
+    )
+    expect(order).toEqual(sorted)
+  })
+
   it('works only on files it can encode', () => {
     const inWork = jobs.filter((job) => job.state === 'running').flatMap(jobPaths)
     for (const path of inWork) {
@@ -158,6 +166,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
   // one page load for the events too: they are on its clock
   const page = client(name)
   const get = open(name, page)
+  const loadedAt = Date.now()
   const snapshot = get<Snapshot>('/api/snapshot?jobs_limit=100000')
   const jobs = snapshot.jobs!
   const library = snapshot.library!
@@ -300,6 +309,39 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
         source: 'plan',
         measured_at: plan.created_at,
       })
+    }
+  })
+
+  it('has a speed and a time left that follow from the percent, the start and the duration', () => {
+    const encoding = stageRows.filter((job) => job.kind === 'encode' && job.state === 'running')
+    for (const row of encoding) {
+      const [path] = jobPaths(row)
+      const last = events.filter((event) => event.stage_job_id === row.id).at(-1)
+      const { percent, fps, avg_fps, eta_seconds } = last.encode
+      const elapsed = (loadedAt - time(row.started_at!)) / 1000
+      const left = (elapsed * (100 - percent)) / percent
+      // the test's clock is a moment off the page's
+      expect(Math.abs(eta_seconds - left) / left, `${eta_seconds} s left, not ${left}`).toBeLessThan(0.05)
+      const seconds = durationFromClock(library.find((movie) => movie.path === path)!.duration)!
+      const sourceFps = (avg_fps * elapsed) / ((percent / 100) * seconds)
+      expect(sourceFps, `${path}: frames per second of the source`).toBeGreaterThan(23)
+      expect(sourceFps, `${path}: frames per second of the source`).toBeLessThan(61)
+      expect(Math.abs(fps / avg_fps - 1), path).toBeLessThan(0.1)
+    }
+  })
+
+  it('takes as many samples as the duration and the config ask for', () => {
+    const { quality } = get<Config>('/api/config')
+    for (const row of stageRows.filter((job) => job.kind === 'crf-search')) {
+      const own = events.filter((event) => event.stage_job_id === row.id)
+      if (own.length === 0) continue
+      const [path] = jobPaths(row)
+      const seconds = durationFromClock(library.find((movie) => movie.path === path)!.duration)!
+      // `sample_count_for` in engine/search.py
+      const count = quality!.sample_count ?? Math.max(1, Math.ceil(seconds / quality!.sample_every!))
+      expect(own.flatMap((event) => (event.sample ? [event.sample] : [])), path).toEqual(
+        Array.from({ length: count }, (_, i) => ({ index: i + 1, count })),
+      )
     }
   })
 
@@ -457,6 +499,29 @@ describe('the fixture mock answers like the server (issue #767)', () => {
       const first = scannedAt()
       vi.advanceTimersByTime(600_000)
       expect(scannedAt()).toBe(first)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('moves the times on every page load, also when only the cookie names the scenario', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-01T10:00:00Z') })
+    try {
+      const request = client('busy')
+      const headers = { cookie: 'shrinkray-fixture=busy', accept: 'text/html,*/*;q=0.8' }
+      const ranFor = () => {
+        const { status } = JSON.parse(request('/api/snapshot', headers).body!) as Snapshot
+        return Date.now() - time(status.queue[0].started_at!)
+      }
+      const first = ranFor()
+      vi.advanceTimersByTime(20 * 3600_000)
+      // the page's own files are no page load
+      request('/src/main.ts', { ...headers, accept: '*/*' })
+      expect(ranFor()).toBe(first + 20 * 3600_000)
+      // another session looks at another scenario, so only the cookie is right
+      request('/?fixture=failures')
+      request('/', headers)
+      expect(ranFor()).toBe(first)
     } finally {
       vi.useRealTimers()
     }

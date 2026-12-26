@@ -1,6 +1,7 @@
 import type { FileFailure, Job, JobKind, JobState, Movie, MoviePlan } from '../src/lib/api.js'
 import type { Fixture } from '../src/lib/fixtures.js'
 import crfSearches from './crf-searches.json' with { type: 'json' }
+import serverShape from './server-shape.json' with { type: 'json' }
 
 /** Scale scenarios are generated, not committed (issue #628): 20 000 titles of
  * invented JSON is megabytes of repository for no extra coverage, and a generator
@@ -436,7 +437,25 @@ function liveJobs(firstId: number, files: readonly Movie[]): Job[] {
   ]
 }
 
-/** The running file's progress events so far, one per step. */
+/** The frame rate of every title. */
+const SOURCE_FPS = 25
+
+/** HandBrake's progress line at a percent of the running encode. The speed and
+ * the time left follow from how long it has run, so the line agrees with the
+ * start time beside it. */
+function encodeProgress(percent: number, length: string): Record<string, number> {
+  const elapsed = SEARCHED_MINUTES * 60
+  const avg_fps = rounded(((percent / 100) * seconds(length) * SOURCE_FPS) / elapsed)
+  return {
+    percent,
+    // the current speed is a little above the average
+    fps: rounded(avg_fps * 1.02),
+    avg_fps,
+    eta_seconds: Math.round((elapsed * (100 - percent)) / percent),
+  }
+}
+
+/** The running file's progress events so far; of the encode only the newest. */
 function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePlan): unknown[] {
   const steps = ['decision', 'bars', 'samples', 'crf-search', 'encode']
   const stageRows: Record<string, number> = { decision: 1, encode: 3 }
@@ -481,11 +500,17 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
     cached: true,
     measured_at: plan.created_at,
   }))
-  const encode = { fps: 12.3, avg_fps: 12.1, eta_seconds: 60 }
+  // the server's `sample_count_for`, with the config the scenario serves
+  const sampleCount = Math.ceil(seconds(file.duration!) / serverShape.config.quality.sample_every)
   return [
     event('decision'),
     event('bars'),
-    event('samples', { sample: { index: 1, count: 1 } }),
+    ...Array.from({ length: sampleCount }, (_, i) =>
+      event('samples', {
+        sample: { index: i + 1, count: sampleCount },
+        detail: `extracting sample ${i + 1}/${sampleCount}`,
+      }),
+    ),
     ...probes.map((probe) => event('crf-search', { target_vmaf: 96, probe })),
     // the last probe again, now with the count, beside the decision
     event('crf-search', {
@@ -509,8 +534,7 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
       },
       stageRows.encode,
     ),
-    event('encode', { encode: { ...encode, percent: 70 } }),
-    event('encode', { encode: { ...encode, percent: 88 } }),
+    event('encode', { encode: encodeProgress(88, file.duration!) }),
   ]
 }
 
@@ -608,16 +632,18 @@ export function busy(): Fixture {
   return workload({ titles: 2_000, finished: 300 })
 }
 
-/** `busy-history`: the busy stream with a 2 h encoder ETA, so the summary shows
- * a `finishes ≈ HH:MM` line (issue #631). */
+/** `busy-history`: the busy stream with the encode at 8 percent, so almost two
+ * hours are left and the summary shows a `finishes ≈ HH:MM` line (issue #631). */
 export function busyHistory(): Fixture {
   const fixture = busy()
+  const running = fixture.jobs.find((row) => row.state === 'running' && row.payload.pipeline)!
+  const [path] = running.payload.paths as string[]
+  const encode = encodeProgress(8, fixture.library.find((file) => file.path === path)!.duration!)
   return {
     ...fixture,
     events: fixture.events.map((event) => {
-      const frame = event as { stage?: string; encode?: Record<string, unknown> }
-      if (frame.stage !== 'encode' || frame.encode == null) return event
-      return { ...frame, encode: { ...frame.encode, eta_seconds: 7200 } }
+      const frame = event as { stage?: string }
+      return frame.stage === 'encode' ? { ...frame, encode } : event
     }),
   }
 }

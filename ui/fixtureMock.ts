@@ -305,10 +305,8 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
             return
           }
           scenario = requested
-          served.delete(requested)
           res.setHeader('Set-Cookie', `shrinkray-fixture=${requested}; Path=/; SameSite=Lax`)
         }
-        if (!url.pathname.startsWith('/api/')) return next()
         // the browser's cookie wins (it is the session that asked); the
         // sticky variable is the fallback for clients that send no cookie.
         // A cookie value the server never set (hand-edited, stale) is
@@ -317,7 +315,13 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         const cookie = /(?:^|;\s*)shrinkray-fixture=([^;\s]+)/.exec(req.headers.cookie ?? '')
         const active =
           cookie && (FIXTURES as readonly string[]).includes(cookie[1]) ? cookie[1] : scenario
-        if (active == null) return next()
+        // a page load starts the scenario's clock again, whether the query or
+        // the cookie names it; the page's own files are no page load
+        const isApi = url.pathname.startsWith('/api/')
+        const isPage = !isApi && req.headers.accept?.includes('text/html')
+        const opened = requested ?? (isPage ? active : null)
+        if (opened !== null) served.delete(opened)
+        if (active == null || !isApi) return next()
 
         const forced = STATUS_SCENARIOS[active]
         if (forced !== undefined) {

@@ -12,7 +12,7 @@ export interface MockResponse {
 /** Test helper: a client of the fixture mock's own middleware, so a test sees
  * what the page would get and not only the fixture's file. `?fixture=<name>`
  * selects the scenario and sticks, as in the browser. */
-export function fixtureMockClient(): (url: string) => MockResponse {
+export function fixtureMockClient(): (url: string, headers?: Record<string, string>) => MockResponse {
   let handler: MiddlewareHandler | undefined
   const hook = fixtureMock().configureServer
   // Vite's Plugin hooks are ObjectHooks: the function itself, or {handler}.
@@ -30,10 +30,14 @@ export function fixtureMockClient(): (url: string) => MockResponse {
   } as unknown as ViteDevServer)
   if (!handler) throw new Error('the mock never registered its middleware')
   const handle = handler
-  return (url) => request(handle, url)
+  return (url, headers = {}) => request(handle, url, headers)
 }
 
-function request(handler: MiddlewareHandler, url: string): MockResponse {
+function request(
+  handler: MiddlewareHandler,
+  url: string,
+  headers: Record<string, string>,
+): MockResponse {
   const response: MockResponse = { statusCode: 200, headers: {}, body: undefined }
   const res = {
     set statusCode(code: number) {
@@ -50,7 +54,7 @@ function request(handler: MiddlewareHandler, url: string): MockResponse {
       response.body = (response.body ?? '') + chunk
     },
   }
-  handler({ url, headers: {}, on: () => {} }, res, () => {
+  handler({ url, headers, on: () => {} }, res, () => {
     if (url.startsWith('/api/')) throw new Error(`next() called for ${url}`)
   })
   return response

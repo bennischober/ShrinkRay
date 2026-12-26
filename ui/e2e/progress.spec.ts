@@ -58,7 +58,7 @@ test('the same running file shows the same progress on all four pages (issue #63
   const unique = new Set(Object.values(summaries))
   expect(unique.size, `the pages disagree: ${JSON.stringify(summaries)}`).toBe(1)
   expect(Object.values(summaries)[0]).toContain('88.0%')
-  expect(Object.values(summaries)[0]).toContain('12.3 fps')
+  expect(Object.values(summaries)[0]).toContain('134.6 fps')
   // the Jobs DURATION cell is the shared summary's ETA, not a second wording
   expect(new Set(Object.values(etas)).size).toBe(1)
   expect(jobsDuration).toBe(Object.values(etas)[0])
