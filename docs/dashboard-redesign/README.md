@@ -1,0 +1,504 @@
+# The new dashboard: specification
+
+The dashboard is being replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624), the maintainer's decision of 2026-12-26). This file says what the new one shows. It is built beside the old one at `#/next` and replaces it in one pull request ([#906](https://github.com/bennischober/ShrinkRay/issues/906)). Until then `DESIGN.md` describes the dashboard an operator gets, and this file describes the one being built.
+
+## What counts
+
+When two of these disagree, the higher one wins:
+
+1. The hard invariants in `AGENTS.md` and `docs/encode-decision.md`.
+2. This file.
+3. The pictures in [`screens/`](screens/), then the mockup's source, [`mockup-source.html.txt`](mockup-source.html.txt).
+
+A design change counts once it is in this file. A picture that shows something else is then out of date, not a second opinion.
+
+The source is a text reference for exact values. It needs its editor's runtime and does not render on its own, and it is stored as `.txt` so that no browser opens it and requests the outside font it names. Nothing the product loads may come from it unchanged. All film names in it and in the pictures are invented.
+
+## Decided
+
+- **Four pages**: Overview, Films (with a page per film), Originals, Settings. There is no Jobs page: what is running, what comes next and what finished last is on the Overview; what happened to one file is on its page.
+- **The delete buttons are shown, disabled**, with the sentence "Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager." Enabling them is a separate product decision (invariants 1, 3 and 10). The working delete flow in the source (`deleting`, "Delete permanently", "Cancel") is reference only. No request and no route stands behind the buttons.
+- **Commands on screen are commands that exist today.** A new command is a separate product decision.
+- **The typeface is Atkinson Hyperlegible Next**, self-hosted like the current one. The pull request that adds the files checks and records its licence.
+- **The dashboard reports; it does not control** (invariant 10).
+
+## Where this file departs from the pictures
+
+The mockup was drawn before the code was checked against it. These points were found by reading the code, and this file is right where the picture is not:
+
+| Picture | Here | Why |
+|---|---|---|
+| "Stopped: disk almost full … Conversion resumes automatically" (`TroublePhone`) | Not shown until the server has such a state. Too little space is an error of one film. | Before a conversion `check_disk_space` (`engine/pipeline.py`) compares the free space with that film’s size: too little fails this film, and the next one is tried. If less than 1 GB is left during a conversion, the film fails and the whole job ends ([#910](https://github.com/bennischober/ShrinkRay/issues/910)). In neither case does the server say that it stopped, and nothing resumes by itself. |
+| "Read error at 1:31:07 of 1:52:40" | "The file could not be converted." The raw text is under Technical details. | A failure is one text (`failures.newest[].error`). It has no position in the film. |
+| "ShrinkRay retries when the file changes" | "ShrinkRay tries again when the file changes or after a restart." | The watcher skips a file it has seen until its size or time changes; the backlog at start takes every film that has no finished conversion. The second half needs `app.auto_backlog`, which the container turns on. |
+| "ShrinkRay compared the new version with the original" and the history step "Compared with the original" | "ShrinkRay converted short pieces of this film as a test and compared them with the original." No such history step. | The score is measured on test pieces before the conversion (`search_quality`, mean over the pieces). The finished file is checked for size and tracks, not measured again. |
+| "100 would be an exact copy" | "100 is the highest score." | VMAF does not promise 100 for an identical picture. |
+| "Every smaller size it tried looked different from the original" | "No setting reached the required quality of 96." | That is what `target unreachable` means. |
+| "Converting it now could spoil the picture" (HDR) | "ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone." | That is the reason in `docs/encode-decision.md`, gate 1. |
+| "It is too short. There is too little to gain from a few minutes of video", for a film of five minutes | "It is shorter than a minute and a half." | `MIN_ENCODE_SECONDS` is 90. |
+| "testing a film takes half an hour to two hours, converting it one hour to most of a day", "By tomorrow: probably the first smaller film" | Left out. | No measurement supports them (invariant 12). |
+| The restore command puts paths in double quotes | Single quotes, with `'` written as `'\''` | A name with `$`, a backtick or `"` would otherwise run or break in the operator's shell. |
+| The hint about another container name stands only on Settings | On every page that shows a command, once, under the first one | `docs/docker.md` names the container `shrinkray`, the README `shrinkray-app`, and Compose makes its own name. |
+
+## Look
+
+### Colours
+
+| Name | Light | Dark | Used for |
+|---|---|---|---|
+| `bg` | `#FFFFFF` | `#141A20` | page, header, phone bar |
+| `soft` | `#F1F2F4` | `#212930` | boxes, code, the "original" part of a bar |
+| `line` | `#D3D7DB` | `#3A444D` | separators only, never the edge of a control |
+| `ink` | `#141A20` | `#F4F1EC` | text, bar outlines, borders of buttons and inputs |
+| `mut` | `#515A63` | `#AEB6BD` | second-rank text, borders of Copy buttons and unselected filters |
+| `fill` | `#FFB347` | `#FFB347` | the filled part of a bar, always with an `ink` edge |
+| `ok` | `#2E7D4F` | `#6CC08B` | the state dot |
+| `err` | `#C62828` | `#FF8A80` | the state dot, the warning sign |
+
+The same in both themes: the sidebar's selected row `#29323A`, its text `#C5CACF` (selected `#FFFFFF`), its selected icon `fill`, the error badge `#C62828` with `#FFFFFF`. The sidebar itself is `#141A20` in light and `#0D1216` in dark. The access-key page is always dark: page `#141A20`, code box `#0D1216`, borders `#66717B`, second-rank text `#C5CACF`, the button `#FFB347` with `#141A20`.
+
+Text in `ink`, `mut` and `err` reaches at least 5:1 on `bg` and `soft` in both themes (computed from these values). `fill` on light `bg` is 1.8:1, so a bar is never recognisable by its fill alone: the outline carries it.
+
+An estimate is hatched: `repeating-linear-gradient(135deg, fill 0 5px, transparent 5px 10px)` with a dashed `ink` edge. A measured size is solid.
+
+### Type
+
+Atkinson Hyperlegible Next, then `Verdana, sans-serif`; weights 400, 500, 600, 700; `font-variant-numeric: tabular-nums` everywhere. Code uses the browser's `monospace`.
+
+| Size | Weight | Used for |
+|---|---|---|
+| 26 px, line height 1.04 to 1.15, letter spacing −0.01 to −0.02 em | 700 | the state sentence, page titles |
+| 20 px, line height 1.1 to 1.25 | 700 | section headings |
+| 19 px | 700 | the heading in a film's result box; "First estimate" |
+| 18 px | 700 | the running film's name; the state line in the phone header of the other pages; input text (400) |
+| 17 px, line height 1.45 | 400; 600 for buttons, labels and names; 700 for error headings | body |
+| 16 px | 400 | the sentence under the state, status lines in lists, bar labels, technical details |
+| 15 px | 400 | the second half of a file name, legends, the phone bar, the sidebar's state line, code in boxes |
+| 14 px | 700 | the error badge |
+
+The brand is 20 px in the sidebar, 19 px on a phone, 22 px on the access-key page.
+
+### Space and shape
+
+- Text column at most 760 px wide, running text at most 62 characters.
+- Page padding: computer `40px 48px 56px`, header `32px 48px 30px`; phone `28px 24px 36px`, header on the Overview `16px 24px 24px`, on the other pages `12px 24px 14px`.
+- 40 px between sections, 18 px inside a page's first block, 12 to 16 px between a heading and its content. List rows have 10 px above and below and a 1 px `line` on top.
+- Buttons and inputs: corners 4 px, height at least 44 px (search and key inputs 52 px), side padding 14 to 16 px, border 1.5 px `ink` (Copy: 1 px `mut`). A disabled button has a 1.5 px dashed `mut` border and `mut` text.
+- Bars: space story 30 px, a film's sizes 26 px, quality 16 px, running film 14 px (corners 2 px), collection 12 px; border 1.5 px `ink`.
+- Boxes have no border, no shadow and no rounded corners; code boxes have 4 px corners.
+- Focus: 3 px outline in the current text colour, 3 px outside (4 px inside for the sidebar).
+
+### Computer and phone
+
+The phone layout applies below 760 px of width.
+
+| | Computer | Phone |
+|---|---|---|
+| Navigation | sidebar, 220 px, icon and word, rows 48 px; selected: `#29323A` ground, amber icon, weight 700 | bar at the bottom, four words without icons, 54 px high, always visible; selected: 3 px line on top (`ink` light, `fill` dark), weight 700 |
+| Error count | red badge on "Films", read out as "2 errors" | none; the state line in the header says it |
+| State on the other pages | at the foot of the sidebar | second line of the header |
+| Error block | label and text side by side, label column 132 px | label above text |
+| Time left | right of "7% done" | on its own line when it does not fit |
+| Originals row | text, "Copy path", "Delete" in one row | buttons under the text |
+
+On a phone the Overview's header scrolls away; the header of the other pages stays.
+
+### Behaviour
+
+- The state sentence is the page's `h1` on the Overview; every other page has its own `h1`. The selected navigation entry has `aria-current="page"`.
+- A list row is one control and one tab stop; its accessible name is its text. Its `title` is the full file name.
+- A long name is cut with an ellipsis in lists and wraps on the film's page, anywhere if needed. Nothing scrolls sideways.
+- A name is split at its first " - ": the part before it is the heading, the rest the second line. A name without " - " is all heading. The split is only for reading; nothing depends on it (invariant 2).
+- "Copy" puts the text on the clipboard and then reads "Copied". It says so only when the browser did copy; otherwise the text is selected for the operator. Browsers offer the clipboard only on `https` and on `localhost`, and the usual address of a NAS is neither.
+- Lists show 30 rows; "Show 30 more" adds 30.
+- Search matches when every typed word is part of the file name (as "On every page" defines it), in any order, without regard to case. The count is announced (`aria-live="polite"`).
+- Nothing moves except numbers and bar lengths; with `prefers-reduced-motion` they change without a transition.
+- Colour never carries a meaning alone: every state has words.
+
+### Words
+
+| Say | Not |
+|---|---|
+| convert, converting | encode, transcode |
+| test, testing, short pieces | probe, CRF search, sample |
+| made smaller, smaller version | encoded, output |
+| left alone | skipped |
+| original | retained file, source |
+| quality 96 out of 100 | VMAF 96 (only under Technical details) |
+| errors | needs attention, failures |
+
+CRF, VMAF and internal reasons appear only under Technical details. "Films" is the maintainer's word for the library. It is not exact for a library that also holds series, and nothing the server sends tells a film from an episode, so the dashboard cannot choose the word by itself; it stays "Films" unless this file changes.
+
+Sizes: below 1 GB one decimal, below 1,000 GB whole, from there TB with one decimal; a no-break space before the unit; an estimate says "about" and "estimated" or "(estimate)". Numbers have a thousands comma. Times are the browser's local time (the server sends UTC): "today", "yesterday", then "19 Dec"; with a clock time "25 Dec, 09:20".
+
+## The pages
+
+In the tables, **Source** names the field as `ui/src/lib/api.ts` types it: `status`, `jobs`, `failures` and `library` are parts of `/api/snapshot`, `movie` is `/api/movie`, `event` is the merged live event of `/api/events` for the running job. **State** is one of:
+
+- **sent**: the field holds the value;
+- **computed**: the browser works it out from sent fields;
+- **partly**: sent, but wrong or absent in a case that is named;
+- **missing**: the server does not send it. The page leaves the line out until it does. [#900](https://github.com/bennischober/ShrinkRay/issues/900) delivers it or removes it here.
+
+### On every page
+
+| Shown | Source | State |
+|---|---|---|
+| The state sentence | see the table of states | partly |
+| Error count (badge, "2 errors") | `failures.ids` and the `library` rows with `missing` | partly: a file with both counts once, but only the newest 100 failures carry a path; failures inside a run: [#800](https://github.com/bennischober/ShrinkRay/issues/800) |
+| "Last contact 09:46" | the browser's own time of the last answered poll | computed |
+| A film's file name: lists, headings, the film's page, `title`, search | the last part of the path: `library[].path`, `movie.file.path`, `event.file.path`, `failures.newest[].path`, `payload.paths` of a job for one film, `source_path` in Originals. **Never `name`**: `library[].name` and `movie.file.name` have no extension, and for a file with "title" or "_t0" in its name they hold the name of its folder (`get_name`, `engine/scan.py`) | computed |
+| A film's size now | `library[].size`, on its page `movie.file.size`; left out when it is empty | sent |
+
+The last part is what follows the last `/`; in a path without `/` (a server on Windows), what follows the last `\`.
+
+### Overview
+
+In this order: the state with the running film, a command if one helps, errors, the space story, how far the collection is, new in your folder, up next, finished last. A section without content is left out. With no contact, no films or on the first day, the sections named in the table replace everything below the state.
+
+#### States
+
+| State | Sentence, then the line under it | Dot | Rest of the page | How the page knows | State of the data |
+|---|---|---|---|---|---|
+| Converting | "Converting" (elsewhere "Converting, 7% done") | ok | running film | `event.stage` `encode` | sent |
+| Converting with errors | "Converting, 2 errors" / "Other films in the queue are not affected." | ok | running film under the word "Converting", then errors | as above and the error count | partly ([#800](https://github.com/bennischober/ShrinkRay/issues/800)) |
+| First day | "Testing film 1 of 412" | ok | running film, "No results yet" | no film made smaller or left alone yet; `event.run` | partly: `run` counts the files of one job, and the watcher queues one job per file |
+| All done | "Idle, 412 of 412 done" / "Queue is empty. Last film finished 3 days ago." | ok | no running film, no "Up next" | no running or queued job, no film waiting; newest `library[].encode.encoded_at` | computed; counts need [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| Paused | "Paused since 25 Dec, 21:30" / "No films are converted until you resume." | mut | command | `status.paused` starts with "paused by the operator" | **missing**: since when (the sentence is "Paused"); a reason the page need not read out of a text |
+| No contact | "No connection to server" / "Current status unknown. Last contact today at 09:46." | err | command, "What to check"; on a phone "Last contact 09:46" beside the brand; no numbers, no lists | no answered poll for longer than `STALE_AFTER_MS` (22 s, `connection.ts`). Not `deriveConnection`'s `stale`: that is also true while only the live events are interrupted | computed |
+| No films | "No films found" / "ShrinkRay is running. The folder /media is empty." | err | command, "What to check" | `library` is empty; `status.roots` | partly: an empty list also means that the first scan has not ended |
+| Disk almost full | "Stopped: disk almost full" / "38 GB left. No film is being converted." | err | errors | nothing | **missing**, and not a state the server has; see "Where this file departs" |
+
+The commands:
+
+| State | Lead | Command |
+|---|---|---|
+| Paused | "To resume, type this on your server and choose Resume:" | `docker exec -it shrinkray shrinkray setup` |
+| No contact | "To start ShrinkRay again, type this on your server:" | `docker start shrinkray` |
+| No films | "To see what is in the folder, type this on your server:" | `docker exec shrinkray ls /media` (the first of `status.roots`, quoted like the restore command) |
+
+Under the first command of a page: "If your container has another name, use that in place of the first “shrinkray”." The commands are for the container. Whether the server runs in one is **missing**.
+
+**What to check**, no contact: 1. "Is your phone or computer on your home network?" 2. "Is the server switched on? Your other services on it should open too." 3. "If both are fine, start ShrinkRay again in a terminal on the server." Then: "Your films don’t depend on this page. An unfinished conversion never replaces a film."
+
+**What to check**, no films: 1. "Are your films really in /media? A different folder on the server may be connected under that name." 2. "Is the disk with your films switched on and connected?" 3. "Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films." Then: "ShrinkRay looks again every few minutes. Once it sees a film, this message disappears." (The watcher looks every 1 to 4 minutes.)
+
+#### States the mockup does not draw
+
+The server has these too, and [#902](https://github.com/bennischober/ShrinkRay/issues/902) needs a sentence for each. They follow the same layout; the words are this file's.
+
+| State | Sentence, then the line under it | Dot | How the page knows |
+|---|---|---|---|
+| First load | "Connecting" | mut | `connection.ts`: `loading`; no number is shown |
+| Live events interrupted | the sentence of the state that applies, without a percent. Under the running film, in place of percent, bar, position and time left: "Live progress is interrupted. It comes back by itself." | as the state | polls are answered, but `eventsConnected()` is false (`progress.svelte.ts`). The note appears after 10 seconds, so that a page being opened does not flash it. What is running then comes from the poll, see "Which state is shown" |
+| Starting | "Starting" / "ShrinkRay is checking for interrupted work. This can take a few minutes." | mut | `status.starting` ([#840](https://github.com/bennischober/ShrinkRay/issues/840)) |
+| Scanning | "Looking through your folder" | ok | `event.stage` `scan`, `event.run` |
+| Testing, later than the first day | "Testing" | ok | `event.stage` `decision`, `bars`, `samples` or `crf-search` |
+| Last checks | "Finishing" | ok | `event.stage` `verify` or `swap` |
+| Paused while a film is running | "Pausing after this film" | mut | `status.paused` (by the operator or for a manual encode) and a film at work |
+| Outside the time window | "Waiting until 22:00" / "ShrinkRay converts films only between 22:00 and 06:00." | mut | `status.encode_window` `closed` and no film at work; `config.app.encode_window_start`, `encode_window_end` |
+| Started by hand | "Waiting for a conversion you started yourself" | mut | `status.paused` starts with "a manual encode is running", and no film at work |
+| Not working | "Stopped" / "ShrinkRay can’t work on films. Restart it on the server." Reason under Technical details. | err | `status.worker` `stopped` and not `starting`; `worker_error` |
+| Not watching | an error block: "New films are not noticed", "ShrinkRay stopped watching your folder. Restart it on the server." Reason under Technical details. | as the state | `status.watcher` `stopped` and not `starting`; `watcher_error` |
+| Settings file not accepted | an error block: "Settings not applied", "ShrinkRay keeps using the previous settings." | as the state | `status.config_error` |
+| Idle with errors | "Idle, 2 errors" | ok | as All done, with an error count |
+| Nothing running, films waiting | "Idle, 555 of 2,999 done" / "2,444 films are waiting for their turn." With errors the sentence is "Idle, 2 errors". | ok | none of the other states applies |
+
+#### Which state is shown
+
+Several conditions can be true at once: a film goes on being converted after the time window has closed, for example. The page checks them in this order and shows the first that applies:
+
+1. The server answers 401: the access key page.
+2. First load.
+3. No contact.
+4. Starting.
+5. Not working.
+6. **A film is at work**, that is, a job is running and its stage is `decision`, `bars`, `samples`, `crf-search`, `encode`, `verify` or `swap`. With `status.paused` the sentence is "Pausing after this film". Otherwise the stage decides: "Converting" (with errors "Converting, 2 errors"), "Finishing", or "Testing" (on the first day "Testing film 1 of 412"). A closed time window changes nothing here: it holds back new jobs and never stops the running one.
+7. Paused by the operator. It comes before the time window, because the window's opening does not end it.
+8. Started by hand.
+9. Scanning. It comes before "No films", because the list is empty until the first scan has ended.
+10. No films.
+11. Outside the time window. It comes before "All done", because ShrinkRay does not look for new films while the window is closed.
+12. All done, with errors "Idle with errors".
+13. Nothing running, films waiting.
+
+The error blocks "Not watching" and "Settings file not accepted" are not part of this order. They stand beside whichever state is shown from 4 on, like the errors of single films, but not where the state replaces the rest of the page.
+
+The stage is `event.stage`, and it counts only while `status.queue` holds that job as running. While the live events are interrupted, the stage comes from `status.queue` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning.
+
+#### The running film
+
+| Shown | Example | Source | State |
+|---|---|---|---|
+| Name, link to its page | Harbour Lights (2014) | `event.file.path` | sent |
+| Bar and percent | 7% done | `event.encode.percent` | sent |
+| Time left, end | About 7 hours left, until around 17:00 | `event.encode.eta_seconds`, or the measured pace (`encodeEta`) | computed; left out while unknown |
+| Position in the film | 8 min 16 s of 1 h 58 min of film converted. | `event.encode.percent` × `library[].duration` | computed |
+| Size | File size: 42 GB now, about 6 GB after conversion (estimate) | `library[].size`, `event.chosen.predicted_bytes` | sent; the estimate leaves out audio and subtitles ([#778](https://github.com/bennischober/ShrinkRay/issues/778)) |
+| Testing: five fields, "Piece 4 of 5" | | nothing | **missing**: `event.sample` counts the pieces cut out of the film, not the ones tested; `event.probe.index` counts rounds, and how many there will be is not known |
+| Testing: time left | Less than an hour left | nothing | **missing** for the same reason |
+| Testing: sign of life | Last sign of progress a few seconds ago. | the browser's time of the last event | computed |
+| Testing: note | If the test saves less than 15%, the film is left alone. | `config.quality.min_saving_percent` | partly: the route always answers 15 ([#908](https://github.com/bennischober/ShrinkRay/issues/908)) |
+
+Until the test has a countable progress, the page shows no fields and says "Test 3" from `event.probe.index`, with the sign of life.
+
+#### Errors
+
+"Errors (2)", then per error the warning sign, a title, and three labelled answers; the button "Show details" opens the film.
+
+| Error | Title | Error | File status | Action | Source | State |
+|---|---|---|---|---|---|---|
+| Conversion failed | "Conversion failed: Second Winter (2004)" | "The file could not be converted." | "Original unchanged." | "Check that the film plays to the end. If it is damaged, replace it. ShrinkRay tries again when the file changes or after a restart." | `failures.newest[]` (`path`, `error`) | partly ([#800](https://github.com/bennischober/ShrinkRay/issues/800)); **missing**: when it failed, and what kind of failure it is without reading the text |
+| Too little space | "Not enough disk space: Second Winter (2004)" | "38 GB free, up to 42 GB needed." | "Original unchanged." | "Free up disk space. 182 originals use 4.6 TB. The Originals page lists them, and you can delete them in your file manager." Button "See the originals". | `failures.newest[].error` begins with "not enough disk space" or is "cancelled: disk space exhausted" | **missing**: the two sizes and the kind as fields |
+| Conversion not used (not drawn) | "New version not used: Second Winter (2004)" | "The conversion finished, but ShrinkRay did not use the new version." and the reason, see below | "ShrinkRay did not touch the film and discarded the new version." | "ShrinkRay tries again when the file changes or after a restart." | `failures.newest[].error` ends with "(the encode is discarded)" | partly: the kind is readable only from the text, **missing** as a field ([#764](https://github.com/bennischober/ShrinkRay/issues/764)) |
+| File missing | "File missing: Saltwater Road (1998)" | "File not found in /media since 26 Dec, 03:10." | "Unknown. The file was moved, renamed or deleted outside ShrinkRay." | "If this was not intended, locate or restore the file on the server." | `library[].missing`, `missing_since` | sent |
+
+"Original unchanged" may be said only when the film's path is not empty; a failure that leaves it empty (an interrupted swap) says "The film’s place is empty. Its original is kept beside it." Whether that is so is recorded (`failures.path_empty`) and **missing** in the API.
+
+The reason why a new version was not used is read from the same text, or from `encode.outcome_reason`:
+
+| The text contains | Sentence |
+|---|---|
+| "the source changed during the encode" | The film’s file changed while it was being converted. |
+| "the encode failed verification" | The new version did not pass the final check, for example because a sound or subtitle track is missing. |
+| "the output is not smaller" | The new version was not smaller. |
+| anything else | no second sentence; the server's text is under Technical details |
+
+"Original unchanged" is not said here, because the film itself may have changed. One text needs another file status: a swap that failed halfway and could not be undone also ends as "not used", and its text holds "the original is at". The film’s place is then empty and the sentence for that case above applies; `path_empty` is not set for it.
+
+An error leaves the list when the server says it is settled. Nothing on the page dismisses it.
+
+#### The space story
+
+| Shown | Example | Source | State |
+|---|---|---|---|
+| Heading | 214 films now take 2.1 TB instead of 5.4 TB | the films made smaller: how many, the sum of `library[].size`, the sum of `size` + `reclaimed_bytes` | computed |
+| Before | 5.4 TB | as above | computed |
+| On your disk today: smaller versions and originals | 6.7 TB | as above plus the originals still there (see Originals) | partly ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| Once you delete the originals | 2.1 TB | the sum of `library[].size` | computed |
+| Sentence, more than before | Right now these films take up 1.3 TB more than before, because ShrinkRay keeps the originals. The space becomes free only when you delete them. | as above | computed |
+| Sentence, not more than before | ShrinkRay keeps the originals, so not all of the space is free yet. The space becomes free only when you delete them. | as above | computed |
+| Sentence, no originals left | No originals are left, so the space saved is free. | as above | computed |
+| Button | See the 182 originals (without originals: Originals) | as above | partly ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+
+Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`) nothing is replaced and this story is wrong; that the server works that way is **missing** ([#810](https://github.com/bennischober/ShrinkRay/issues/810)), and the section is left out then.
+
+#### How far the collection is
+
+| Shown | Example | Source | State |
+|---|---|---|---|
+| Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library`: done is every film that is not under Waiting (see Films) | partly: a film left alone during a test run reaches the list only with [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| Time left for the library | Roughly 10 months left. This is a guess, based on the last 68 days, and it will change. | nothing | **missing**: `status.recent_encodes` is the pace of five conversions; how many films will be converted, how long tests take and since when it works are not sent |
+| Split | 214 films were made smaller and 341 were left alone. | `library[].encode.outcome` | sent |
+| Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted. | as above | sent |
+
+#### First day
+
+"No results yet", then "ShrinkRay found 412 films, 10.6 TB in all. It takes them one at a time." (`library`, computed), then the steps, then "First estimate, for this one film" with a hatched bar.
+
+| Shown | Source | State |
+|---|---|---|
+| Now: Testing the first film | the state | computed |
+| About 7 weeks: Every film looked at | nothing | **missing** |
+| 27 GB now, estimated 10 GB. How much the whole collection can shrink is still unknown. | `library[].size`, `event.chosen.predicted_bytes` | sent, but only once the film's test has ended; the block is left out before that |
+
+#### The three lists
+
+Each row: name, size now, second half of the name (for both see "On every page"), one status line (see Films).
+
+| List | Rows | Button | Source | State |
+|---|---|---|---|---|
+| New in your folder | the newest arrivals: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | nothing | **missing**: when a file was first seen (`scanned_at` is the last scan), and that it is still being copied |
+| Up next | the next 3 | See all 2,444 waiting films (from 5 on) | queued `jobs`, oldest first | partly: a job for a folder names the folder, not the order of its films; size of the answer: [#870](https://github.com/bennischober/ShrinkRay/issues/870) |
+| Finished last | the last 3 made smaller or left alone | See all films | `library[].encode.encoded_at` | sent |
+
+### Films
+
+`h1` "Films", the field "Part of the file name", the filters with counts, the number found, the list.
+
+Filters: All, Made smaller, Left alone, Waiting, and Errors only when there is one. The counts follow the search. Found: "54 films of 3,000. Showing the first 30."; without a search "3,000 films."; nothing found: "No file name contains “harb”. Try fewer letters."
+
+Apart from All, every film belongs to exactly one filter, the first that fits:
+
+1. **Errors**: an open failure (also "Conversion not used") or `missing`, even while the film is being tried again. This is the error count of every page.
+2. **Waiting**: the film is running.
+3. **Made smaller**, **Left alone**: `encode.outcome` `applied`, `skipped`.
+4. **Waiting**: everything else. That includes `discarded` without an open failure (a conversion started by hand records none), because ShrinkRay takes such a film again.
+
+"Done", here and on the Overview, is every film that is not under Waiting.
+
+The order without a search is: running, errors, then newest result first, then waiting. The name and the size now come from the fields under "On every page".
+
+| Status line | When | Source | State |
+|---|---|---|---|
+| Being converted, 7% done | running, `encode` | `event` | sent |
+| Being tested | running, before that | `event` | sent |
+| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | sent |
+| Left alone. *Reason.* | `encode.outcome` `skipped` | `library[].encode.outcome_reason` | partly: a verdict that is only planned needs [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| Waiting to be tested | none of the others | | computed |
+| Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** |
+| Conversion failed | an open failure | `failures.newest[].path` | partly: the newest 100 only; [#800](https://github.com/bennischober/ShrinkRay/issues/800), [#801](https://github.com/bennischober/ShrinkRay/issues/801) |
+| Conversion finished, new version not used (not drawn) | an open failure whose text ends with "(the encode is discarded)"; without an open failure, `encode.outcome` `discarded` | `failures.newest[]`, `library[].encode.outcome` | partly: as "Conversion failed" |
+| File missing | `missing` | `library[].missing` | sent |
+
+When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; file missing; still being copied; the open failure, worded by its text (not used, too little space, failed); the newest `encode.outcome`; waiting to be tested. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+
+The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do."
+
+| Reason from the server | Line | On its page |
+|---|---|---|
+| `saving below minimum` | It would not get enough smaller | ShrinkRay replaces a film only when that saves at least 15%. |
+| `no size gain`, `output not smaller` | It would not get smaller | A new version would be at least as big as this one. |
+| `target unreachable` | It can’t get smaller without visibly losing quality | No setting reached the required quality of 96. |
+| `hdr not supported` | It is an HDR film, which ShrinkRay can’t handle yet | ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone. |
+| `resolution too low` | Its resolution is below Full HD, so there is too little to gain | Films like this have few pixels to save on. |
+| `source codec not a candidate` | It uses a video format that ShrinkRay doesn’t convert | It stays exactly as it is. |
+| `already AV1 (the output format)` | It is already in the modern format that ShrinkRay produces | Converting it again would gain nothing. |
+| `too short` | It is too short | It is shorter than a minute and a half. |
+| `below min size` (not drawn) | It is smaller than the limit in your settings | ShrinkRay leaves films below that size alone. |
+
+An unknown reason reads "Left alone." with the server's text under Technical details; it is never dropped.
+
+### The page of one film
+
+"All films" (back to the list, with search, filter and place kept), the name, its second half, the result box, sizes, quality, the original, the history, technical details (closed). A section without content is left out.
+
+| State | Box | Text |
+|---|---|---|
+| Made smaller | "63% smaller, replaced yesterday" | "The smaller version has taken the original’s place under the same name." |
+| Left alone | "Left alone. *Reason.*" | from the table above; with a tested size: "It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%." |
+| Failed | warning sign, "Conversion failed" | "The file could not be converted. The incomplete output was discarded." Then File status and Action, as on the Overview. |
+| Missing | warning sign, "File missing" | "File not found in /media since 26 Dec, 03:10." Then File status and Action. |
+| Not used, with an open failure (not drawn) | warning sign, "New version not used" | "The conversion finished, but ShrinkRay did not use the new version." and the reason. Then File status and Action, as on the Overview. |
+| Not used, without an open failure (not drawn) | "New version not used" | The same sentence and reason, then "ShrinkRay did not touch the film. It tries again when the file changes or after a restart." |
+| Converting | "Being converted, 7% done" | "About 7 hours left, until around 17:00. The film stays as it is until the new version is finished and checked." |
+| Testing | "Being tested" | "ShrinkRay is looking for the smallest size that still looks the same. It may still decide to leave the film alone." |
+| Being copied | "Still being copied" | "The file is still growing. ShrinkRay waits until the copy is complete." |
+| Waiting | "Waiting to be tested" | "Its turn will come. Whether it can get smaller is unknown until it has been tested." |
+
+| Shown | Example | Source | State |
+|---|---|---|---|
+| Saving, day | 63% smaller, replaced yesterday | `movie.history[]`, the newest `applied`: `input_size`, `output_size`, `encoded_at` | partly: after the swap the route describes the new file as if it were a source ([#804](https://github.com/bennischober/ShrinkRay/issues/804)) |
+| Bars of a film made smaller | Original 27 GB, Now 10 GB | as above | sent |
+| Bars while running | Now 27 GB; After conversion about 10 GB, estimated | `movie.file.size`; `event.chosen.predicted_bytes` or `movie.plan.estimated_size` | sent |
+| Bars of a film left alone after a test | Smallest size that still looked the same: about 3.7 GB, estimated; "about 8% smaller" | nothing | **missing**: a plan that ends in "leave alone" stores no size (`record_plan`) |
+| Quality and its bar | Quality: 96.1 out of 100 | `movie.history[].vmaf` | sent; only for a film made smaller |
+| Quality text | ShrinkRay converted short pieces of this film as a test and compared them with the original. 100 is the highest score. It aims for at least 96, which is meant to look the same to you. | `movie.plan.target_vmaf` or `config.quality.target_vmaf` | partly: the target in force then is not in the history (it stands in `preset` as text) |
+| Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | partly: an unreadable folder reads as "no longer there" ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay converts the film again after its next restart. | `size_before` | sent; the last sentence is true until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
+| Its text, gone | It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back. | | sent |
+| Where it is | the path | `retained_path` | sent |
+| Bring it back | `docker exec shrinkray mv '<retained_path>' '<source_path>'` | both paths | computed; not offered for a path that is not valid UTF-8 |
+| Delete button | Delete original (27 GB), disabled, with the sentence from "Decided" | `size_before` | sent |
+
+**History**, oldest first, one line per event, each event once:
+
+| Line | Source | State |
+|---|---|---|
+| Noticed in the folder. | nothing | **missing** (first seen) |
+| Checked. Worth trying. / Checked. | the film's `decision` job: `finished_at` | partly: those rows are kept for 24 hours |
+| Tested short pieces for 54 minutes. The best size saved about 63%. | the film's `crf-search` job: `started_at`, `finished_at` | partly: 24 hours. `movie.history[].probe_seconds` is 0 on a server, because the conversion reuses the test's result |
+| Converted the whole film in 6 hours 10 minutes. | `movie.history[]`: `encoded_at`, `encode_seconds` | sent |
+| The new version was not used. *Reason.* (not drawn) | `movie.history[]`, `discarded`: `outcome_reason` | sent |
+| Took the original’s place. The original was kept. | the `/api/retained` row: `created_at` | sent |
+| Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed. | `movie.history[]`, `skipped`: `encoded_at` | sent |
+| Conversion failed. Original unchanged. | nothing | **missing**: when |
+| File not found. | `movie.file.missing_since` | sent |
+
+**Technical details**: File (`movie.file.path`); for a film made smaller New format AV1 (`movie.file.codec`), VMAF with its target, CRF (`movie.history[].crf`), Probes (`probe_count`); Skip reason in the server's words; the full error text of a failure. [#804](https://github.com/bennischober/ShrinkRay/issues/804) also asks for the black-bar result ("Black bars: none" or "removed"); it is not drawn, and it is **missing** in the API.
+
+### Originals
+
+`h1` "182 originals take up 4.6 TB", without any "No originals". Then: "Each one belongs to a film that already has a smaller version. Watch a few minutes of the new version first: once you delete an original, you can’t go back to it."
+
+The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay.
+
+Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why).
+
+| Shown | Source (`/api/retained`) | State |
+|---|---|---|
+| How many, how much | rows with `present`, the sum of `size_before` | partly: an original with two rows counts twice, an unreadable folder counts as gone ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| Name | the last part of `source_path` | computed |
+| Size, new version, day | `size_before`, `size_after`, `created_at` | sent |
+| Quality | the film's `library[].encode.vmaf`, by `source_path` | computed; left out when the film has no conversion on record |
+| Path to copy | `retained_path` | sent |
+
+A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded again after a reconnect and after a new conversion.
+
+### Settings
+
+`h1` "Settings", then "Settings are read-only here. To change one, open a terminal on your server, paste this command and press Enter. It opens the settings there. If your container has another name, use that in place of the first “shrinkray”." and `docker exec -it shrinkray shrinkray setup`.
+
+| Heading | Text | Source | State |
+|---|---|---|---|
+| Pause | You pause and resume in the same place. The film being converted is finished first, then ShrinkRay waits until you resume. | | fixed text |
+| Quality: at least 96 out of 100 | This is meant to look the same as the original. A lower number gives smaller films that may look worse. | `config.quality.target_vmaf` | sent |
+| Smallest saving worth it: 15% | If a film would save less than this, ShrinkRay leaves it alone. | `config.quality.min_saving_percent` | partly: always 15, also when another value is in force ([#908](https://github.com/bennischober/ShrinkRay/issues/908)); not typed in `api.ts` |
+| Your films are in /media | ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there. | `status.roots` (there can be several) | sent |
+| Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
+
+[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Same form, not drawn: the time window and the start of work after a restart (`config.app`, sent), the smallest file size (`config.eligibility.min_source_size_gb`, sent), and the output folder, the version, the data folder and the log's place (**missing**).
+
+### The access key
+
+Shown when the server answers 401, instead of the whole dashboard. Always dark, no navigation. `h1` "Enter your access key", "The key keeps other people on your network from seeing your films. This browser remembers it, so you only do this once.", the field "Access key", the button "Open the dashboard". Then "Don’t have the key?", "Type this in a terminal on your server. It prints the key. If you chose your own key when you set up ShrinkRay, use that one.", `docker exec shrinkray cat /data/token`.
+
+A key that is not accepted (not drawn): "This key was not accepted. Check that you copied all of it." under the field, tied to it with `aria-describedby`; the typed text stays.
+
+The key is kept in `localStorage` (`shrinkray.token`); nothing on this page comes from the API.
+
+## Left out on purpose
+
+- Charts over time, speed figures and server load: they answer none of the operator's questions.
+- Tick boxes in the list of originals.
+- A savings forecast for films that have not been tested: it would be invented.
+- A Jobs page, a queue to reorder, and any button that starts, stops or changes work.
+- Deleting originals, for now (see "Decided").
+- The database's path, memory use and the poll mode.
+
+## Filled in here
+
+The mockup leaves these open. Each has a default so that nobody waits; the maintainer changes one by changing this file.
+
+- **Theme**: follows the device (`prefers-color-scheme`). There is no switch, because none is drawn.
+- **Units**: 1 GB is 1,000,000,000 bytes, since the mockup goes from GB to TB at 1,000. The current dashboard shows GiB, and `shrinkray retained list` divides by 1,024³ and writes GB, so the numbers differ by about 7 % until [#803](https://github.com/bennischober/ShrinkRay/issues/803)'s "the words match" is settled.
+- **The sentences marked "not drawn"** in the tables above.
+- **Order**: which state, status line and filter wins when several fit.
+
+## The pictures
+
+390 px wide is a phone, 1280 px a computer. "Full" shows the whole page instead of the first screen.
+
+| File | Page | State | Theme |
+|---|---|---|---|
+| [`Main.png`](screens/Main.png) | Overview, computer | converting | light |
+| [`WorkingDark.png`](screens/WorkingDark.png) | Overview, computer | converting | dark |
+| [`WorkingPhone.png`](screens/WorkingPhone.png) | Overview, phone | converting | light |
+| [`WorkingPhoneFull.png`](screens/WorkingPhoneFull.png) | Overview, phone, full | converting | light |
+| [`Small.png`](screens/Small.png) | Overview, computer | converting, a collection of 14 | light |
+| [`SmallPhone.png`](screens/SmallPhone.png) | Overview, phone | converting, a collection of 14 | light |
+| [`AttentionComputer.png`](screens/AttentionComputer.png) | Overview, computer | converting, 2 errors | light |
+| [`AttentionPhone.png`](screens/AttentionPhone.png) | Overview, phone | converting, 2 errors | light |
+| [`AttentionPhoneFull.png`](screens/AttentionPhoneFull.png) | Overview, phone, full | converting, 2 errors | light |
+| [`AttentionDarkPhone.png`](screens/AttentionDarkPhone.png) | Overview, phone | converting, 2 errors | dark |
+| [`TroublePhone.png`](screens/TroublePhone.png) | Overview, phone | disk almost full (not a state of the server) | light |
+| [`FirstDayComputer.png`](screens/FirstDayComputer.png) | Overview, computer | first day | light |
+| [`FirstDayPhone.png`](screens/FirstDayPhone.png) | Overview, phone | first day | light |
+| [`DoneComputer.png`](screens/DoneComputer.png) | Overview, computer | all done | light |
+| [`DonePhone.png`](screens/DonePhone.png) | Overview, phone | all done | light |
+| [`PausedPhone.png`](screens/PausedPhone.png) | Overview, phone | paused | light |
+| [`LostPhone.png`](screens/LostPhone.png) | Overview, phone | no contact | light |
+| [`NoFilmsPhone.png`](screens/NoFilmsPhone.png) | Overview, phone | no films | light |
+| [`FindComputer.png`](screens/FindComputer.png) | Films, computer | search | light |
+| [`FindPhone.png`](screens/FindPhone.png) | Films, phone | search | light |
+| [`AllFilmsPhone.png`](screens/AllFilmsPhone.png) | Films, phone | all films | light |
+| [`FilmReplacedComputer.png`](screens/FilmReplacedComputer.png) | one film, computer | made smaller | light |
+| [`FilmReplacedPhone.png`](screens/FilmReplacedPhone.png) | one film, phone | made smaller | light |
+| [`FilmLeftAlonePhone.png`](screens/FilmLeftAlonePhone.png) | one film, phone | left alone after a test | light |
+| [`FilmFailedPhone.png`](screens/FilmFailedPhone.png) | one film, phone | failed | light |
+| [`FilmLongNamePhone.png`](screens/FilmLongNamePhone.png) | one film, phone | being copied, very long name | light |
+| [`OriginalsComputer.png`](screens/OriginalsComputer.png) | Originals, computer | 182 originals | light |
+| [`OriginalsPhone.png`](screens/OriginalsPhone.png) | Originals, phone | 182 originals | light |
+| [`OriginalsDarkPhone.png`](screens/OriginalsDarkPhone.png) | Originals, phone | 182 originals | dark |
+| [`ChangePhone.png`](screens/ChangePhone.png) | Settings, phone | | light |
+| [`KeyPhone.png`](screens/KeyPhone.png) | access key, phone | | always dark |

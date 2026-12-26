@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ShrinkRay dashboard</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+button,input,summary{font:inherit}
+button:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+</style>
+</helmet>
+<div ref="{{rootRef}}" style="--bg: {{c.bg}}; --soft: {{c.soft}}; --line: {{c.line}}; --ink: {{c.ink}}; --mut: {{c.mut}}; --fill: {{c.fill}}; --err: {{c.err}}; --mark: {{p.mark}}; --pbg: {{p.bg}}; --pink: {{p.ink}}; --pmut: {{p.mut}}; --pline: {{p.line}}; --hatch: repeating-linear-gradient(135deg, var(--fill) 0 5px, transparent 5px 10px); height: {{height}}; display: flex; flex-direction: {{shellDir}}; overflow: {{shellOverflow}}; background: var(--bg); color: var(--ink); font-family: 'Atkinson Hyperlegible Next', 'Atkinson Hyperlegible', Verdana, sans-serif; font-size: 17px; line-height: 1.45; font-variant-numeric: tabular-nums">
+
+<sc-if value="{{isKey}}" hint-placeholder-val="{{ false }}">
+<main style="flex: 1; overflow: auto; background: #141A20; color: #FFFFFF; display: flex; flex-direction: column; padding: 28px 24px; box-sizing: border-box">
+<div style="display: flex; align-items: center; gap: 14px; font-weight: 700; font-size: 22px"><svg aria-hidden="true" width="40" height="40" viewBox="128 128 768 768" style="flex: none; display: block"><path d="M208 240 456 512 208 784zM816 240 568 512 816 784z" fill="#FFB347"></path><path d="M512 144V880" stroke="#FFF1D9" stroke-width="32" stroke-linecap="round"></path></svg>ShrinkRay</div>
+<form onSubmit="{{openKey}}" style="margin: auto 0; width: 100%; max-width: 480px; align-self: center; display: flex; flex-direction: column; gap: 18px">
+<h1 style="margin: 0; font-size: 26px; line-height: 1.1; font-weight: 700; letter-spacing: -0.01em">Enter your access key</h1>
+<p style="margin: 0; color: #C5CACF">The key keeps other people on your network from seeing your films. This browser remembers it, so you only do this once.</p>
+<label style="display: flex; flex-direction: column; gap: 8px; font-weight: 600">Access key
+<input type="text" autocomplete="off" spellcheck="false" style="height: 52px; box-sizing: border-box; padding: 0 14px; border: 0; border-radius: 4px; background: #FFFFFF; color: #141A20; font-size: 18px; width: 100%"></label>
+<button type="submit" style="height: 52px; border: 0; border-radius: 4px; background: #FFB347; color: #141A20; font-weight: 700; cursor: pointer">Open the dashboard</button>
+<div style="border-top: 1px solid #66717B; padding-top: 18px; display: flex; flex-direction: column; gap: 10px">
+<div style="font-weight: 600">Don’t have the key?</div>
+<div style="color: #C5CACF">Type this in a terminal on your server. It prints the key. If you chose your own key when you set up ShrinkRay, use that one.</div>
+<div style="display: flex; align-items: center; gap: 10px; background: #0D1216; border-radius: 4px; padding: 6px 6px 6px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 16px">docker exec shrinkray cat /data/token</code><button type="button" onClick="{{copyKey}}" style="min-height: 44px; padding: 0 14px; border: 1px solid #66717B; border-radius: 4px; background: transparent; color: #FFFFFF; font-weight: 600; cursor: pointer">{{keyCopyLabel}}</button></div>
+</div>
+</form>
+</main>
+</sc-if>
+
+<sc-if value="{{notKey}}" hint-placeholder-val="{{ true }}">
+<sc-if value="{{wide}}" hint-placeholder-val="{{ true }}">
+<aside style="flex: none; width: 220px; box-sizing: border-box; background: {{sideBg}}; color: #FFFFFF; display: flex; flex-direction: column; overflow: auto">
+<div style="padding: 20px 20px 18px; display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 20px"><svg aria-hidden="true" width="30" height="30" viewBox="128 128 768 768" style="flex: none; display: block"><path d="M208 240 456 512 208 784zM816 240 568 512 816 784z" fill="#FFB347"></path><path d="M512 144V880" stroke="#FFF1D9" stroke-width="32" stroke-linecap="round"></path></svg>ShrinkRay</div>
+<nav aria-label="Main menu" style="display: flex; flex-direction: column">
+<sc-for list="{{nav}}" as="n" hint-placeholder-count="4"><button onClick="{{n.go}}" aria-current="{{n.cur}}" style="display: flex; align-items: center; gap: 14px; width: 100%; min-height: 48px; padding: 0 20px; border: 0; background: {{n.sideBg}}; color: {{n.sideInk}}; font-weight: {{n.weight}}; text-align: left; cursor: pointer; outline-offset: -4px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; color: {{n.iconInk}}"><path d="{{n.icon}}"></path></svg><span style="flex: 1">{{n.label}}</span><sc-if value="{{n.badge}}" hint-placeholder-val="{{ false }}"><span aria-label="{{n.badgeAria}}" style="min-width: 22px; box-sizing: border-box; padding: 1px 6px; border-radius: 4px; background: #C62828; color: #FFFFFF; font-size: 14px; font-weight: 700; text-align: center">{{n.badge}}</span></sc-if></button></sc-for>
+</nav>
+<sc-if value="{{sideStatus}}" hint-placeholder-val="{{ false }}"><div style="margin-top: auto; padding: 16px 20px 20px; font-size: 15px; line-height: 1.35; color: #C5CACF">{{sideStatus}}</div></sc-if>
+</aside>
+</sc-if>
+<div ref="{{colRef}}" style="display: {{colDisplay}}; flex-direction: column; flex: 1 1 0; min-width: 0; overflow: auto">
+<sc-if value="{{showHead}}" hint-placeholder-val="{{ true }}">
+<header style="box-sizing: border-box; flex: 0 0 auto; width: {{panelW}}; background: var(--pbg); color: var(--pink); border-bottom: 1px solid var(--line); padding: {{panelPad}}; display: flex; flex-direction: column; gap: {{panelGap}}; overflow: {{panelOverflow}}">
+<sc-if value="{{narrow}}" hint-placeholder-val="{{ false }}"><div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap"><span style="display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 19px"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 1024 1024" style="flex: none; display: block"><rect width="1024" height="1024" rx="240" fill="#141A20"></rect><path d="M208 240 456 512 208 784zM816 240 568 512 816 784z" fill="#FFB347"></path><path d="M512 144V880" stroke="#FFF1D9" stroke-width="32" stroke-linecap="round"></path></svg>ShrinkRay</span><span style="font-size: 15px; color: var(--pmut)">{{fresh}}</span></div></sc-if>
+
+<sc-if value="{{isOverview}}" hint-placeholder-val="{{ true }}">
+<sc-if value="{{hasHead}}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 10px; margin-top: {{headTop}}">
+<h1 style="margin: 0; font-size: {{h1Size}}; line-height: 1.04; font-weight: 700; letter-spacing: -0.01em; text-wrap: balance"><span aria-hidden="true" style="display: inline-block; width: 12px; height: 12px; margin-right: 10px; border-radius: 50%; background: var(--mark); vertical-align: 0.08em"></span>{{head}}</h1>
+<p style="margin: 0; font-size: 16px; line-height: 1.4; color: var(--pmut); max-width: 34em">{{sub}}</p>
+</div>
+</sc-if>
+<sc-if value="{{hasCur}}" hint-placeholder-val="{{ true }}">
+<section aria-label="Working on now" style="display: flex; flex-direction: column; gap: 10px; border-top: {{curRule}}; padding-top: {{curPad}}">
+<sc-if value="{{hasHead}}" hint-placeholder-val="{{ false }}"><div style="font-weight: 600; color: var(--pmut)">{{cur.verb}}</div></sc-if>
+<sc-if value="{{noHead}}" hint-placeholder-val="{{ true }}"><h1 style="margin: 0 0 12px; font-size: {{h1Size}}; line-height: 1.04; font-weight: 700; letter-spacing: -0.01em"><span aria-hidden="true" style="display: inline-block; width: 12px; height: 12px; margin-right: 10px; border-radius: 50%; background: var(--mark); vertical-align: 0.08em"></span>{{cur.verb}}</h1></sc-if>
+<button onClick="{{cur.open}}" title="{{cur.name}}" style="text-align: left; border: 0; background: none; color: inherit; padding: 0; min-height: 44px; cursor: pointer; min-width: 0"><span style="display: block; font-size: 18px; line-height: 1.3; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px">{{cur.head}}</span><span style="display: block; font-size: 15px; color: var(--pmut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{cur.tail}}</span></button>
+<sc-if value="{{cur.converting}}" hint-placeholder-val="{{ true }}">
+<div role="progressbar" aria-label="Converted so far" aria-valuemin="0" aria-valuemax="100" aria-valuenow="7" style="height: 14px; border-radius: 2px; background: var(--soft); border: 1.5px solid var(--ink); overflow: hidden"><div style="height: 14px; width: 7%; box-sizing: border-box; border-right: 1.5px solid var(--ink); background: var(--fill)"></div></div>
+</sc-if>
+<sc-if value="{{cur.testing}}" hint-placeholder-val="{{ false }}">
+<div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px" role="img" aria-label="3 of 5 short pieces tested"><div style="height: 17px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--fill)"></div><div style="height: 17px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--fill)"></div><div style="height: 17px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--fill)"></div><div style="height: 17px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--soft)"></div><div style="height: 17px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--soft)"></div></div>
+</sc-if>
+<div style="display: flex; justify-content: space-between; gap: 4px 16px; flex-wrap: wrap; font-weight: 600"><span>{{cur.done}}</span><span>{{cur.left}}</span></div>
+<p style="margin: 0; font-size: 15px; color: var(--pmut)">{{cur.pulse}}</p>
+<p style="margin: 0; font-size: 16px; color: var(--pmut)">{{cur.note}}</p>
+</section>
+</sc-if>
+<sc-if value="{{hasCmd}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--pline); padding-top: 16px">
+<div style="font-weight: 600">{{cmdLead}}</div>
+<div style="display: flex; align-items: center; gap: 10px; border: 1px solid var(--pline); border-radius: 4px; padding: 6px 6px 6px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 16px">{{cmdText}}</code><button onClick="{{cmdCopy}}" style="min-height: 44px; padding: 0 14px; border: 1px solid var(--pline); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{cmdLabel}}</button></div>
+</section>
+</sc-if>
+</sc-if>
+
+<sc-if value="{{compactHead}}" hint-placeholder-val="{{ false }}"><div style="font-size: {{compactSize}}; line-height: 1.15; font-weight: 700; letter-spacing: -0.01em">{{head}}</div></sc-if>
+</header>
+</sc-if>
+
+<main ref="{{mainRef}}" style="flex: {{mainFlex}}; min-width: 0; min-height: 0; overflow: {{mainOverflow}}; box-sizing: border-box; padding: {{mainPad}}">
+<div style="max-width: 760px; display: flex; flex-direction: column; gap: 40px">
+
+<sc-if value="{{isOverview}}" hint-placeholder-val="{{ true }}">
+<sc-if value="{{hasProblems}}" hint-placeholder-val="{{ false }}">
+<section aria-label="Errors" style="display: flex; flex-direction: column">
+<h2 style="margin: 0 0 12px; font-size: 20px; line-height: 1.2">{{errTitle}}</h2>
+<sc-for list="{{problems}}" as="q" hint-placeholder-count="2">
+<article style="padding: 16px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px">
+<h3 style="margin: 0; display: flex; gap: 10px; font-size: 17px; line-height: 1.3; font-weight: 700"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; margin-top: 1px"><path d="M12 3 2 20h20zM12 10v4M12 17v.01"></path></svg><span style="min-width: 0; overflow-wrap: anywhere">{{q.title}}</span></h3>
+<dl style="margin: 0; display: grid; grid-template-columns: {{ansCols}}; gap: 4px 16px; font-size: 16px"><dt style="font-weight: 700">Error</dt><dd style="margin: 0 0 6px">{{q.what}}</dd><dt style="font-weight: 700">File status</dt><dd style="margin: 0 0 6px">{{q.safe}}</dd><dt style="font-weight: 700">Action</dt><dd style="margin: 0">{{q.todo}}</dd></dl>
+<button onClick="{{q.go}}" style="align-self: flex-start; min-height: 44px; padding: 0 16px; border: 1.5px solid currentColor; border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{q.btn}}</button>
+</article>
+</sc-for>
+</section>
+</sc-if>
+
+<sc-if value="{{hasStale}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 14px">
+<h2 style="margin: 0; font-size: 20px; line-height: 1.2; letter-spacing: -0.01em">What to check</h2>
+<ol style="margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 10px"><li>Is your phone or computer on your home network?</li><li>Is the server switched on? Your other services on it should open too.</li><li>If both are fine, start ShrinkRay again in a terminal on the server.</li></ol>
+<p style="margin: 0; color: var(--mut)">Your films don’t depend on this page. An unfinished conversion never replaces a film.</p>
+</section>
+</sc-if>
+
+<sc-if value="{{hasFolder}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 14px">
+<h2 style="margin: 0; font-size: 20px; line-height: 1.2; letter-spacing: -0.01em">What to check</h2>
+<ol style="margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 10px"><li>Are your films really in <code>/media</code>? A different folder on the server may be connected under that name.</li><li>Is the disk with your films switched on and connected?</li><li>Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films.</li></ol>
+<p style="margin: 0; color: var(--mut)">ShrinkRay looks again every few minutes. Once it sees a film, this message disappears.</p>
+</section>
+</sc-if>
+
+<sc-if value="{{hasFirst}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 16px">
+<h2 style="margin: 0; font-size: 20px; line-height: 1.2; letter-spacing: -0.01em">No results yet</h2>
+<p style="margin: 0">ShrinkRay found {{total}} in all. It takes them one at a time: testing a film takes half an hour to two hours, converting it one hour to most of a day.</p>
+<ol style="list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column">
+<li style="display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 16px; padding: 12px 0; border-top: 1px solid var(--line)"><strong>Now</strong><span>Testing the first film</span></li>
+<li style="display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 16px; padding: 12px 0; border-top: 1px solid var(--line)"><strong>By tomorrow</strong><span>Probably the first smaller film</span></li>
+<li style="display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line)"><strong>About 7 weeks</strong><span>Every film looked at. This is a rough guess from typical times and gets better with each film.</span></li>
+</ol>
+<div style="display: flex; flex-direction: column; gap: 8px"><h3 style="margin: 8px 0 0; font-size: 19px">First estimate, for this one film</h3>
+<div style="position: relative; height: 34px; border: 1.5px solid var(--ink); box-sizing: border-box"><div style="position: absolute; left: 0; top: 0; bottom: 0; width: 37%; background: var(--hatch); border-right: 1.5px dashed var(--ink)"></div></div>
+<p style="margin: 0"><strong>27 GB now, estimated 10 GB.</strong> How much the whole collection can shrink is still unknown. An estimate appears here after the first few tests.</p></div>
+</section>
+</sc-if>
+
+<sc-if value="{{hasResult}}" hint-placeholder-val="{{ true }}">
+<section style="display: flex; flex-direction: column; gap: 16px">
+<h2 style="margin: 0; font-size: {{h2Size}}; line-height: 1.1; letter-spacing: -0.015em; font-weight: 700; text-wrap: balance">{{r.title}}</h2>
+<div style="display: flex; flex-direction: column; gap: 12px">
+<sc-for list="{{r.bars}}" as="b" hint-placeholder-count="3">
+<div style="display: flex; flex-direction: column; gap: 4px"><div style="display: flex; justify-content: space-between; gap: 12px; font-size: 16px"><span>{{b.label}}</span><strong>{{b.total}}</strong></div>
+<div style="display: flex; height: 30px" aria-hidden="true"><div style="width: {{b.a}}%; box-sizing: border-box; border: {{b.ab}}; border-right-width: {{b.ar}}; background: var(--fill)"></div><div style="width: {{b.o}}%; box-sizing: border-box; border: {{b.ob}}; background: var(--soft)"></div></div></div>
+</sc-for>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 15px; color: var(--mut)"><span style="display: inline-flex; align-items: center; gap: 8px"><span style="width: 16px; height: 12px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--fill)"></span>Smaller versions</span><span style="display: inline-flex; align-items: center; gap: 8px"><span style="width: 16px; height: 12px; box-sizing: border-box; border: 1.5px solid var(--ink); background: var(--soft)"></span>Originals</span></div>
+<p style="margin: 0; max-width: 62ch">{{r.honest}}</p>
+<button onClick="{{goOriginals}}" style="align-self: flex-start; min-height: 44px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{r.btn}}</button>
+</section>
+</sc-if>
+
+<sc-if value="{{hasNext}}" hint-placeholder-val="{{ true }}">
+<section style="display: flex; flex-direction: column; gap: 12px">
+<h2 style="margin: 0; font-size: 20px; line-height: 1.2; letter-spacing: -0.01em">{{t.title}}</h2>
+<div style="display: flex; height: 12px; background: var(--soft); border: 1.5px solid var(--ink)" role="img" aria-label="{{t.title}}"><div style="width: {{t.pct}}%; box-sizing: border-box; border-right: 1.5px solid var(--ink); background: var(--fill)"></div></div>
+<p style="margin: 0; max-width: 62ch">{{t.text}}</p>
+</section>
+</sc-if>
+
+<sc-for list="{{lists}}" as="l" hint-placeholder-count="2">
+<section style="display: flex; flex-direction: column; gap: 6px">
+<h2 style="margin: 0 0 4px; font-size: 20px; line-height: 1.2; letter-spacing: -0.01em">{{l.title}}</h2>
+<sc-for list="{{l.rows}}" as="f" hint-placeholder-count="3">
+<button onClick="{{f.open}}" title="{{f.name}}" style="display: block; width: 100%; text-align: left; border: 0; border-top: 1px solid var(--line); background: none; color: inherit; padding: 10px 0; cursor: pointer"><span style="display: flex; justify-content: space-between; gap: 16px; align-items: baseline"><span style="min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.head}}</span><span style="flex: none; font-weight: 500">{{f.sizeText}}</span></span><span style="display: block; font-size: 15px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.tail}}</span><span style="display: block; font-size: 16px; margin-top: 2px">{{f.line}}</span></button>
+</sc-for>
+<sc-if value="{{l.more}}" hint-placeholder-val="{{ true }}"><button onClick="{{l.go}}" style="align-self: flex-start; min-height: 44px; margin-top: 6px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{l.more}}</button></sc-if>
+</section>
+</sc-for>
+</sc-if>
+
+<sc-if value="{{isFilms}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 18px">
+<h1 style="margin: 0; font-size: 26px; line-height: 1.1; letter-spacing: -0.02em">Films</h1>
+<label style="display: flex; flex-direction: column; gap: 6px; font-weight: 600">Part of the file name
+<input type="search" value="{{query}}" onInput="{{onQuery}}" onChange="{{onQuery}}" autocomplete="off" spellcheck="false" style="height: 52px; width: 100%; box-sizing: border-box; padding: 0 14px; border: 1.5px solid var(--ink); border-radius: 4px; background: var(--bg); color: var(--ink); font-size: 18px"></label>
+<div role="group" aria-label="Show only" style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{filters}}" as="x" hint-placeholder-count="5"><button onClick="{{x.pick}}" aria-pressed="{{x.on}}" style="min-height: 44px; padding: 0 14px; border: 1.5px solid {{x.bd}}; border-radius: 4px; background: {{x.bg}}; color: {{x.fg}}; font-weight: 500; cursor: pointer">{{x.label}} {{x.n}}</button></sc-for>
+</div>
+<p aria-live="polite" style="margin: 0; color: var(--mut)">{{found}}</p>
+<div>
+<sc-for list="{{results}}" as="f" hint-placeholder-count="8">
+<button onClick="{{f.open}}" title="{{f.name}}" style="display: block; width: 100%; text-align: left; border: 0; border-top: 1px solid var(--line); background: none; color: inherit; padding: 10px 0; cursor: pointer"><span style="display: flex; justify-content: space-between; gap: 16px; align-items: baseline"><span style="min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.head}}</span><span style="flex: none; font-weight: 500">{{f.sizeText}}</span></span><span style="display: block; font-size: 15px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.tail}}</span><span style="display: block; font-size: 16px; margin-top: 2px">{{f.line}}</span></button>
+</sc-for>
+</div>
+<sc-if value="{{moreResults}}" hint-placeholder-val="{{ true }}"><button onClick="{{showMore}}" style="align-self: flex-start; min-height: 44px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">Show 30 more</button></sc-if>
+</section>
+</sc-if>
+
+<sc-if value="{{isFilm}}" hint-placeholder-val="{{ false }}">
+<article style="display: flex; flex-direction: column; gap: 28px">
+<div style="display: flex; flex-direction: column; gap: 8px">
+<button onClick="{{goFilms}}" style="align-self: flex-start; min-height: 44px; border: 0; background: none; color: inherit; padding: 0; font-weight: 600; text-decoration: underline; text-underline-offset: 4px; cursor: pointer">All films</button>
+<h1 style="margin: 0; font-size: 26px; line-height: 1.15; letter-spacing: -0.02em; overflow-wrap: anywhere">{{d.head}}</h1>
+<p style="margin: 0; color: var(--mut); overflow-wrap: anywhere">{{d.tail}}</p>
+</div>
+<div style="background: {{d.boxBg}}; color: {{d.boxInk}}; padding: 18px 20px; display: flex; flex-direction: column; gap: 6px"><h2 style="margin: 0; display: flex; gap: 10px; font-size: 19px; line-height: 1.25"><sc-if value="{{d.answers}}" hint-placeholder-val="{{ false }}"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; margin-top: 2px"><path d="M12 3 2 20h20zM12 10v4M12 17v.01"></path></svg></sc-if><span>{{d.title}}</span></h2><p style="margin: 0; max-width: 60ch">{{d.why}}</p></div>
+<sc-if value="{{d.answers}}" hint-placeholder-val="{{ false }}">
+<dl style="margin: 0; display: grid; grid-template-columns: {{ansCols}}; gap: 6px 16px"><dt style="font-weight: 700">File status</dt><dd style="margin: 0 0 8px">{{d.safe}}</dd><dt style="font-weight: 700">Action</dt><dd style="margin: 0">{{d.todo}}</dd></dl>
+</sc-if>
+<sc-if value="{{d.bars}}" hint-placeholder-val="{{ true }}">
+<section aria-label="Size" style="display: flex; flex-direction: column; gap: 12px">
+<sc-for list="{{d.bars}}" as="b" hint-placeholder-count="2">
+<div style="display: flex; flex-direction: column; gap: 4px"><div style="display: flex; justify-content: space-between; gap: 12px"><span>{{b.label}}</span><strong>{{b.total}}</strong></div><div aria-hidden="true" style="height: 26px; box-sizing: border-box; width: {{b.w}}%; border: {{b.border}}; background: {{b.bg}}"></div></div>
+</sc-for>
+</section>
+</sc-if>
+<sc-if value="{{d.score}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 10px">
+<h2 style="margin: 0; font-size: 20px; letter-spacing: -0.01em">Quality: {{d.score}} out of 100</h2>
+<div aria-hidden="true" style="position: relative; height: 16px; background: var(--soft); border: 1.5px solid var(--ink)"><div style="position: absolute; left: 0; top: 0; bottom: 0; width: {{d.score}}%; box-sizing: border-box; border-right: 1.5px solid var(--ink); background: var(--fill)"></div></div>
+<p style="margin: 0; max-width: 62ch">ShrinkRay compared the new version with the original. 100 would be an exact copy. It aims for at least 96, which is meant to look the same to you.</p>
+</section>
+<section style="display: flex; flex-direction: column; gap: 10px">
+<h2 style="margin: 0; font-size: 20px; letter-spacing: -0.01em">{{d.origTitle}}</h2>
+<p style="margin: 0; max-width: 62ch">{{d.origText}}</p>
+<sc-for list="{{d.cmds}}" as="k" hint-placeholder-count="2">
+<div style="display: flex; flex-direction: column; gap: 6px"><span>{{k.lead}}</span><div style="display: flex; align-items: center; gap: 10px; background: var(--soft); border-radius: 4px; padding: 8px 8px 8px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 15px">{{k.text}}</code><button onClick="{{k.copy}}" style="flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{k.label}}</button></div></div>
+</sc-for>
+<sc-if value="{{d.canDelete}}" hint-placeholder-val="{{ false }}"><button disabled="{{delOff}}" onClick="{{d.ask}}" style="align-self: flex-start; min-height: 44px; margin-top: 6px; padding: 0 16px; border: {{delBorder}}; border-radius: 4px; background: transparent; color: {{delInk}}; font-weight: 600; cursor: {{delCursor}}">{{d.delLabel}}</button><sc-if value="{{delOff}}" hint-placeholder-val="{{ true }}"><p style="margin: 0; max-width: 62ch; color: var(--mut)">{{delNote}}</p></sc-if></sc-if>
+<sc-if value="{{d.asking}}" hint-placeholder-val="{{ false }}"><div role="group" aria-label="Confirm deletion" style="margin-top: 6px; display: flex; flex-direction: column; gap: 10px"><p role="alert" style="margin: 0; max-width: 62ch">{{d.delText}}</p><div style="display: flex; flex-wrap: wrap; gap: 8px"><button onClick="{{d.del}}" style="min-height: 44px; padding: 0 16px; border: 1.5px solid var(--err); border-radius: 4px; background: var(--err); color: var(--bg); font-weight: 600; cursor: pointer">Delete permanently</button><button onClick="{{cancelAsk}}" style="min-height: 44px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">Cancel</button></div></div></sc-if>
+</section>
+</sc-if>
+<section style="display: flex; flex-direction: column; gap: 8px">
+<h2 style="margin: 0; font-size: 20px; letter-spacing: -0.01em">History</h2>
+<ol style="list-style: none; margin: 0; padding: 0">
+<sc-for list="{{d.steps}}" as="s" hint-placeholder-count="4"><li style="display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 16px; padding: 10px 0; border-top: 1px solid var(--line)"><span style="color: var(--mut)">{{s.t}}</span><span>{{s.x}}</span></li></sc-for>
+</ol>
+</section>
+<details style="border-top: 1px solid var(--line); padding-top: 6px"><summary style="min-height: 44px; line-height: 44px; cursor: pointer; font-weight: 600">Technical details</summary>
+<dl style="margin: 0; display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 6px 16px; font-size: 16px"><sc-for list="{{d.tech}}" as="s" hint-placeholder-count="4"><dt style="color: var(--mut)">{{s.t}}</dt><dd style="margin: 0; overflow-wrap: anywhere">{{s.x}}</dd></sc-for></dl></details>
+</article>
+</sc-if>
+
+<sc-if value="{{isOriginals}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 18px">
+<h1 style="margin: 0; font-size: 26px; line-height: 1.08; letter-spacing: -0.02em; text-wrap: balance">{{o.title}}</h1>
+<p style="margin: 0; max-width: 62ch">Each one belongs to a film that already has a smaller version. Watch a few minutes of the new version first: once you delete an original, you can’t go back to it.</p>
+<div style="background: var(--soft); padding: 18px 20px; display: flex; flex-direction: column; gap: 10px">
+<sc-if value="{{o.has}}" hint-placeholder-val="{{ true }}">
+<h2 style="margin: 0; font-size: 20px">Delete all originals</h2>
+<p role="status" style="margin: 0">{{o.allText}}</p>
+<sc-if value="{{o.idle}}" hint-placeholder-val="{{ true }}"><button disabled="{{delOff}}" onClick="{{o.ask}}" style="align-self: flex-start; min-height: 44px; margin-bottom: 8px; padding: 0 16px; border: {{delBorder}}; border-radius: 4px; background: var(--bg); color: {{delInk}}; font-weight: 600; cursor: {{delCursor}}">{{o.allLabel}}</button></sc-if>
+<sc-if value="{{o.asking}}" hint-placeholder-val="{{ false }}"><div role="group" aria-label="Confirm deletion" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px"><button onClick="{{o.del}}" style="min-height: 44px; padding: 0 16px; border: 1.5px solid var(--err); border-radius: 4px; background: var(--err); color: var(--bg); font-weight: 600; cursor: pointer">Delete permanently</button><button onClick="{{cancelAsk}}" style="min-height: 44px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">Cancel</button></div></sc-if>
+</sc-if>
+<p style="margin: 0">Each original sits beside its film and has <strong>.shrinkray-original</strong> at the end of its name. This lists all of them in a terminal and deletes nothing:</p>
+<div style="display: flex; align-items: center; gap: 10px; background: var(--bg); border-radius: 4px; padding: 8px 8px 8px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 15px">{{o.cmd}}</code><button onClick="{{o.copy}}" style="flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{o.label}}</button></div>
+</div>
+<div role="group" aria-label="Order" style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{o.sorts}}" as="x" hint-placeholder-count="2"><button onClick="{{x.pick}}" aria-pressed="{{x.on}}" style="min-height: 44px; padding: 0 14px; border: 1.5px solid {{x.bd}}; border-radius: 4px; background: {{x.bg}}; color: {{x.fg}}; font-weight: 500; cursor: pointer">{{x.label}}</button></sc-for>
+</div>
+<div>
+<sc-for list="{{o.rows}}" as="f" hint-placeholder-count="8">
+<div style="border-top: 1px solid var(--line); padding: 12px 0; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center"><div style="flex: 1 1 260px; min-width: 0"><div style="display: flex; justify-content: space-between; gap: 16px"><span style="min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.head}}</span><strong style="flex: none">{{f.gb}}</strong></div><div title="{{f.path}}" style="font-size: 15px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.tail}}</div><div style="font-size: 16px; margin-top: 2px">{{f.info}}</div></div><button onClick="{{f.copy}}" aria-label="{{f.copyAria}}" style="flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{f.label}}</button><sc-if value="{{f.idle}}" hint-placeholder-val="{{ true }}"><button disabled="{{delOff}}" onClick="{{f.ask}}" aria-label="{{f.delAria}}" style="flex: none; min-height: 44px; padding: 0 14px; border: {{delBorder}}; border-radius: 4px; background: transparent; color: {{delInk}}; font-weight: 600; cursor: {{delCursor}}">Delete</button></sc-if><sc-if value="{{f.asking}}" hint-placeholder-val="{{ false }}"><div role="group" aria-label="Confirm deletion" style="flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 8px; align-items: center"><span role="alert" style="flex: 1 1 260px">{{f.delText}}</span><button onClick="{{f.del}}" style="min-height: 44px; padding: 0 14px; border: 1px solid var(--err); border-radius: 4px; background: var(--err); color: var(--bg); font-weight: 600; cursor: pointer">Delete permanently</button><button onClick="{{cancelAsk}}" style="min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">Cancel</button></div></sc-if></div>
+</sc-for>
+</div>
+<sc-if value="{{o.more}}" hint-placeholder-val="{{ true }}"><button onClick="{{showMore}}" style="align-self: flex-start; min-height: 44px; padding: 0 16px; border: 1.5px solid var(--ink); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">Show 30 more</button></sc-if>
+</section>
+</sc-if>
+
+<sc-if value="{{isSettings}}" hint-placeholder-val="{{ false }}">
+<section style="display: flex; flex-direction: column; gap: 18px">
+<h1 style="margin: 0; font-size: 26px; line-height: 1.08; letter-spacing: -0.02em">Settings</h1>
+<p style="margin: 0; max-width: 62ch">Settings are read-only here. To change one, open a terminal on your server, paste this command and press Enter. It opens the settings there. If your container has another name, use that in place of the first “shrinkray”.</p>
+<div style="display: flex; align-items: center; gap: 10px; background: var(--soft); border-radius: 4px; padding: 8px 8px 8px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 15px">docker exec -it shrinkray shrinkray setup</code><button onClick="{{copySetup}}" style="flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{setupLabel}}</button></div>
+<div>
+<sc-for list="{{settings}}" as="s" hint-placeholder-count="5">
+<div style="border-top: 1px solid var(--line); padding: 18px 0; display: flex; flex-direction: column; gap: 8px"><h2 style="margin: 0; font-size: 20px; line-height: 1.25">{{s.title}}</h2><p style="margin: 0; max-width: 62ch">{{s.text}}</p><sc-if value="{{s.hasCmd}}" hint-placeholder-val="{{ false }}"><div style="display: flex; align-items: center; gap: 10px; background: var(--soft); border-radius: 4px; padding: 8px 8px 8px 14px"><code style="flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 15px">{{s.cmd}}</code><button onClick="{{s.copy}}" style="flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--mut); border-radius: 4px; background: transparent; color: inherit; font-weight: 600; cursor: pointer">{{s.label}}</button></div></sc-if></div>
+</sc-for>
+</div>
+</section>
+</sc-if>
+
+</div>
+</main>
+</div>
+
+<sc-if value="{{narrow}}" hint-placeholder-val="{{ false }}">
+<nav aria-label="Pages" style="flex: none; position: sticky; bottom: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line); background: var(--bg)">
+<sc-for list="{{nav}}" as="n" hint-placeholder-count="4"><button onClick="{{n.go}}" aria-current="{{n.cur}}" style="border: 0; border-top: 3px solid {{n.bar}}; background: none; color: inherit; padding: 0 2px; min-height: 54px; font-size: 15px; font-weight: {{n.weight}}; cursor: pointer">{{n.label}}</button></sc-for>
+</nav>
+</sc-if>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"situation":{"editor":"enum","options":["working","attention","trouble","firstday","done","paused","lost","nofilms"],"default":"working","section":"State"},"films":{"editor":"enum","options":["3000","14"],"default":"3000","section":"State"},"dark":{"editor":"boolean","default":false,"section":"State"},"view":{"editor":"enum","options":["overview","films","film","originals","settings","key"],"default":"overview","section":"State"},"film":{"editor":null},"deleting":{"editor":"boolean","default":false,"section":"State"},"search":{"editor":null},"phone":{"editor":null},"tall":{"editor":null},"$preview":{"width":1280,"height":832}}'>
+const NAMED = {
+  harbour: ['Harbour Lights (2014) - Bluray-2160p h265 DTS-HD MA [EN].mkv', 42],
+  night: ['Night Train North (2009) - Bluray-1080p h264 DTS [EN+DE].mkv', 27],
+  quiet: ['The Quiet Valley (2021) - WEBDL-1080p x265 EAC3 [EN].mkv', 4],
+  glass: ['Glass Mountain (2023) - WEBDL-2160p h265 EAC3 Atmos [EN].mp4', 28],
+  second: ['Second Winter (2004) - Bluray-2160p h265 AAC [EN].mkv', 29],
+  paper: ['Paper Moons (2023) - Remux-2160p h265 TrueHD Atmos [EN+ES+FR+PT+AR+HR+CS+NL+DA+DE+EL+FI+HI+HU+IT+JA+KO+NO+PL+RO+RU+SV+UK+TR+ZH].mkv', 70],
+  copper: ['Copper Sky (2016) - Bluray-1080p h264 DTS-HD MA [EN].mkv', 31],
+  low: ['Low Tide (2011) - Bluray-1080p h264 AC3 [EN+FR].mkv', 18],
+  marrow: ['Marrow Street (1999) - Bluray-1080p h264 DTS [EN].mkv', 24],
+  keeper: ['The Clockmaker of Aldermere (1987) - Bluray-1080p h264 FLAC [EN].mkv', 22],
+  ferry: ['Old Ferry Road (1962) - DVD-576p mpeg2 AC3 [EN].mkv', 5],
+  orchard: ['Winter Orchard (2022) - WEBDL-1080p AV1 EAC3 [EN].mkv', 3],
+  minutes: ['Five Minutes to Tide (2019) - WEBDL-1080p h264 AAC [EN].mkv', 0.4],
+  ember: ['Ember and Ash (2018) - Bluray-1080p h264 DTS [EN].mkv', 25],
+  salt: ['Saltwater Road (1998) - Bluray-1080p h264 AC3 [EN].mkv', 19]
+};
+const A = 'Silent,Amber,Northern,Broken,Hidden,Distant,Paper,Hollow,Golden,Frozen,Crooked,Velvet,Burning,Lonely,Scarlet,Winter,Summer,Borrowed,Faded,Gentle,Iron,Midnight,Narrow,Open,Painted,Restless,Rising,Sleeping,Stolen,Tangled,Quiet,Wandering,White,Yellow,Ashen,Blue,Bitter,Clear,Copper,Early,Eastern,Empty,Endless,Fallen,Foreign,Green,Grey,Heavy,Honest,Last,Little,Lost,Patient,Pale,Second,Salt,Secret,Slow,Southern,Wild'.split(',');
+const B = 'Harbour,Orchard,River,Station,Letters,Garden,Mountain,Island,Bridge,Lantern,Window,Forest,Meadow,Coast,Road,Valley,Tower,Cellar,Mirror,Compass,Ferry,Ledger,Morning,Evening,Signal,Shore,Stairs,Summit,Tide,Village,Violin,Voyage,Water,Weather,Wheel,Witness,Archive,Attic,Bakery,Canal,Chapel,Circus,Corridor,Desert,Echo,Field,Glacier,Hotel,Kitchen,Lighthouse,Market,Museum,Ocean,Parade,Quarry,Railway,Sparrow,Theatre,Vineyard,Workshop'.split(',');
+const T = ['Bluray-1080p h264 DTS [EN].mkv', 'WEBDL-1080p h264 EAC3 [EN+DE].mkv', 'Bluray-2160p h265 TrueHD Atmos [EN].mkv', 'Bluray-1080p h264 DTS-HD MA [EN+FR+ES].mkv', 'WEBDL-1080p x265 AAC [DE].mkv'];
+const WHY = {
+  gain: ['It would not get enough smaller', 'ShrinkRay only replaces a film when that saves at least 15%.'],
+  look: ['It can’t get smaller without visibly losing quality', 'Every smaller size it tried looked different from the original.'],
+  hdr: ['It is an HDR film, which ShrinkRay can’t handle yet', 'HDR stores extra brightness and colour. Converting it now could spoil the picture.'],
+  res: ['Its resolution is below Full HD, so there is too little to gain', 'Films like this are small already.'],
+  old: ['It uses an old video format that ShrinkRay doesn’t convert', 'It stays exactly as it is.'],
+  modern: ['It is already in the modern format that ShrinkRay produces', 'Converting it again would gain nothing.'],
+  short: ['It is too short', 'There is too little to gain from a few minutes of video.']
+};
+const amt = (gb) => gb >= 1000 ? (gb / 1000).toFixed(1) + '\u00a0TB' : (gb < 1 ? gb.toFixed(1) : Math.round(gb)) + '\u00a0GB';
+const num = (n) => n.toLocaleString('en-GB');
+const DAY = 864e5, NOW = Date.UTC(2026, 11, 26, 10, 9);
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const date = (d) => { const x = new Date(NOW - d * DAY); return x.getUTCDate() + ' ' + MON[x.getUTCMonth()]; };
+const ago = (d) => d < 1 ? 'today' : d < 2 ? 'yesterday' : 'on ' + date(d);
+
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { view: p.view || 'overview', film: p.film || 'night', q: p.search || '', filter: 'all', sort: 'big', shown: 30, copied: '', ask: '', phone: !!p.phone, tick: 0 };
+    this.rootRef = (el) => { this.root = el; };
+    this.mainRef = (el) => { this.main = el; };
+    this.colRef = (el) => { this.col = el; };
+  }
+  componentDidMount() {
+    this.measure = () => { if (this.root && this.root.offsetWidth) { const phone = this.root.offsetWidth < 760; if (phone !== this.state.phone) this.setState({ phone }); } };
+    this.measure();
+    if (window.ResizeObserver && this.root) { this.ro = new ResizeObserver(this.measure); this.ro.observe(this.root); }
+    this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.run = () => { clearInterval(this.iv); if (!this.mq.matches) this.iv = setInterval(() => this.setState((s) => ({ tick: s.tick + 1 })), 4000); };
+    this.run();
+    if (this.mq.addEventListener) this.mq.addEventListener('change', this.run);
+  }
+  componentWillUnmount() { clearInterval(this.iv); if (this.ro) this.ro.disconnect(); if (this.mq && this.mq.removeEventListener) this.mq.removeEventListener('change', this.run); }
+  componentDidUpdate(prev) { if (prev.view !== this.props.view && this.props.view) this.setState({ view: this.props.view }); }
+  delOn() { return this.props.deleting === true || this.props.deleting === 'true'; }
+  go(view, extra) { this.setState({ view, shown: 30, ask: '', ...(extra || {}) }); if (this.main) this.main.scrollTop = 0; if (this.col) this.col.scrollTop = 0; }
+  copy(id, text) { return () => { try { const w = navigator.clipboard && navigator.clipboard.writeText(text); if (w && w.catch) w.catch(() => {}); } catch (e) {} this.setState({ copied: id }); }; }
+  ask(id) { return () => this.setState({ ask: id }); }
+  del(list) { return () => { list.forEach((f) => { f.kept = false; f.gone = true; }); this.setState({ ask: '' }); }; }
+  lab(id, t) { return this.state.copied === id ? 'Copied' : (t || 'Copy'); }
+
+  collection(sit, big) {
+    const key = sit + big;
+    if (this.key === key) return this.data;
+    const out = [], add = (id, st, o) => out.push({ id, name: NAMED[id][0], size: NAMED[id][1], st, days: 0, ...o });
+    const first = sit === 'firstday', done = sit === 'done', bad = sit === 'attention';
+    if (first) {
+      add('night', 'test', { est: 10 });
+      ['harbour', 'copper', 'low', 'marrow'].forEach((k) => add(k, 'wait', {}));
+    } else {
+      if (done) add('harbour', 'rep', { now: 6, score: 96.2, days: 3, kept: true });
+      else add('harbour', sit === 'trouble' || sit === 'paused' ? 'wait' : 'conv', { est: 6 });
+      if (bad) { add('second', 'fail', { days: 0.4 }); add('salt', 'miss', { days: 0.3 }); }
+      add('night', 'rep', { now: 10, score: 96.1, days: 1, kept: true });
+      add('quiet', 'alone', { why: 'gain', est: 3.7, days: 2.1 });
+      add('glass', 'alone', { why: 'hdr', days: 2.2 });
+      add('copper', 'rep', { now: 12, score: 96.4, days: 2.3, kept: true });
+      add('low', 'rep', { now: 7, score: 96.3, days: 3.1, kept: true });
+      add('ferry', 'alone', { why: 'old', days: 3.2 });
+      add('marrow', 'rep', { now: 11, score: 96, days: 4, kept: true });
+      add('orchard', 'alone', { why: 'modern', days: 4.1 });
+      add('keeper', 'rep', { now: 9, score: 96.2, days: 5.2, kept: true });
+      add('minutes', 'alone', { why: 'short', days: 5.3 });
+      if (done) { add('paper', 'alone', { why: 'hdr', days: 4.2 }); add('second', 'rep', { now: 12, score: 96.1, days: 4.6, kept: true }); add('ember', 'rep', { now: 10, score: 96.5, days: 3.6, kept: true }); }
+      else { add('ember', 'wait', { seen: '09:12' }); add('paper', 'copy', { seen: '10:04' }); if (!bad) add('second', 'wait', {}); }
+    }
+    if (done) out.forEach((f) => { if (f.id !== 'harbour') f.days += 3; });
+    if (big) {
+      const total = first || done ? 412 : 3000;
+      let rep = first ? 0 : (done ? 159 : 214) - out.filter((f) => f.st === 'rep').length;
+      let alone = first ? 0 : (done ? 253 : 341) - out.filter((f) => f.st === 'alone').length;
+      let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      const wh = ['gain', 'hdr', 'res', 'gain', 'modern', 'look', 'gain'];
+      const span = done ? 50 : 68, n0 = rep + alone; let i = 0;
+      while (out.length < total) {
+        const k = (i * 1601 + 811) % 3600, a = A[k % 60], b = B[Math.floor(k / 60)];
+        const name = (i % 4 === 0 ? 'The ' : '') + a + ' ' + b + ' (' + (1948 + (i * 37) % 78) + ') - ' + T[(i * 3) % 5];
+        const f = { id: 'f' + i, name, size: Math.round(8 + rnd() * 34), st: 'wait', days: 0 };
+        if (rep + alone > 0) {
+          f.days = 6 + (i / n0) * (span - 7);
+          if ((i % 13 < 5 && rep > 0) || alone === 0) { rep--; f.st = 'rep'; f.now = Math.max(3, Math.round(f.size * (0.28 + rnd() * 0.2))); f.score = +(96 + rnd() * 0.9).toFixed(1); f.kept = f.days < span * 0.84; }
+          else { alone--; f.st = 'alone'; f.why = wh[i % 7]; if (f.why !== 'hdr') f.size = Math.round(2 + rnd() * 9); if (f.why === 'gain') f.est = +(f.size * 0.92).toFixed(1); }
+        }
+        out.push(f); i++;
+      }
+    }
+    out.forEach((f) => { const j = f.name.indexOf(' - '); f.head = j > 0 ? f.name.slice(0, j) : f.name; f.tail = j > 0 ? f.name.slice(j + 3) : ''; f.path = '/media/' + f.name + '.shrinkray-original'; });
+    this.key = key; this.data = out; return out;
+  }
+  row(f) {
+    const line = { rep: 'Made smaller ' + ago(f.days) + ', from ' + amt(f.size) + ' to ' + amt(f.now), alone: 'Left alone. ' + (WHY[f.why] || [''])[0] + '.', wait: f.seen ? 'Seen today at ' + f.seen + ', waiting to be tested' : 'Waiting to be tested', conv: 'Being converted, 7% done', test: 'Being tested', copy: 'Seen today at ' + f.seen + ', still being copied. Its turn comes once the copy is complete.', fail: 'Conversion failed: read error', miss: 'File missing' }[f.st];
+    const sizeText = amt(f.st === 'rep' ? f.now : f.size);
+    return { name: f.name, head: f.head, tail: f.tail, line, sizeText, open: () => this.go('film', { film: f.id }) };
+  }
+  detail(f) {
+    const solid = 'var(--fill)', hatch = 'var(--hatch)', dash = '1.5px dashed var(--ink)', box = '1.5px solid var(--ink)';
+    const est = (w, label) => ({ label, total: 'about ' + (w < 10 && w % 1 ? w.toFixed(1) + ' GB' : amt(w)) + ', estimated', w: w / f.size * 100, bg: hatch, border: dash });
+    const orig = (label) => ({ label, total: amt(f.size), w: 100, bg: 'var(--soft)', border: box });
+    const d = { head: f.head, tail: f.tail, boxBg: 'var(--soft)', boxInk: 'var(--ink)', bars: null, score: null, answers: false, cmds: [], steps: [], tech: [{ t: 'File', x: '/media/' + f.name }] };
+    const day = date(f.days), prev = day;
+    if (f.st === 'rep') {
+      const pc = Math.round((1 - f.now / f.size) * 100), live = '/media/' + f.name;
+      d.title = pc + '% smaller, replaced ' + ago(f.days); d.why = 'The smaller version has taken the original’s place under the same name.';
+      d.bars = [orig('Original'), { label: 'Now', total: amt(f.now), w: f.now / f.size * 100, bg: solid, border: box }];
+      d.score = f.score.toFixed(1);
+      d.origTitle = f.kept ? 'Your original is still there' : f.gone ? 'Original deleted' : 'The original is no longer there';
+      d.origText = f.kept ? 'It takes up ' + amt(f.size) + ' beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay converts the film again after its next restart.' : f.gone ? amt(f.size) + ' freed. The film can no longer be restored to its original version.' : 'It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back.';
+      if (f.kept) { const cmd = 'docker exec shrinkray mv "' + f.path + '" "' + live + '"'; d.cmds = [{ lead: 'Where it is', text: f.path, copy: this.copy('p' + f.id, f.path), label: this.lab('p' + f.id) }, { lead: 'Bring it back', text: cmd, copy: this.copy('r' + f.id, cmd), label: this.lab('r' + f.id) }]; }
+      d.steps = [{ t: prev + ', 09:20', x: 'Checked. Worth trying.' }, { t: prev + ', 09:21', x: 'Tested short pieces for 54 minutes. The best size saved about ' + pc + '%.' }, { t: prev + ', 10:15', x: 'Converted the whole film in 6 hours 10 minutes.' }, { t: day + ', 16:31', x: 'Compared with the original: ' + d.score + ' out of 100.' }, { t: day + ', 16:32', x: 'Took the original’s place. The original was kept.' }];
+      if (f.gone) d.steps.push({ t: 'Today', x: 'Original deleted. ' + amt(f.size) + ' freed.' });
+      d.asking = f.kept && this.state.ask === f.id; d.canDelete = f.kept && !d.asking; d.ask = this.ask(f.id); d.del = this.del([f]);
+      d.delLabel = 'Delete original (' + amt(f.size) + ')'; d.delText = 'Delete the original? This frees ' + amt(f.size) + ' and can’t be undone. The smaller version stays.';
+      d.tech.push({ t: 'New format', x: 'AV1' }, { t: 'VMAF', x: d.score + ' (target 96)' }, { t: 'CRF', x: '27' }, { t: 'Probes', x: '5' });
+    } else if (f.st === 'alone') {
+      d.title = 'Left alone. ' + WHY[f.why][0] + '.'; d.why = WHY[f.why][1] + ' The film is unchanged and there is nothing to do.';
+      if (f.est) { d.bars = [orig('Now'), est(f.est, 'Smallest size that still looked the same')]; d.why = 'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%. The film is unchanged and there is nothing to do.'; }
+      d.steps = [{ t: day + ', 18:02', x: 'Checked.' + (f.est || f.why === 'look' ? ' Worth trying.' : '') }];
+      if (f.est || f.why === 'look') d.steps.push({ t: day + ', 18:03', x: 'Tested short pieces for 38 minutes.' });
+      d.steps.push({ t: day + (f.est ? ', 18:41' : ', 18:03'), x: 'Decided to leave it alone. ShrinkRay looks at it again only if the file or a setting changes.' });
+      d.tech.push({ t: 'Skip reason', x: f.why });
+    } else if (f.st === 'fail') {
+      d.answers = true;
+      d.title = 'Conversion failed: read error'; d.why = 'The file could not be read past 1:31:07 of 1:52:40. The incomplete output was discarded.';
+      d.safe = 'Original unchanged, ' + amt(f.size) + '.';
+      d.todo = 'Check playback from 1:31:07. If the file is damaged, replace it. ShrinkRay retries when the file changes.';
+      d.steps = [{ t: '25 Dec, 22:40', x: 'Checked. Worth trying.' }, { t: '25 Dec, 22:41', x: 'Tested short pieces for 1 hour 12 minutes. Conversion looked worthwhile.' }, { t: '25 Dec, 23:53', x: 'Started converting.' }, { t: '26 Dec, 00:35', x: 'Conversion failed: read error at 1:31:07. Original unchanged.' }];
+      d.tech.push({ t: 'Stopped at', x: '1:31:07 of 1:52:40' }, { t: 'Message', x: 'Invalid data found when processing input' });
+    } else if (f.st === 'miss') {
+      d.answers = true; d.title = 'File missing'; d.why = 'File not found in /media since 26 Dec, 03:10.';
+      d.safe = 'Unknown. The file was moved, renamed or deleted outside ShrinkRay.'; d.todo = 'If this was not intended, locate or restore the file on the server.';
+      d.steps = [{ t: '2 Nov, 18:20', x: 'Noticed. Waiting to be tested.' }, { t: '26 Dec, 03:10', x: 'File not found.' }];
+    } else {
+      const conv = f.st === 'conv', test = f.st === 'test';
+      d.title = conv ? 'Being converted, 7% done' : test ? 'Being tested' : f.st === 'copy' ? 'Still being copied' : 'Waiting to be tested';
+      d.why = conv ? 'About 7 hours left, until around 17:00. The film stays as it is until the new version is finished and checked.' : test ? 'ShrinkRay is looking for the smallest size that still looks the same. It may still decide to leave the film alone.' : f.st === 'copy' ? 'The file is still growing. ShrinkRay waits until the copy is complete.' : 'Its turn will come. Whether it can get smaller is unknown until it has been tested.';
+      if (conv || test) d.bars = [orig('Now'), est(f.est, 'After conversion')];
+      d.steps = conv ? [{ t: 'Today, 08:02', x: 'Checked. Worth trying.' }, { t: 'Today, 08:03', x: 'Tested short pieces for 1 hour 31 minutes.' }, { t: 'Today, 09:34', x: 'Started converting.' }] : [{ t: f.seen ? 'Today, ' + f.seen : '19 Oct, 20:15', x: 'Noticed in the folder.' }];
+    }
+    return d;
+  }
+
+  renderVals() {
+    const S = this.state, P = this.props, delOn = this.delOn(), sit = P.situation || 'working', big = String(P.films || '3000') !== '14', dark = P.dark === true || P.dark === 'true', phone = S.phone;
+    const films = this.collection(sit, big), by = (s) => films.filter((f) => f.st === s);
+    const rep = by('rep'), alone = by('alone'), waiting = films.filter((f) => f.st === 'wait' || f.st === 'copy'), kept = rep.filter((f) => f.kept), needs = films.filter((f) => f.st === 'fail' || f.st === 'miss');
+    const sum = (l, k) => l.reduce((a, f) => a + f[k], 0), before = sum(rep, 'size'), now = sum(rep, 'now'), orig = sum(kept, 'size');
+    const c = dark ? { bg: '#141A20', soft: '#212930', line: '#3A444D', ink: '#F4F1EC', mut: '#AEB6BD', fill: '#FFB347', ok: '#6CC08B', err: '#FF8A80' } : { bg: '#FFFFFF', soft: '#F1F2F4', line: '#D3D7DB', ink: '#141A20', mut: '#515A63', fill: '#FFB347', ok: '#2E7D4F', err: '#C62828' };
+    const p = { bg: c.bg, ink: c.ink, mut: c.mut, line: c.line, mark: { trouble: c.err, nofilms: c.err, lost: c.err, paused: c.mut }[sit] || c.ok };
+    const heads = {
+      working: ['Converting, 7% done', ''], attention: ['Converting, 2 errors', 'Other films in the queue are not affected.'],
+      trouble: ['Stopped: disk almost full', '38 GB left. No film is being converted.'], firstday: ['Testing film 1 of ' + num(films.length), ''],
+      done: ['Idle, ' + num(films.length) + ' of ' + num(films.length) + ' done', 'Queue is empty. Last film finished 3 days ago.'],
+      paused: ['Paused since 25 Dec, 21:30', 'No films are converted until you resume.'],
+      lost: ['No connection to server', 'Current status unknown. Last contact today at 09:46.'],
+      nofilms: ['No films found', 'ShrinkRay is running. The folder /media is empty.'] };
+    const conv = sit === 'working' || sit === 'attention', first = sit === 'firstday', sec = 496 + S.tick, cf = films[0];
+    const cur = { name: cf.name, head: cf.head, tail: cf.tail, open: () => this.go('film', { film: cf.id }), converting: conv, testing: first, 
+      verb: first ? 'Testing' : 'Converting',
+      done: first ? 'Piece 4 of 5' : '7% done', left: first ? 'Less than an hour left' : 'About 7 hours left, until around 17:00',
+      pulse: first ? 'Last sign of progress a few seconds ago.' : Math.floor(sec / 60) + ' min ' + String(sec % 60).padStart(2, '0') + ' s of 1 h 58 min of film converted.',
+      note: first ? 'If the test saves less than 15%, the film is left alone.' : 'File size: 42\u00a0GB now, about 6\u00a0GB after conversion (estimate)' };
+    const cmds = { paused: ['To resume, type this on your server and choose Resume:', 'docker exec -it shrinkray shrinkray setup'], lost: ['To start ShrinkRay again, type this on your server:', 'docker start shrinkray'], nofilms: ['To see what is in the folder, type this on your server:', 'docker exec shrinkray ls /media'] }[sit];
+    const view = S.view, isKey = view === 'key', ov = view === 'overview', lost = sit === 'lost', empty = sit === 'nofilms';
+    const v = (s) => () => this.go(s);
+    const problems = sit === 'attention' ? [
+      { title: 'Conversion failed: Second Winter (2004)', what: 'Read error at 1:31:07 of 1:52:40. The file may be damaged.', safe: 'Original unchanged.', todo: 'Check playback from 1:31:07. If the file is damaged, replace it. ShrinkRay retries when the file changes.', btn: 'Show details', go: () => this.go('film', { film: 'second' }) },
+      { title: 'File missing: Saltwater Road (1998)', what: 'File not found in /media since 26 Dec, 03:10.', safe: 'Unknown. The file was moved, renamed or deleted outside ShrinkRay.', todo: 'If this was not intended, locate or restore the file on the server.', btn: 'Show details', go: () => this.go('film', { film: 'salt' }) }
+    ] : sit === 'trouble' ? [{ title: 'Not enough disk space', what: '38 GB available. The next film may need more, so its conversion was not started.', safe: 'All films unchanged.', todo: 'Free up disk space. ' + kept.length + ' originals use ' + amt(orig) + (delOn ? ' and can be deleted on the Originals page.' : '. The Originals page lists them, and you can delete them in your file manager.') + ' Conversion resumes automatically.', btn: 'See the originals', go: v('originals') }] : [];
+    const top = Math.max(before, now + orig) / 100, diff = now + orig - before;
+    const edge = '1.5px solid ' + c.ink;
+    const r = { title: rep.length + ' films now take ' + amt(now) + ' instead of ' + amt(before),
+      bars: [{ label: 'Before', total: amt(before), a: 0, ab: '0', ar: '0', o: before / top, ob: edge }, { label: 'On your disk today', total: amt(now + orig), a: now / top, ab: edge, ar: kept.length ? '0' : '1.5px', o: orig / top, ob: kept.length ? edge : '0' }, { label: 'Once you delete the originals', total: amt(now), a: now / top, ab: edge, ar: '1.5px', o: 0, ob: '0' }],
+      honest: !kept.length ? 'No originals are left, so the space saved is free.' : (diff > 0 ? 'Right now these films take up ' + amt(diff) + ' more than before, because ShrinkRay keeps the originals. ' : 'ShrinkRay keeps the originals, so not all of the space is free yet. ') + 'The space becomes free only when you delete them.', btn: kept.length ? 'See the ' + kept.length + ' originals' : 'Originals' };
+    const doneN = rep.length + alone.length + by('fail').length, left = waiting.length;
+    const t = sit === 'done' ? { title: num(films.length) + ' of ' + num(films.length) + ' films done', pct: 100, text: rep.length + ' were made smaller. ' + alone.length + ' were left alone, because they would not have gained enough or can’t be converted.' }
+      : { title: num(doneN) + ' films done, ' + num(left) + ' still waiting', pct: doneN / films.length * 100, text: (big ? 'Roughly 10 months left. This is a guess, based on the last 68 days, and it will change. ' : 'Roughly two days left. This is a guess and it will change. ') + rep.length + ' films were made smaller and ' + alone.length + ' were left alone.' };
+    const R = (l) => l.map((f) => this.row(f)), pickId = (ids) => ids.map((i) => films.find((f) => f.id === i)).filter(Boolean);
+    const newest = pickId(['paper', 'ember']), finished = films.filter((f) => f.st === 'rep' || f.st === 'alone').sort((a, b) => a.days - b.days).slice(0, 3);
+    const upNext = by('wait').filter((f) => f.id !== 'ember').slice(0, 3);
+    const lists = lost || empty ? [] : [
+      { title: 'New in your folder', rows: first || sit === 'done' ? [] : R(newest), more: '' },
+      { title: 'Up next', rows: R(upNext), more: left > 4 ? 'See all ' + num(left) + ' waiting films' : '', go: () => this.go('films', { filter: 'wait', q: '' }) },
+      { title: 'Finished last', rows: R(finished), more: 'See all films', go: () => this.go('films', { filter: 'all', q: '' }) }
+    ].filter((l) => l.rows.length);
+    const chip = (on) => on ? { on: 'true', bg: c.ink, fg: c.bg, bd: c.ink } : { on: 'false', bg: 'transparent', fg: c.ink, bd: c.mut };
+    const q = S.q.trim().toLowerCase(), words = q.split(/\s+/);
+    const match = q ? films.filter((f) => { const n = f.name.toLowerCase(); return words.every((w) => n.includes(w)); }) : films;
+    const groups = { all: match, rep: match.filter((f) => f.st === 'rep'), alone: match.filter((f) => f.st === 'alone'), wait: match.filter((f) => f.st === 'wait' || f.st === 'copy'), needs: match.filter((f) => f.st === 'fail' || f.st === 'miss') };
+    const res = groups[S.filter] || match;
+    const filters = [['all', 'All'], ['rep', 'Made smaller'], ['alone', 'Left alone'], ['wait', 'Waiting'], ['needs', 'Errors']].filter((x) => x[0] !== 'needs' || needs.length).map((x) => ({ label: x[1], n: num(groups[x[0]].length), pick: () => this.setState({ filter: x[0], shown: 30 }), ...chip(S.filter === x[0]) }));
+    const delNote = 'Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.';
+    const f = films.find((x) => x.id === S.film) || films[0];
+    const oc = 'docker exec shrinkray shrinkray retained list';
+    const os = kept.slice().sort((a, b) => S.sort === 'big' ? b.size - a.size : b.days - a.days);
+    const o = { title: kept.length ? kept.length + ' originals take up ' + amt(orig) : 'No originals', has: kept.length > 0, asking: S.ask === 'all', idle: S.ask !== 'all', ask: this.ask('all'), del: this.del(kept), allLabel: 'Delete all originals (' + amt(orig) + ')',
+      allText: S.ask === 'all' ? 'Delete all ' + kept.length + ' originals? This frees ' + amt(orig) + ' and can’t be undone.' : delOn ? 'Frees ' + amt(orig) + '. The smaller versions stay. To delete a single original, use the list below.' : 'Would free ' + amt(orig) + '. ' + delNote, cmd: oc, copy: this.copy('oc', oc), label: this.lab('oc'),
+      sorts: [['big', 'Biggest first'], ['old', 'Oldest first']].map((x) => ({ label: x[1], pick: () => this.setState({ sort: x[0] }), ...chip(S.sort === x[0]) })), more: os.length > S.shown,
+      rows: os.slice(0, S.shown).map((x) => ({ head: x.head, tail: x.tail, path: x.path, gb: amt(x.size), info: 'New version ' + amt(x.now) + ', quality ' + x.score.toFixed(1) + ' of 100, replaced ' + ago(x.days), copy: this.copy('o' + x.id, x.path), label: this.lab('o' + x.id, 'Copy path'), copyAria: 'Copy path of the original of ' + x.head, asking: S.ask === x.id, idle: S.ask !== x.id, ask: this.ask(x.id), del: this.del([x]), delAria: 'Delete the original of ' + x.head, delText: 'Delete this original? Frees ' + amt(x.size) + ' and can’t be undone.' })) };
+    const settings = [
+      ['Pause', 'You pause and resume in the same place. The film being converted is finished first, then ShrinkRay waits until you resume.', ''],
+      ['Quality: at least 96 out of 100', 'This is meant to look the same as the original. A lower number gives smaller films that may look worse.', ''],
+      ['Smallest saving worth it: 15%', 'If a film would save less than this, ShrinkRay leaves it alone.', ''],
+      ['Your films are in /media', 'ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there.', ''],
+      ['Originals are kept until you delete them', 'ShrinkRay never deletes an original by itself. ' + (delOn ? 'You delete them on the Originals page or on a film’s page.' : 'You delete them in your file manager.') + ' This command lists them.', oc]
+    ].map((s, i) => ({ title: s[0], text: s[1], cmd: s[2], hasCmd: !!s[2], copy: this.copy('s' + i, s[2]), label: this.lab('s' + i) }));
+    const section = view === 'film' ? 'films' : view;
+    const nav = [['overview', 'Overview', 'M4 4h7v9H4zM15 4h5v5h-5zM15 13h5v7h-5zM4 17h7v3H4z'], ['films', 'Films', 'M4 4h16v16H4zM8 4v16M16 4v16M4 9h4M4 15h4M16 9h4M16 15h4'], ['originals', 'Originals', 'M3 5h18v4H3zM5 9v10h14V9M10 13h4'], ['settings', 'Settings', 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0']].map((n) => { const on = section === n[0], bad = n[0] === 'films' ? needs.length : 0; return { label: n[1], icon: n[2], badge: bad || '', badgeAria: bad + ' errors', go: () => this.go(n[0], { filter: 'all' }), cur: on ? 'page' : undefined, weight: on ? 700 : 500, iconInk: on ? '#FFB347' : '#C5CACF', sideBg: on ? '#29323A' : 'transparent', sideInk: on ? '#FFFFFF' : '#C5CACF', bar: on ? (dark ? c.fill : c.ink) : 'transparent' }; });
+    return { c, p, cur, r, t, o, nav, lists, problems, settings, filters, rootRef: this.rootRef, mainRef: this.mainRef,
+      height: '100vh', shellDir: phone ? 'column' : 'row', shellOverflow: phone && ov ? 'auto' : 'hidden', mainFlex: phone && !ov ? '1 1 0' : '1 0 auto', mainOverflow: phone && !ov ? 'auto' : 'visible', colDisplay: phone ? 'contents' : 'flex', colRef: this.colRef, showHead: phone || ov,
+      sideBg: dark ? '#0D1216' : '#141A20', sideStatus: !phone && !ov ? heads[sit][0] : '',
+      panelW: '100%', panelPad: phone ? (ov ? '16px 24px 24px' : '12px 24px 14px') : '32px max(48px, calc(100% - 808px)) 30px 48px', panelGap: ov ? '18px' : '8px', panelOverflow: 'visible', mainPad: phone ? '28px 24px 36px' : '40px 48px 56px',
+      headTop: phone ? '10px' : '0', h1Size: '26px', h2Size: '20px', compactSize: '18px', ansCols: phone ? 'minmax(0, 1fr)' : '132px minmax(0, 1fr)',
+      isKey, notKey: !isKey, isOverview: ov, compactHead: !ov, isFilms: view === 'films', isFilm: view === 'film', isOriginals: view === 'originals', isSettings: view === 'settings', wide: !phone, narrow: phone,
+      hasHead: sit !== 'working', noHead: sit === 'working', curPad: sit === 'working' ? '0' : '16px', curRule: sit === 'working' ? '0' : '1px solid ' + p.line, head: heads[sit][0], sub: heads[sit][1], fresh: lost ? 'Last contact 09:46' : '', hasCur: conv || first, hasCmd: !!cmds, cmdLead: cmds ? cmds[0] : '', cmdText: cmds ? cmds[1] : '', cmdCopy: cmds ? this.copy('top', cmds[1]) : null, cmdLabel: this.lab('top'),
+      hasProblems: problems.length > 0, errTitle: 'Errors (' + problems.length + ')', hasStale: lost, hasFolder: empty, hasFirst: first, hasResult: !lost && !first && !empty, hasNext: !lost && !first && !empty,
+      total: films.length + ' films, ' + amt(sum(films, 'size')), goOriginals: v('originals'), goFilms: v('films'), query: S.q, onQuery: (e) => this.setState({ q: e.target.value, shown: 30 }),
+      found: res.length === 0 ? 'No file name contains “' + S.q + '”. Try fewer letters.' : num(res.length) + (res.length === 1 ? ' film' : ' films') + (q ? ' of ' + num(films.length) : '') + (res.length > S.shown ? '. Showing the first ' + S.shown + '.' : '.'),
+      results: R(res.slice(0, S.shown)), moreResults: res.length > S.shown, showMore: () => this.setState((s) => ({ shown: s.shown + 30 })),
+      d: this.detail(f), cancelAsk: this.ask(''), delOff: !delOn, delNote, delBorder: delOn ? '1.5px solid var(--err)' : '1.5px dashed var(--mut)', delInk: delOn ? 'var(--err)' : 'var(--mut)', delCursor: delOn ? 'pointer' : 'not-allowed', openKey: (e) => { e.preventDefault(); this.go('overview'); }, copySetup: this.copy('setup', 'docker exec -it shrinkray shrinkray setup'), setupLabel: this.lab('setup'), copyKey: this.copy('key', 'docker exec shrinkray cat /data/token'), keyCopyLabel: this.lab('key') };
+  }
+}
+</script>
+</body>
+</html>
