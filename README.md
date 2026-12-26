@@ -318,13 +318,14 @@ is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
 
-**Interrupted swaps:** a folder or glob run first walks the folders it covers with
-the same recovery `shrinkray retained recover --dir` runs (each folder under its
-encode lock, including folders with nothing else to encode), before it resolves its
-input — so a source a crash left mid-swap is restored and takes part in the run. A
-folder another encoder is working in is named and left alone, a source with only its
-staging copy left is named and never discarded, and `--dry-run` reports what a real
-run would resolve without taking a lock or touching a file.
+**Interrupted swaps:** before it resolves its input, a folder or glob run does the same
+recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
+including folders with nothing else to encode. A source a crash left mid-swap is
+restored and takes part in the run. For a glob the recovery covers everything below the
+folder in front of the first wildcard, not only what the pattern matches. A folder
+another encoder is working in is named and left alone, a source with only its staging
+copy left is named and never discarded, and `--dry-run` reports what a real run would
+resolve without taking a lock or touching a file.
 
 ### `plan` — look before you leap
 
@@ -429,8 +430,8 @@ swap a crash interrupted; a folder another encoder is working in is left alone a
 and the command then exits 1 (as it does when a folder could not be read or locked, or a
 file could not be moved). The resident app runs the same walk over its folders in the
 background at every start, and every encode first resolves an interrupted swap in the
-folder it works in; a one-shot `encode` of a folder or glob walks every folder it
-covers first. Resolving means: an original whose swap stopped between its two
+folder it works in; a one-shot `encode` of a folder or glob first runs this
+walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
 renames is renamed back, and the unfinished copy of an interrupted staging step beside a
 present file is removed. Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder

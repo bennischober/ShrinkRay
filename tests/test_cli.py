@@ -1706,6 +1706,88 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self.assertFalse(self.source.exists())
         self.assertTrue(replace.staging_path_for(self.source).exists())
 
+    def _dry_then_real(self, *argv: str) -> tuple[int, int]:
+        """Exit codes of the dry run and of the real run after it; the dry run
+        must leave the interrupted swap as it was."""
+        from shrinkray import replace
+
+        dry, _scanned = self._run("encode", "--dry-run", *argv)
+        self.assertTrue(replace.swap_interrupted(self.source), dry.output)
+        self.assertIn(f"{self.source}: would restore the original", dry.output.replace("\n", ""))
+        real, _scanned = self._run("encode", *argv)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL", real.output)
+        return dry.exit_code, real.exit_code
+
+    def _link(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+
+    def test_a_dry_run_of_a_glob_below_a_linked_folder_exits_like_the_real_run(self) -> None:
+        self.other.unlink()
+        library = self.root / "library"
+        library.mkdir()
+        self.title = self.title.rename(library / self.title.name)
+        self.source = self.title / "film.mkv"
+        self._link(self.root / "link", library)
+        pattern = str(self.root / "link" / "*" / "*.mkv")
+        self.assertEqual(self._dry_then_real(pattern), (0, 0))
+
+    def test_a_dry_run_of_a_glob_that_skips_the_hidden_source_exits_like_the_real_run(
+        self,
+    ) -> None:
+        self.other.unlink()
+        for sibling in list(self.title.iterdir()):
+            sibling.rename(self.title / f".{sibling.name}")
+        self.source = self.title / ".film.mkv"
+        # `*` never matches a leading dot, so the restored file is no match
+        self.assertEqual(self._dry_then_real(str(self.root / "*" / "*.mkv")), (1, 1))
+
+    def test_a_dry_run_of_a_glob_whose_source_the_scan_filters_exits_like_the_real_run(
+        self,
+    ) -> None:
+        self.other.unlink()
+        # inside the output directory, which is never a scan target
+        pattern = str(self.root / "*" / "*.mkv")
+        argv = (pattern, str(self.title))
+        self.assertEqual(self._dry_then_real(*argv), (1, 1))
+
+    def test_a_dry_run_of_a_recursive_glob_exits_like_the_real_run(self) -> None:
+        self.other.unlink()
+        self.assertEqual(self._dry_then_real(str(self.root / "**")), (0, 0))
+
+    def test_a_glob_through_a_linked_folder_resolves_the_swap_behind_it(self) -> None:
+        # the recovery walk does not follow links; the glob does
+        self.other.unlink()
+        library = self.root / "library"
+        library.mkdir()
+        self._link(library / "linked", self.title)
+        self.assertEqual(self._dry_then_real(str(library / "*" / "*.mkv")), (0, 0))
+
+    def test_a_glob_that_names_a_dot_directory_resolves_the_swap_in_it(self) -> None:
+        # the recovery walk skips dot-directories; this pattern asks for one
+        self.other.unlink()
+        self.title = self.title.rename(self.root / ".hidden")
+        self.source = self.title / "film.mkv"
+        self.assertEqual(self._dry_then_real(str(self.root / ".hid*" / "*.mkv")), (0, 0))
+
+    def test_a_folder_a_glob_reaches_twice_is_reported_once(self) -> None:
+        from shrinkray import replace
+        from shrinkray.engine import lock as lock_mod
+
+        # the walk and the glob both find Title (2020)
+        dry, _scanned = self._run("encode", "--dry-run", str(self.root / "*" / "*.mkv"))
+        self.assertEqual(dry.output.count("would restore the original"), 1, dry.output)
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        self._run("encode", str(self.root / "*" / "*.mkv"))
+        lock_mod.release_encode_slot(held)
+        self.assertEqual(sum("left '" in m for m in self.messages), 1, self.messages)
+        self.messages.clear()
+        replace.retained_path_for(self.source).unlink()
+        self._run("encode", str(self.root / "*" / "*.mkv"))
+        self.assertEqual(sum("left alone" in m for m in self.messages), 1, self.messages)
+
 
 if __name__ == "__main__":
     unittest.main()

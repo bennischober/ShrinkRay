@@ -8,7 +8,6 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
-import fnmatch
 import glob
 import os
 import sqlite3
@@ -31,7 +30,7 @@ from shrinkray import db
 from shrinkray.db import MovieRecord
 from shrinkray.engine.crop import get_crop_summary, has_black_bars
 from shrinkray.logger import log, log_warning
-from shrinkray.replace import is_staging_path
+from shrinkray.replace import STAGING_SUFFIX, is_staging_path
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
 
@@ -232,45 +231,35 @@ def literal_folder(pattern: str) -> Path:
     return folder
 
 
-def pattern_matches(pattern: str, path: Path) -> bool:
-    """Tells whether a glob pattern matches a path that is not on disk.
+def interrupted_glob_sources(
+    pattern: str, extensions: list[str], exclude: Path | None = None
+) -> list[Path]:
+    """The movie files a glob would match that have a swap's staging copy beside them.
 
-    The segment matching `glob.glob(recursive=True)` applies: `*`, `?` and
-    `[...]` match inside one path segment, and a `**` segment matches zero or
-    more segments. `encode --dry-run` uses it to recognise a glob whose only
-    matches are the interrupted swaps the dry run says it would restore
-    (issue #839).
+    A swap a crash interrupted leaves the source's path empty, so the glob
+    cannot match the source itself. Its staging copy is on disk under the
+    source's name plus a suffix, so globbing for that asks the same question
+    with `glob`'s own rules for links, hidden names and `**` (issue #839).
 
     Args:
-        pattern (str): The glob pattern from the CLI (a relative pattern is
-            resolved against the working directory, as `glob.glob` resolves
-            it).
-        path (Path): The candidate file path.
+        pattern (str): The glob pattern from the CLI.
+        extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude (e.g. the output dir).
 
     Returns:
-        bool: True when the pattern matches the path.
+        list[Path]: The sources (present or not), in their resolved folders.
     """
-    pattern_parts = Path(os.path.abspath(pattern)).parts
-    path_parts = Path(os.path.abspath(path)).parts
-
-    def match(pattern_index: int, path_index: int) -> bool:
-        if pattern_index == len(pattern_parts):
-            return path_index == len(path_parts)
-        part = pattern_parts[pattern_index]
-        if part == "**":
-            return match(pattern_index + 1, path_index) or (
-                path_index < len(path_parts) and match(pattern_index, path_index + 1)
-            )
-        if path_index == len(path_parts):
-            return False
-        return fnmatch.fnmatch(path_parts[path_index], part) and match(
-            pattern_index + 1, path_index + 1
-        )
-
-    return match(0, 0)
+    if Path(pattern).name == "**":
+        # a closing `**` matches files at any depth; with a suffix appended it
+        # would be an ordinary `*`
+        pattern = os.path.join(pattern, "*")
+    staged = _pattern_files(pattern, extensions, exclude, suffix=STAGING_SUFFIX)
+    return sorted({source.parent.resolve() / source.name for source in staged})
 
 
-def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) -> list[Path]:
+def _pattern_files(
+    pattern: str, extensions: list[str], exclude: Path | None, suffix: str = ""
+) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
     A pattern whose only wildcard is a bracket names its files explicitly, so
@@ -280,11 +269,17 @@ def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) ->
         pattern (str): The glob pattern from the CLI.
         extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude (e.g. the output dir).
+        suffix (str): Match the files that carry this suffix after the movie's
+            name instead, and return the movie paths without it.
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
     """
-    files = [Path(match) for match in glob.glob(pattern, recursive=True) if Path(match).is_file()]
+    files = [
+        Path(match.removesuffix(suffix))
+        for match in glob.glob(pattern + suffix, recursive=True)
+        if Path(match).is_file()
+    ]
     if not any(char in pattern for char in "*?"):
         return files
     suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}

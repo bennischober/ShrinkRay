@@ -45,10 +45,10 @@ from shrinkray.engine.scan import (
     get_category,
     get_name,
     human_size,
+    interrupted_glob_sources,
     is_glob_argument,
     linked_sources,
     literal_folder,
-    pattern_matches,
     resolve_input_paths,
     scan_movies,
 )
@@ -485,42 +485,18 @@ def encode(
             if refused is not None:
                 log_error(f"'{path}': interrupted swap not recovered: {refused}")
                 raise typer.Exit(1)
-        # a folder or glob gets the walk `retained recover --dir` and the boot
-        # recovery run, over every folder it covers - including folders with
-        # nothing else to encode (issue #839). It runs BEFORE
-        # resolve_input_paths: the scan skips the swap's staging siblings and
-        # an interrupted source is not a file discovery finds, so a glob whose
-        # only matches were interrupted files would raise "matched no movie
-        # file", and a folder's scan would treat a restored source as absent.
-        # A dry run takes no slot and touches nothing: it lists what a real
-        # run would do (`replace.preview_recovery`) and goes on to
-        # resolve_input_paths like the real run, so its exit status matches
-        # the real run's (round 5, finding 2).
-        recovery_root: Path | None = None
-        if is_glob_argument(path):
-            # the glob's leading literal folder, as resolve_input_paths would
-            # resolve it (`literal_folder`)
-            recovery_root = literal_folder(path).resolve()
-        elif Path(path).is_dir():
-            recovery_root = Path(path).resolve()
-        preview: RecoveryReport | None = None
-        if recovery_root is not None:
-            if dry_run:
-                preview = preview_recovery(recovery_root, folder_held=holder_reason)
-                _print_recovery_report(preview)
-            else:
-                _print_recovery_report(
-                    recover_directory(
-                        recovery_root,
-                        claim_folder=lambda folder: try_encode_slot(folder, "encode-cli"),
-                    )
-                )
+        # a folder or glob gets the recovery `retained recover --dir` and the
+        # boot walk run (issue #839). It runs BEFORE resolve_input_paths: an
+        # interrupted source is not a file discovery finds, so it would be
+        # missing from the run, and a glob with no other match would raise
+        # "matched no movie file".
+        would_match = _recover_covered_swaps(path, config.extensions, output_dir, dry_run)
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
         try:
             root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
         except FileNotFoundError as e:
-            if dry_run and preview is not None and _would_restore_matches(path, preview):
+            if would_match:
                 # a dry run of a glob whose only matches are the interrupted
                 # sources it says it would restore: a real run restores them
                 # first and resolves them, so this is not an error
@@ -1496,20 +1472,53 @@ def setup(
     ).run()
 
 
-def _would_restore_matches(path: str, preview: RecoveryReport) -> bool:
-    """Whether a dry run's would-restore sources include a match for an argument.
+def _recover_covered_swaps(
+    path: str, extensions: list[str], exclude: Path | None, dry_run: bool
+) -> bool:
+    """Resolves the interrupted swaps in the folders an `encode` argument covers.
+
+    A folder is walked as `retained recover --dir` walks it, a glob from its
+    leading literal folder. That walk follows no links and enters no
+    dot-directory, but a glob can match a file in either, so the folders of
+    the swaps the glob itself reaches are recovered as well. A named file is
+    not handled here.
 
     Args:
-        path (str): The CLI argument (a glob pattern).
-        preview (RecoveryReport): The dry run's recovery preview.
+        path (str): The CLI argument.
+        extensions (list[str]): The extensions the run scans for.
+        exclude (Path | None): The output directory, never a scan target.
+        dry_run (bool): Only list what a real run would do: no slot is taken
+            and no file is touched.
 
     Returns:
-        bool: True when `path` matches a source the preview says it would restore.
+        bool: True when a dry run reported that a real run would restore a
+            source the glob matches, so the glob is not without a match.
     """
-    return any(
-        outcome == "would restore the original" and pattern_matches(path, Path(source))
-        for source, outcome in preview.resolved.items()
-    )
+    is_glob = is_glob_argument(path)
+    if not is_glob and not Path(path).is_dir():
+        return False
+    # looked up before the recovery, which removes the staging copies
+    matched = interrupted_glob_sources(path, extensions, exclude) if is_glob else []
+    root = (literal_folder(path) if is_glob else Path(path)).resolve()
+    restorable = False
+    reported: set[Path] = set()
+    for folder in [root, *sorted({source.parent for source in matched})]:
+        if folder in reported:
+            continue
+        report = (
+            preview_recovery(folder, folder_held=holder_reason)
+            if dry_run
+            else recover_directory(
+                folder, claim_folder=lambda claimed: try_encode_slot(claimed, "encode-cli")
+            )
+        )
+        _print_recovery_report(report)
+        reported.update(Path(source).parent for source in (*report.resolved, *report.failed))
+        reported.update(Path(held) for held in report.held)
+        restorable = restorable or any(
+            report.resolved.get(str(source)) == "would restore the original" for source in matched
+        )
+    return restorable
 
 
 def _print_recovery_report(report: RecoveryReport) -> None:
