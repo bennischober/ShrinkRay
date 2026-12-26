@@ -27,6 +27,7 @@ from shrinkray.config import (
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
 )
+from shrinkray.db import OUTPUT_NOT_SMALLER
 from shrinkray.engine.crop import (
     CROP_DETECT_LIMIT as CROP_DETECT_LIMIT,
 )
@@ -80,6 +81,9 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     allowed_codecs as allowed_codecs,
+)
+from shrinkray.engine.plan import (
+    encode_fingerprint,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
@@ -1776,7 +1780,7 @@ def encode_with_quality(
                 f"skipped: the encode did not shrink the file "
                 f"({final_input_size} -> {final_output_size} bytes)"
             ),
-            skipped_reason="output not smaller",
+            skipped_reason=OUTPUT_NOT_SMALLER,
             input_size=identity.size,
             input_mtime=identity.mtime,
             encoder_preset=encoder_preset,
@@ -1789,6 +1793,15 @@ def encode_with_quality(
             plan_created_at=plan_created_at,
             hdr=hdr,
             encoder=effective_encoder,
+            encode_fingerprint=encode_fingerprint(
+                identity,
+                crf=crf,
+                encoder=effective_encoder,
+                encoder_preset=encoder_preset,
+                crop=crop,
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+            ),
         )
     # the 1:1 promise's check (issue #240): every audio and subtitle track
     # the encode must keep survives it. A lost track is reported in the

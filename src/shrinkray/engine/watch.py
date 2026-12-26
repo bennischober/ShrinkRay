@@ -258,6 +258,33 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
 
 
+def _is_own_output(movie: Path, db_file: Path) -> bool:
+    """Whether a swap put this file into the library (issue #780).
+
+    Asked for each candidate, not once per pass: a swap can happen while a
+    pass over many new files runs.
+
+    Args:
+        movie (Path): The candidate.
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        bool: True for ShrinkRay's own unchanged output. False when that cannot
+            be read: the file is then queued, and its job finds it encoded.
+    """
+    from shrinkray import db
+
+    try:
+        connection = db.connect(db_file)
+        try:
+            return db.is_swapped_in(connection, movie)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Looking up whether '{movie.name}' is a swapped-in file failed: {e}")
+        return False
+
+
 def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
     """Drops the open failures of files that are gone, or back (issue #799).
 
@@ -1245,6 +1272,10 @@ def watch(
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
                         return
+                    if db_file is not None and _is_own_output(movie, db_file):
+                        with suppress(OSError):
+                            known.add(_identity(movie))
+                        continue
                     try:
                         stability = check_stability(movie)
                     except OSError:

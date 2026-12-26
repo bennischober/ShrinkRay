@@ -18,7 +18,8 @@ approximation.
 1. **Write path** — every successful `plan_quality()` run (job worker AND
    CLI `plan` command) stores the plan via `service.record_plan()`. Skip
    outcomes are stored too (`skipped_reason` + chosen_crf/achieved): they
-   short-circuit encodes later.
+   short-circuit encodes later. The resident encode job stores its own
+   search results and gate skips the same way.
 2. **Read path** — two readers share the one lookup (issue #602): the
    resident encode job asks it at its search stage (`stored_plan_row`, so a
    plan the folder job already decided is not measured twice) and
@@ -33,6 +34,9 @@ approximation.
    bar pass, the samples and the bisect; the encode boundary still
    re-validates the gates and the fingerprint, so a search job can never
    make a stale plan encode.
+   A stored verdict of a gate (no measurement recipe) is never a hit
+   (`db.get_valid_plan`): both readers ask after the file passed the gates,
+   so that verdict comes from other settings (issue #780).
 3. **Fingerprint validation** — reuse ONLY when ALL match; ANY mismatch
    => normal probing path (fail-safe to re-probe, never guess):
    input mtime+size, encoder, encoder_preset, target_vmaf, crf_range,
@@ -73,6 +77,8 @@ approximation.
   crop_sample_count, vmaf_statistic, created_at.
 - `encodes` gains `crf_source` (nullable TEXT: 'plan' | 'probe') and
   `plan_created_at` (nullable TEXT).
+- `encodes` gains `encode_fingerprint` (v24, nullable TEXT): what a finished
+  encode that did not shrink its file was made from and with (issue #780).
 
 ## Pitfalls (from the review)
 

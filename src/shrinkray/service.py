@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from shrinkray import db
-from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET
+from shrinkray.config import DEFAULT_PROBE_ENCODER_PRESET, load_config
 from shrinkray.db import MovieRecord
 from shrinkray.engine.identity import (
     PROBE_GRAMMAR_PREFIX as _PROBE_GRAMMAR_PREFIX,
@@ -32,7 +32,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
-from shrinkray.engine.scan import human_size
+from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
 from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
 from shrinkray.replace import stage as stage_for_swap
@@ -214,6 +214,11 @@ def swap_encode_into_place(
             size_before,
             size_after,
         )
+        try:
+            _record_swapped_in_file(connection, source)
+        except (OSError, sqlite3.Error) as e:
+            # the swap stands; without the row the file is only queued once more
+            log_error(f"Recording '{source.name}' after the swap failed: {e}")
     output.unlink(missing_ok=True)
     return SwapOutcome(
         replaced=True,
@@ -221,6 +226,29 @@ def swap_encode_into_place(
         size_before=size_before,
         size_after=size_after,
     )
+
+
+def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> None:
+    """Rewrites the files row for the output a swap has just placed (issue #780).
+
+    Until then the row describes the original, so the watcher would take the
+    output for a new arrival. It is probed as a scan would probe it. The name
+    and the category stay: the swap does not know the scan root.
+
+    Args:
+        connection: The database connection.
+        source: The library file the output replaced.
+    """
+    movie = source.resolve()
+    data, error = process_movie(movie, movie.parent, load_config(), settled=True)
+    if data is None:
+        log_error(f"Recording '{movie.name}' after the swap failed: {error}")
+        return
+    with db.shared_write(connection):
+        row = db.get_file_by_path(connection, movie)
+        if row is not None:
+            data["name"], data["category"] = row["name"], row["category"]
+        db.upsert_file(connection, movie_record_from_data(movie, data))
 
 
 def _encode_discarded(
@@ -335,8 +363,8 @@ def record_plan(
     """Persists a plan decision for one movie (the encode-path "quicksave").
 
     Stores the LATEST decision per file (upsert): the chosen CRF with its
-    sample-based VMAF, or the skip verdict — both short-circuit a later
-    encode's probing when the fingerprint matches.
+    sample-based VMAF, or the skip verdict. A measured decision
+    short-circuits a later encode's probing when the fingerprint matches.
 
     Args:
         connection: The database connection.
@@ -349,7 +377,8 @@ def record_plan(
         row yet (plans are keyed by the scanned library; an unscanned
         movie's plan is not reusable anyway).
     """
-    row = db.get_file_by_path(connection, movie)
+    # the row of a link's target, as every scan stores it
+    row = db.get_file_by_path(connection, movie.resolve())
     if row is None:
         db.clear_failure(connection, movie, planned=True)
         return None
@@ -537,6 +566,7 @@ def save_skip(
     reason: str,
     chosen_crf: int | None = None,
     achieved_vmaf: float | None = None,
+    encode_fingerprint: str | None = None,
 ) -> None:
     """Stores a skip record for the given movie in the database.
 
@@ -550,9 +580,11 @@ def save_skip(
         reason (str): Why the movie was skipped.
         chosen_crf (int | None): The best CRF the search reached.
         achieved_vmaf (float | None): The VMAF measured there.
+        encode_fingerprint (str | None): What the finished encode was made
+            from and with, when its size was the reason.
     """
     file_id = ensure_file_row(connection, movie)
-    db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf)
+    db.add_skip(connection, file_id, reason, chosen_crf, achieved_vmaf, encode_fingerprint)
     db.clear_failure(connection, movie)
 
 
@@ -1497,7 +1529,10 @@ def finished_movies(
 
     finished: set[str] = set()
     for movie in movies:
-        file_row = db.get_file_by_path(connection, movie)
+        # the row, and the path an in-place encode records, name a link's
+        # target; the watcher's job names the link (issue #780)
+        source = os.path.realpath(movie)
+        file_row = db.get_file_by_path(connection, Path(source))
         if file_row is None:
             continue
         if layout is not None:
@@ -1531,7 +1566,7 @@ def finished_movies(
         )
         if layout is not None and os.path.normcase(
             os.path.abspath(output_file)
-        ) != os.path.normcase(os.path.abspath(movie)):
+        ) != os.path.normcase(source):
             # with the mirrored layout the output's own identity says nothing
             # about the source: a source replaced at its path (another
             # release, same running time) must not stay finished (invariant
@@ -1656,6 +1691,7 @@ def record_quality_results(
             result.skipped_reason,
             result.chosen_crf,
             result.achieved_vmaf,
+            result.encode_fingerprint,
         )
         return EncodeOutcome(movie=str(movie), skipped=True, error=result.error)
     return EncodeOutcome(movie=str(movie), error=result.error)
