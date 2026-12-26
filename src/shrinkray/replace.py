@@ -426,12 +426,18 @@ class RecoveryReport:
             removed; a folder whose slot cannot be taken at all).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
+        restored: the sources whose path was empty before the recovery and
+            holds a file after it.
+        left_empty: the sources whose path is still empty after the pass,
+            whichever of the outcomes above says why.
     """
 
     resolved: dict[str, str] = field(default_factory=dict)
     held: dict[str, str] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
     unreadable: dict[str, str] = field(default_factory=dict)
+    restored: list[Path] = field(default_factory=list)
+    left_empty: list[Path] = field(default_factory=list)
 
 
 def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryReport) -> None:
@@ -602,21 +608,63 @@ def preview_recovery(
     if not directory.is_dir():
         return report
     for folder, staged_names in _walk_staged(directory, report):
-        if folder_held is not None:
-            reason = folder_held(folder)
-            if reason is not None:
-                report.held[str(folder)] = reason
-                continue
-        for name in staged_names:
-            source = folder / name[: -len(STAGING_SUFFIX)]
-            if swap_interrupted(source):
-                report.resolved[str(source)] = "would restore the original"
-            elif staging_only(source):
-                report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
-            elif source.exists():
-                # a staging copy beside a present source: recovery discards it
-                report.resolved[str(source)] = "would discard an orphaned staging copy"
+        _preview_staged(folder, staged_names, folder_held, report)
     return report
+
+
+def preview_folder(
+    folder: Path, *, folder_held: Callable[[Path], str | None] | None = None
+) -> RecoveryReport:
+    """Lists what `recover_claimed_folder` would do, touching nothing.
+
+    Args:
+        folder (Path): The folder (not walked below).
+        folder_held (Callable[[Path], str | None] | None): As in
+            `preview_recovery`.
+
+    Returns:
+        RecoveryReport: What a recovery of this folder alone would do.
+    """
+    report = RecoveryReport()
+    try:
+        staged_names = _staged_names_in(folder)
+    except OSError as error:
+        report.unreadable[str(folder)] = f"could not be read: {error}"
+        return report
+    if staged_names:
+        _preview_staged(folder, staged_names, folder_held, report)
+    return report
+
+
+def _preview_staged(
+    folder: Path,
+    staged_names: list[str],
+    folder_held: Callable[[Path], str | None] | None,
+    report: RecoveryReport,
+) -> None:
+    """Classifies one folder's staged sources from the disk alone.
+
+    Args:
+        folder (Path): The folder.
+        staged_names (list[str]): Its staging file names.
+        folder_held (Callable[[Path], str | None] | None): As in
+            `preview_recovery`.
+        report (RecoveryReport): Collects the outcomes.
+    """
+    sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
+    report.left_empty.extend(source for source in sources if not source.exists())
+    reason = folder_held(folder) if folder_held is not None else None
+    if reason is not None:
+        report.held[str(folder)] = reason
+        return
+    for source in sources:
+        if swap_interrupted(source):
+            report.resolved[str(source)] = "would restore the original"
+        elif staging_only(source):
+            report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
+        elif source.exists():
+            # a staging copy beside a present source: recovery discards it
+            report.resolved[str(source)] = "would discard an orphaned staging copy"
 
 
 def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
@@ -658,9 +706,12 @@ def _recover_under_claim(
         claim_folder (FolderClaim): Holds the folder's encode slot.
         report (RecoveryReport): Collects the outcomes.
     """
+    sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
     with claim_folder(folder) as refused:
         if refused is None:
+            empty_before = [source for source in sources if not source.exists()]
             _recover_staged(folder, staged_names, report)
+            report.restored.extend(source for source in empty_before if source.exists())
         elif refused.live_holder:
             report.held[str(folder)] = refused.reason
         else:
@@ -674,3 +725,4 @@ def _recover_under_claim(
                     f"not recovered: {empty}the folder's encode slot cannot be "
                     f"taken ({refused.reason})"
                 )
+        report.left_empty.extend(source for source in sources if not source.exists())

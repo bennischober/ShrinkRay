@@ -1720,7 +1720,7 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
 
     def _link(self, link: Path, target: Path) -> None:
         try:
-            link.symlink_to(target, target_is_directory=True)
+            link.symlink_to(target, target_is_directory=target.is_dir())
         except OSError as error:  # Windows without the symlink privilege
             self.skipTest(f"no symlinks here: {error}")
 
@@ -1757,6 +1757,13 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self.other.unlink()
         self.assertEqual(self._dry_then_real(str(self.root / "**")), (0, 0))
 
+    def test_a_dry_run_of_a_recursive_glob_with_a_trailing_slash_exits_like_the_real_run(
+        self,
+    ) -> None:
+        # `**/` matches folders only, so the restored file is no match
+        self.other.unlink()
+        self.assertEqual(self._dry_then_real(str(self.root / "**") + os.sep), (1, 1))
+
     def test_a_glob_through_a_linked_folder_resolves_the_swap_behind_it(self) -> None:
         # the recovery walk does not follow links; the glob does
         self.other.unlink()
@@ -1771,6 +1778,88 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self.title = self.title.rename(self.root / ".hidden")
         self.source = self.title / "film.mkv"
         self.assertEqual(self._dry_then_real(str(self.root / ".hid*" / "*.mkv")), (0, 0))
+
+    def _library_of_links(self) -> Path:
+        """A library folder that holds the interrupted source as a file link."""
+        library = self.root / "library"
+        library.mkdir()
+        self._link(library / "shown.mkv", self.source)
+        return library
+
+    def test_a_linked_file_has_its_interrupted_swap_resolved(self) -> None:
+        # the swap ran where the link leads, outside the folder and the
+        # pattern: only the dangling link in the library points at it
+        from shrinkray import replace
+
+        library = self._library_of_links()
+        for argument in (str(library), str(library / "*.mkv")):
+            with self.subTest(argument=argument):
+                self.assertEqual(self._dry_then_real(argument), (0, 0))
+                _result, scanned = self._run("encode", argument)
+                self.assertEqual(scanned, [[self.source]])
+            self.source.rename(replace.retained_path_for(self.source))
+            replace.staging_path_for(self.source).write_bytes(b"NEW")
+
+    def test_a_linked_file_leaves_the_folders_below_its_target_alone(self) -> None:
+        from shrinkray import replace
+
+        library = self._library_of_links()
+        below = self.title / "Extras" / "extra.mkv"
+        below.parent.mkdir()
+        replace.retained_path_for(below).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(below).write_bytes(b"NEW")
+        self.assertEqual(self._dry_then_real(str(library)), (0, 0))
+        self.assertTrue(replace.swap_interrupted(below))
+
+    def test_a_linked_file_that_stays_missing_is_named_and_not_waited_for(self) -> None:
+        from shrinkray import replace
+        from shrinkray.engine import lock as lock_mod
+
+        library = self._library_of_links()
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        for argv in (("encode", "--dry-run"), ("encode",)):
+            with self.subTest(argv=argv, state="held"):
+                self.messages.clear()
+                _result, scanned = self._run(*argv, str(library))
+                self.assertEqual(scanned, [[]])
+                self.assertEqual(sum("left '" in m for m in self.messages), 1, self.messages)
+        lock_mod.release_encode_slot(held)
+        replace.retained_path_for(self.source).unlink()
+        for argv in (("encode", "--dry-run"), ("encode",)):
+            with self.subTest(argv=argv, state="staging only"):
+                self.messages.clear()
+                _result, scanned = self._run(*argv, str(library))
+                self.assertEqual(scanned, [[]])
+                self.assertEqual(sum("left alone" in m for m in self.messages), 1, self.messages)
+        self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
+
+    def test_the_summary_counts_a_restored_source(self) -> None:
+        result, _scanned = self._run("encode", str(self.root))
+        self.assertIn(
+            "1 source(s) restored from an interrupted swap. "
+            "No file was encoded; every other source is untouched.",
+            result.output,
+        )
+
+    def test_the_summary_names_a_source_the_recovery_left_empty(self) -> None:
+        with patch("shrinkray.replace.os.rename", side_effect=PermissionError("refused")):
+            result, _scanned = self._run("encode", str(self.root))
+        self.assertFalse(self.source.exists())
+        # the exit code is about the files the run encoded, as the README says
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(
+            "1 source path(s) still empty after an interrupted swap (see the errors "
+            f"above): '{self.source}'. No file was encoded; every other source is untouched.",
+            result.output,
+        )
+
+    def test_the_summary_names_a_source_in_a_folder_another_encoder_holds(self) -> None:
+        from shrinkray.engine import lock as lock_mod
+
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result, _scanned = self._run("encode", str(self.root), str(self.root / "out"))
+        self.assertIn(f"above): '{self.source}'. No file was encoded", result.output)
 
     def test_a_folder_a_glob_reaches_twice_is_reported_once(self) -> None:
         from shrinkray import replace

@@ -322,10 +322,14 @@ empty, the original is kept as `<name>.shrinkray-original`, and the summary says
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
 restored and takes part in the run. For a glob the recovery covers everything below the
-folder in front of the first wildcard, not only what the pattern matches. A folder
-another encoder is working in is named and left alone, a source with only its staging
-copy left is named and never discarded, and `--dry-run` reports what a real run would
-resolve without taking a lock or touching a file.
+folder in front of the first wildcard, not only what the pattern matches. A movie the
+folder or glob holds as a symbolic link is recovered in the folder the link leads to. A
+folder another encoder is working in is named and left alone, a source with only its
+staging copy left is named and never discarded, and `--dry-run` reports what a real run
+would resolve without taking a lock or touching a file. A folder left alone or a recovery
+that failed does not change the exit code, which is about the files the run itself
+encoded (a glob left with no file to match still exits 1): the error is printed, and the
+summary line counts and names every source whose path is still empty.
 
 ### `plan` — look before you leap
 

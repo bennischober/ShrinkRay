@@ -30,7 +30,12 @@ from shrinkray import db
 from shrinkray.db import MovieRecord
 from shrinkray.engine.crop import get_crop_summary, has_black_bars
 from shrinkray.logger import log, log_warning
-from shrinkray.replace import STAGING_SUFFIX, is_staging_path
+from shrinkray.replace import (
+    STAGING_SUFFIX,
+    is_staging_path,
+    staging_only,
+    swap_interrupted,
+)
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
 
@@ -231,34 +236,58 @@ def literal_folder(pattern: str) -> Path:
     return folder
 
 
-def interrupted_glob_sources(
-    pattern: str, extensions: list[str], exclude: Path | None = None
+def interrupted_sources(
+    argument: str, extensions: list[str], exclude: Path | None = None
 ) -> list[Path]:
-    """The movie files a glob would match that have a swap's staging copy beside them.
+    """The movie files a folder or glob reaches whose swap left a staging copy.
 
-    A swap a crash interrupted leaves the source's path empty, so the glob
+    A swap a crash interrupted leaves the source's path empty, so a glob
     cannot match the source itself. Its staging copy is on disk under the
     source's name plus a suffix, so globbing for that asks the same question
     with `glob`'s own rules for links, hidden names and `**` (issue #839).
 
+    A file the library holds as a link is swapped where the link leads: the
+    staging copy is there, and the link in the library dangles. Those are
+    found by their link, for both shapes. A folder's other sources are not
+    listed: the recovery walk finds them itself.
+
     Args:
-        pattern (str): The glob pattern from the CLI.
+        argument (str): The existing folder or the glob pattern from the CLI.
         extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude (e.g. the output dir).
 
     Returns:
         list[Path]: The sources (present or not), in their resolved folders.
     """
-    if Path(pattern).name == "**":
+    sources: set[Path] = set()
+    if is_glob_argument(argument):
+        links = _pattern_files(argument, extensions, exclude, wanted=_is_dangling_link)
         # a closing `**` matches files at any depth; with a suffix appended it
-        # would be an ordinary `*`
-        pattern = os.path.join(pattern, "*")
-    staged = _pattern_files(pattern, extensions, exclude, suffix=STAGING_SUFFIX)
-    return sorted({source.parent.resolve() / source.name for source in staged})
+        # would be an ordinary `*`. Asked of the text: Path drops a trailing
+        # slash, and `**/` matches folders only
+        closing = os.path.basename(argument) == "**"
+        pattern = os.path.join(argument, "*") if closing else argument
+        staged = _pattern_files(pattern, extensions, exclude, suffix=STAGING_SUFFIX)
+        sources.update(source.parent.resolve() / source.name for source in staged)
+    else:
+        found = _walk_movies(Path(argument), extensions, exclude)
+        links = [path for path in found if _is_dangling_link(path)]
+    targets = {link.resolve() for link in links}
+    sources.update(path for path in targets if swap_interrupted(path) or staging_only(path))
+    return sorted(sources)
+
+
+def _is_dangling_link(path: Path) -> bool:
+    """Tells whether a path is a symbolic link that leads to no file."""
+    return os.path.islink(path) and not os.path.exists(path)
 
 
 def _pattern_files(
-    pattern: str, extensions: list[str], exclude: Path | None, suffix: str = ""
+    pattern: str,
+    extensions: list[str],
+    exclude: Path | None,
+    suffix: str = "",
+    wanted: Callable[[Path], bool] = Path.is_file,
 ) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
@@ -271,6 +300,7 @@ def _pattern_files(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
         suffix (str): Match the files that carry this suffix after the movie's
             name instead, and return the movie paths without it.
+        wanted (Callable[[Path], bool]): Which of the matched paths count.
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
@@ -278,7 +308,7 @@ def _pattern_files(
     files = [
         Path(match.removesuffix(suffix))
         for match in glob.glob(pattern + suffix, recursive=True)
-        if Path(match).is_file()
+        if wanted(Path(match))
     ]
     if not any(char in pattern for char in "*?"):
         return files
