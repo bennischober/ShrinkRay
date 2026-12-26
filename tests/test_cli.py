@@ -1807,6 +1807,9 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
                 patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
                 patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+                # the swap's row rewrite probes the file (issue #780); these
+                # tests are about the two-folder flow, not the probe
+                patch("shrinkray.service._record_swapped_in_file"),
                 patch("shrinkray.__main__.log", side_effect=recording_message),
                 patch("shrinkray.__main__.log_error", side_effect=recording_message),
                 patch("shrinkray.service.log", side_effect=recording_message),

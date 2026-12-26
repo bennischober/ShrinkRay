@@ -56,6 +56,7 @@ from shrinkray.server.jobs import (
     JobState,
     JobWorker,
     ProgressBus,
+    _stale_output_folder,
     merge_job_result,
     servable,
     utc_timestamp,
@@ -2668,9 +2669,13 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
     that arrived since is not in it and the watcher must queue it (invariant
     9). Only `paths` is read - the `roots` key a per-file job carries (issue
     #775) names the watched folders and would cover every new file forever.
+    A job whose output setting this start refuses (`_stale_output_folder`,
+    issue #775) skips every file and covers nothing either.
     A library symlink whose target lies outside every watched root is covered
-    through the path the walk found: the queued folder job's scan resolves
-    the link to that target, so both forms name the same file.
+    through the path the walk found - but only by an in-place job: its scan
+    resolves the link and swaps into that target, whereas a job with an
+    output folder mirrors the library and refuses a target outside the root,
+    so such a file is left to the watcher's own per-file job.
 
     Args:
         queue (JobQueue): The app's job queue.
@@ -2684,9 +2689,14 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
     for job in queue.queued_jobs():
         if job.kind is not JobKind.ENCODE or job.state is not JobState.QUEUED:
             continue
+        raw_output_dir = job.payload.get("output_dir")
+        job_output_dir = Path(raw_output_dir) if isinstance(raw_output_dir, str) else None
+        if _stale_output_folder(job_output_dir, queue) is not None:
+            continue
         paths = job.payload.get("paths")
         if not isinstance(paths, list):
             continue
+        candidates = (target, direct) if job_output_dir is None else (target,)
         for raw in paths:
             if not isinstance(raw, str):
                 continue
@@ -2694,7 +2704,7 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
                 covered = Path(raw).resolve()
             except OSError:
                 continue
-            for candidate in (target, direct):
+            for candidate in candidates:
                 if candidate == covered or covered in candidate.parents:
                     return True
     return False

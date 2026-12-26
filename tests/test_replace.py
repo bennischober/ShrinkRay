@@ -904,7 +904,10 @@ class TestSwapGate(unittest.TestCase):
     def _swap(self) -> None:
         from shrinkray.__main__ import _swap_into_place
 
-        _swap_into_place(self.connection, self.source, self.output)
+        # the swap's row rewrite probes the file (issue #780); this test is
+        # about the size gate, not the probe
+        with patch("shrinkray.service._record_swapped_in_file"):
+            _swap_into_place(self.connection, self.source, self.output)
 
     def test_a_grown_output_is_refused(self) -> None:
         self.output.write_bytes(b"BIGGER" * 200)

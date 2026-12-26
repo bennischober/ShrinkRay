@@ -254,7 +254,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         os.utime(movie, (old, old))
         return movie
 
-    def _watch_submit(self):
+    def _watch_submit(self, output_dir: Path | None = None):
         """The submit seam start_watch hands the watch loop, with watch()
         faked away so no loop runs in the background."""
         captured: dict = {}
@@ -263,13 +263,13 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             captured["submit"] = kwargs["submit"]
 
         with mock.patch.object(watch_mod, "watch", side_effect=fake_watch):
-            app_module.start_watch(self.state, [self.root], None)
+            app_module.start_watch(self.state, [self.root], output_dir)
         thread = self.state.watch_thread
         assert thread is not None
         thread.join(timeout=10.0)
         return captured["submit"]
 
-    def _watch_pass(self, submit) -> None:
+    def _watch_pass(self, submit, output_dir: Path | None = None) -> None:
         """One real pass of the watch loop over the library; the scan's probe
         is faked (the temp files are not videos)."""
         from tests.test_watch import _watch_scan_data
@@ -287,7 +287,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             _isolated_lock(stack, self.tmp.name)
             watch_mod.watch(
                 [self.root],
-                None,
+                output_dir,
                 once=True,
                 db_file=self.state.db_file,
                 submit=submit,
@@ -408,6 +408,90 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         )
         self._watch_pass(self._watch_submit())
         self.assertEqual(self._watcher_jobs(), [])
+
+    def _symlink_movie_outside_the_root(self) -> Path:
+        elsewhere = Path(self.tmp.name).resolve() / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "movie.mkv"
+        target.write_bytes(b"x" * 100)
+        old = time.time() - 3600
+        os.utime(target, (old, old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+        return link
+
+    def test_a_symlink_is_not_covered_by_a_queued_job_writing_to_an_output_folder(self) -> None:
+        """Issue #780 round 2: with an output folder the folder job's scan
+        resolves a library symlink to its target outside the library root,
+        which the mirrored layout refuses - the folder job skips that file,
+        so the watcher's own per-file job must be queued for it."""
+        link = self._symlink_movie_outside_the_root()
+        out = Path(self.tmp.name).resolve() / "out"
+        out.mkdir()
+        self.state.queue.output_folder = out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.root)],
+                    "quality": True,
+                    "output_dir": str(out),
+                },
+            )
+        )
+        self._watch_pass(self._watch_submit(out), out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(link)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(out))
+
+    def test_a_job_with_a_stale_output_folder_covers_nothing(self) -> None:
+        """Issue #780 round 2: a restored queued encode keeps the output
+        folder it was queued with, and a start whose folder differs refuses
+        it (`_stale_output_folder`) - the job skips every file, so the
+        watcher still queues the file with this start's setting."""
+        movie = self._movie("Alpha")
+        old_out = Path(self.tmp.name).resolve() / "oldout"
+        new_out = Path(self.tmp.name).resolve() / "newout"
+        old_out.mkdir()
+        new_out.mkdir()
+        self.state.queue.output_folder = new_out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.root)],
+                    "quality": True,
+                    "output_dir": str(old_out),
+                },
+            )
+        )
+        self._watch_pass(self._watch_submit(new_out), new_out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(movie)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(new_out))
+
+    def test_an_in_place_job_queued_before_the_output_folder_was_set_covers_nothing(self) -> None:
+        """Issue #780 round 2: an in-place job is refused when this start
+        writes to an output folder ("a writable library would otherwise be
+        swapped although the operator asked to leave it alone") - it covers
+        nothing, and the watcher queues the file with the output folder."""
+        movie = self._movie("Alpha")
+        out = Path(self.tmp.name).resolve() / "out"
+        out.mkdir()
+        self.state.queue.output_folder = out
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit(out), out)
+        watcher_jobs = self._watcher_jobs()
+        self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(movie)]])
+        self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(out))
 
     def test_the_watchers_roots_key_does_not_cover_the_whole_folder(self) -> None:
         """A queued one-file job carries the watched roots in `roots` (issue
