@@ -167,10 +167,11 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | Question | Read |
 |---|---|
 | Layers, root modules, package conventions | `src/shrinkray/AGENTS.md` |
-| CRF search, plan gates, encode, bars, watchdog, lock | `src/shrinkray/engine/AGENTS.md` |
+| CRF search, plan gates, encode, bars, watchdog, lock, run identity, pause, progress | `src/shrinkray/engine/AGENTS.md` |
 | Routes, token auth, path containment, jobs, SSE | `src/shrinkray/server/AGENTS.md` |
 | The subprocess boundary, one module per binary | `src/shrinkray/tools/AGENTS.md` |
 | The test suite, fixtures, patch seams | `tests/AGENTS.md` |
+| The ignored real-media folder and its synthetic-fixture script | `test_media/README.md` |
 | The Svelte dashboard and its toolchain | `ui/AGENTS.md` |
 | Product direction, modes, deployment target | `PRODUCT.md` |
 | Every gate of the encode decision | `docs/encode-decision.md` |
@@ -181,7 +182,9 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | The terminal control surface (`shrinkray setup`) | `docs/tui.md` |
 | Versions, cutting a release, maintenance branches | `docs/releasing.md` |
 
-**Precedence when documents disagree:** `docs/encode-decision.md` ("where the code disagrees with this document, the code is the defect") > this file > `docs/decisions/0001-module-layout.md` > PRODUCT.md. A disagreement you find is itself an issue to open.
+Root `tools/` has no `AGENTS.md` of its own; its scripts are documented across the docs in the table above and `tests/AGENTS.md`.
+
+**Precedence when documents disagree:** `docs/encode-decision.md` ("where the code disagrees with this document, the code is the defect") > this file > `docs/decisions/0001-module-layout.md` > PRODUCT.md. A disagreement you find is itself an issue to open; `docs/decisions/0001-module-layout.md` is partly stale — `src/shrinkray/AGENTS.md` carries the current module map.
 
 ## Traps
 
