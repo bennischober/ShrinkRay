@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import functools
 import itertools
 import json
 import os
@@ -2795,27 +2796,102 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         return [path for path in self.out.rglob("*") if path.is_file()]
 
     def test_two_folder_a_run_that_loses_its_source_keeps_the_encode(self) -> None:
-        """The engine cannot finish without the source, so the run fails and
-        names it. The whole encode is in the output folder, also one that is
-        not smaller: it can be the last copy."""
+        """The engine cannot finish without the source, so the file fails and
+        is named, and the run goes on to the next (issue #877). The whole
+        encode is in the output folder, also one that is not smaller: it can be
+        the last copy."""
         source = self.movie_a.read_bytes()
         db_file = self.root / "metadata.db"
-        for argument, landing in ((self.library, "A/x.mkv"), (self.movie_a, "x.mkv")):
+        for argument, landings in (
+            (self.library, ("A/x.mkv", "B/x.mkv")),
+            (self.movie_a, ("x.mkv",)),
+        ):
             for extra in ([], ["--db", str(db_file)], ["--replace"]):
                 for encode in (b"encode", source + b"!"):
                     with self.subTest(argument=argument.name, extra=extra, size=len(encode)):
                         self.movie_a.write_bytes(source)
+                        self.movie_b.write_bytes(source)
                         shutil.rmtree(self.out, ignore_errors=True)
                         command = ["encode", str(argument), str(self.out), "--quality", *extra]
                         engine = self._removing_engine(encode)
                         result, _calls = self._encode(*command, fake=engine)
                         self.assertEqual(result.exit_code, 1, result.output)
-                        kept = self.out / f"{landing}.shrinkray-kept"
-                        self.assertEqual(self._files_in_out(), [kept])
-                        self.assertEqual(kept.read_bytes(), encode)
+                        kept = [self.out / f"{landing}.shrinkray-kept" for landing in landings]
+                        self.assertEqual(sorted(self._files_in_out()), kept)
                         messages = "\n".join(self.messages)
-                        self.assertIn(f"its encode is kept as '{kept}'", messages)
+                        for path in kept:
+                            self.assertEqual(path.read_bytes(), encode)
+                            self.assertIn(f"its encode is kept as '{path}'", messages)
                         self.assertIn("No such file or directory", messages)
+                        # the summary calls no source untouched that is gone
+                        self.assertIn(
+                            f"failed {len(landings)}: 0.00 GB -> 0.00 GB (no bytes to total). "
+                            f"{len(landings)} source(s) missing or unreadable at the end of the run "
+                            "(see the errors above).",
+                            result.output,
+                        )
+                        self.assertNotIn("untouched", result.output)
+
+    def test_two_folder_a_success_does_not_hide_a_lost_source(self) -> None:
+        """One file is encoded, the other loses its source: "Sources are
+        untouched" would be wrong for the second."""
+
+        def second_is_lost(movie, output, **kwargs):
+            if movie == self.movie_b:
+                movie.unlink()
+                raise FileNotFoundError(f"'{movie}' is gone")
+            return self._default_fake(movie, output)
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=second_is_lost
+        )
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 1 file(s), skipped 0, failed 1", result.output)
+        self.assertIn("1 source(s) missing or unreadable at the end of the run", result.output)
+        self.assertNotIn("untouched", result.output)
+
+    def test_two_folder_a_failed_move_does_not_hide_a_lost_source(self) -> None:
+        """The encode is finished, the source is gone, and the output cannot be
+        moved to its name (one share that holds both drops)."""
+
+        def loses_its_source(movie, output, **kwargs):
+            encoded = self._default_fake(movie, output)
+            movie.unlink()
+            return encoded
+
+        with patch("shrinkray.service._flush", side_effect=OSError(errno.EIO, "I/O error")):
+            result, _calls = self._encode(
+                "encode", str(self.library), str(self.out), "--quality", fake=loses_its_source
+            )
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 0 file(s), skipped 0, failed 2", result.output)
+        self.assertIn("2 source(s) missing or unreadable at the end of the run", result.output)
+        self.assertNotIn("untouched", result.output)
+
+    def test_two_folder_a_source_lost_before_its_turn_is_not_untouched(self) -> None:
+        """The first file fails and every source goes away meanwhile: the
+        second is never tried, and it is counted and named all the same."""
+        from shrinkray.engine import watch as watch_mod
+
+        def loses_everything(movie, output, **kwargs):
+            self.movie_a.unlink()
+            self.movie_b.unlink()
+            raise RuntimeError("the mount is gone")
+
+        # no waiting for a file that cannot be read
+        at_once = functools.partial(watch_mod.wait_until_settled, limit=0)
+        with patch.object(watch_mod, "wait_until_settled", at_once):
+            result, calls = self._encode(
+                "encode", str(self.library), str(self.out), "--quality", fake=loses_everything
+            )
+        self.assertEqual(calls, [self.movie_a])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("Encoded 0 file(s), skipped 1, failed 1", result.output)
+        self.assertIn("2 source(s) missing or unreadable at the end of the run", result.output)
+        self.assertNotIn("untouched", result.output)
+        messages = "\n".join(self.messages)
+        for movie in (self.movie_a, self.movie_b):
+            self.assertIn(f"The source '{movie}' is missing or cannot be read", messages)
 
     def test_two_folder_only_a_cut_off_encode_is_no_last_copy(self) -> None:
         """The source went away and took the end of the encode with it: the
