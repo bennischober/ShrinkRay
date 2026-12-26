@@ -27,7 +27,9 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from shrinkray.logger import log
 from shrinkray.tools.process import process_exists, process_start_ticks
@@ -172,7 +174,9 @@ def set_operator_paused(state_dir: Path, paused: bool) -> None:
     """
     flag = state_dir / PAUSE_FLAG
     if paused:
-        flag.touch(exist_ok=True)
+        # an existing flag keeps its time: it says since when (issue #921)
+        with contextlib.suppress(FileExistsError):
+            flag.touch(exist_ok=False)
     else:
         flag.unlink(missing_ok=True)
 
@@ -232,6 +236,56 @@ def running_manual_encodes(state_dir: Path) -> list[int]:
     return sorted(live)
 
 
+@dataclass(frozen=True)
+class Pause:
+    """Why the resident app starts no new file, and since when.
+
+    Attributes:
+        by: What holds it back.
+        reason: The same in words, with what ends it.
+        since: When the operator's flag was written, or when the oldest manual
+            encode running now started (seconds since the epoch); None when
+            that cannot be read.
+    """
+
+    by: Literal["operator", "manual_encode"]
+    reason: str
+    since: float | None
+
+
+def _modified(path: Path) -> float | None:
+    """Returns when a flag or marker was written, or None when unreadable."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def current_pause(state_dir: Path | None) -> Pause | None:
+    """Reads the pause in force, if any.
+
+    Args:
+        state_dir (Path | None): The data directory (None: never paused).
+
+    Returns:
+        Pause | None: The pause, or None when the app may go on.
+    """
+    if state_dir is None:
+        return None
+    if operator_paused(state_dir):
+        flag = state_dir / PAUSE_FLAG
+        reason = f"paused by the operator (remove '{flag}' to resume)"
+        return Pause("operator", reason, _modified(flag))
+    manual = running_manual_encodes(state_dir)
+    if manual:
+        reason = f"a manual encode is running (pid {', '.join(map(str, manual))})"
+        times = [_modified(state_dir / MANUAL_ENCODES / str(pid)) for pid in manual]
+        known = [t for t in times if t is not None]
+        # one unreadable marker could be the oldest one
+        return Pause("manual_encode", reason, min(known) if len(known) == len(times) else None)
+    return None
+
+
 def pause_reason(state_dir: Path | None) -> str | None:
     """Says why the resident app must not start the next file, if it must not.
 
@@ -241,14 +295,8 @@ def pause_reason(state_dir: Path | None) -> str | None:
     Returns:
         str | None: The reason, or None when the app may go on.
     """
-    if state_dir is None:
-        return None
-    if operator_paused(state_dir):
-        return f"paused by the operator (remove '{state_dir / PAUSE_FLAG}' to resume)"
-    manual = running_manual_encodes(state_dir)
-    if manual:
-        return f"a manual encode is running (pid {', '.join(map(str, manual))})"
-    return None
+    pause = current_pause(state_dir)
+    return None if pause is None else pause.reason
 
 
 @contextlib.contextmanager

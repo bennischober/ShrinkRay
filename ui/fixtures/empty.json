@@ -14,6 +14,10 @@
     "recent_encodes": [],
     "config_error": null,
     "paused": null,
+    "paused_by": null,
+    "paused_since": null,
+    "space_wait_free_bytes": null,
+    "in_container": true,
     "encode_window": null,
     "reveal_available": false
   },
