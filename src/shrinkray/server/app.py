@@ -2027,7 +2027,8 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
         log(f"swap recovery: '{source}' {outcome}")
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
-        _record_empty_path(Path(source), reason)
+        if Path(source) in report.left_empty:
+            _record_empty_path(Path(source), reason)
     for path, reason in report.unreadable.items():
         log_warning(f"swap recovery skipped '{path}': {reason}")
     for folder, reason in report.held.items():
@@ -2038,8 +2039,11 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
 def _record_empty_path(source: Path, reason: str) -> None:
     """Records a file that recovery could not put back as failed (issue #799).
 
-    No run lists a file whose path stands empty, so no job can record it. A
-    file that is there only has a leftover beside it, which the log names.
+    No run lists a file whose path stands empty, so no job can record it. The
+    caller passes only sources in `RecoveryReport.left_empty`: a file that is
+    there only has a leftover beside it, and one that could not be inspected
+    may be there; the log names both. A link that leads nowhere is not an
+    empty path either.
 
     Args:
         source (Path): The library file.

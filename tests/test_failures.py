@@ -1034,6 +1034,31 @@ class TestTheJobs(FailuresCase):
         (row,) = db.open_failures(self.connection, 1)[1]
         self.assertTrue(row["path_empty"])
 
+    @unittest.skipIf(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "needs a folder that this user cannot enter",
+    )
+    def test_a_file_that_the_start_cannot_inspect_is_not_recorded_as_missing(self) -> None:
+        """Its folder can be listed but not entered: the log names the file."""
+        staging_path_for(self.movie).write_bytes(b"x")
+        folder = self.movie.parent
+        state = SimpleNamespace(with_lock=lambda fn: fn(self.connection))
+        for walk in (app_module._recover_swaps_under, app_module._retry_held_folders):
+            with (
+                self.subTest(walk.__name__),
+                patch.object(app_module, "state", state),
+                patch.object(app_module, "log_error") as logged,
+            ):
+                folder.chmod(0o444)
+                try:
+                    walk([folder])
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(self._open(), [])
+                (line,) = [call.args[0] for call in logged.call_args_list]
+                self.assertIn(str(self.movie), line)
+                self.assertIn("Permission denied", line)
+
     def test_a_recovery_goes_on_when_the_failure_cannot_be_recorded(self) -> None:
         for movie in (self.movie, self.twin):
             movie.rename(retained_path_for(movie))
