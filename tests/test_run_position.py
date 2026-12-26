@@ -139,7 +139,8 @@ class TestTheRunPosition(StatusCase):
                     ):
                         seen = self.run_queue()
                 else:
-                    seen = self.run_queue(lambda _: self.state.queue.cancel(jobs[2].id or 0))
+                    last = jobs[2].id or 0
+                    seen = self.run_queue(lambda _, job_id=last: self.state.queue.cancel(job_id))
                 self.assertEqual([(run["done"], run["total"]) for run, _ in seen], [(1, 2)])
 
     def test_a_pause_says_where_the_run_stands(self) -> None:
