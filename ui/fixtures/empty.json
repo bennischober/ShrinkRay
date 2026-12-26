@@ -2,9 +2,16 @@
   "status": {
     "queue": [],
     "watcher": "running",
+    "watcher_error": null,
+    "worker": "running",
+    "worker_error": null,
+    "starting": false,
     "database": "/data/metadata.db",
-    "roots": ["/media"],
+    "roots": [
+      "/media"
+    ],
     "rss_mib": 48.2,
+    "recent_encodes": [],
     "config_error": null,
     "paused": null,
     "encode_window": null,
@@ -12,9 +19,12 @@
   },
   "library": [],
   "jobs": [],
-  "failures": { "ids": [], "newest": [] },
+  "failures": {
+    "ids": [],
+    "newest": []
+  },
   "retained": [],
-  "config": { "quality": { "target_vmaf": 96 } },
-  "movie": null,
+  "config": {},
+  "plans": {},
   "events": []
 }

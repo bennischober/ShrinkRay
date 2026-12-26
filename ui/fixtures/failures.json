@@ -2,22 +2,63 @@
   "status": {
     "queue": [],
     "watcher": "stopped",
-    "watcher_error": "the watcher did not start: ffmpeg not found on PATH",
+    "watcher_error": "another watcher holds the single-instance lock",
     "worker": "stopped",
-    "worker_error": "the job worker gave up: HandBrakeCLI not found",
+    "worker_error": "the worker gave up after 5 consecutive failed iterations; the last: database is locked",
+    "starting": false,
     "database": "/data/metadata.db",
-    "roots": ["/media"],
+    "roots": [
+      "/media"
+    ],
     "rss_mib": 44.9,
-    "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100",
+    "recent_encodes": [
+      {
+        "encode_seconds": 2390,
+        "input_size": 4600000000
+      }
+    ],
+    "config_error": "'/data/config.json' was not applied, the previous settings stay in effect: 1 validation error for ConfigModel\nquality.target_vmaf\n  Input should be less than or equal to 100 [type=less_than_equal, input_value=120, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/less_than_equal",
     "paused": null,
     "encode_window": null,
     "reveal_available": false
   },
   "library": [
     {
+      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
+      "name": "Anderer Titel (2021) 2160p WEB-DL",
+      "category": "Filme",
+      "duration": "02:14:00",
+      "codec": "hevc",
+      "resolution": [3840, 2160],
+      "size": 8800000000,
+      "reclaimed_bytes": 0,
+      "hdr": false,
+      "missing": false,
+      "missing_since": null,
+      "encode": {
+        "preset": "VMAF>96.0",
+        "crf": 31,
+        "vmaf": 96.3,
+        "input_size": 8800000000,
+        "output_size": 3200000000,
+        "saved_percent": 63.64,
+        "encoder_preset": "5",
+        "encode_seconds": 478,
+        "probe_count": 5,
+        "probe_seconds": 0,
+        "tool_versions": "hb=1.11.2;libvmaf=v3",
+        "generation": 1,
+        "input_bitrate": 8.76,
+        "output_bitrate": 3.18,
+        "outcome": "discarded",
+        "outcome_reason": "output lost 1 audio track(s)",
+        "encoded_at": "2026-11-14 09:12:00"
+      }
+    },
+    {
       "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv",
       "name": "Der verschwundene Film (2017) 1080p BluRay x264-GRP",
-      "category": "Filme/Verschollen",
+      "category": "Filme",
       "duration": "01:47:00",
       "codec": "h264",
       "resolution": [1920, 1080],
@@ -25,74 +66,260 @@
       "reclaimed_bytes": 0,
       "hdr": false,
       "missing": true,
-      "missing_since": "2026-11-12T03:00:00.000Z",
+      "missing_since": "2026-11-14 11:30:00",
       "encode": null
     },
     {
-      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "name": "Anderer Titel (2021) 2160p WEB-DL",
-      "category": "Filme/Da",
-      "duration": "02:14:00",
-      "codec": "hevc",
-      "resolution": [3840, 2160],
-      "size": 8800000000,
-      "reclaimed_bytes": 0,
+      "path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv",
+      "name": "Ersetzter Titel (2018) 1080p WEB-DL",
+      "category": "Filme",
+      "duration": "01:52:00",
+      "codec": "av1",
+      "resolution": [1920, 1080],
+      "size": 1700000000,
+      "reclaimed_bytes": 2900000000,
       "hdr": false,
-      "encode": null
+      "missing": false,
+      "missing_since": null,
+      "encode": {
+        "preset": "VMAF>96.0",
+        "crf": 27,
+        "vmaf": 96.2,
+        "input_size": 4600000000,
+        "output_size": 1700000000,
+        "saved_percent": 63.04,
+        "encoder_preset": "5",
+        "encode_seconds": 2390,
+        "probe_count": 5,
+        "probe_seconds": 0,
+        "tool_versions": "hb=1.11.2;libvmaf=v3",
+        "generation": 1,
+        "input_bitrate": 5.48,
+        "output_bitrate": 2.02,
+        "outcome": "applied",
+        "outcome_reason": null,
+        "encoded_at": "2026-11-13 18:00:00"
+      }
     }
   ],
   "jobs": [
     {
-      "id": 1,
+      "id": 9,
       "kind": "encode",
       "state": "failed",
-      "created_at": "2026-11-14T11:00:00.000Z",
-      "started_at": "2026-11-14T11:00:01.000Z",
-      "finished_at": "2026-11-14T11:02:00.000Z",
-      "payload": { "paths": ["/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"], "watcher": true },
+      "payload": {
+        "paths": [
+          "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
       "result": null,
-      "error": "the source vanished mid-encode: [Errno 2] No such file or directory"
+      "error": "[Errno 2] No such file or directory: '/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv'",
+      "created_at": "2026-11-14 11:01:00",
+      "started_at": "2026-11-14 11:01:00",
+      "finished_at": "2026-11-14 11:02:00",
+      "result_omitted": false
     },
     {
-      "id": 2,
+      "id": 8,
+      "kind": "crf-search",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "crf": 27,
+        "vmaf": 96.2,
+        "reason": null,
+        "source": "measured",
+        "measured_at": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:00:03",
+      "started_at": "2026-11-14 11:00:03",
+      "finished_at": "2026-11-14 11:01:00",
+      "result_omitted": false
+    },
+    {
+      "id": 7,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "eligible": true,
+        "reason": null,
+        "duration": 6420
+      },
+      "error": null,
+      "created_at": "2026-11-14 11:00:01",
+      "started_at": "2026-11-14 11:00:01",
+      "finished_at": "2026-11-14 11:00:03",
+      "result_omitted": false
+    },
+    {
+      "id": 6,
+      "kind": "encode",
+      "state": "failed",
+      "payload": {
+        "paths": [
+          "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv"
+        ],
+        "quality": true,
+        "watcher": true
+      },
+      "result": null,
+      "error": "FileNotFoundError: [Errno 2] No such file or directory: '/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv'",
+      "created_at": "2026-11-14 11:00:00",
+      "started_at": "2026-11-14 11:00:01",
+      "finished_at": "2026-11-14 11:02:00",
+      "result_omitted": false
+    },
+    {
+      "id": 5,
       "kind": "scan",
       "state": "failed",
-      "created_at": "2026-11-14T10:30:00.000Z",
-      "started_at": "2026-11-14T10:30:01.000Z",
-      "finished_at": "2026-11-14T10:31:00.000Z",
-      "payload": { "paths": ["/media/Filme"] },
-      "result": { "outcomes": [{ "movie": "*", "state": "skipped", "error": "2 files vanished during the scan" }] },
-      "error": "2 files vanished during the scan"
+      "payload": {
+        "paths": [
+          "/media/Filme"
+        ]
+      },
+      "result": null,
+      "error": "OperationalError: database is locked",
+      "created_at": "2026-11-14 10:30:00",
+      "started_at": "2026-11-14 10:30:01",
+      "finished_at": "2026-11-14 10:31:00",
+      "result_omitted": false
+    },
+    {
+      "id": 4,
+      "kind": "encode",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "encoded": true,
+        "declined": true,
+        "error": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:04:00",
+      "started_at": "2026-11-14 09:04:00",
+      "finished_at": "2026-11-14 09:12:00",
+      "result_omitted": false
     },
     {
       "id": 3,
+      "kind": "crf-search",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "crf": 31,
+        "vmaf": 96.3,
+        "reason": null,
+        "source": "measured",
+        "measured_at": null
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:00:03",
+      "started_at": "2026-11-14 09:00:03",
+      "finished_at": "2026-11-14 09:04:00",
+      "result_omitted": false
+    },
+    {
+      "id": 2,
+      "kind": "decision",
+      "state": "done",
+      "payload": {
+        "paths": [
+          "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"
+        ],
+        "pipeline": "encode"
+      },
+      "result": {
+        "eligible": true,
+        "reason": null,
+        "duration": 8040
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:00:01",
+      "started_at": "2026-11-14 09:00:01",
+      "finished_at": "2026-11-14 09:00:03",
+      "result_omitted": false
+    },
+    {
+      "id": 1,
       "kind": "encode",
       "state": "done",
-      "created_at": "2026-11-14T09:00:00.000Z",
-      "started_at": "2026-11-14T09:00:01.000Z",
-      "finished_at": "2026-11-14T09:12:00.000Z",
-      "payload": { "paths": ["/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"], "watcher": true },
-      "result": {
-        "outcomes": [{
-          "movie": "Anderer Titel (2021) 2160p WEB-DL",
-          "state": "skipped",
-          "error": "the swap was declined: video verification failed (the encode is discarded)"
-        }]
+      "payload": {
+        "paths": [
+          "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv"
+        ],
+        "quality": true,
+        "watcher": true
       },
-      "error": null
+      "result": {
+        "outcomes": [
+          {
+            "movie": "Anderer Titel (2021) 2160p WEB-DL.mkv",
+            "state": "skipped",
+            "input_size": 8800000000,
+            "output_size": null,
+            "crf": 31,
+            "vmaf": 96.3,
+            "error": "the swap was declined: output lost 1 audio track(s) (the encode is discarded)"
+          }
+        ],
+        "cancelled": false
+      },
+      "error": null,
+      "created_at": "2026-11-14 09:00:00",
+      "started_at": "2026-11-14 09:00:01",
+      "finished_at": "2026-11-14 09:12:00",
+      "result_omitted": false
     }
   ],
-  "failures": { "ids": [2, 1], "newest": [
-      {"id": 2, "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv", "error": "the source vanished mid-encode: [Errno 2] No such file or directory"},
-      {"id": 1, "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv", "error": "the swap was declined: video verification failed (the encode is discarded)"}
-    ] },
+  "failures": {
+    "ids": [
+      2,
+      1
+    ],
+    "newest": [
+      {
+        "id": 2,
+        "path": "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv",
+        "error": "FileNotFoundError: [Errno 2] No such file or directory: '/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv'"
+      },
+      {
+        "id": 1,
+        "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
+        "error": "the swap was declined: output lost 1 audio track(s) (the encode is discarded)"
+      }
+    ]
+  },
   "retained": [
     {
-      "source_path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "retained_path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv.shrinkray-original",
-      "size_before": 8800000000,
-      "size_after": 3200000000,
-      "created_at": "2026-11-13T18:00:00.000Z",
+      "source_path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv",
+      "retained_path": "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv.shrinkray-original",
+      "size_before": 4600000000,
+      "size_after": 1700000000,
+      "created_at": "2026-11-13 18:00:00",
       "present": true
     },
     {
@@ -100,45 +327,118 @@
       "retained_path": "/media/Filme/Weg/Ganz fort (2015) 1080p.mkv.shrinkray-original",
       "size_before": 4000000000,
       "size_after": 1500000000,
-      "created_at": "2026-11-10T09:00:00.000Z",
+      "created_at": "2026-11-10 09:00:00",
       "present": false
     }
   ],
   "config": {
-    "quality": { "target_vmaf": 96 },
-    "config_error": "config.json failed to validate: quality.target_vmaf must be between 50 and 100"
+    "config_error": "'/data/config.json' was not applied, the previous settings stay in effect: 1 validation error for ConfigModel\nquality.target_vmaf\n  Input should be less than or equal to 100 [type=less_than_equal, input_value=120, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/less_than_equal"
   },
-  "movie": {
-    "file": {
-      "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
-      "name": "Anderer Titel (2021) 2160p WEB-DL",
-      "category": "Filme/Da",
-      "duration": "02:14:00",
-      "codec": "hevc",
-      "resolution": [3840, 2160],
-      "size": 8800000000,
-      "hdr": false,
-      "generation": 1
+  "plans": {
+    "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv": {
+      "crf": 31,
+      "achieved_vmaf": 96.3,
+      "skipped_reason": null,
+      "estimated_size": 3200000000,
+      "created_at": "2026-11-14 09:04:00",
+      "encoder": "svt_av1",
+      "encoder_preset": "5",
+      "probe_encoder_preset": "5",
+      "target_vmaf": 96,
+      "stale": false,
+      "probes": [
+        {
+          "crf": 42,
+          "vmaf": 93.3,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 25,
+          "vmaf": 97.9,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 33,
+          "vmaf": 95.8,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 29,
+          "vmaf": 96.8,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 31,
+          "vmaf": 96.3,
+          "measured_at": null,
+          "cached": false
+        }
+      ],
+      "estimate_note": null
     },
-    "history": [
-      {
-        "id": 1,
-        "preset": "p5",
-        "crf": 28,
-        "vmaf": 96.3,
-        "input_size": 8800000000,
-        "output_size": 3200000000,
-        "saved_percent": 63.6,
-        "encoder_preset": "p5",
-        "input_bitrate": 8800,
-        "output_bitrate": 3200,
-        "generation": 1,
-        "outcome": "discarded",
-        "outcome_reason": "the swap was declined: video verification failed",
-        "encoded_at": "2026-11-13T18:00:00.000Z"
-      }
-    ],
-    "plan": null
+    "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv": {
+      "crf": null,
+      "achieved_vmaf": null,
+      "skipped_reason": "already AV1 (the output format)",
+      "estimated_size": null,
+      "created_at": "2026-11-13 17:20:00",
+      "encoder": null,
+      "encoder_preset": null,
+      "probe_encoder_preset": null,
+      "target_vmaf": null,
+      "stale": false,
+      "probes": [],
+      "estimate_note": null
+    },
+    "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv": {
+      "crf": 27,
+      "achieved_vmaf": 96.2,
+      "skipped_reason": null,
+      "estimated_size": 1300000000,
+      "created_at": "2026-11-14 11:01:00",
+      "encoder": "svt_av1",
+      "encoder_preset": "5",
+      "probe_encoder_preset": "5",
+      "target_vmaf": 96,
+      "stale": true,
+      "probes": [
+        {
+          "crf": 42,
+          "vmaf": 93.7,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 25,
+          "vmaf": 96.6,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 33,
+          "vmaf": 95.2,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 29,
+          "vmaf": 95.9,
+          "measured_at": null,
+          "cached": false
+        },
+        {
+          "crf": 27,
+          "vmaf": 96.2,
+          "measured_at": null,
+          "cached": false
+        }
+      ],
+      "estimate_note": null
+    }
   },
   "events": []
 }

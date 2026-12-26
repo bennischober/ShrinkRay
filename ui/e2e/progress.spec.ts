@@ -58,7 +58,7 @@ test('the same running file shows the same progress on all four pages (issue #63
   const unique = new Set(Object.values(summaries))
   expect(unique.size, `the pages disagree: ${JSON.stringify(summaries)}`).toBe(1)
   expect(Object.values(summaries)[0]).toContain('88.0%')
-  expect(Object.values(summaries)[0]).toContain('12.3 fps')
+  expect(Object.values(summaries)[0]).toContain('134.6 fps')
   // the Jobs DURATION cell is the shared summary's ETA, not a second wording
   expect(new Set(Object.values(etas)).size).toBe(1)
   expect(jobsDuration).toBe(Object.values(etas)[0])
@@ -68,10 +68,13 @@ test('the same running file shows the same progress on all four pages (issue #63
   await page.goto('/?fixture=busy#/overview', { waitUntil: 'load' })
   const probes = page.locator('[data-work-progress] .probes').first()
   await expect(probes).toBeVisible({ timeout: 60_000 })
-  await expect(probes).toContainText('CRF 30')
+  await expect(probes).toContainText('CRF 25')
   await expect(probes).toContainText('below target')
   await expect(probes).toContainText('CRF 24')
   await expect(page.locator('[data-chosen]')).toContainText('Found CRF 24')
+  await expect(page.locator('[data-chosen]')).toContainText('predicted')
+  // a server's encode takes its CRF from the plan the search stored, and says so
+  await expect(page.locator('[data-reused]')).toContainText('reused from the plan (measured')
   await page.screenshot({
     path: `test-results/screenshots/progress-probe-table-${testInfo.project.name}.png`,
   })
@@ -83,11 +86,11 @@ test('the queue outlook states the files waiting and a rough time only with hist
   test.setTimeout(120_000)
   await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
 
-  // no measured history: the files waiting, never a fabricated time
-  await page.goto('/?fixture=busy#/overview', { waitUntil: 'load' })
+  // no applied encode yet: the file waiting, never a fabricated time
+  await page.goto('/?fixture=overlap-probe#/overview', { waitUntil: 'load' })
   const noHistory = page.locator('[data-queue-outlook]').first()
   await expect(noHistory).toBeVisible({ timeout: 60_000 })
-  await expect(noHistory).toContainText('40 files waiting')
+  await expect(noHistory).toContainText('1 file waiting')
   await expect(noHistory).not.toContainText('roughly')
 
   // measured history: the newest five real encodes give a rough time
@@ -112,10 +115,12 @@ test('a cached probe replay is visibly reused (issue #631)', async ({ page }, te
   await page.goto('/?fixture=busy-cached#/overview', { waitUntil: 'load' })
   const reused = page.locator('[data-reused]').first()
   await expect(reused).toBeVisible({ timeout: 60_000 })
-  await expect(reused).toContainText('reused from the plan cache (measured')
+  // the search came from the probe cache, the running encode from its plan: the
+  // plan is the last word (the cache wording: progress.svelte.test.ts)
+  await expect(reused).toContainText('reused from the plan (measured')
   const probes = page.locator('[data-work-progress] .probes').first()
   await expect(probes).toBeVisible()
-  await expect(probes).toContainText('CRF 30')
+  await expect(probes).toContainText('CRF 25')
   await expect(page.locator('[data-work-summary]').first()).toContainText('reused')
   await page.screenshot({
     path: `test-results/screenshots/progress-reused-${testInfo.project.name}.png`,

@@ -671,7 +671,8 @@ whatever else the machine is doing (a movie night on the same box, the
 media server you will eventually run next to this). Set
 `resources.idle_priority: false` to give encodes full priority again.
 `handbrake.max_threads` caps each encode's threads (e.g. `8` on a 16-core
-mini PC leaves half the machine for a media server). The resident app also
+mini PC leaves half the machine for a media server); it does not limit the
+VMAF measurements, which use every CPU the process may use. The resident app also
 logs its own memory every 5 minutes (`memory: resident 42.0 MiB`) — staying
 lean is a measured fact here, not an aspiration.
 
