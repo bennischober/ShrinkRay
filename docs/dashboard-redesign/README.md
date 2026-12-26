@@ -154,7 +154,7 @@ In the tables, **Source** names the field as `ui/src/lib/api.ts` types it: `stat
 
 The last part is what follows the last `/`; in a path without `/` (a server on Windows), what follows the last `\`.
 
-**Commands.** Every command this file has the dashboard show is for the container. `status.in_container` is `true` when the server found the file Docker or Podman puts in each container. Without it nothing proves either way, so the field is empty, never `false`. The page goes by the last status it got; a page that never got one treats the value as empty. While it is empty the page shows no command, nor the sentence about another container name. The access key page is the one exception: it never has a status, so it always shows its command. Elsewhere:
+**Commands.** Every `docker` command this file has the dashboard show is for the container. `status.in_container` is `true` when the server found the file Docker or Podman puts in each container. Without it nothing proves either way, so the field is empty, never `false`. The page goes by the last status it got; a page that never got one treats the value as empty. While it is empty the page shows no `docker` command, nor the sentence about another container name. The access key page is the one exception: it never has a status, so it always shows its `docker` command. Elsewhere:
 
 | Where | While `status.in_container` is empty |
 |---|---|
