@@ -153,6 +153,14 @@ Every change is thought through against these, as far as they apply to it:
 - **External binaries**: argument lists, a `timeout`, the expected artifact verified after a zero exit, and graceful degradation when the binary is missing (`find_handbrake()`). `tools/` is that boundary by contract but not yet by fact: short ffprobe reads in `engine/crop.py`, `engine/samples.py` and `engine/pipeline.py`, the unwatched encode when the stall watchdog is off (#62), and the dashboard's folder opener in `server/app.py` still call `subprocess` directly. A new read belongs in the matching `tools/` module, not in another copy.
 - **Background work** you start (an encode, a watch loop) never blocks the session and comes with a note on how to stop it.
 
+### Frozen work
+
+The dashboard is being replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624)); `docs/dashboard-redesign/README.md` specifies the new one. Until the switch the pages of the old one are frozen:
+
+- **An issue labelled `old-ui` is not worked on by itself.** The new pages solve it: its acceptance criteria are their checklist, and it is closed after the switch, checked one by one. The issue workflow stops on such an issue before it claims it.
+- **The old pages change only** for an issue in the v0.9.0 milestone, or where they could mislead an operator into losing files. The maintainer decides the second case by removing the label; an agent never removes it.
+- **Not frozen:** the shared layer (`ui/src/lib/api.ts`, `ui/src/lib/progress.svelte.ts`, the formatters, the fixtures) and the server.
+
 ### Merging and human review
 
 Some changes always wait for a maintainer, whoever wrote them. The issue workflow enforces this gate fail-closed by reading this section; `CONTRIBUTING.md` states the same human-facing rules and must stay in step.
@@ -173,6 +181,8 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | The test suite, fixtures, patch seams | `tests/AGENTS.md` |
 | The ignored real-media folder and its synthetic-fixture script | `test_media/README.md` |
 | The Svelte dashboard and its toolchain | `ui/AGENTS.md` |
+| The look of the current dashboard | `DESIGN.md` |
+| The new dashboard that replaces it: pages, wording, colours, the source of every value | `docs/dashboard-redesign/README.md` |
 | Product direction, modes, deployment target | `PRODUCT.md` |
 | Every gate of the encode decision | `docs/encode-decision.md` |
 | The plan cache | `docs/plan-reuse.md` |

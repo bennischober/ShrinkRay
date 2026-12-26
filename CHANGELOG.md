@@ -4,6 +4,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+### Docs
+
+- **The new dashboard is specified in the repository, and the old pages are frozen** ([#899](https://github.com/bennischober/ShrinkRay/issues/899)): [docs/dashboard-redesign](https://github.com/bennischober/ShrinkRay/blob/main/docs/dashboard-redesign/README.md) says for every page and state what it shows, in which words and colours, and which API field each value comes from or that it is missing, with the 31 pictures of the design. An issue labelled `old-ui` is no longer worked on by itself, and the issue workflow stops on one before it claims it.
+
 ## [0.8.0] - 2026-12-26
 
 **Before you update:**

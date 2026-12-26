@@ -206,7 +206,7 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("gh issue view 12 --json title,state,labels,body,comments", prompts["review"])
 
     def test_implement_failure_and_needs_decision_stop_before_review(self) -> None:
-        for status in ("failed", "needs_decision", "post_merge_review_owed"):
+        for status in ("failed", "needs_decision", "frozen", "post_merge_review_owed"):
             with self.subTest(status=status):
                 result, calls = run(**{"implement #12": {"status": status, "note": "stopped"}})
                 self.assertEqual(result["outcome"], status)
@@ -223,6 +223,26 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertIn("has not run", prompt)
         self.assertIn("contributor carve-out", prompt)
         self.assertIn("How the issue gets to main step by step is what this prompt says", prompt)
+
+    def test_a_frozen_issue_stops_the_run_before_it_is_claimed(self) -> None:
+        reason = "old-ui: the new pages solve it"
+        result, calls = run(**{"implement #12": {"status": "frozen", "note": reason}})
+        self.assertEqual(result["outcome"], "frozen")
+        self.assertIn(reason, result["note"])
+        self.assertEqual(labels_of(calls), ["implement #12"])
+        prompt = calls[0]["prompt"]
+        before_claim, claim = prompt.split("\n1. Ownership and claim", 1)
+        self.assertIn("open and carries the label `old-ui`", before_claim)
+        self.assertIn("return status frozen", before_claim)
+        self.assertIn("no assignment, no comment, no branch, no worktree", before_claim)
+        self.assertIn("gh issue edit 12 --add-assignee @me", claim)
+        self.assertNotIn("--add-assignee", before_claim)
+        statuses = calls[0]["opts"]["schema"]["properties"]["status"]["enum"]
+        self.assertIn("frozen", statuses)
+        # the prompt sends the agent to the rule; the rule must name the same label
+        self.assertIn("AGENTS.md Part II (Frozen work)", before_claim)
+        frozen_section = _parts()["II"].split("### Frozen work", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("`old-ui`", frozen_section)
 
     def test_uppercase_shas_are_normalized_for_target_checks(self) -> None:
         result, calls = run(
