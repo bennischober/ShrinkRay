@@ -1592,7 +1592,8 @@ def _recover_covered_swaps(
         return recovery
     # looked up before the recovery, which removes the staging copies
     matched = interrupted_sources(path, extensions, exclude)
-    root = (literal_folder(path) if is_glob else Path(path)).resolve()
+    # realpath: resolve() raises on a link loop on older Python versions
+    root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
     unlisted: set[str] = set()
 
     def claim(folder: Path) -> contextlib.AbstractContextManager[ClaimRefused | None]:

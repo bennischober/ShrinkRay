@@ -28,6 +28,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -272,8 +273,8 @@ def _is_present(path: Path) -> bool:
         path (Path): The path to inspect.
 
     Returns:
-        bool: True when it exists; False when it is missing (or is a link
-        that leads nowhere).
+        bool: True when it exists; False when it is missing, is a link that
+        leads nowhere, or has a name too long for the filesystem to hold.
 
     Raises:
         OSError: The path cannot be inspected.
@@ -281,7 +282,9 @@ def _is_present(path: Path) -> bool:
     try:
         path.stat()
     except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        # too long: the retained suffix is one byte longer than the staging
+        # one, so a staging copy can exist where no original can be retained
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
             return False
         raise
     return True
@@ -316,9 +319,11 @@ def swap_interrupted(source: Path) -> bool:
         bool: True when its path is empty while its retained original and
         its staging copy are both beside it - the state `recover` restores.
     """
+    # os.path.exists for the retained name: up to Python 3.13 Path.exists
+    # raises for one too long for the filesystem (`_is_present`)
     return (
         not source.exists()
-        and retained_path_for(source).exists()
+        and os.path.exists(retained_path_for(source))
         and staging_path_for(source).exists()
     )
 
@@ -347,7 +352,8 @@ def staging_only(source: Path) -> bool:
     return (
         not source.exists()
         and staging_path_for(source).exists()
-        and not retained_path_for(source).exists()
+        # os.path.exists: as in `swap_interrupted`
+        and not os.path.exists(retained_path_for(source))
     )
 
 
@@ -595,11 +601,33 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
         full path.
     """
     report = RecoveryReport()
-    if not directory.is_dir():
+    if not _can_walk(directory, report):
         return report
     for folder, staged_names in _walk_staged(directory, report):
         _recover_under_claim(folder, staged_names, claim_folder, report)
     return report
+
+
+def _can_walk(directory: Path, report: RecoveryReport) -> bool:
+    """Tells whether a walk's root is a folder, recording why it cannot be read.
+
+    Not `Path.is_dir`: up to Python 3.13 it raises for a folder that cannot be
+    reached (no permission), from 3.14 it says False without a word.
+
+    Args:
+        directory (Path): The directory to walk.
+        report (RecoveryReport): Where an unreadable root is recorded.
+
+    Returns:
+        bool: True for a folder; False when there is none or it is unreadable.
+    """
+    try:
+        return stat.S_ISDIR(directory.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        report.unreadable[str(directory)] = f"could not be read: {error}"
+        return False
 
 
 def _walk_staged(directory: Path, report: RecoveryReport) -> Iterator[tuple[Path, list[str]]]:
@@ -654,7 +682,7 @@ def preview_recovery(
         find held or could not read, by full path.
     """
     report = RecoveryReport()
-    if not directory.is_dir():
+    if not _can_walk(directory, report):
         return report
     for folder, staged_names in _walk_staged(directory, report):
         _preview_staged(folder, staged_names, folder_held, report)

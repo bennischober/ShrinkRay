@@ -1980,6 +1980,80 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 warning.assert_called_once()
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
+    def _assert_unreachable_root(self, folder: Path) -> None:
+        """A glob below a folder that cannot be reached names it and ends in
+        the ordinary "no match" error, not in a traceback."""
+        pattern = str(folder / "*.mkv")
+        for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                result, _scanned = self._run(*argv)
+                self.assertIsInstance(result.exception, SystemExit)
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(len(self.messages), 2, self.messages)
+                self.assertIn(f"skipped '{folder}': could not be read", self.messages[0])
+                self.assertIn("matched no movie file", self.messages[1])
+
+    def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
+        below = self.root / "Locked" / "sub"
+        below.mkdir(parents=True)
+        self._lock_folder(below.parent, 0)
+        self._assert_unreachable_root(below)
+
+    def test_a_glob_below_a_link_to_itself_ends_in_the_no_match_error(self) -> None:
+        loop = self.root / "loop"
+        self._link(loop, loop)
+        self._assert_unreachable_root(loop)
+
+    def _longest_staged(self, folder: Path) -> Path:
+        """A source whose staging name just fits a 255-byte limit, so that its
+        retained name, one byte longer, does not; its staging copy is there."""
+        from shrinkray import replace
+
+        folder.mkdir()
+        source = folder / ("n" * (255 - len(replace.STAGING_SUFFIX) - len(".mkv")) + ".mkv")
+        try:
+            replace.staging_path_for(source).write_bytes(b"NEW")
+        except OSError as error:  # a shorter limit, or Windows' MAX_PATH
+            self.skipTest(f"no such name here: {error}")
+        return source
+
+    def test_a_name_too_long_to_retain_still_has_its_staging_copy_discarded(self) -> None:
+        from shrinkray import replace
+
+        folder = self.root / "Long"
+        source = self._longest_staged(folder)
+        source.write_bytes(b"SOURCE")
+        for argv, outcome in (
+            (("encode", "--dry-run", str(folder)), "would discard an orphaned staging copy"),
+            (("encode", str(folder)), "discarded an orphaned staging copy"),
+            (("retained", "recover", "--dir", str(folder)), "discarded an orphaned staging copy"),
+        ):
+            with self.subTest(argv=argv):
+                replace.staging_path_for(source).write_bytes(b"NEW")
+                result, _scanned = self._run(*argv)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn(f"{source}: {outcome}", result.output)
+                self.assertEqual(self.messages, [])
+                self.assertEqual(replace.staging_path_for(source).exists(), "--dry-run" in argv)
+                self.assertEqual(source.read_bytes(), b"SOURCE")
+
+    def test_a_staging_only_source_with_a_name_too_long_to_retain_is_left_alone(self) -> None:
+        from shrinkray import replace
+
+        source = self._longest_staged(self.root / "Long")
+        library = self.root / "library"
+        library.mkdir()
+        self._link(library / "shown.mkv", source)
+        for argument in (str(source.parent), str(library)):
+            for argv in (("encode", "--dry-run", argument), ("encode", argument)):
+                with self.subTest(argv=argv):
+                    self.messages.clear()
+                    self._run(*argv)
+                    self.assertEqual(len(self.messages), 1, self.messages)
+                    self.assertIn(f"'{source}' left alone:", self.messages[0])
+                    self.assertEqual(replace.staging_path_for(source).read_bytes(), b"NEW")
+
 
 if __name__ == "__main__":
     unittest.main()
