@@ -977,6 +977,10 @@ WATCH_LOCK_FILE = Path(tempfile.gettempdir()) / "shrinkray_watch.lock"
 # with None too; /api/status's "starting" tells that window apart (issue #773)
 WATCHER_ERROR: str | None = None
 
+# the free bytes on the disk the watcher checks, while it waits for space
+# there (issue #921): as of its last look, None whenever it is not waiting
+SPACE_WAIT_FREE_BYTES: int | None = None
+
 # the descriptor the OS lock is held on (issue #648): the lock lives on the
 # open file description, so the descriptor stays open for the process
 # lifetime and the OS releases the lock when the process dies
@@ -1155,7 +1159,7 @@ def watch(
                 f"must not live inside the inbox): inbox='{roots[0]}', output='{output_dir}'"
             )
 
-    global WATCHER_ERROR
+    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES
     try:
         acquired = acquire_lock(lock_file)
     except OSError as e:
@@ -1219,6 +1223,7 @@ def watch(
                     if reason != paused_reason:
                         log(f"Watcher paused: {reason}. Files stay eligible.")
                     paused_reason = reason
+                    SPACE_WAIT_FREE_BYTES = None
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1240,6 +1245,7 @@ def watch(
                             f"{current.encode_window_end}): files stay eligible."
                         )
                         window_reason = "outside the encode window"
+                    SPACE_WAIT_FREE_BYTES = None
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1253,7 +1259,9 @@ def watch(
                 # enters `known` keeps the movies eligible for when space frees
                 # up, and the adaptive poll backs off meanwhile.
                 free = disk_free_bytes(disk_target)
-                if free is not None and free < DISK_FREE_FLOOR_BYTES:
+                waits = free is not None and free < DISK_FREE_FLOOR_BYTES
+                SPACE_WAIT_FREE_BYTES = free if waits else None
+                if free is not None and waits:
                     log_error(
                         f"Output drive nearly full: {free / (1024**3):.1f} GB free "
                         f"(floor 1.0 GB) => waiting. Movies stay eligible; the "
@@ -1503,6 +1511,7 @@ def watch(
     finally:
         if waiter is not None:
             waiter.stop()
+        SPACE_WAIT_FREE_BYTES = None
         release_lock(lock_file)
 
 

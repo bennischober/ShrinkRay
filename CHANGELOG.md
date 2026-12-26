@@ -4,6 +4,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+### Added
+
+- **The server says why nothing is being converted** ([#921](https://github.com/bennischober/ShrinkRay/issues/921), [#927](https://github.com/bennischober/ShrinkRay/pull/927)): `/api/status` and `/api/snapshot` carry what paused ShrinkRay and since when (`paused_by`, `paused_since`), the free space while the watcher waits for it (`space_wait_free_bytes`), and whether the server runs in a Docker or Podman container (`in_container`). The current dashboard looks as before.
+
 ### Changed
 
 - **A file that is queued twice is decided once, and a swap no longer queues ShrinkRay's own output** ([#780](https://github.com/bennischober/ShrinkRay/issues/780), [#920](https://github.com/bennischober/ShrinkRay/pull/920)): on a first start the backlog and the watcher both queue every file, and the second job went through the whole decision again and recorded another skip. It now ends at once when the file is unchanged and was already decided under the current settings; a file whose earlier job failed or was cancelled is still decided. An encode that did not shrink its file is not repeated while that is the last thing recorded about the file and the next encode would be the same one (CRF, speed preset, crop and languages); after a change to a search setting the search runs again, and the encode only if the answer is a different one. The watcher no longer takes the file a swap has just put in place for a new arrival. The log line of a job that found its files already decided reads `0 encoded, 1 skipped (1 already decided), 0 failed` instead of `1 encoded`. The first start updates the database (schema 23 to 24, one new column) and keeps no copy of it: stop ShrinkRay and copy the folder that holds `metadata.db` first if you want to be able to go back.
