@@ -8,6 +8,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 - **One file without a readable duration no longer ends the run over its folder** ([#877](https://github.com/bennischober/ShrinkRay/issues/877), [#892](https://github.com/bennischober/ShrinkRay/pull/892)): `ffprobe` can read a file and still report no duration (a raw H.264 stream named `.mkv`, for example), and `plan`, `encode` and the server's runs then stopped with a Python error, without looking at the files after it. Such a file is now reported by name with the reason and left alone, and the run goes on. `encode` also goes on when a tool or a file access fails while it measures or encodes one file, counts that file as failed and exits 1 at the end; it used to stop there. When a source is missing or unreadable at the end of an `encode` run, an error line names it and the summary counts it instead of calling the sources untouched.
 
+### Docs
+
+- **The readiness sweep files its issues with the new labels** ([#909](https://github.com/bennischober/ShrinkRay/pull/909)): `filing.md` now asks for one type, an `area:` label for anything about the product, and an `impact:` label for every bug. The names it listed before (`ui`, `quality`, `scanner`, `db`, `correctness`) were renamed or are no longer used for open issues.
+
 ## [0.8.0] - 2026-12-26
 
 **Before you update:**
