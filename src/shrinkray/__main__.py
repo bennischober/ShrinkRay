@@ -710,7 +710,7 @@ def _record_encodes(
         bytes_after = 0
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
-        left_missing = 0
+        left_missing: set[Path] = set()
 
         def counted_size(path: Path) -> int:
             """The source's current size for a skip's byte total (0 when unreadable)."""
@@ -718,6 +718,14 @@ def _record_encodes(
                 return path.stat().st_size
             except OSError:
                 return 0
+
+        def is_lost(path: Path) -> bool:
+            """Whether the source is gone or cannot be read at its path."""
+            try:
+                path.stat()
+            except OSError:
+                return True
+            return False
 
         try:
             # the slot is taken PER MOVIE, on the movie's own directory (issue
@@ -897,31 +905,47 @@ def _record_encodes(
                                     target,
                                     probe_duration_seconds(movie),
                                 )
-                            result = encode_with_quality(
-                                movie,
-                                written,
-                                target_vmaf=target_vmaf,
-                                min_saving_percent=config.min_saving_percent,
-                                db_file=db_file,
-                                encoder_threads=cap_threads(
-                                    threads or config.handbrake_max_threads
-                                ),
-                                progress=quality_progress,
-                                force_reprobe=replan,
-                                probe_encoder_preset=probe_encoder_preset,
-                                encoder_preset=encoder_preset,
-                                min_source_height=config.min_source_height,
-                                min_source_width=config.min_source_width,
-                                min_source_size_gb=config.min_source_size_gb,
-                                candidate_codecs=tuple(config.candidate_codecs),
-                                crop_sample_count=crop_samples,
-                                sample_every=sample_every,
-                                sample_count=sample_count,
-                                sample_seconds=sample_seconds,
-                                cancel=cancel,
-                                audio_languages=config.handbrake_audio_languages,
-                                subtitle_languages=config.handbrake_subtitle_languages,
-                            )
+                            try:
+                                result = encode_with_quality(
+                                    movie,
+                                    written,
+                                    target_vmaf=target_vmaf,
+                                    min_saving_percent=config.min_saving_percent,
+                                    db_file=db_file,
+                                    encoder_threads=cap_threads(
+                                        threads or config.handbrake_max_threads
+                                    ),
+                                    progress=quality_progress,
+                                    force_reprobe=replan,
+                                    probe_encoder_preset=probe_encoder_preset,
+                                    encoder_preset=encoder_preset,
+                                    min_source_height=config.min_source_height,
+                                    min_source_width=config.min_source_width,
+                                    min_source_size_gb=config.min_source_size_gb,
+                                    candidate_codecs=tuple(config.candidate_codecs),
+                                    crop_sample_count=crop_samples,
+                                    sample_every=sample_every,
+                                    sample_count=sample_count,
+                                    sample_seconds=sample_seconds,
+                                    cancel=cancel,
+                                    audio_languages=config.handbrake_audio_languages,
+                                    subtitle_languages=config.handbrake_subtitle_languages,
+                                )
+                            except (RuntimeError, OSError) as e:
+                                if cancel is not None and cancel.is_set():
+                                    # a child the signal killed reads as this file's
+                                    # failure: the run ends, it does not go on
+                                    raise _EncodeCancelled("cancelled by user") from e
+                                # one file that cannot be measured or encoded must
+                                # not end the run (issue #877). OSError: the engine's
+                                # own reads of the source can fail, on a network
+                                # mount for one
+                                log_error(f"Encoding '{movie.name}' failed: {e}")
+                                failed_count += 1
+                                size = counted_size(movie)
+                                bytes_before += size
+                                bytes_after += size
+                                continue
                             if cancel is not None and cancel.is_set():
                                 # a signal after the engine's last check (the
                                 # encode finished, or a short probe it killed in
@@ -1015,7 +1039,7 @@ def _record_encodes(
                                     # declines before any rename and stays a
                                     # skip below, as the job classifies it
                                     failed_count += 1
-                                    left_missing += 1
+                                    left_missing.add(movie)
                                     bytes_after += result.input_size
                                 elif unmoved:
                                     failed_count += 1
@@ -1066,11 +1090,25 @@ def _record_encodes(
             )
         else:
             totals = "0.00 GB -> 0.00 GB (no bytes to total)"
+        # asked of every source once the run is over, not where each file was
+        # settled: a source can go away before its turn or after it, and the
+        # summary must not call it untouched then
+        lost_sources = [m for m in movies if m not in left_missing and is_lost(m)]
+        for movie in lost_sources:
+            log_error(f"The source '{movie}' is missing or cannot be read at the end of the run.")
+        missing = []
         if left_missing:
-            clause = (
-                f"{left_missing} source path(s) left empty by a failed swap; "
+            missing.append(
+                f"{len(left_missing)} source path(s) left empty by a failed swap; "
                 f"the originals are kept as '<name>{RETAINED_SUFFIX}' (see the errors above)."
             )
+        if lost_sources:
+            missing.append(
+                f"{len(lost_sources)} source(s) missing or unreadable at the end of the run "
+                "(see the errors above)."
+            )
+        if missing:
+            clause = " ".join(missing)
         elif encoded_count == 0:
             clause = "No file was encoded; every source is untouched."
         elif replace:
