@@ -240,8 +240,11 @@ def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> Non
     scan records it; the swap knows the file is settled (the artifact was
     verified and placed), and a freshly written file would otherwise be
     catalogued from the stat alone. The name and category stay the ones the
-    row carries (the swap does not know the scan root); a later scan of
-    another root re-derives both on its cache hit.
+    row carries (the swap does not know the scan root), and a later scan
+    takes the row from its cache while the file is unchanged and keeps them
+    too - the trade-off is that a category recorded from a narrower scan root
+    stays until the file is re-probed (it changes), instead of a read-only
+    scan of another root rewriting the catalog.
 
     Args:
         connection: The database connection.
