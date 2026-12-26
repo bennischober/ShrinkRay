@@ -623,7 +623,8 @@ Example [config.json](config.json):
 > covers (issue #780): on a fresh start the backlog's encode decides each file once. A file that
 > arrives after a running folder job made its list, changes after that job reached it, or was still
 > being written when the job reached it, is queued by the watcher. So is, once, a file the job
-> skipped because another encoder was using its folder. If that encode fails, or a full
+> skipped because another encoder was using its folder. A job that a shutdown interrupts keeps its
+> files, because the next start resumes it. If that encode fails, or a full
 > disk ends it, the watcher queues the files it had not decided. An encode job you cancel is not
 > taken up again: until the server restarts, the watcher leaves the files that job had still to
 > decide alone, unless they change after the cancel. After an in-place swap the new file's size,

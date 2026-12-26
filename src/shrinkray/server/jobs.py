@@ -52,6 +52,10 @@ if TYPE_CHECKING:
 # counted on their own.
 JOB_RETENTION = 100
 
+# how many times one row may be re-queued after an interruption (issue #622):
+# a crash loop must not repeat forever
+MAX_RESUME_ATTEMPTS = 3
+
 # how much result data the job list carries of one kind and state of run. A run
 # stores an entry per file: with 5000 files, a list of 100 kept runs was 62 MiB,
 # too much to load again at every job change. Once the newer runs like it hold
@@ -400,9 +404,10 @@ class JobQueue:
         self._connection_lock = connection_lock
         self._lock = threading.Lock()
         self._pending: list[Job] = []
-        # the encode jobs that have not ended, by each path they name, and each
-        # with its paths: the watcher looks up every file it finds, so this
-        # may not cost a walk through the queue (issue #780)
+        # the encode jobs that have not ended, or that the next start resumes,
+        # by each path they name, and each with its paths: the watcher looks up
+        # every file it finds, so this may not cost a walk through the queue
+        # (issue #780)
         self._encodes_by_path: dict[Path, dict[int, Job]] = {}
         self._encodes: dict[int, tuple[Job, list[Path]]] = {}
         self._cancel_events: dict[int, threading.Event] = {}
@@ -510,14 +515,16 @@ class JobQueue:
                 self._encodes_by_path.pop(path, None)
 
     def encodes_over(self, file: Path) -> list[Job]:
-        """The queued and running encode jobs that name a file or a folder above it.
+        """The encode jobs still to decide files that name this one or a folder above it.
 
         Args:
             file (Path): The resolved path.
 
         Returns:
-            list[Job]: The jobs, in no particular order. A cancelled job is one
-                of them until its files are listed.
+            list[Job]: The queued and running jobs, in no particular order. A
+                cancelled job is one of them until its files are listed, and
+                an interrupted one that the next start resumes until the
+                process ends.
         """
         with self._lock:
             return [
@@ -873,6 +880,11 @@ class JobQueue:
         (``resumed_at``/``resume_count``) an earlier boot wrote, and a graceful
         stop must not reset that ledger or the resume cap could never fire.
 
+        An encode job that will be resumed goes on covering its files: the
+        watcher runs until the teardown, and a file it queued by then would
+        wait beside the resumed job (issue #780). At the resume cap the job
+        is over.
+
         Args:
             job (Job): The interrupted job.
             result (dict | None): The engine's partial result, if any.
@@ -914,8 +926,9 @@ class JobQueue:
                 raise
         job.state = JobState.INTERRUPTED
         job.result = merged
-        with self._lock:
-            self._unindex_encode(job.id)
+        if int(merged.get("resume_count", 0)) >= MAX_RESUME_ATTEMPTS:
+            with self._lock:
+                self._unindex_encode(job.id)
         if self._bus is not None and job.id is not None:
             self._bus.forget(job.id)
 

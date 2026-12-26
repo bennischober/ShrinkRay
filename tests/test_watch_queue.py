@@ -560,7 +560,6 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             lambda job: queue.finish(job, {}),
             lambda job: queue.fail(job, "error"),
             queue.mark_cancelled,
-            queue.mark_interrupted,
             lambda job: queue.cancel(job.id),
         ):
             job = self._folder_job(movie, self.root)
@@ -568,6 +567,49 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             end(job)
             self.assertEqual(queue.encodes_over(movie), [])
             self.assertEqual((queue._encodes_by_path, queue._encodes), ({}, {}))
+
+    def _stop_during_the_next_job(self) -> list[tuple[str, list[str]]]:
+        """A stop signal while the next job is at its first file, one more
+        watcher pass before the watcher is stopped too, then the next start.
+        Returns the kind and paths of the jobs that start has waiting."""
+        from shrinkray.tools.process import Cancelled
+
+        def decide(movie: Path) -> None:
+            self.state.request_shutdown()
+            raise Cancelled("stopped")
+
+        def stop() -> None:
+            self._run_next_job(decide)
+            self._movie("Gamma")
+
+        self._watch_passes(stop)
+        self.state.shutdown()
+        restarted = app_module.AppState(self.state.db_file)
+        self.addCleanup(restarted.shutdown)
+        restarted.resume_interrupted_jobs()
+        return [(job.kind.value, job.payload["paths"]) for job in restarted.queue.queued_jobs()]
+
+    def test_a_folder_job_a_stop_interrupted_covers_its_files_until_the_end(self) -> None:
+        """The next start resumes the job, which then decides every file, also
+        one that arrived after the interruption."""
+        self._movie("Alpha")
+        self._movie("Beta")
+        self._folder_job()
+        self.assertEqual(self._stop_during_the_next_job(), [("encode", [str(self.root)])])
+
+    def test_an_interrupted_job_that_is_not_resumed_again_covers_nothing(self) -> None:
+        """At the resume cap nothing will decide the files but their own jobs."""
+        movies = [self._movie("Alpha"), self._movie("Beta")]
+        folder = self._folder_job()
+        self.state.connection.execute(
+            "UPDATE jobs SET result = ? WHERE id = ?",
+            (f'{{"resume_count": {jobs_mod.MAX_RESUME_ATTEMPTS}}}', folder.id),
+        )
+        self.state.connection.commit()
+        movies.append(self.root / "Gamma" / "movie.mkv")
+        self.assertCountEqual(
+            self._stop_during_the_next_job(), [("encode", [str(movie)]) for movie in movies]
+        )
 
     def test_a_queued_job_from_before_a_restart_covers_its_files(self) -> None:
         movie = self._movie("Alpha")

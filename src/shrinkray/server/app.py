@@ -50,6 +50,7 @@ from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import RecoveryReport
 from shrinkray.server.jobs import (
+    MAX_RESUME_ATTEMPTS,
     Job,
     JobKind,
     JobQueue,
@@ -86,10 +87,6 @@ _file_token: str | None = None
 # a writable volume instead of crashing on its staging directory. Env var,
 # not config.json: it is deployment shape, like SHRINKRAY_TOKEN.
 WATCH_OUTPUT_ENV = "SHRINKRAY_WATCH_OUTPUT"
-
-# how many times one row may be re-queued after an interruption (issue #622):
-# a crash loop must not repeat forever
-MAX_RESUME_ATTEMPTS = 3
 
 # how many of the open failures the snapshot names, the newest ones (issue #799):
 # in a library that cannot be read, every file fails
@@ -2661,7 +2658,7 @@ def _watch_output_folder() -> Path | None:
 
 
 def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | None:
-    """The queued or running encode job that decides this file (issue #780).
+    """The encode job, waiting or running, that decides this file (issue #780).
 
     A QUEUED job lists its files when it starts, so it decides every file it
     names or that lies below a folder it names, and so does a RUNNING one that
@@ -2670,7 +2667,8 @@ def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | N
     (invariant 9; `JobQueue.may_decide`). A job whose output setting this
     start refuses (`_stale_output_folder`) skips every file and covers nothing.
     One the operator cancelled covers its files until they are listed as
-    declined (`JobQueue._decline`).
+    declined (`JobQueue._decline`), and one that a shutdown interrupted covers
+    everything again: the next start queues it, and it makes a new list.
 
     A library symlink whose target lies outside every watched root is covered
     through the path the walk found, but only by an in-place job: its scan
