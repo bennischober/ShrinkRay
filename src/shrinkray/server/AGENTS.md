@@ -180,7 +180,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `target_vmaf` validator). Do not wire it up
   without a product decision; job creation today is the boot backlog
   (`auto_backlog`, when `app.auto_backlog` is on) and the watcher's
-  discovered-file enqueue (`submit_watch_candidate`, `app.py`). The boot
+  discovered-file enqueue (`submit_watch_candidate`, `app.py`). Both may queue
+  the same file; do not predict which job reaches it. The encode job finds a file
+  that was decided since (`finished_movies`, `_decided_skip`, issue #780). The boot
   swap recovery creates no job (issue #774 round 23): each requeue it tried
   duplicated another job in some timing window; a file it restores is
   logged by full path and left to whichever job lists it afterwards.

@@ -96,6 +96,48 @@ def _plan_crop(plan: sqlite3.Row) -> tuple[int, int, int, int] | None:
     return (parts[0], parts[1], parts[2], parts[3])
 
 
+def encode_fingerprint(
+    identity: RunIdentity,
+    *,
+    crf: int,
+    encoder: str,
+    encoder_preset: str,
+    crop: tuple[int, int, int, int] | None,
+    audio_languages: list[str] | None,
+    subtitle_languages: list[str] | None,
+) -> str:
+    """Names everything that shapes the final encode's output, to be compared.
+
+    An encode that did not shrink its file says nothing about an encode of other
+    bytes, or with another speed preset, crop or set of tracks (issue #780). The
+    thread limit is left out, as in the plan's fingerprint.
+
+    Args:
+        identity (RunIdentity): The source's size and modification time.
+        crf (int): The CRF quality value.
+        encoder (str): The video encoder.
+        encoder_preset (str): The final encode's speed preset.
+        crop (tuple | None): The crop bars; None keeps the frame.
+        audio_languages (list | None): The languages kept; None or empty keeps all.
+        subtitle_languages (list | None): Same, for subtitle tracks.
+
+    Returns:
+        str: The fingerprint as JSON.
+    """
+    return json.dumps(
+        {
+            "size": identity.size,
+            "mtime": identity.mtime,
+            "crf": crf,
+            "encoder": encoder,
+            "encoder_preset": encoder_preset,
+            "crop": crop,
+            "audio_languages": audio_languages or [],
+            "subtitle_languages": subtitle_languages or [],
+        }
+    )
+
+
 def _plan_probes(plan: sqlite3.Row) -> list[SampleProbe]:
     """Restores a stored plan's probe list from its JSON column.
 
@@ -163,14 +205,14 @@ def _lookup_plan(
         encoder_preset (str): The pending encode's preset.
         target_vmaf (float): The encode's target VMAF.
         min_saving_percent (int): The pending encode's minimum-saving
-            threshold (issue #316; measured plans only).
+            threshold (issue #316).
         crf_range (tuple[int, int]): The encode's CRF range.
         sample_count (int): The pending encode's sample count.
         sample_seconds (float): The pending encode's sample length.
         crop_sample_count (int): The pending encode's crop sample count.
         vmaf_recipe (str): The crop-independent part of the measurement
-            recipe (`VmafRecipe.fingerprint`, issue #308). An empty string is
-            a stored plan measured before the recipe existed - never a match.
+            recipe (`VmafRecipe.fingerprint`, issue #308). A stored plan
+            without one never matches (`db.get_valid_plan`).
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -362,6 +404,8 @@ class QualityResult:
             plan fingerprint commits from the stat the run DECIDED about,
             not a commit-time re-read; None when the caller carries none
             (a result built outside the engine's capture).
+        encode_fingerprint (str | None): What the finished encode was made
+            from and with (`encode_fingerprint`), when its size is the reason of the skip.
     """
 
     input: Path
@@ -412,6 +456,7 @@ class QualityResult:
     # the encoder the decision was made against - one source of truth for
     # the record and the plan cache
     encoder: str = DEFAULT_ENCODER
+    encode_fingerprint: str | None = None
 
     @property
     def saved_percent(self) -> float:
@@ -733,7 +778,7 @@ def stored_plan_row(
     a valid stored plan means the measurement already ran for these bytes and
     these settings, so the search is not repeated. Any mismatch returns None
     and the caller measures, never guesses (the fingerprint rule lives in
-    `_lookup_plan`).
+    `db.get_valid_plan`).
 
     Args:
         input_file (Path): The eligible file.

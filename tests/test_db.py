@@ -633,6 +633,25 @@ class TestDb(unittest.TestCase):
         self.assertEqual([row["stage"] for row in rows], [0, 1])
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
 
+    def test_migration_v23_to_v24_keeps_the_recorded_skips(self):
+        """Issue #780: a skip from before the upgrade names no encode."""
+        path = Path(self.tmp.name) / "test.db"
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+        )
+        db.add_skip(self.connection, 1, db.OUTPUT_NOT_SMALLER, 30, 96.5)
+        self.connection.execute("ALTER TABLE encodes DROP COLUMN encode_fingerprint")
+        self.connection.execute("UPDATE schema_version SET version = 23")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            row = db.get_latest_encode(migrated, 1)
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertEqual(
+            (row["outcome_reason"], row["chosen_crf"], row["encode_fingerprint"]),
+            (db.OUTPUT_NOT_SMALLER, 30, None),
+        )
+
     def test_migration_v2_to_v3_absolute_paths(self):
         # v2 database with a relative path => migrated to absolute (or dropped)
         import tempfile

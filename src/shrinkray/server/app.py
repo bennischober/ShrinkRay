@@ -2771,9 +2771,10 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         the server), and it hands the file to the SAME queue the boot backlog
         uses - one worker, one set of db rows, one job history the dashboard
         shows, and the queue's own retry semantics instead of the watcher's
-        in-memory set. The encode job consults the database before it encodes
-        (finished_movies), so a file that is already decided is skipped by the
-        job itself, not by a second decision here. The payload carries the
+        in-memory set. Another job may cover the same file: nothing here
+        asks, because predicting which job reaches a file leaves files that
+        none converts (issue #780). The encode job looks up at the file's turn
+        whether it was decided since, and then leaves it. The payload carries the
         watcher's output folder (issue #775): without it the job stages
         inside the library, which a read-only mount refuses. It carries the
         watched roots too: the payload names one file, and the job mirrors

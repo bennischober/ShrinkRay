@@ -3208,7 +3208,7 @@ class TestTranscriptBoundaries(unittest.TestCase):
                     ]
                 }
             ),
-            "2 encoded, 1 skipped, 0 failed, 2 cancelled",
+            "1 encoded, 2 skipped (1 already decided), 0 failed, 2 cancelled",
         )
         self.assertEqual(
             counts({"movies": 3, "errors": ["a", "b"]}),
