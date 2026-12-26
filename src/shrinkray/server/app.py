@@ -22,6 +22,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
 from typing import TypeVar
@@ -41,6 +42,7 @@ from shrinkray.config import (
 from shrinkray.engine import watch as watch_mod
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
 from shrinkray.engine.pause import (
+    current_pause,
     pause_reason,
     read_pending_cancel_requests,
     remove_cancel_request,
@@ -1081,6 +1083,40 @@ def _watcher_running(s: "AppState") -> bool:
     return bool(s.watch_thread and s.watch_thread.is_alive())
 
 
+# the files Docker and Podman create inside every container they start
+_CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"))
+
+
+def _hold_fields(s: "AppState") -> dict:
+    """Why nothing is being converted, and where the server runs.
+
+    One read for both /api/status and /api/snapshot (issue #921).
+
+    Args:
+        s (AppState): The app state.
+
+    Returns:
+        dict: The pause (`paused` in words, `paused_by`, `paused_since` in UTC),
+            `space_wait_free_bytes` and `in_container`; each None when it does
+            not apply or is not known.
+    """
+    pause = current_pause(s.db_file.resolve().parent)
+    since = None
+    if pause is not None and pause.since is not None:
+        # the jobs table's `datetime('now')` shape, like every other time sent
+        since = datetime.fromtimestamp(pause.since, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        # why no new file starts (the operator's pause or a manual encode,
+        # issue #250), or None while the app works normally
+        "paused": None if pause is None else pause.reason,
+        "paused_by": None if pause is None else pause.by,
+        "paused_since": since,
+        "space_wait_free_bytes": watch_mod.SPACE_WAIT_FREE_BYTES,
+        # only a marker proves it; without one nothing does, so never False
+        "in_container": True if any(m.exists() for m in _CONTAINER_MARKERS) else None,
+    }
+
+
 @app.get("/api/status")
 def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     """Returns the app status: queue depth, running job, watcher state.
@@ -1145,9 +1181,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # an edited config.json that was NOT applied (issue #247): the app
         # keeps running on the previous settings, and the operator must see why
         "config_error": config_module.config_error,
-        # why no new file starts (the operator's pause or a manual encode,
-        # issue #250), or None while the app works normally
-        "paused": pause_reason(s.db_file.resolve().parent),
+        **_hold_fields(s),
         # the daily encode window (issue #434): the dashboard must not be
         # unaware of why nothing starts (open/closed, or None unconfigured)
         "encode_window": _encode_window_state(),
@@ -1418,7 +1452,7 @@ def snapshot(
             # (issue #323) - the config-error strip (#247), the pause notice
             # (#250) and the reveal button (#239)
             "config_error": config_module.config_error,
-            "paused": pause_reason(s.db_file.resolve().parent),
+            **_hold_fields(s),
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
         },

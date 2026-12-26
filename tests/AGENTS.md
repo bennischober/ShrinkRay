@@ -19,6 +19,7 @@ Flat by design: `tests/fixtures/` is the only subdirectory, and no `tests/engine
 | `test_probe_progress`, `test_watch_progress`, `test_watch_output`, `test_preflight`, `test_fs_waiter`, `test_bracket_paths`, `test_single_file_scope`, `test_plan_exit`, `test_plan_no_table`, `test_plan_summary` | one CLI/engine seam each — progress output, env-gated output, preflight problems, `_FsWaiter`/`_sleep_plain`, path resolution, plan exit codes/summary |
 | `test_media`, `test_hb_probe`, `test_missing_binary`, `test_resources`, `test_hdr_fixture` | `tools.*`: frame-rate/duration parsing, `supports_svt_av1`, binary-absent degradation, RSS/`_run`, HDR detection |
 | `test_auth`, `test_metrics` | `server.app` token gate, Prometheus render |
+| `test_status_hold` | the status fields that say why nothing is converted (#921): `paused_by`/`paused_since`, `space_wait_free_bytes` through real watch passes, `in_container` |
 | `test_server_status` | the `/api/status` watcher/worker fields and their liveness (#648/#649), the app queue/lock wiring, `JobRequest`'s `target_vmaf` validator (#596), and the boot swap recovery with its backlog ordering |
 | `test_vmaf_watchdog` | a silent `measure_vmaf` completing under a short stall watchdog, cancel still terminating it, an unspawnable binary raising the measure shape (#431/#458) |
 | `test_vmaf_threads` | `measure_vmaf` passing the usable CPU count to libvmaf as `n_threads`, bounded by a quota, and a refused count raised without a retry (#916) |

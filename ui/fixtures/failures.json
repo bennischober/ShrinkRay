@@ -19,6 +19,10 @@
     ],
     "config_error": "'/data/config.json' was not applied, the previous settings stay in effect: 1 validation error for ConfigModel\nquality.target_vmaf\n  Input should be less than or equal to 100 [type=less_than_equal, input_value=120, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/less_than_equal",
     "paused": null,
+    "paused_by": null,
+    "paused_since": null,
+    "space_wait_free_bytes": null,
+    "in_container": true,
     "encode_window": null,
     "reveal_available": false
   },

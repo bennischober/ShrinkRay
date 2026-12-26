@@ -4,6 +4,10 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ## [Unreleased]
 
+### Added
+
+- **The server says why nothing is being converted** ([#921](https://github.com/bennischober/ShrinkRay/issues/921)): `/api/status` and `/api/snapshot` carry what paused ShrinkRay and since when (`paused_by`, `paused_since`), the free space while the watcher waits for it (`space_wait_free_bytes`), and whether the server runs in a Docker or Podman container (`in_container`). Pausing an already paused instance in `shrinkray setup` keeps the time it was first paused. The current dashboard looks as before.
+
 ### Fixed
 
 - **One file without a readable duration no longer ends the run over its folder** ([#877](https://github.com/bennischober/ShrinkRay/issues/877), [#892](https://github.com/bennischober/ShrinkRay/pull/892)): `ffprobe` can read a file and still report no duration (a raw H.264 stream named `.mkv`, for example), and `plan`, `encode` and the server's runs then stopped with a Python error, without looking at the files after it. Such a file is now reported by name with the reason and left alone, and the run goes on. `encode` also goes on when a tool or a file access fails while it measures or encodes one file, counts that file as failed and exits 1 at the end; it used to stop there. When a source is missing or unreadable at the end of an `encode` run, an error line names it and the summary counts it instead of calling the sources untouched.

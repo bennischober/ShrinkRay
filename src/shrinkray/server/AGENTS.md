@@ -88,6 +88,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
   title page renders that trail.
+- `/api/status` and `/api/snapshot` take why nothing is converted from one read
+  (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
+  (`engine.pause.current_pause`), `space_wait_free_bytes`
+  (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
+  space) and `in_container` (`true` or `null`, never `false`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
   this recency list; `/api/library` is category/name-ordered and must never be the

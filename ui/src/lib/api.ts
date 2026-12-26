@@ -392,6 +392,18 @@ export interface Status {
    * manual encode is running (issue #250) — null while it works normally.
    * Pausing happens in the terminal, never here: the dashboard only reports. */
   paused?: string | null
+  /** what holds new files back (issue #921), null while nothing does: the
+   * operator's pause, or a manual encode */
+  paused_by?: 'operator' | 'manual_encode' | null
+  /** since when, in UTC: the operator's flag was written, or the oldest manual
+   * encode running now started. null while nothing is paused, or unknown */
+  paused_since?: string | null
+  /** the free bytes on the disk the watcher checks, sent only while it waits
+   * for space there (issue #921): as of its last look, null otherwise */
+  space_wait_free_bytes?: number | null
+  /** true when the server runs in a Docker or Podman container; else null,
+   * never false: a missing marker is no proof that it does not */
+  in_container?: boolean | null
   /** the daily encode window's state (issue #434): "open" or "closed" when
    * a window is configured, null when none is — resident automation holds
    * back new files while closed; the dashboard only reports. */
