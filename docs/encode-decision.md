@@ -346,8 +346,12 @@ needs a valid stored plan (`plan-reuse.md`). For `output not smaller` that plan 
 modification time, CRF, encoder, final preset, crop, and audio and subtitle languages
 (`encodes.encode_fingerprint`). A skip recorded before that column existed (schema 24)
 names none, so its file is encoded once more.
-Nothing is encoded, measured or written.
+Nothing is encoded, measured or written. When a changed search setting voided the
+stored plan, the search runs again and the same comparison follows it: a search that asks
+for the encode that was already made ends the file there, without the encode.
 With `overwrite` in the job's payload the look-up is left out.
+
+Both checks know a file by its real path, so a symbolic link and its target are one file.
 
 The same rule governs the surfaces that present an encode as the file's CURRENT
 state: `/api/snapshot` and `/api/library` hide an applied encode from a library

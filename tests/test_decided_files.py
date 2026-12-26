@@ -226,7 +226,7 @@ class TestTheSecondJobForAFile(unittest.TestCase):
         self._assert_already_decided(result, db.OUTPUT_NOT_SMALLER)
         self.assertEqual(self._records(), before)
 
-    def test_other_encode_fingerprint_repeat_that_encode(self) -> None:
+    def test_other_output_settings_repeat_that_encode(self) -> None:
         """They change the output's size, and that size was the verdict."""
         encodes = self._grown_encodes()
         self._folder_job()
@@ -241,6 +241,44 @@ class TestTheSecondJobForAFile(unittest.TestCase):
                 self._file_job()
                 self.assertEqual(len(encodes), done + 1)
                 self._assert_already_decided(self._file_job(), db.OUTPUT_NOT_SMALLER)
+
+    def test_a_new_search_with_the_same_answer_does_not_repeat_that_encode(self) -> None:
+        """A search setting voids the stored plan, so only the new search can
+        show that the encode would be the one that did not shrink the file."""
+        for key, value in (("min_saving_percent", 5), ("handbrake_probe_encoder_preset", "7")):
+            with self.subTest(key=key):
+                encodes = self._grown_encodes()
+                self.connection.execute("DELETE FROM files")
+                self._scan()
+                self._folder_job()
+                self.search.reset_mock()
+                self.config = copy.copy(self.config)
+                self.assertNotEqual(getattr(self.config, key), value)
+                setattr(self.config, key, value)
+                self._assert_already_decided(self._file_job(), db.OUTPUT_NOT_SMALLER)
+                self.search.assert_called_once()
+                self.assertEqual(len(encodes), 1)
+                skips = self.connection.execute("SELECT COUNT(*) FROM encodes").fetchone()[0]
+                self.assertEqual(skips, 1)
+                # the search stored its plan, so the next job needs none
+                self._assert_already_decided(self._file_job(), db.OUTPUT_NOT_SMALLER)
+                self.search.assert_called_once()
+
+    def test_a_new_search_with_another_answer_repeats_that_encode(self) -> None:
+        encodes = self._grown_encodes()
+        self._folder_job()
+        same_answer = self.search.side_effect
+
+        def another_crf(decision, **kwargs):
+            result = same_answer(decision, **kwargs)
+            result.chosen_crf = 28
+            return result
+
+        self.search.side_effect = another_crf
+        self.config = copy.copy(self.config)
+        self.config.min_saving_percent = 5
+        self._file_job()
+        self.assertEqual(len(encodes), 2)
 
     def _plan_job(self) -> None:
         # what is recorded so far is older than the plans that follow
@@ -271,8 +309,8 @@ class TestTheSecondJobForAFile(unittest.TestCase):
         self._file_job()
         self.assertEqual(len(encodes), 2)
 
-    def test_a_link_and_its_target_are_one_file(self) -> None:
-        """The folder job lists the target, the watcher names the link."""
+    def _link_the_movie(self) -> Path:
+        """Moves the movie elsewhere and leaves a link to it in the library."""
         target = Path(self.tmp.name).resolve() / "elsewhere" / "movie.mkv"
         target.parent.mkdir()
         self.movie.rename(target)
@@ -280,6 +318,11 @@ class TestTheSecondJobForAFile(unittest.TestCase):
             self.movie.symlink_to(target)
         except OSError as e:
             self.skipTest(f"no symbolic links here: {e}")
+        return target
+
+    def test_a_link_and_its_target_are_one_file(self) -> None:
+        """The folder job lists the target, the watcher names the link."""
+        target = self._link_the_movie()
         for first, second in ((self._folder_job, self._file_job), (self._file_job,) * 2):
             with self.subTest(first=first.__name__):
                 self.connection.execute("DELETE FROM files")
@@ -288,6 +331,26 @@ class TestTheSecondJobForAFile(unittest.TestCase):
                 first()
                 self._assert_already_decided(second(), "no size gain")
                 self.search.assert_called_once()
+        with self.subTest("encoded"):
+            self._record_an_in_place_encode(target)
+            before = self._records()
+            with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+                for job in (self._folder_job, self._file_job):
+                    self._assert_already_encoded(job())
+            self.assertEqual(self._records(), before)
+
+    def test_a_link_to_a_swapped_in_file_is_encoded_with_an_output_folder_too(self) -> None:
+        """There an encode at another path than the source's is compared with
+        the source's size; an in-place one is not, whatever name leads to it."""
+        target = self._link_the_movie()
+        self.connection.execute("DELETE FROM files")
+        self._scan()
+        self._record_an_in_place_encode(target)
+        out = Path(self.tmp.name).resolve() / "out"
+        layout = service.MirroredLayout.of(out, [self.root])
+        with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            finished = service.finished_movies(self.connection, [self.movie], out, layout)
+        self.assertEqual(finished, {str(self.movie)})
 
     def test_a_changed_file_is_decided_again(self) -> None:
         for change in ("time", "size"):
@@ -345,9 +408,10 @@ class TestTheSecondJobForAFile(unittest.TestCase):
         self.assertNotIn(jobs.ALREADY_DECIDED, outcome["error"])
         self.assertEqual(db.open_failures(self.connection, -1)[0], [])
 
-    def test_a_job_for_an_encoded_file_does_not_say_it_encoded(self) -> None:
-        size = self.movie.stat().st_size
-        row = db.get_file_by_path(self.connection, self.movie)
+    def _record_an_in_place_encode(self, movie: Path) -> None:
+        """What an in-place run leaves: the file is the output, half the source's size."""
+        size = movie.stat().st_size
+        row = db.get_file_by_path(self.connection, movie)
         db.add_encode(
             self.connection,
             row["id"],
@@ -356,15 +420,21 @@ class TestTheSecondJobForAFile(unittest.TestCase):
             size * 2,
             size,
             50.0,
-            output_file=str(self.movie),
+            output_file=str(movie),
         )
-        with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
-            result = self._file_job()
+        self.codec = "av1"
+
+    def _assert_already_encoded(self, result: dict) -> None:
         self.assertEqual([o["state"] for o in result["outcomes"]], ["already_encoded"])
         self.assertEqual(
             jobs.JobWorker._outcome_counts(result),
             "0 encoded, 1 skipped (1 already decided), 0 failed",
         )
+
+    def test_a_job_for_an_encoded_file_does_not_say_it_encoded(self) -> None:
+        self._record_an_in_place_encode(self.movie)
+        with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            self._assert_already_encoded(self._file_job())
 
 
 class TestTheWatcherAfterASwap(unittest.TestCase):

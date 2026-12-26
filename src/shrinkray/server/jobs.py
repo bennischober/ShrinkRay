@@ -2327,6 +2327,23 @@ def _encode_measured(
                         {"movie": movie.name, "state": "skipped", "error": skipped.error}
                     )
                     continue
+                # a changed search setting voids the stored plan, and the new
+                # search can still ask for the very encode that did not shrink
+                # the file (issue #780): asked again, now that its plan is stored
+                decided = (
+                    None
+                    if payload.get("overwrite")
+                    else _decided_skip(connection, movie, config, payload)
+                )
+                if decided is not None:
+                    outcomes.append(
+                        {
+                            "movie": movie.name,
+                            "state": "skipped",
+                            "error": f"{ALREADY_DECIDED}{decided}",
+                        }
+                    )
+                    continue
             encode_row = at_work.stage = queue.stage(
                 JobKind.ENCODE, {"paths": [str(movie)], "pipeline": "encode"}
             )

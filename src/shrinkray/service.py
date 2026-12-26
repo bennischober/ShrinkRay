@@ -1529,7 +1529,10 @@ def finished_movies(
 
     finished: set[str] = set()
     for movie in movies:
-        file_row = db.get_file_by_path(connection, movie)
+        # the row, and the path an in-place encode records, name a link's
+        # target; the watcher's job names the link (issue #780)
+        source = os.path.realpath(movie)
+        file_row = db.get_file_by_path(connection, Path(source))
         if file_row is None:
             continue
         if layout is not None:
@@ -1563,7 +1566,7 @@ def finished_movies(
         )
         if layout is not None and os.path.normcase(
             os.path.abspath(output_file)
-        ) != os.path.normcase(os.path.abspath(movie)):
+        ) != os.path.normcase(source):
             # with the mirrored layout the output's own identity says nothing
             # about the source: a source replaced at its path (another
             # release, same running time) must not stay finished (invariant
