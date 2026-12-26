@@ -6,7 +6,7 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 ### Added
 
-- **The server says why nothing is being converted** ([#921](https://github.com/bennischober/ShrinkRay/issues/921)): `/api/status` and `/api/snapshot` carry what paused ShrinkRay and since when (`paused_by`, `paused_since`), the free space while the watcher waits for it (`space_wait_free_bytes`), and whether the server runs in a Docker or Podman container (`in_container`). Pausing an already paused instance in `shrinkray setup` keeps the time it was first paused. The current dashboard looks as before.
+- **The server says why nothing is being converted** ([#921](https://github.com/bennischober/ShrinkRay/issues/921), [#927](https://github.com/bennischober/ShrinkRay/pull/927)): `/api/status` and `/api/snapshot` carry what paused ShrinkRay and since when (`paused_by`, `paused_since`), the free space while the watcher waits for it (`space_wait_free_bytes`), and whether the server runs in a Docker or Podman container (`in_container`). The current dashboard looks as before.
 
 ### Changed
 
