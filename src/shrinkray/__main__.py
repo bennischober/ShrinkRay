@@ -6,6 +6,7 @@ options and the console presentation.
 """
 
 import contextlib
+import os
 import signal
 import sys
 import tempfile
@@ -511,7 +512,7 @@ def encode(
         # one the recovery just named as still empty has nothing to encode, and
         # waiting for it to settle would only run into the timeout
         unrecovered = set(recovery.left_empty)
-        files = [file for file in files if file not in unrecovered or file.exists()]
+        files = [file for file in files if file not in unrecovered or os.path.exists(file)]
         # where the encodes land below the output directory (issue #837), in
         # two-folder mode only. A folder or glob mirrors under the resolved
         # root (a glob's leading literal directory), and a linked file lands
@@ -1108,7 +1109,7 @@ def _record_encodes(
         # closing line: it never calls a source untouched that was renamed back
         # or whose path is empty (issue #839). Looked at now, because the
         # encoder that held a folder may have finished its swap meanwhile
-        still_empty = [source for source in left_empty if not source.exists()]
+        still_empty = [source for source in left_empty if not os.path.exists(source)]
         recovered = ""
         if restored:
             recovered += f"{restored} source(s) restored from an interrupted swap. "

@@ -8,6 +8,7 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import sqlite3
@@ -267,18 +268,50 @@ def interrupted_sources(
         # slash, and `**/` matches folders only
         closing = os.path.basename(argument) == "**"
         pattern = os.path.join(argument, "*") if closing else argument
-        staged = _pattern_files(pattern, extensions, exclude, suffix=STAGING_SUFFIX)
+        # one that cannot be inspected counts: its folder's recovery reports it
+        staged = _pattern_files(
+            pattern,
+            extensions,
+            exclude,
+            suffix=STAGING_SUFFIX,
+            wanted=lambda path: not os.path.isdir(path),
+        )
         sources.update(source.parent.resolve() / source.name for source in staged)
     else:
         found = _walk_movies(Path(argument), extensions, exclude)
         links = [path for path in found if _is_dangling_link(path)]
-    targets = {link.resolve() for link in links}
-    sources.update(path for path in targets if swap_interrupted(path) or staging_only(path))
+    sources.update(target for link in links if (target := _swap_behind_link(link)) is not None)
     return sorted(sources)
 
 
+def _swap_behind_link(link: Path) -> Path | None:
+    """Finds the interrupted swap a dangling link leads to.
+
+    A link that cannot be followed (no permission, a loop) says nothing about
+    a swap: it is named in a warning, and the other files go on.
+
+    Args:
+        link (Path): A link that leads to no file (`_is_dangling_link`).
+
+    Returns:
+        Path | None: The source with an empty path, or None when no
+            interrupted swap is known there.
+    """
+    try:
+        # stat, not exists: it tells a missing target from one that cannot be
+        # inspected on every Python version
+        with contextlib.suppress(FileNotFoundError):
+            link.stat()
+        target = link.resolve()
+        interrupted = swap_interrupted(target) or staging_only(target)
+    except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
+        log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
+        return None
+    return target if interrupted else None
+
+
 def _is_dangling_link(path: Path) -> bool:
-    """Tells whether a path is a symbolic link that leads to no file."""
+    """Tells whether a path is a symbolic link that leads to no file it can see."""
     return os.path.islink(path) and not os.path.exists(path)
 
 
@@ -318,7 +351,8 @@ def _pattern_files(
         file
         for file in files
         if file.suffix.lower() in suffixes
-        and not (excluded is not None and _is_within(file.resolve(), excluded))
+        # realpath: resolve() raises on a link loop on older Python versions
+        and not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
     ]
 
 

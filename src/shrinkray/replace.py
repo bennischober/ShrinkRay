@@ -25,6 +25,7 @@ renames it back.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 from collections.abc import Callable, Iterator
@@ -260,6 +261,51 @@ class StagingOnly(RuntimeError):
     """
 
 
+def _is_present(path: Path) -> bool:
+    """Tells whether a path holds a file, or raises when that cannot be read.
+
+    `Path.exists` answers differently by Python version: up to 3.13 it raises
+    for a file in a folder that may not be entered, from 3.14 it says False.
+    Recovery must not take "cannot be read" for "empty" on any of them.
+
+    Args:
+        path (Path): The path to inspect.
+
+    Returns:
+        bool: True when it exists; False when it is missing (or is a link
+        that leads nowhere).
+
+    Raises:
+        OSError: The path cannot be inspected.
+    """
+    try:
+        path.stat()
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return False
+        raise
+    return True
+
+
+def _presence(sources: list[Path]) -> dict[Path, bool | OSError]:
+    """Looks at each source's path, keeping an error as that source's answer.
+
+    Args:
+        sources (list[Path]): The sources of one folder.
+
+    Returns:
+        dict[Path, bool | OSError]: Whether each holds a file, or why that
+            could not be read.
+    """
+    found: dict[Path, bool | OSError] = {}
+    for source in sources:
+        try:
+            found[source] = _is_present(source)
+        except OSError as error:
+            found[source] = error
+    return found
+
+
 def swap_interrupted(source: Path) -> bool:
     """Tells whether a source is in the between-the-renames state.
 
@@ -352,17 +398,18 @@ def recover(source: Path) -> str:
         directory holds no interrupted swap).
 
     Raises:
-        OSError: A rename failed (the message names the rename to do by
-            hand), or the staging copy could not be removed (the message says
-            whether the original was restored first).
+        OSError: The files could not be inspected, a rename failed (the
+            message names the rename to do by hand), or the staging copy could
+            not be removed (the message says whether the original was restored
+            first).
         StagingOnly: The source path is empty and only a staging copy
             remains; nothing was touched.
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
-    source_exists = source.exists()
-    retained_exists = retained.exists()
-    staged_exists = staged.exists()
+    source_exists = _is_present(source)
+    retained_exists = _is_present(retained)
+    staged_exists = _is_present(staged)
     if source_exists and not staged_exists:
         return "clean"
     if source_exists and staged_exists:
@@ -423,13 +470,15 @@ class RecoveryReport:
             the slot next (`engine.lock.guard_encodes`).
         failed: source path => what stopped its recovery (a refused rename,
             named as the step to do by hand; a staging copy that could not be
-            removed; a folder whose slot cannot be taken at all).
+            removed; a folder whose slot cannot be taken at all; a file
+            that could not be inspected).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
         restored: the sources whose path was empty before the recovery and
             holds a file after it.
         left_empty: the sources whose path is still empty after the pass,
-            whichever of the outcomes above says why.
+            whichever of the outcomes above says why. One that could not be
+            inspected is not known to be empty and is in `failed` only.
     """
 
     resolved: dict[str, str] = field(default_factory=dict)
@@ -652,19 +701,29 @@ def _preview_staged(
         report (RecoveryReport): Collects the outcomes.
     """
     sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
-    report.left_empty.extend(source for source in sources if not source.exists())
+    presence = _presence(sources)
+    for source, present in presence.items():
+        if isinstance(present, OSError):
+            report.failed[str(source)] = f"could not be inspected: {present}"
+        elif not present:
+            report.left_empty.append(source)
     reason = folder_held(folder) if folder_held is not None else None
     if reason is not None:
         report.held[str(folder)] = reason
         return
-    for source in sources:
-        if swap_interrupted(source):
-            report.resolved[str(source)] = "would restore the original"
-        elif staging_only(source):
-            report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
-        elif source.exists():
-            # a staging copy beside a present source: recovery discards it
-            report.resolved[str(source)] = "would discard an orphaned staging copy"
+    for source, present in presence.items():
+        if isinstance(present, OSError):
+            continue
+        try:
+            if present:
+                # a staging copy beside a present source: recovery discards it
+                report.resolved[str(source)] = "would discard an orphaned staging copy"
+            elif swap_interrupted(source):
+                report.resolved[str(source)] = "would restore the original"
+            elif staging_only(source):
+                report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
+        except OSError as error:
+            report.failed[str(source)] = f"could not be inspected: {error}"
 
 
 def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
@@ -708,21 +767,26 @@ def _recover_under_claim(
     """
     sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
     with claim_folder(folder) as refused:
+        before = _presence(sources)
         if refused is None:
-            empty_before = [source for source in sources if not source.exists()]
             _recover_staged(folder, staged_names, report)
-            report.restored.extend(source for source in empty_before if source.exists())
         elif refused.live_holder:
             report.held[str(folder)] = refused.reason
         else:
             # nobody holds the slot and nobody can: every source here is
             # named as a failure now, never left to a retry that cannot
             # succeed (issue #774 round 5, finding 1)
-            for name in staged_names:
-                source = folder / name[: -len(STAGING_SUFFIX)]
-                empty = "" if source.exists() else "the source path is empty; "
+            for source, present in before.items():
+                empty = "the source path is empty; " if present is False else ""
                 report.failed[str(source)] = (
                     f"not recovered: {empty}the folder's encode slot cannot be "
                     f"taken ({refused.reason})"
                 )
-        report.left_empty.extend(source for source in sources if not source.exists())
+        for source, present in _presence(sources).items():
+            if isinstance(present, OSError):
+                # usually the recovery above has already said why
+                report.failed.setdefault(str(source), f"could not be inspected: {present}")
+            elif not present:
+                report.left_empty.append(source)
+            elif refused is None and before[source] is False:
+                report.restored.append(source)

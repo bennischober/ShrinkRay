@@ -1877,6 +1877,79 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self._run("encode", str(self.root / "*" / "*.mkv"))
         self.assertEqual(sum("left alone" in m for m in self.messages), 1, self.messages)
 
+    def _lock_folder(self, folder: Path) -> None:
+        """Makes a folder one that can be listed but not entered."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        folder.chmod(0o444)  # the TemporaryDirectory cleanup copes with it
+
+    def test_a_folder_that_cannot_be_inspected_does_not_stop_the_others(self) -> None:
+        # up to Python 3.13 Path.exists raises for a file in such a folder,
+        # from 3.14 it says False; neither may end the run or read as "empty"
+        from shrinkray import replace
+
+        locked = self.root / "Locked" / "film.mkv"  # walked before Title (2020)
+        locked.parent.mkdir()
+        replace.retained_path_for(locked).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(locked).write_bytes(b"NEW")
+        self._lock_folder(locked.parent)
+        for argv in (
+            ("encode", "--dry-run", str(self.root)),
+            ("encode", "--dry-run", str(self.root / "*" / "*.mkv")),
+            ("encode", str(self.root)),
+            ("encode", str(self.root / "*" / "*.mkv")),
+            ("retained", "recover", "--dir", str(self.root)),
+        ):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                if self.source.exists():
+                    self.source.rename(replace.retained_path_for(self.source))
+                    replace.staging_path_for(self.source).write_bytes(b"NEW")
+                result, _scanned = self._run(*argv)
+                self.assertEqual(result.exit_code, int(argv[0] == "retained"), result.output)
+                self.assertEqual(self.source.exists(), "--dry-run" not in argv)
+                named = [m for m in self.messages if f"'{locked}'" in m]
+                self.assertEqual(len(named), 1, self.messages)
+                self.assertIn("Permission denied", named[0])
+                # not known to be empty, so the summary must not say it is
+                self.assertNotIn(str(locked), result.output)
+        locked.parent.chmod(0o755)
+        self.assertEqual(replace.staging_path_for(locked).read_bytes(), b"NEW")
+        self.assertEqual(replace.retained_path_for(locked).read_bytes(), b"ORIGINAL")
+
+    def _library_with_a_link(self, target: Path) -> tuple[Path, Path]:
+        """A library with an ordinary movie beside a link; both paths."""
+        library = self.root / "library"
+        library.mkdir()
+        movie = library / "ok.mkv"
+        movie.write_bytes(b"x")
+        self._link(library / "a.mkv", target)
+        return library, movie
+
+    def test_a_link_into_a_locked_folder_does_not_stop_the_others(self) -> None:
+        library, movie = self._library_with_a_link(self.other)
+        self._lock_folder(self.other.parent)
+        with patch("shrinkray.engine.scan.log_warning") as warning:
+            result, scanned = self._run("encode", str(library))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(scanned, [[self.other, movie]])
+        warning.assert_called_once()
+        self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
+
+    def test_a_link_to_itself_does_not_stop_the_others(self) -> None:
+        library, movie = self._library_with_a_link(self.root / "library" / "a.mkv")
+        pattern = str(library / "*.mkv")
+        for argv in ((pattern,), (pattern, str(self.root / "out"))):
+            with (
+                self.subTest(argv=argv),
+                patch("shrinkray.engine.scan.log_warning") as warning,
+            ):
+                result, scanned = self._run("encode", *argv)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(scanned, [[movie]])
+                warning.assert_called_once()
+                self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
