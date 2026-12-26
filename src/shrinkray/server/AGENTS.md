@@ -13,7 +13,7 @@ product-rule violation, not a feature.
 | Question | Module | Notes |
 |---|---|---|
 | Routes, auth, containment, boot | `app.py` | 16 routes (15 GET + 1 POST `/api/reveal`); `require_token`, `validate_path`, `AppState`, `db_access`, `run_app`, `start_watch`, `auto_backlog` |
-| Job queue, worker, live progress | `jobs.py` | `JobState`/`JobKind` (scan, plan, decision, crf-search, encode), `ProgressBus`, `JobQueue`, `execute_scan`/`execute_plan`/`execute_encode`, `JobWorker` |
+| Job queue, worker, live progress | `jobs.py` | `JobState`/`JobKind` (scan, plan, decision, crf-search, encode; `legacy` rows are history only), `ProgressBus`, `JobQueue`, `execute_scan`/`execute_plan`/`execute_encode`, `JobWorker` |
 | Prometheus text exposition | `metrics.py` | `render_metrics`; hand-rolled, no `prometheus-client` dependency |
 
 ## THE TWO CHANNELS (do not mix them)
@@ -127,6 +127,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   route is a product decision, not an implementation detail.
 - The worker is single-threaded by design (`jobs.py`): heavy encodes do not profit from
   running in parallel, so queueing more jobs would only add latency.
+- Job history keeps the newest `JOB_RETENTION = 100` finished runs and, separately,
+  the newest 100 watcher one-file jobs (`_newest_finished` partitions on the payload's
+  `watcher` key); per-file stage rows count toward neither cap and are kept by age
+  (`STAGE_RETENTION_HOURS = 24`) (`jobs.py`, #799).
 - A boot resume step (`AppState.resume_interrupted_jobs`) re-queues the rows a
   shutdown or crash left `interrupted`, before the worker starts and independent
   of `app.auto_backlog` (issue #622): the same row keeps its id and order, a
@@ -167,7 +171,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   anything else exempted is a defect.
 - Do not make `db_access` yield a lock — a generator-yielded lock is released by a
   different threadpool thread (`app.py`).
-- `JobRequest` (`app.py`) is dead: no route and no importer. Do not wire it up
+- `JobRequest` (`app.py`) is dead: no route and no production importer (tests pin its
+  `target_vmaf` validator). Do not wire it up
   without a product decision; job creation today is the boot backlog
   (`auto_backlog`, when `app.auto_backlog` is on) and the watcher's
   discovered-file enqueue (`submit_watch_candidate`, `app.py`). The boot

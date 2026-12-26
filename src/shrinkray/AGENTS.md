@@ -4,7 +4,7 @@ Why this file: the layering is machine-enforced, so which module a change lands 
 IS the design decision. Root AGENTS.md owns the product rules and the gate; this
 file is the module map plus the rules that bind the whole package. `engine/`,
 `server/` and `tools/` each carry their own file — read it before editing them.
-`models/` holds one JSON data file and no Python module, so it earns none.
+`models/` holds two JSON data files (the libvmaf v0.6.1 and 4K SVM models) and no Python module, so it earns none.
 
 ## MODULE MAP (root level)
 
@@ -14,15 +14,21 @@ file is the module map plus the rules that bind the whole package. `engine/`,
 | The terminal UI (`shrinkray setup`) | `tui.py` | Textual: edits config.json through `Conf` (invalid values are never written), warns on fingerprint settings, switches the pause; a front end beside `server`, never importing it (#252) |
 | Config schema, defaults, flat facade | `config.py` | pydantic sections + `Conf`; loading has no side effects; the product rules are validators (floors raise-only, `av1` rejected as a candidate, output encoder is SVT-AV1 only — `svt_av1` for 8-bit sources, `svt_av1_10bit` for deeper ones) and deprecated keys are accepted (most with a warning; `handbrake.preset` is accepted and ignored) |
 | sqlite schema, migrations, queries | `db.py` | `SCHEMA_VERSION`, `MIGRATIONS`, `prune_missing`; every write path ends in an explicit `commit()` so WAL readers never block (several batch multiple statements before that commit); legacy columns stay unread, never dropped (#605) |
-| Swap-in-place, retained originals | `replace.py` | `stage`/`swap`/`recover`; `RETAINED_SUFFIX` |
-| Batch resume + result persistence | `service.py` | `record_plan`, `save_encode`, `save_skip`, `doctor`, `all_problems` |
+| Swap-in-place, retained originals | `replace.py` | `stage`/`swap`/`recover`; `RETAINED_SUFFIX` (`.shrinkray-original`); two same-directory renames (source -> retained, staged -> source); its only `unlink` is `_discard` on a staging path, never a source |
+| Batch resume + result persistence | `service.py` | `record_plan`, `save_encode`, `save_skip`, `doctor`, `all_problems`; `swap_encode_into_place`/`publish_output`/`settle_partial` own the retain-and-swap outcome; `MirroredLayout` maps `$SHRINKRAY_WATCH_OUTPUT` |
 | Failure bundles | `telemetry.py` | `save_failure` -> `logs/` beside the db file; best-effort by design |
 | Logging | `logger.py` | loguru; `log`, `log_warning`, `log_error` |
 | Scan-time conversions | `engine/scan.py` | size/time/progress helpers moved here when `helpers.py` dissolved (#227); `__main__.py` keeps `calc_time` |
 
-`__main__.py` defaults the database to `metadata.db` in the cwd. `py.typed`
-(PEP 561, forced into the wheel) and `models/vmaf_v0.6.1.json` ship as package
-data — the model is read from `tools/vmaf.py` and copied into a temp workdir per
+`doctor` and `retained` resolve the database `--db` first, else `metadata.db`
+beside `$SHRINKRAY_CONFIG` when set (the instance database — they work in the
+container without flags, #789), else `metadata.db` in the cwd; `serve` defaults
+to `metadata.db` in the cwd, `encode` and `plan` are stateless without `--db` (no
+database is created or read), and `setup` works in the state folder
+(`state_dir_for_cli`). The Typer callback seeds `$SHRINKRAY_CONFIG` from
+`$SHRINKRAY_CONFIG_SEED` before every command (#247). `py.typed` (PEP 561, forced into the wheel) and the two VMAF model
+JSONs (`models/vmaf_v0.6.1.json`, `models/vmaf_4k_v0.6.1.json`) ship as package
+data — the models are read from `tools/vmaf.py` and copied into a temp workdir per
 measurement, never edited. `__init__.py` reads `__version__` from installed package
 metadata with a literal fallback for direct src-tree runs; a release bumps that
 fallback together with `pyproject.toml`.
@@ -63,3 +69,7 @@ wrong layer is a red gate, not a review comment.
   no fixed-preset path left to restore.
 - `engine/pipeline.py` and `server/app.py` are the two files
   where a small edit changes what every path measures — open an issue first.
+- `docs/decisions/0001-module-layout.md` predates `engine/identity.py`,
+  `engine/pause.py` and `engine/progress.py`, and its "tests mirror the layout"
+  line is stale (the suite is flat `tests/test_*.py`); the live rules are the
+  import-linter contracts in `pyproject.toml` and this file.
