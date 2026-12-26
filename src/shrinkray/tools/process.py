@@ -297,16 +297,29 @@ def cpu_count() -> int:
     os.cpu_count() AND os.process_cpu_count() both still report the host's 24,
     so the quota has to be read from the cgroup directly. cpu.max carries it on
     v2 ("<quota> <period>", "max" = unlimited) and cpu.cfs_quota_us /
-    cpu.cfs_period_us on v1. Where neither is readable (bare metal, macOS,
-    Windows) the machine's core count is the right answer.
+    cpu.cfs_period_us on v1. CPU pinning (--cpuset-cpus, taskset) is no quota;
+    it shows in the process's affinity. The smallest of the three binds, and
+    where neither limit is readable (macOS, Windows) the machine's core count is
+    the answer.
 
     Returns:
         int: The usable CPU count, never less than 1.
     """
-    quota = _cgroup_cpu_quota()
-    if quota is not None:
-        return max(1, quota)
-    return max(1, os.cpu_count() or 1)
+    limits = (os.cpu_count(), _pinned_cpu_count(), _cgroup_cpu_quota())
+    return max(1, min((limit for limit in limits if limit is not None), default=1))
+
+
+def _pinned_cpu_count() -> int | None:
+    """Returns how many CPUs the process's affinity permits.
+
+    os.process_cpu_count() would say the same, but exists only from Python 3.13.
+
+    Returns:
+        int | None: The CPUs the process may be scheduled on, or None off Linux.
+    """
+    if sys.platform == "linux":
+        return len(os.sched_getaffinity(0))
+    return None
 
 
 def _cgroup_cpu_quota() -> int | None:

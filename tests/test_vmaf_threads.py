@@ -55,7 +55,7 @@ class TestVmafThreadCount(unittest.TestCase):
         self.assertEqual(score, 93.5)
 
     def test_the_cpu_count_bounds_the_threads(self) -> None:
-        """A container's CPU quota (cpu_count) still limits the measurement."""
+        """A container's CPU quota or pinning (cpu_count) still limits the measurement."""
         self._measure(cpus=2)
         self.assertEqual([self._threads(command) for command in self.commands], ["2"])
 

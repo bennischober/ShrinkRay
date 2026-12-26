@@ -133,10 +133,12 @@ the killed run's encode lock left to its heartbeat.
   `shrinkray_paused` and `shrinkray_starting` so the same state is visible to
   monitoring: an alert on `shrinkray_worker_up == 0` should also require
   `shrinkray_starting == 0`, or it fires for the whole boot walk.
-- **CPU quota is honoured.** `os.cpu_count()` reports the machine, not the
-  container's share, so `resources.cpu_count()` prefers `os.process_cpu_count()`
-  (3.13+) and falls back for 3.10-3.12. Without it a `--cpus=4` container would
-  plan 24 parallel encodes.
+- **CPU quota and CPU pinning are honoured.** `os.cpu_count()` reports the machine,
+  not the container's share, so `cpu_count()` in `tools/process.py` takes the smallest
+  of the machine's CPUs, the cgroup quota (`--cpus`) and the CPUs the process is pinned
+  to (`--cpuset-cpus`). It bounds the parallel scan and the threads of each VMAF
+  measurement: without it a `--cpus=4` container on a 24-core host would start 24
+  VMAF threads.
 
 ## Two things a reader must know
 
