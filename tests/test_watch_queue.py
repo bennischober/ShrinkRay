@@ -567,7 +567,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             self.assertEqual(queue.encodes_over(movie), [job, job])
             end(job)
             self.assertEqual(queue.encodes_over(movie), [])
-            self.assertEqual((queue._encodes_by_path, queue._encode_paths), ({}, {}))
+            self.assertEqual((queue._encodes_by_path, queue._encodes), ({}, {}))
 
     def test_a_queued_job_from_before_a_restart_covers_its_files(self) -> None:
         movie = self._movie("Alpha")
@@ -720,6 +720,314 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
 
         self._watch_passes(lambda: self.assertTrue(self.state.queue.cancel(folder_id)), change)
         self.assertEqual(self._queued_files(), [str(movie)])
+
+    def _first_pass(self) -> None:
+        """The first pass of a watcher that has not seen any file yet."""
+        with mock.patch.object(watch_mod, "_known_identities_from_db", return_value=set()):
+            self._watch_pass(self._watch_submit())
+
+    def test_a_cancel_before_the_watcher_saw_the_files_is_not_resumed(self) -> None:
+        """The watcher can be far behind the cancel: its first pass probes the
+        whole library, and it holds back while paused. What arrives or changes
+        after the cancel is a new question."""
+        self._movie("Alpha")
+        changed = self._movie("Beta")
+        folder = self._folder_job()
+        assert folder.id is not None
+        self.assertTrue(self.state.queue.cancel(folder.id))
+        self.assertEqual(self.state.queue.encodes_over(changed), [])
+        self._write(changed, b"y" * 140)
+        arrived = self._movie("Gamma")
+        self._first_pass()
+        self.assertEqual(self._queued_files(), [str(changed), str(arrived)])
+
+    def test_a_cancel_of_a_running_job_the_watcher_never_saw_is_not_resumed(self) -> None:
+        """The file the job is at and the ones ahead; the poller asks for the
+        cancel again until the job ends, and only the first time counts."""
+        from shrinkray.tools.process import Cancelled
+
+        self._movie("Alpha")
+        changed = self._movie("Beta")
+        self._movie("Gamma")
+        folder = self._folder_job()
+        assert folder.id is not None
+        folder_id = folder.id
+
+        def decide(movie: Path) -> None:
+            self.assertTrue(self.state.queue.cancel(folder_id))
+            self._write(changed, b"y" * 140)
+            self.assertTrue(self.state.queue.cancel(folder_id))
+            raise Cancelled("stopped")
+
+        self._run_next_job(decide)
+        self._first_pass()
+        self.assertEqual(self._queued_files(), [str(changed)])
+
+    def test_a_cancel_while_the_job_lists_its_files_is_not_resumed(self) -> None:
+        from shrinkray.engine import scan as scan_mod
+
+        self._movie("Alpha")
+        folder = self._folder_job()
+        assert folder.id is not None
+        folder_id = folder.id
+        real = scan_mod.find_movies
+        cancelled: list[bool] = []
+
+        def listing(*args, **kwargs):
+            files = real(*args, **kwargs)
+            if not cancelled:
+                cancelled.append(True)
+                self.assertTrue(self.state.queue.cancel(folder_id))
+            return files
+
+        with mock.patch.object(scan_mod, "find_movies", side_effect=listing):
+            self._run_next_job(lambda movie: self.fail("the job was cancelled"))
+        self._first_pass()
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_cancelled_job_covers_its_files_until_they_are_listed(self) -> None:
+        """The walk of a large library takes a while, and the job may end
+        before it does: the watcher queues nothing in between."""
+        from shrinkray.engine import scan as scan_mod
+
+        movie = self._movie("Alpha")
+        queue = self.state.queue
+        real = scan_mod.find_movies
+        for running in (False, True):
+            with self.subTest(running=running):
+                folder = self._folder_job()
+                assert folder.id is not None
+                if running:
+                    self.assertIs(queue.take_next(), folder)
+                    queue.register_cancel_event(folder.id, threading.Event())
+                submit = self._watch_submit()
+
+                def listing(*args, job=folder, ended=running, ask=submit, **kwargs):
+                    if ended:
+                        queue.mark_cancelled(job)
+                    self.assertFalse(ask(movie))
+                    return real(*args, **kwargs)
+
+                with mock.patch.object(scan_mod, "find_movies", side_effect=listing):
+                    self.assertTrue(queue.cancel(folder.id))
+                self.assertEqual(queue.encodes_over(movie), [])
+                self.assertTrue(submit(movie))
+                self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_cancelled_jobs_files_that_cannot_be_listed_are_queued(self) -> None:
+        """The cancel itself stands, the error is logged, and nothing stays
+        covered by a job that is gone."""
+        movie = self._movie("Alpha")
+        folder = self._folder_job()
+        assert folder.id is not None
+        with (
+            mock.patch("shrinkray.engine.scan.find_movies", side_effect=OSError("gone")),
+            mock.patch.object(jobs_mod, "log_error") as logged,
+        ):
+            self.assertTrue(self.state.queue.cancel(folder.id))
+        self.assertIn("gone", logged.call_args.args[0])
+        self._first_pass()
+        self.assertEqual(self._queued_files(), [str(movie)])
+
+    def test_a_cancelled_job_that_would_refuse_every_file_declines_none(self) -> None:
+        """It was queued for an output folder this start does not use, so it
+        covered nothing and its cancel says nothing about the files."""
+        movie = self._movie("Alpha")
+        folder = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "output_dir": str(self.root.parent / "old")},
+            )
+        )
+        assert folder.id is not None
+        self.assertTrue(self.state.queue.cancel(folder.id))
+        self._first_pass()
+        self.assertEqual(self._queued_files(), [str(movie)])
+
+    def test_a_cancelled_job_with_an_output_folder_declines_no_outside_target(self) -> None:
+        inside = self._movie("Alpha")
+        link = self._symlink_movie_outside_the_root()
+        out = Path(self.tmp.name).resolve() / "out"
+        out.mkdir()
+        self.state.queue.output_folder = out
+        folder = self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "output_dir": str(out)},
+            )
+        )
+        assert folder.id is not None
+        self.assertTrue(self.state.queue.cancel(folder.id))
+        submit = self._watch_submit(out)
+        self.assertTrue(submit(inside))
+        self.assertTrue(submit(link))
+        self.assertEqual(self._queued_files(), [str(link)])
+
+    def test_a_later_job_over_cancelled_files_takes_them_up_again(self) -> None:
+        """A new job over the folder outdates the cancel: what it leaves
+        undecided when it fails is queued."""
+        alpha = self._movie("Alpha")
+        folder = self._folder_job()
+        assert folder.id is not None
+        self.assertTrue(self.state.queue.cancel(folder.id))
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            raise ValueError("unexpected")
+
+        self._run_next_job(decide)
+        self._first_pass()
+        self.assertEqual(self._queued_files(), [str(alpha)])
+
+    def test_an_encoded_file_replaced_before_its_turn_is_decided(self) -> None:
+        """An encode of an earlier run says nothing about the release that
+        took the file's place while the job was at another one."""
+        from shrinkray import service
+
+        alpha, beta, gamma = self._movie("Alpha"), self._movie("Beta"), self._movie("Gamma")
+        for movie in (beta, gamma):
+            db.add_encode(
+                self.state.connection,
+                service.ensure_file_row(self.state.connection, movie),
+                "VMAF>96",
+                "svt_av1",
+                200,
+                movie.stat().st_size,
+                50.0,
+                output_file=str(movie),
+            )
+        self._folder_job()
+        decided: list[Path] = []
+
+        def decide(movie: Path) -> None:
+            decided.append(movie)
+            if movie == alpha:
+                self._write(beta, b"y" * 140)
+
+        with mock.patch("shrinkray.engine.pipeline.durations_match", return_value=True):
+            self._run_next_job(decide)
+        self.assertEqual(decided, [alpha, beta])
+        self._first_pass()
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def _encode_next_job(self, encode) -> dict:
+        """Runs the next queued job on the worker with every file worth an
+        encode; `encode(movie, output)` stands in for it. The swap is real."""
+        from tests.test_jobs import _eligible_decision, _prediction
+        from tests.test_watch import _watch_scan_data
+
+        def fake_encode(movie, output, **kwargs):
+            encode(movie, output)
+            stat = movie.stat()
+            return QualityResult(
+                input=movie,
+                output=output,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.5,
+                input_size=stat.st_size,
+                input_mtime=stat.st_mtime,
+                output_size=output.stat().st_size,
+            )
+
+        taken = self.state.queue.take_next()
+        assert taken is not None and taken.id is not None
+        with (
+            mock.patch("shrinkray.engine.plan.decide_quality", side_effect=_eligible_decision),
+            mock.patch(
+                "shrinkray.engine.plan.search_quality",
+                side_effect=lambda movie, *args, **kwargs: _prediction(movie),
+            ),
+            mock.patch("shrinkray.engine.pipeline.encode_with_quality", fake_encode),
+            mock.patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda path, config: _watch_scan_data(path, path.parent.parent),
+            ),
+            mock.patch("shrinkray.engine.scan.has_black_bars", return_value=False),
+        ):
+            self.state.worker._execute(taken)
+        ended = self.state.queue.get(taken.id)
+        assert ended is not None and ended.result is not None
+        return ended.result
+
+    def test_a_file_whose_folder_another_encoder_holds_gets_one_job_of_its_own(self) -> None:
+        """The folder job skips it, so the watcher queues it. Its own job may
+        find the folder still held: that must not become a loop."""
+        from shrinkray.engine.lock import guard_encodes
+
+        movie = self._movie("Alpha")
+        self._folder_job()
+        errors: list[str] = []
+        queued: list[list[str]] = []
+
+        def run() -> None:
+            result = self._encode_next_job(lambda movie, output: self.fail("the folder is held"))
+            errors.append(result["outcomes"][0]["error"])
+
+        with guard_encodes(movie.parent, holder="another"):
+            self._watch_passes(
+                run,
+                lambda: queued.append(self._queued_files()),
+                run,
+                lambda: queued.append(self._queued_files()),
+                lambda: queued.append(self._queued_files()),
+            )
+        self.assertEqual(len(errors), 2)
+        for error in errors:
+            self.assertIn("another encoder is already using", error)
+        self.assertEqual(queued, [[str(movie)], [], []])
+
+    def test_a_file_whose_folder_cannot_be_locked_is_a_recorded_failure(self) -> None:
+        """Nobody holds the folder, so a second job would fail the same way:
+        the file is on the failure list instead."""
+        from shrinkray.engine.lock import EncodeSlotUnavailableError
+
+        movie = self._movie("Alpha")
+        self._folder_job()
+        with mock.patch(
+            "shrinkray.engine.lock.guard_encodes",
+            side_effect=EncodeSlotUnavailableError("read-only"),
+        ):
+            self._encode_next_job(lambda movie, output: self.fail("no slot"))
+        self._first_pass()
+        self.assertEqual(self._watcher_jobs(), [])
+        failures = self.state.connection.execute("SELECT path, error FROM failures").fetchall()
+        self.assertEqual([tuple(row) for row in failures], [(str(movie), "read-only")])
+
+    def test_a_swap_during_a_pass_is_no_new_arrival(self) -> None:
+        """The pass has listed the original and is still probing another file
+        when the folder job swaps the output in."""
+        from tests.test_watch import _watch_scan_data
+
+        alpha, beta = self._movie("Alpha"), self._movie("Beta")
+        self._folder_job()
+        scanned: list[Path] = []
+
+        def fake_scan(filename, root, config, **kwargs):
+            if not scanned:
+                self._encode_next_job(lambda movie, output: output.write_bytes(b"y" * 50))
+            scanned.append(filename)
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+            # the output is older than the quiet window by then
+            mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=True,
+                db_file=self.state.db_file,
+                submit=self._watch_submit(),
+            )
+        self.assertEqual((alpha.read_bytes(), beta.read_bytes()), (b"y" * 50, b"y" * 50))
+        self.assertEqual(sorted(scanned), [alpha, beta])
+        self.assertEqual(self._watcher_jobs(), [])
 
     def test_a_job_over_two_folders_covers_the_second_while_it_probes_the_first(self) -> None:
         """Probing the first folder can take hours; the job's list holds the

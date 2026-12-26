@@ -2669,6 +2669,8 @@ def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | N
     changed after the job had reached it, is the watcher's to queue
     (invariant 9; `JobQueue.may_decide`). A job whose output setting this
     start refuses (`_stale_output_folder`) skips every file and covers nothing.
+    One the operator cancelled covers its files until they are listed as
+    declined (`JobQueue._decline`).
 
     A library symlink whose target lies outside every watched root is covered
     through the path the walk found, but only by an in-place job: its scan
@@ -2721,9 +2723,6 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
     from shrinkray.engine.plan import QualityResult
     from shrinkray.engine.watch import WatchSettings, _identity, watch
     from shrinkray.service import record_quality_results
-
-    # covered files, each with the job last seen covering it (issue #780)
-    held: dict[str, int] = {}
 
     def record_watch_outcome(
         movie: Path, result: QualityResult, final_output: Path | None
@@ -2789,17 +2788,16 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         An encode job that already covers the file decides it, and nothing is
         queued beside it (issue #780). False keeps the watcher asking until
         that job has decided the file or has ended: a file it did not get to
-        is queued here then, unless the operator cancelled the job.
+        is queued here then, unless the operator cancelled the job
+        (`JobQueue.is_settled`).
         """
         try:
             identity = _identity(movie)
         except OSError:
             return False  # it vanished: the next pass finds what is there
-        job_id = _covering_encode_job(state.queue, movie, identity)
-        if job_id is not None:
-            held[identity] = job_id
+        if _covering_encode_job(state.queue, movie, identity) is not None:
             return False
-        if state.queue.is_settled(held.pop(identity, None), identity):
+        if state.queue.is_settled(movie.resolve(), identity):
             return True
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}
