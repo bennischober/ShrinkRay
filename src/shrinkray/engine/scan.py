@@ -8,6 +8,7 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import sqlite3
@@ -30,7 +31,12 @@ from shrinkray import db
 from shrinkray.db import MovieRecord
 from shrinkray.engine.crop import get_crop_summary, has_black_bars
 from shrinkray.logger import log, log_warning
-from shrinkray.replace import is_staging_path
+from shrinkray.replace import (
+    STAGING_SUFFIX,
+    is_staging_path,
+    staging_only,
+    swap_interrupted,
+)
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
 
@@ -168,12 +174,12 @@ def resolve_input_paths(
             # happens to contain no * or ? (e.g. 'movies/[2024] film.mkv'):
             # only treat it as a pattern when it has one to expand, else the
             # error is the honest one (issue #200: '[' is legal in a name)
-            if "[" not in argument:
+            if not is_glob_argument(argument):
                 raise FileNotFoundError(f"'{argument}' does not exist")
             bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
             if bracketed:
                 return (
-                    _literal_folder(argument).resolve(),
+                    literal_folder(argument).resolve(),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
@@ -189,18 +195,133 @@ def resolve_input_paths(
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    return _literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+    return literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
 
 
-def _literal_folder(pattern: str) -> Path:
-    """The leading folder of a glob pattern that holds no wildcard, as written."""
+def is_glob_argument(argument: str) -> bool:
+    """Tells whether a CLI path argument is a glob pattern, not a file or folder.
+
+    The shape rule `resolve_input_paths` applies (issue #839): an argument
+    holding `*` or `?` is a pattern; one holding `[` is one only when it does
+    not name an existing file or directory - a literal `[2024] film.mkv` is a
+    file name (issue #200).
+
+    Args:
+        argument (str): The path or pattern from the CLI.
+
+    Returns:
+        bool: True for a glob pattern; False for a named file, an existing
+            folder, or a literal path that does not exist.
+    """
+    if any(char in argument for char in "*?"):
+        return True
+    if "[" not in argument:
+        return False
+    path = Path(argument)
+    return not path.is_file() and not path.is_dir()
+
+
+def literal_folder(pattern: str) -> Path:
+    """The leading folder of a glob pattern that holds no wildcard, as written.
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+
+    Returns:
+        Path: The pattern's leading folder with no wildcard character in it;
+            a bare pattern such as ``*.mkv`` returns ``.``.
+    """
     folder = Path(pattern).parent
     while any(char in str(folder) for char in "*?["):
         folder = folder.parent
     return folder
 
 
-def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) -> list[Path]:
+def interrupted_sources(
+    argument: str, extensions: list[str], exclude: Path | None = None
+) -> list[Path]:
+    """The movie files a folder or glob reaches whose swap left a staging copy.
+
+    A swap a crash interrupted leaves the source's path empty, so a glob
+    cannot match the source itself. Its staging copy is on disk under the
+    source's name plus a suffix, so globbing for that asks the same question
+    with `glob`'s own rules for links, hidden names and `**` (issue #839).
+
+    A file the library holds as a link is swapped where the link leads: the
+    staging copy is there, and the link in the library dangles. Those are
+    found by their link, for both shapes. A folder's other sources are not
+    listed: the recovery walk finds them itself.
+
+    Args:
+        argument (str): The existing folder or the glob pattern from the CLI.
+        extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude (e.g. the output dir).
+
+    Returns:
+        list[Path]: The sources (present or not), in their resolved folders.
+    """
+    sources: set[Path] = set()
+    if is_glob_argument(argument):
+        links = _pattern_files(argument, extensions, exclude, wanted=_is_dangling_link)
+        # a closing `**` matches files at any depth; with a suffix appended it
+        # would be an ordinary `*`. Asked of the text: Path drops a trailing
+        # slash, and `**/` matches folders only
+        closing = os.path.basename(argument) == "**"
+        pattern = os.path.join(argument, "*") if closing else argument
+        # one that cannot be inspected counts: its folder's recovery reports it
+        staged = _pattern_files(
+            pattern,
+            extensions,
+            exclude,
+            suffix=STAGING_SUFFIX,
+            wanted=lambda path: not os.path.isdir(path),
+        )
+        sources.update(source.parent.resolve() / source.name for source in staged)
+    else:
+        found = _walk_movies(Path(argument), extensions, exclude)
+        links = [path for path in found if _is_dangling_link(path)]
+    sources.update(target for link in links if (target := _swap_behind_link(link)) is not None)
+    return sorted(sources)
+
+
+def _swap_behind_link(link: Path) -> Path | None:
+    """Finds the interrupted swap a dangling link leads to.
+
+    A link that cannot be followed (no permission, a loop) says nothing about
+    a swap: it is named in a warning, and the other files go on.
+
+    Args:
+        link (Path): A link that leads to no file (`_is_dangling_link`).
+
+    Returns:
+        Path | None: The source with an empty path, or None when no
+            interrupted swap is known there.
+    """
+    try:
+        # stat, not exists: it tells a missing target from one that cannot be
+        # inspected on every Python version
+        with contextlib.suppress(FileNotFoundError):
+            link.stat()
+        target = link.resolve()
+        interrupted = swap_interrupted(target) or staging_only(target)
+    except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
+        log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
+        return None
+    return target if interrupted else None
+
+
+def _is_dangling_link(path: Path) -> bool:
+    """Tells whether a path is a symbolic link that leads to no file it can see."""
+    return os.path.islink(path) and not os.path.exists(path)
+
+
+def _pattern_files(
+    pattern: str,
+    extensions: list[str],
+    exclude: Path | None,
+    suffix: str = "",
+    wanted: Callable[[Path], bool] = Path.is_file,
+) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
     A pattern whose only wildcard is a bracket names its files explicitly, so
@@ -210,11 +331,18 @@ def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) ->
         pattern (str): The glob pattern from the CLI.
         extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude (e.g. the output dir).
+        suffix (str): Match the files that carry this suffix after the movie's
+            name instead, and return the movie paths without it.
+        wanted (Callable[[Path], bool]): Which of the matched paths count.
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
     """
-    files = [Path(match) for match in glob.glob(pattern, recursive=True) if Path(match).is_file()]
+    files = [
+        Path(match.removesuffix(suffix))
+        for match in glob.glob(pattern + suffix, recursive=True)
+        if wanted(Path(match))
+    ]
     if not any(char in pattern for char in "*?"):
         return files
     suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
@@ -223,7 +351,8 @@ def _pattern_files(pattern: str, extensions: list[str], exclude: Path | None) ->
         file
         for file in files
         if file.suffix.lower() in suffixes
-        and not (excluded is not None and _is_within(file.resolve(), excluded))
+        # realpath: resolve() raises on a link loop on older Python versions
+        and not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
     ]
 
 
@@ -262,7 +391,7 @@ def linked_sources(
     elif named is not None and named.is_file():
         base, found = named.parent, [named]
     else:
-        base = _literal_folder(argument)
+        base = literal_folder(argument)
         found = _pattern_files(argument, extensions, exclude)
     shown = sorted(path.relative_to(base) for path in found)
     linked = set(movies) - {root / place for place in shown}
