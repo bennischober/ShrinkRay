@@ -230,7 +230,7 @@ The one vocabulary every page uses (issue #627). A term below has exactly one us
 | Outcome: discarded | Discarded — {reason} | red | bar |
 | Outcome: kept original | Kept original (no saving) | dim | empty dot |
 | Library: undecided | Not yet decided | dim | empty dot |
-| Library: queued | Queued | dim | empty dot |
+| Library: queued | Waiting to be checked (#N in line) | dim | empty dot |
 | Library: in progress | In progress — {stage} | amber | hatched dot |
 | Library: planned | Planned — ~{x} saved | teal | filled dot |
 | Library: encoded | Encoded | ok | filled dot |

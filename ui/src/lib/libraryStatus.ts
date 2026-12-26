@@ -150,7 +150,7 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
  * any surface that shows the word beside the sentence (issue #635). */
 export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
   'in-progress': 'In progress',
-  queued: 'Queued',
+  queued: 'Waiting to be checked',
   planned: 'Planned',
   skipped: 'Skipped',
   encoded: 'Encoded',
@@ -276,7 +276,7 @@ export type StatusFilter =
 export const LIBRARY_CHIPS: readonly LibraryChip[] = [
   { key: 'all', label: 'All', keys: ['in-progress', 'queued', 'planned', 'skipped', 'encoded', 'discarded', 'failed', 'missing', 'untouched'] },
   { key: 'in-progress', label: 'In progress', keys: ['in-progress'] },
-  { key: 'queued', label: 'Queued', keys: ['queued'] },
+  { key: 'queued', label: 'Waiting to be checked', keys: ['queued'] },
   { key: 'planned', label: 'Planned', keys: ['planned'] },
   { key: 'encoded', label: 'Encoded', keys: ['encoded'] },
   { key: 'skipped', label: 'Skipped', keys: ['skipped', 'discarded', 'failed'] },

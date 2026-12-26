@@ -235,24 +235,30 @@ def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
 def _known_identities_from_db(db_file: Path) -> set[str]:
     """Builds the watcher's change-tracking keys from the scanned library.
 
-    Every row in the files table records the mtime and size its scan decided
-    from, which is exactly the watcher's identity key - so the database, not
-    an in-process set, is the memory (issue #231). A restart seeds from here
-    and resumes; a file that changed since its scan is NOT in the set (its
-    mtime/size differ) and is re-decided, which is the contract's "a changed
-    file is a new question".
+    Every DECIDED row in the files table records the mtime and size its scan
+    decided from, which is exactly the watcher's identity key - so the
+    database, not an in-process set, is the memory (issue #231). A restart
+    seeds from here and resumes; a file that changed since its scan is NOT in
+    the set (its mtime/size differ) and is re-decided, which is the contract's
+    "a changed file is a new question". A stat-only row - the one the
+    completeness witness leaves for a file a copy is still writing (issue
+    #738), with no duration - is no decision (`db.is_unchanged` never accepts
+    it) and is left out, so the watcher decides the file once it has settled
+    (issue #780).
 
     Args:
         db_file (Path): The sqlite database file (caller checked not-None).
 
     Returns:
-        set[str]: "path:mtime:size" keys, one per scanned file.
+        set[str]: "path:mtime:size" keys, one per decided file.
     """
     from shrinkray import db
 
     connection = db.connect(db_file)
     try:
-        rows = connection.execute("SELECT path, mtime, size FROM files").fetchall()
+        rows = connection.execute(
+            "SELECT path, mtime, size FROM files WHERE duration_raw IS NOT NULL"
+        ).fetchall()
     finally:
         connection.close()
     return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}

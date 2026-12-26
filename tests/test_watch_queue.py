@@ -45,12 +45,40 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
                 size=self.movie.stat().st_size,
                 name="one",
                 category="movies",
+                # the probe metadata a DECIDED row carries: a stat-only row
+                # is no decision (issue #738) and is not the watcher's memory
+                # (issue #780)
+                duration="00:01:00",
+                duration_raw=60.0,
             ),
         )
 
     def tearDown(self) -> None:
         self.connection.close()
         self.tmp.cleanup()
+
+    def test_a_stat_only_row_is_no_decision_to_remember(self) -> None:
+        """Issue #780 round 1: the #738 stat-only row (no duration) a scan
+        writes for a file a copy is still writing must not hide the file
+        from the watcher once it has settled - `db.is_unchanged` does not
+        accept that row either."""
+        young = self.root / "young.mkv"
+        young.write_bytes(b"x" * 64)
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=young,
+                mtime=young.stat().st_mtime,
+                size=young.stat().st_size,
+                name="young",
+                category="movies",
+            ),
+        )
+        known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertNotIn(watch_mod._identity(young), known)
+        self.assertIn(watch_mod._identity(self.movie), known)
+        found = watch_mod.find_new_movies(self.root, [".mkv"], known)
+        self.assertEqual(found, [young])
 
     def test_a_scanned_file_is_not_a_candidate_after_a_restart(self) -> None:
         """The database is the memory: a restart does not re-probe.
@@ -356,6 +384,31 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         self._watch_pass(self._watch_submit())
         self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(movie)]])
 
+    def test_a_symlinked_movie_whose_target_is_outside_the_root_is_covered(self) -> None:
+        """Issue #780 round 1: the queued folder job's scan resolves a library
+        symlink to its target, so the file is the job's - even when the target
+        lies outside every watched root."""
+        self._movie("Alpha")
+        elsewhere = Path(self.tmp.name).resolve() / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "movie.mkv"
+        target.write_bytes(b"x" * 100)
+        old = time.time() - 3600
+        os.utime(target, (old, old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={"paths": [str(self.root)], "quality": True},
+            )
+        )
+        self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
+
     def test_the_watchers_roots_key_does_not_cover_the_whole_folder(self) -> None:
         """A queued one-file job carries the watched roots in `roots` (issue
         #775); reading that key would hold back every new file forever."""
@@ -409,6 +462,8 @@ class TestARunningWatcherSeesASwappedFilesNewIdentity(unittest.TestCase):
                 size=movie.stat().st_size,
                 name="movie",
                 category="Filme",
+                duration="00:01:00",
+                duration_raw=60.0,
             ),
         )
         submitted: list = []
@@ -455,6 +510,65 @@ class TestARunningWatcherSeesASwappedFilesNewIdentity(unittest.TestCase):
             )
         self.assertEqual(len(waits), 2, waits)
         self.assertEqual(submitted, [], "a swap's output was queued again")
+
+    def test_a_stat_only_row_does_not_hide_the_file_once_it_settles(self) -> None:
+        """Issue #780 round 1: pass 1 sees the file young (the witness keeps it
+        out of `known`); a connection-backed scan writes the #738 stat-only
+        row meanwhile; once the file settles, pass 2 must decide it - the row
+        is no decision and must not enter `known`."""
+        from tests.test_watch import _watch_scan_data
+
+        movie = self.root / "Filme" / "young.mkv"
+        movie.parent.mkdir()
+        movie.write_bytes(b"x" * 100)
+        submitted: list = []
+        stop = threading.Event()
+        waits: list = []
+
+        def between_passes(seconds, stop_event, waiter=None):
+            waits.append(seconds)
+            if len(waits) == 1:
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=movie,
+                        mtime=movie.stat().st_mtime,
+                        size=movie.stat().st_size,
+                        name="young",
+                        category="Filme",
+                    ),
+                )
+                # the clock moves on: the same mtime+size now count as settled
+                watch_mod.STABLE_MIN_AGE = 0.0
+            else:
+                (stop_event or stop).set()
+
+        def fake_scan(filename, root, config, **kwargs):
+            return _watch_scan_data(filename, root), None
+
+        stack = ExitStack()
+        with (
+            stack,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=None),
+            mock.patch.object(watch_mod, "STABLE_MIN_AGE", 60.0),
+            mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            watch_mod.watch(
+                [self.root],
+                None,
+                once=False,
+                poll_interval=0.0,
+                stop_event=stop,
+                db_file=self.db_file,
+                submit=lambda candidate: (submitted.append(candidate), True)[1],
+            )
+        self.assertEqual(len(waits), 2, waits)
+        self.assertEqual(
+            submitted, [movie], "a stat-only row hid the settled file from the watcher"
+        )
 
     def test_a_file_the_database_never_saw_stays_known_across_passes(self) -> None:
         """The per-pass refresh is a UNION, never a replacement: a file

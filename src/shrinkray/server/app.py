@@ -2668,6 +2668,9 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
     that arrived since is not in it and the watcher must queue it (invariant
     9). Only `paths` is read - the `roots` key a per-file job carries (issue
     #775) names the watched folders and would cover every new file forever.
+    A library symlink whose target lies outside every watched root is covered
+    through the path the walk found: the queued folder job's scan resolves
+    the link to that target, so both forms name the same file.
 
     Args:
         queue (JobQueue): The app's job queue.
@@ -2676,6 +2679,7 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
     Returns:
         bool: True when a queued encode job already covers the file.
     """
+    direct = movie.parent.resolve() / movie.name
     target = movie.resolve()
     for job in queue.queued_jobs():
         if job.kind is not JobKind.ENCODE or job.state is not JobState.QUEUED:
@@ -2690,8 +2694,9 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
                 covered = Path(raw).resolve()
             except OSError:
                 continue
-            if target == covered or covered in target.parents:
-                return True
+            for candidate in (target, direct):
+                if candidate == covered or covered in candidate.parents:
+                    return True
     return False
 
 
