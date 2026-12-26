@@ -2795,26 +2795,32 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         return [path for path in self.out.rglob("*") if path.is_file()]
 
     def test_two_folder_a_run_that_loses_its_source_keeps_the_encode(self) -> None:
-        """The engine cannot finish without the source, so the run fails and
-        names it. The whole encode is in the output folder, also one that is
-        not smaller: it can be the last copy."""
+        """The engine cannot finish without the source, so the file fails and
+        is named, and the run goes on to the next (issue #877). The whole
+        encode is in the output folder, also one that is not smaller: it can be
+        the last copy."""
         source = self.movie_a.read_bytes()
         db_file = self.root / "metadata.db"
-        for argument, landing in ((self.library, "A/x.mkv"), (self.movie_a, "x.mkv")):
+        for argument, landings in (
+            (self.library, ("A/x.mkv", "B/x.mkv")),
+            (self.movie_a, ("x.mkv",)),
+        ):
             for extra in ([], ["--db", str(db_file)], ["--replace"]):
                 for encode in (b"encode", source + b"!"):
                     with self.subTest(argument=argument.name, extra=extra, size=len(encode)):
                         self.movie_a.write_bytes(source)
+                        self.movie_b.write_bytes(source)
                         shutil.rmtree(self.out, ignore_errors=True)
                         command = ["encode", str(argument), str(self.out), "--quality", *extra]
                         engine = self._removing_engine(encode)
                         result, _calls = self._encode(*command, fake=engine)
                         self.assertEqual(result.exit_code, 1, result.output)
-                        kept = self.out / f"{landing}.shrinkray-kept"
-                        self.assertEqual(self._files_in_out(), [kept])
-                        self.assertEqual(kept.read_bytes(), encode)
+                        kept = [self.out / f"{landing}.shrinkray-kept" for landing in landings]
+                        self.assertEqual(sorted(self._files_in_out()), kept)
                         messages = "\n".join(self.messages)
-                        self.assertIn(f"its encode is kept as '{kept}'", messages)
+                        for path in kept:
+                            self.assertEqual(path.read_bytes(), encode)
+                            self.assertIn(f"its encode is kept as '{path}'", messages)
                         self.assertIn("No such file or directory", messages)
 
     def test_two_folder_only_a_cut_off_encode_is_no_last_copy(self) -> None:
