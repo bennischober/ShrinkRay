@@ -1613,6 +1613,33 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         self.assertFalse(self.source.exists())
         self.assertTrue(replace.staging_path_for(self.source).exists())
 
+    def test_a_dry_run_of_a_relative_glob_whose_only_match_is_a_swap_exits_0(self) -> None:
+        """Final-wave finding: a relative glob was compared against the
+        absolute source path, matched nothing and exited 1 after the report,
+        where the real run restores the source and exits 0."""
+        from shrinkray import replace
+
+        self.other.unlink()
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with patch("shrinkray.engine.lock.acquire_encode_slot") as acquire:
+                dry, _scanned = self._run("encode", "--dry-run", "*/*.mkv")
+            self.assertEqual(dry.exit_code, 0, dry.output)
+            self.assertIn(
+                f"{self.source}: would restore the original", dry.output.replace("\n", "")
+            )
+            self.assertNotIn("matched no movie file", " ".join(self.messages))
+            acquire.assert_not_called()
+            self.assertFalse(self.source.exists())
+            self.assertTrue(replace.staging_path_for(self.source).exists())
+            real, _scanned = self._run("encode", "*/*.mkv")
+        finally:
+            os.chdir(previous)
+        self.assertEqual(real.exit_code, 0, real.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+
     def test_a_dry_run_reports_a_held_folder_as_held_not_as_would_restore(self) -> None:
         from shrinkray.engine import lock as lock_mod
 

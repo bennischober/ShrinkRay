@@ -242,14 +242,16 @@ def pattern_matches(pattern: str, path: Path) -> bool:
     (issue #839).
 
     Args:
-        pattern (str): The glob pattern from the CLI.
+        pattern (str): The glob pattern from the CLI (a relative pattern is
+            resolved against the working directory, as `glob.glob` resolves
+            it).
         path (Path): The candidate file path.
 
     Returns:
         bool: True when the pattern matches the path.
     """
-    pattern_parts = Path(pattern).parts
-    path_parts = path.parts
+    pattern_parts = Path(os.path.abspath(pattern)).parts
+    path_parts = Path(os.path.abspath(path)).parts
 
     def match(pattern_index: int, path_index: int) -> bool:
         if pattern_index == len(pattern_parts):
