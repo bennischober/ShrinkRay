@@ -114,7 +114,7 @@ On a phone the Overview's header scrolls away; the header of the other pages sta
 - "Copy" puts the text on the clipboard and then reads "Copied". It says so only when the browser did copy; otherwise the text is selected for the operator. Browsers offer the clipboard only on `https` and on `localhost`, and the usual address of a NAS is neither.
 - Lists show 30 rows; "Show 30 more" adds 30.
 - Search matches when every typed word is part of the file name (as "On every page" defines it), in any order, without regard to case. The count is announced (`aria-live="polite"`).
-- A page opens at its top, and the focus is on its heading. Going back to a list, by the browser's Back, by "All films" or by Escape on a film's page, restores the scroll position and the number of rows shown, and focuses the row. "All films" goes back in history when the list is the page before.
+- A page opens at its top, and the focus is on its heading. Going back to a list, by the browser's Back, by "All films" or by Escape on a film's page, restores the scroll position and the number of rows shown, and focuses the row, also when the film’s page was reloaded in between. "All films" goes back in history when the list is the page before.
 - Every page has its own browser title: "Films · ShrinkRay", on a film's page "*file name* · ShrinkRay".
 - There are no keyboard shortcuts beyond Escape on a film's page.
 - Nothing moves except numbers and bar lengths; with `prefers-reduced-motion` they change without a transition.

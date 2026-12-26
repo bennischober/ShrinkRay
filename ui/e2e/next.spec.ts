@@ -200,6 +200,42 @@ test('Back, "All films" and Escape restore the list and focus the row', async ({
   await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
 })
 
+// with the list held back, going back happens before there is a row to restore
+for (const list of ['there', 'still on its way'] as const) {
+  test(`after a reload on a film, going back restores the place, the list ${list}`, async ({
+    page,
+  }) => {
+    await page.goto('/?fixture=busy#/next/films')
+    const rows = page.locator('main li a')
+    await expect(rows).toHaveCount(30)
+    await page.getByRole('button', { name: 'Show 30 more' }).click()
+    const row = rows.nth(44)
+    await row.scrollIntoViewIfNeeded()
+    const before = await page.evaluate(() => scrollY)
+    await row.click()
+    let release = () => {}
+    if (list === 'still on its way') {
+      const held = new Promise<void>((resolve) => (release = resolve))
+      await page.route('**/api/snapshot*', async (route) => {
+        await held
+        await route.continue()
+      })
+    }
+    await page.reload()
+    const all = page.getByRole('link', { name: 'All films' })
+    if (list === 'there') await expect(page.getByText('not built yet')).toBeVisible()
+    await all.click()
+    if (list === 'still on its way') {
+      await expect(page.getByText('Waiting for the server.')).toBeVisible()
+      release()
+    }
+    await expect(rows).toHaveCount(60)
+    await expect(row).toBeFocused()
+    await expect(row).toBeInViewport()
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
+  })
+}
+
 test('the last "Show 30 more" hands the focus to the first new row', async ({ page }) => {
   await page.goto('/?fixture=busy#/next/films')
   const rows = page.locator('main li a')

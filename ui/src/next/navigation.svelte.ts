@@ -18,6 +18,9 @@ interface Entry {
   key: number
   /** the page this entry was opened from, or null when opened by its address */
   from: Route['page'] | null
+  /** where the operator was when a link led on from here: it outlives a
+   * reload, which `places` does not */
+  place?: Place
 }
 
 /** A click the page may answer itself. Any other button, or a held key, asks
@@ -30,6 +33,9 @@ export class Navigation {
   route = $state.raw<Route>(parseRoute(location.hash))
   shown = $state(PAGE_SIZE)
   private places = new Map<number, Place>()
+  private listThere = false
+  /** a list's place that waits for the list: it has no rows to restore yet */
+  private pending: Place | null = null
   /** starts at the clock, so a reload cannot reuse an older entry's key */
   private lastKey = Date.now()
   private entry: Entry = { key: 0, from: null }
@@ -53,6 +59,14 @@ export class Navigation {
     }
   }
 
+  /** The films have arrived, so a place that waited for them can be restored. */
+  listArrived(): void {
+    this.listThere = true
+    const place = this.pending
+    this.pending = null
+    if (place) void this.restore(place)
+  }
+
   /** The film page's "All films": back in history when the list is there. */
   allFilms(): void {
     if (this.entry.from === 'films') history.back()
@@ -70,7 +84,7 @@ export class Navigation {
       scrollTo(0, 0)
       return
     }
-    this.remember(focus)
+    history.replaceState({ ...this.entry, place: this.remember(focus) }, '')
     this.entry = { key: ++this.lastKey, from: this.route.page }
     history.pushState(this.entry, '', hash)
     void this.show(null)
@@ -84,12 +98,15 @@ export class Navigation {
     history.replaceState(this.entry, '')
   }
 
-  private remember(focus?: string): void {
-    this.places.set(this.entry.key, {
+  private remember(focus?: string): Place {
+    // left again before its list arrived: the place is still the waiting one
+    const place = this.pending ?? {
       y: scrollY,
       shown: this.shown,
       focus: focus ?? (document.activeElement as HTMLElement | null)?.dataset.key ?? null,
-    })
+    }
+    this.places.set(this.entry.key, place)
+    return place
   }
 
   private click(e: MouseEvent): void {
@@ -104,12 +121,17 @@ export class Navigation {
     if (!isNextHash(location.hash)) return // main.ts reloads
     this.remember()
     this.adopt()
-    void this.show(this.places.get(this.entry.key) ?? null)
+    void this.show(this.places.get(this.entry.key) ?? this.entry.place ?? null)
   }
 
   private async show(place: Place | null): Promise<void> {
     this.route = parseRoute(location.hash)
     this.shown = place?.shown ?? PAGE_SIZE
+    this.pending = this.route.page === 'films' && !this.listThere ? place : null
+    await this.restore(place)
+  }
+
+  private async restore(place: Place | null): Promise<void> {
     await tick()
     scrollTo(0, place?.y ?? 0)
     const row = place?.focus

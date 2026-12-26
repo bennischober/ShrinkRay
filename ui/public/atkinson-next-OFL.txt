@@ -1,4 +1,4 @@
-Atkinson Hyperlegible Next: the files atkinson-next-*.woff2 in this folder, unchanged, from the npm package @fontsource-variable/atkinson-hyperlegible-next 6.0.0 (latin, latin-ext and extra, weights 200 to 800, upright).
+Atkinson Hyperlegible Next: the files src/fonts/atkinson-next-*.woff2, unchanged, from the npm package @fontsource-variable/atkinson-hyperlegible-next 6.0.0 (latin, latin-ext and extra, weights 200 to 800, upright).
 
 Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors (https://github.com/googlefonts/atkinson-hyperlegible-next)
 

@@ -24,6 +24,10 @@
     }
   })
 
+  $effect(() => {
+    if (data.library !== null) nav.listArrived()
+  })
+
   const route = $derived(nav.route)
   /** the navigation entry the page belongs to */
   const current = $derived(route.page === 'film' ? 'films' : route.page)
