@@ -98,6 +98,42 @@ class TestCacheHitKeepsTheStoredHash(unittest.TestCase):
             scan_movies(self.root, Conf(), connection=self.connection, rescan=True, db_file=None)
         self.assertEqual(self._stored_hash(), "fresh-hash")
 
+    def test_a_cache_hit_takes_name_and_category_from_the_scanned_root(self) -> None:
+        """Issue #780 round 3: after a swap writes the new file's identity, a
+        later library-wide scan takes the row from the cache; name and
+        category must be the ones THIS root gives (as a re-probe would), not
+        frozen from a narrower scan root."""
+        from shrinkray.config import Conf
+        from shrinkray.engine.scan import scan_movies
+
+        movie = self.root / "Filme" / "Sub" / "movie.mkv"
+        movie.parent.mkdir(parents=True)
+        movie.write_bytes(b"x" * 64)
+        # the setUp fixture file has no row: this scan has one cached movie
+        self.movie.unlink()
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=movie.stat().st_size,
+                name="stale-name",
+                category="Sub",
+                duration="00:00:10",
+                duration_raw=10.0,
+            ),
+        )
+        with patch("shrinkray.engine.scan.process_movie") as probe:
+            by_category, _files, errors = scan_movies(
+                self.root, Conf(), connection=self.connection, db_file=None
+            )
+        probe.assert_not_called()
+        self.assertEqual(errors, [])
+        self.assertEqual([data["name"] for data in by_category["Filme"]], ["movie"])
+        row = db.get_file_by_path(self.connection, movie)
+        self.assertEqual(row["name"], "movie")
+        self.assertEqual(row["category"], "Filme")
+
 
 class TestScanJobCategoryRoot(unittest.TestCase):
     """Issue #489: a single-file scan job RECORDS the category the watch path

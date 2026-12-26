@@ -80,6 +80,34 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
         found = watch_mod.find_new_movies(self.root, [".mkv"], known)
         self.assertEqual(found, [young])
 
+    def test_a_row_that_cannot_be_resolved_is_skipped(self) -> None:
+        """Issue #780 round 3: on Python 3.10-3.12 a symlink loop raises
+        RuntimeError from Path.resolve(); the watcher's memory skips that row
+        instead of crashing the pass."""
+        looped = self.root / "looped"
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=looped,
+                mtime=1.0,
+                size=1,
+                name="looped",
+                category="movies",
+                duration="00:00:10",
+                duration_raw=10.0,
+            ),
+        )
+        real = Path.resolve
+
+        def resolve(path, strict=False):
+            if path.name == "looped":
+                raise RuntimeError("Symlink loop from 'looped'")
+            return real(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            known = watch_mod._known_identities_from_db(self.db_file)
+        self.assertEqual(known, {watch_mod._identity(self.movie)})
+
     def test_a_scanned_file_is_not_a_candidate_after_a_restart(self) -> None:
         """The database is the memory: a restart does not re-probe.
 
@@ -492,6 +520,30 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         watcher_jobs = self._watcher_jobs()
         self.assertEqual([job.payload["paths"] for job in watcher_jobs], [[str(movie)]])
         self.assertEqual(watcher_jobs[0].payload.get("output_dir"), str(out))
+
+    def test_a_queued_job_path_that_cannot_be_resolved_is_skipped(self) -> None:
+        """Issue #780 round 3: a payload path whose resolve() raises (a
+        symlink loop before Python 3.13) is skipped, not crashing the pass."""
+        self._movie("Alpha")
+        self.state.queue.enqueue(
+            jobs_mod.Job(
+                kind=jobs_mod.JobKind.ENCODE,
+                payload={
+                    "paths": [str(self.root / "looped"), str(self.root)],
+                    "quality": True,
+                },
+            )
+        )
+        real = Path.resolve
+
+        def resolve(path, strict=False):
+            if path.name == "looped":
+                raise RuntimeError("Symlink loop from 'looped'")
+            return real(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            self._watch_pass(self._watch_submit())
+        self.assertEqual(self._watcher_jobs(), [])
 
     def test_the_watchers_roots_key_does_not_cover_the_whole_folder(self) -> None:
         """A queued one-file job carries the watched roots in `roots` (issue

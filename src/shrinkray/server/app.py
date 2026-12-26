@@ -2702,7 +2702,7 @@ def _queued_encode_covers(queue: JobQueue, movie: Path) -> bool:
                 continue
             try:
                 covered = Path(raw).resolve()
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
             for candidate in candidates:
                 if candidate == covered or covered in candidate.parents:

@@ -713,10 +713,17 @@ def scan_movies(
                 # the reconcile pass flags it with the grace period
                 continue
             if unchanged:
-                results[index] = record_from_cache(row)
+                data = record_from_cache(row)
+                # the probe belongs to the file, its name and category to the
+                # scan root (issue #780 round 3): a row the swap wrote under a
+                # narrower root must not freeze that root's word on a library
+                # scan's cache hit
+                data["name"] = get_name(filename)
+                data["category"] = get_category(filename, root)
+                results[index] = data
                 cached[str(filename)] = row
                 if on_movie is not None:
-                    on_movie(index, results[index], None)
+                    on_movie(index, data, None)
 
     to_scan = [filename for index, filename in enumerate(movies) if results[index] is None]
 

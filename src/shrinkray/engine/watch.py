@@ -261,7 +261,16 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
         ).fetchall()
     finally:
         connection.close()
-    return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+    known: set[str] = set()
+    for row in rows:
+        try:
+            path = Path(row["path"]).resolve()
+        except (OSError, RuntimeError):
+            # a row whose folder cannot be resolved (a symlink loop raises
+            # RuntimeError before Python 3.13) holds no usable identity
+            continue
+        known.add(f"{path}:{row['mtime']}:{row['size']}")
+    return known
 
 
 def _drop_failures_of_gone_files(roots: list[Path], db_file: Path) -> None:
@@ -1252,7 +1261,7 @@ def watch(
                     # decide() skipped)
                     try:
                         known |= _known_identities_from_db(db_file)
-                    except (OSError, sqlite3.Error) as e:
+                    except (OSError, RuntimeError, sqlite3.Error) as e:
                         log_error(
                             f"Reading the scanned library's identities failed: {e}"
                             " => retried next pass."
