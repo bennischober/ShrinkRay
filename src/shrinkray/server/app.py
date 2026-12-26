@@ -2665,13 +2665,10 @@ def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | N
 
     A QUEUED job lists its files when it starts, so it decides every file it
     names or that lies below a folder it names, and so does a RUNNING one that
-    is still listing. Once the list is made it decides a file only if the list
-    holds it as it is now, and a file that arrived or changed since is the
-    watcher's to queue (invariant 9).
-    Only `paths` is read - the `roots` key a per-file job carries (issue #775)
-    names the watched folders and would cover every new file forever. A job
-    whose output setting this start refuses (`_stale_output_folder`) skips
-    every file and covers nothing.
+    is still listing. Once the list is made, a file that arrived since, or
+    changed after the job had reached it, is the watcher's to queue
+    (invariant 9; `JobQueue.may_decide`). A job whose output setting this
+    start refuses (`_stale_output_folder`) skips every file and covers nothing.
 
     A library symlink whose target lies outside every watched root is covered
     through the path the walk found, but only by an in-place job: its scan
@@ -2687,32 +2684,19 @@ def _covering_encode_job(queue: JobQueue, movie: Path, identity: str) -> int | N
     Returns:
         int | None: The job's id, or None when no encode job covers the file.
     """
-    direct = movie.parent.resolve() / movie.name
     target = movie.resolve()
-    for job in queue.queued_jobs():
-        # a stage row ("pipeline") is a step of the folder job, not a job
-        if job.kind is not JobKind.ENCODE or "pipeline" in job.payload:
-            continue
+    jobs = queue.encodes_over(target)
+    direct = movie.parent.resolve() / movie.name
+    if direct != target:
+        jobs += [job for job in queue.encodes_over(direct) if not job.payload.get("output_dir")]
+    for job in jobs:
         raw_output_dir = job.payload.get("output_dir")
-        job_output_dir = Path(raw_output_dir) if isinstance(raw_output_dir, str) else None
+        job_output_dir = Path(raw_output_dir) if raw_output_dir else None
         if _stale_output_folder(job_output_dir, queue) is not None:
             continue
-        if job.state is JobState.RUNNING and not queue.may_decide(job.id, identity):
+        if job.state is JobState.RUNNING and not queue.may_decide(job.id, target, identity):
             continue
-        paths = job.payload.get("paths")
-        if not isinstance(paths, list):
-            continue
-        candidates = (target, direct) if job_output_dir is None else (target,)
-        for raw in paths:
-            if not isinstance(raw, str):
-                continue
-            try:
-                covered = Path(raw).resolve()
-            except (OSError, RuntimeError):
-                continue
-            for candidate in candidates:
-                if candidate == covered or covered in candidate.parents:
-                    return job.id
+        return job.id
     return None
 
 
@@ -2815,8 +2799,7 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         if job_id is not None:
             held[identity] = job_id
             return False
-        ended = held.pop(identity, None)
-        if ended is not None and state.queue.is_settled(ended, identity):
+        if state.queue.is_settled(held.pop(identity, None), identity):
             return True
         # `watcher` marks the one-file job for the job history (issue #799)
         payload: dict = {"paths": [str(movie)], "quality": True, "watcher": True}

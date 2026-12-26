@@ -309,6 +309,12 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         os.utime(movie, (old, old))
         return movie
 
+    def _write(self, movie: Path, content: bytes) -> None:
+        """New content whose last write is long past."""
+        movie.write_bytes(content)
+        old = time.time() - 3600
+        os.utime(movie, (old, old))
+
     def _watch_submit(self, output_dir: Path | None = None):
         """The submit seam start_watch hands the watch loop, with watch()
         faked away so no loop runs in the background."""
@@ -380,11 +386,7 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
                 payload={"paths": [str(self.root)], "quality": True},
             )
         )
-        self.state.connection.execute(
-            "UPDATE jobs SET state = ? WHERE id = ?",
-            (jobs_mod.JobState.RUNNING.value, folder.id),
-        )
-        self.state.connection.commit()
+        self.assertIs(self.state.queue.take_next(), folder)
         self.state.queue.take_on(folder.id, [])
         movie = self._movie("Arrival")
         self._watch_pass(self._watch_submit())
@@ -443,40 +445,135 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         self.assertEqual(self._watcher_jobs(), [])
 
     def test_a_running_folder_job_does_not_cover_what_came_after_its_list(self) -> None:
-        """A file that arrived, or changed, after the running job listed its
-        files is queued: the job never reads it, or has read it already."""
+        """A file that arrived after the running job listed its files, or
+        changed after the job reached it, is queued: the job never reads it,
+        or has read it already."""
         changed = self._movie("Alpha")
         self._movie("Beta")
         arrived: list[Path] = []
+        self._folder_job()
 
-        def during() -> None:
-            changed.write_bytes(b"y" * 140)
-            old = time.time() - 3600
-            os.utime(changed, (old, old))
-            arrived.append(self._movie("Gamma"))
-            self._watch_pass(self._watch_submit())
+        def decide(movie: Path) -> None:
+            if movie == changed:
+                self._write(changed, b"y" * 140)
+                arrived.append(self._movie("Gamma"))
+                self._watch_pass(self._watch_submit())
 
-        self._run_folder_job(during)
-        self.assertEqual(
-            sorted(job.payload["paths"][0] for job in self._watcher_jobs()),
-            sorted([str(changed), str(arrived[0])]),
-        )
+        self._run_next_job(decide)
+        self.assertEqual(self._queued_files(), sorted([str(changed), str(arrived[0])]))
 
-    def test_a_running_folder_job_does_not_cover_a_file_it_found_unfinished(self) -> None:
-        """The job skips a file that is still being written and says a later
-        pass decides it, so that pass must not count it as covered."""
-        self._movie("Alpha")
-        young = self._movie("Young")
+    def test_a_listed_file_that_settles_or_changes_before_its_turn_is_decided_once(self) -> None:
+        """The job judges a file when it reaches it. One that was still being
+        written when the job listed it is whole by then, so the job decides
+        it, and the watcher queues nothing beside it."""
+        alpha = self._movie("Alpha")
+        young, growing = self._movie("Young"), self._movie("Zeta")
         written = time.time() - 10
         os.utime(young, (written, written))
+        os.utime(growing, (written, written))
+        self._folder_job()
+        decided: list[Path] = []
 
-        def during() -> None:
+        def decide(movie: Path) -> None:
+            decided.append(movie)
+            if movie == alpha:
+                # the quiet window passes while the job is at the first file
+                old = time.time() - 3600
+                os.utime(young, (old, old))
+                self._write(growing, b"y" * 140)
+                self._watch_pass(submit)
+
+        submit = self._watch_submit()
+        self._run_next_job(decide)
+        self._watch_pass(submit)
+        self.assertEqual(decided, [alpha, young, growing])
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_a_file_the_running_job_found_unfinished_is_queued(self) -> None:
+        """The job skips a file that is still being written when it reaches it
+        and says a later pass decides it, so that pass must queue it, also
+        while the job is still at work."""
+        young = self._movie("Alpha")
+        self._movie("Beta")
+        written = time.time() - 10
+        os.utime(young, (written, written))
+        self._folder_job()
+
+        def decide(movie: Path) -> None:
+            self.assertNotEqual(movie, young)
             # the quiet window has passed since: same mtime, same size
             with mock.patch.object(watch_mod, "STABLE_MIN_AGE", 0.0):
                 self._watch_pass(self._watch_submit())
 
-        self._run_folder_job(during)
-        self.assertEqual([job.payload["paths"] for job in self._watcher_jobs()], [[str(young)]])
+        self._run_next_job(decide)
+        self.assertEqual(self._queued_files(), [str(young)])
+
+    def test_a_file_first_seen_after_its_job_decided_it_is_not_queued(self) -> None:
+        """The watcher's first pass over a large library can come to a file
+        after the folder job has decided it, during the job or after it."""
+        alpha, beta = self._movie("Alpha"), self._movie("Beta")
+        self._folder_job()
+        submit = self._watch_submit()
+        during: list[list] = []
+
+        def decide(movie: Path) -> None:
+            if movie == beta:
+                submit(alpha)
+                during.append(self._watcher_jobs())
+
+        self._run_next_job(decide)
+        self.assertEqual(during, [[]])
+        self.assertTrue(submit(alpha))
+        self.assertTrue(submit(beta))
+        self.assertEqual(self._watcher_jobs(), [])
+
+    def test_the_cover_check_does_not_walk_the_queue(self) -> None:
+        """A first start without the backlog queues one job per file: a check
+        that reads every waiting job takes quadratic time in the library."""
+        submit = self._watch_submit()
+        real = Path.resolve
+        resolved: list[Path] = []
+
+        def resolve(path, strict=False):
+            resolved.append(path)
+            return real(path, strict=strict)
+
+        def cost(movie: Path) -> int:
+            resolved.clear()
+            with (
+                mock.patch.object(Path, "resolve", resolve),
+                mock.patch.object(self.state.queue, "queued_jobs", side_effect=AssertionError),
+            ):
+                self.assertTrue(submit(movie))
+            return len(resolved)
+
+        first = cost(self._movie("First"))
+        for number in range(20):
+            submit(self._movie(f"Other{number}"))
+        self.assertEqual(cost(self._movie("Last")), first)
+
+    def test_an_ended_job_covers_nothing(self) -> None:
+        """Every way a job ends takes it out of the cover check."""
+        movie = self._movie("Alpha")
+        queue = self.state.queue
+        for end in (
+            lambda job: queue.finish(job, {}),
+            lambda job: queue.fail(job, "error"),
+            queue.mark_cancelled,
+            queue.mark_interrupted,
+            lambda job: queue.cancel(job.id),
+        ):
+            job = self._folder_job(movie, self.root)
+            self.assertEqual(queue.encodes_over(movie), [job, job])
+            end(job)
+            self.assertEqual(queue.encodes_over(movie), [])
+            self.assertEqual((queue._encodes_by_path, queue._encode_paths), ({}, {}))
+
+    def test_a_queued_job_from_before_a_restart_covers_its_files(self) -> None:
+        movie = self._movie("Alpha")
+        folder = self._folder_job()
+        restarted = jobs_mod.JobQueue(self.state.connection)
+        self.assertEqual([job.id for job in restarted.encodes_over(movie)], [folder.id])
 
     def _folder_job(self, *paths: Path) -> jobs_mod.Job:
         return self.state.queue.enqueue(
@@ -826,15 +923,6 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
         """Issue #780 round 3: a payload path whose resolve() raises (a
         symlink loop before Python 3.13) is skipped, not crashing the pass."""
         self._movie("Alpha")
-        self.state.queue.enqueue(
-            jobs_mod.Job(
-                kind=jobs_mod.JobKind.ENCODE,
-                payload={
-                    "paths": [str(self.root / "looped"), str(self.root)],
-                    "quality": True,
-                },
-            )
-        )
         real = Path.resolve
 
         def resolve(path, strict=False):
@@ -843,6 +931,15 @@ class TestTheWatcherQueuesNoFileAFolderJobAlreadyCovers(unittest.TestCase):
             return real(path, strict=strict)
 
         with mock.patch.object(Path, "resolve", resolve):
+            self.state.queue.enqueue(
+                jobs_mod.Job(
+                    kind=jobs_mod.JobKind.ENCODE,
+                    payload={
+                        "paths": [str(self.root / "looped"), str(self.root)],
+                        "quality": True,
+                    },
+                )
+            )
             self._watch_pass(self._watch_submit())
         self.assertEqual(self._watcher_jobs(), [])
 
