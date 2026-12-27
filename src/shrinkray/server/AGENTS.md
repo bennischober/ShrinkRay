@@ -103,6 +103,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
   space; sent as `null` during a pause or outside the time window, which do not
   wake the watcher) and `in_container` (`true` or `null`, never `false`).
+- `/api/status` and `/api/snapshot` carry `starting` (#773, #840): true from before
+  the boot's swap-recovery thread starts until the worker and the watcher have had
+  their first start. Both read `stopped` with a null error meanwhile, so a reader
+  takes `stopped` as dead only when `starting` is false.
 - `/api/status` and `/api/snapshot` carry `run` (`JobQueue.run_position`, #922):
   `job_id`, `done` and `total` in files of the plan or encode job at work, or `null`
   (nothing runs, a scan, a job still listing its files). The watcher's one-file
