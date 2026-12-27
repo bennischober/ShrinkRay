@@ -1896,7 +1896,8 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         dict: {"file": {..., "generation": N}, "history": [one entry per
         encode touching this title — its own rows plus the chain rows whose
         output produced it or whose input it produced — in generation
-        order, ties by id], "plan": {crf, achieved_vmaf, skipped_reason,
+        order, ties by id; for a file ShrinkRay made, without the skips
+        recorded after the conversion], "plan": {crf, achieved_vmaf, skipped_reason,
         estimated_size, created_at, encoder, encoder_preset, target_vmaf,
         stale} | None} — 404 when the path is unknown to the database.
         `generation` counts the encodes that made the file's content, 0 for a

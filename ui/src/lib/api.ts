@@ -744,7 +744,8 @@ export const api = {
   retained: () => request<RetainedFile[]>('/api/retained'),
   jobs: (limit = 50) => request<Job[]>(`/api/jobs?limit=${limit}`),
   job: (id: number) => request<Job>(`/api/jobs/${id}`),
-  /** One movie's full record: file facts + the COMPLETE encode history. */
+  /** One movie's full record: file facts + the encode history, complete
+   * except that a file ShrinkRay made has no skips from after its conversion. */
   movie: (path: string) => {
     const params = new URLSearchParams({ path })
     return request<MovieDetail>(`/api/movie?${params}`)
