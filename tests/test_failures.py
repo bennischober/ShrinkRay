@@ -1414,6 +1414,16 @@ class TestTheJobs(FailuresCase):
             with self.subTest(name):
                 self.assertEqual(self._run_one(encode_with_quality=stage), facts)
 
+    def test_an_output_subfolder_that_cannot_be_made_has_its_kind(self) -> None:
+        out = Path(self.tmp.name) / "out"
+        for error, kind in (
+            (PermissionError(errno.EACCES, "Permission denied"), "folder_unusable"),
+            (OSError(errno.ENOSPC, "No space left on device"), "no_space"),
+        ):
+            with self.subTest(kind), patch.object(Path, "mkdir", side_effect=error):
+                self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+                self.assertEqual(self._facts(), (kind, None, None, False))
+
     def test_a_declined_swap_is_a_version_that_was_not_used(self) -> None:
         declined = SimpleNamespace(replaced=False, reason="the source changed during the encode")
         facts = self._run_one(

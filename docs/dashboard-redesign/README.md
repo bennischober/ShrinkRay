@@ -323,7 +323,7 @@ The file status is then "ShrinkRay did not touch the film. A copy of the new ver
 
 "Original unchanged" is not said here, because the film itself may have changed. A swap that failed halfway and could not be undone also ends with "(the encode is discarded)"; it is "Film’s place is empty", not "Conversion not used".
 
-**A failure recorded before the server sent `kind`** has `kind` and `failed_at` empty. It reads as "Conversion failed" without "Original unchanged", with the text under Technical details, until a new failure or a decision about the film replaces or removes it.
+**A failure recorded before the server sent `kind`** has `kind` and `failed_at` empty. Unless its place is empty (`path_empty`, see above; the update to this database version also sets it for an older swap that failed halfway), it reads as "Conversion failed" without "Original unchanged", with the text under Technical details, until a new failure or a decision about the film replaces or removes it.
 
 An error leaves the list when the server says it is settled. Nothing on the page dismisses it.
 
@@ -400,7 +400,7 @@ The order without a search is: running, errors, then newest result first, then w
 | Film not in its place, original kept (not drawn); for "only a staging copy remains": Film not in its place, one copy kept | an open failure with an empty place, see Errors | `failures.newest[]`: `path_empty`, `empty_now`; `error` for the staging copy | partly: as "Conversion failed" |
 | File missing | `missing` | `library[].missing` | sent |
 
-When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure that says the film’s place is empty; file missing; still being copied; any other open failure, worded by its text (not used, too little space, folder not usable, failed); the newest `encode.outcome`; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure that says the film’s place is empty; file missing; still being copied; any other open failure, worded by its `kind` (`not_used`, `no_space`, `folder_unusable`; every other one, also an empty `kind`, as failed); the newest `encode.outcome`; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
 
 The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do."
 
@@ -485,7 +485,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 | Took the original’s place. The original was kept. | the `/api/retained` row: `created_at`; left out without one | sent |
 | The smaller version was put in another folder. The film is unchanged. (not drawn) | `movie.history[]`, the `applied` row whose `output_file` differs from its `source_file`: `encoded_at` | sent |
 | Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed. | `movie.history[]`, `skipped`: `encoded_at` | sent |
-| Conversion failed. Original unchanged. / Conversion not started. Original unchanged. (not drawn; when "Started converting." is left out because it did not start). Only with an open failure, because a folder that is busy for a moment is none, and only when that failure is shown under Errors as "Conversion failed", "Too little space" or "Folder cannot be used". With any other failure "Original unchanged" may not be true or is already said, and the line is left out. | the film's newest `encode` job: `finished_at` | partly: 24 hours; after that, and for a film that failed before its conversion, **missing**: when |
+| Conversion failed. Original unchanged. / Conversion not started. Original unchanged. (not drawn; when "Started converting." is left out because it did not start). Only with an open failure, because a folder that is busy for a moment is none, and only for a failure whose `kind` is `failed`, `no_space` or `folder_unusable` and whose `path_empty` is `false`. With any other failure "Original unchanged" may not be true or is already said, and the line is left out. | the film's newest `encode` job: `finished_at` | partly: 24 hours; after that, and for a film that failed before its conversion, **missing**: when |
 | File not found. | `movie.file.missing_since` | sent |
 
 **Which test and which check count.** A film can have two `crf-search` and two `decision` jobs: the run that tests the library writes one of each, and the run that converts writes them again, although it only takes over the test's result.

@@ -559,6 +559,10 @@ MIGRATIONS = {
         "ALTER TABLE failures ADD COLUMN kind TEXT",
         "ALTER TABLE failures ADD COLUMN free_bytes INTEGER",
         "ALTER TABLE failures ADD COLUMN needed_bytes INTEGER",
+        # a swap that failed halfway was stored as if the place were filled,
+        # which would be sent as a fact; the swap's own text says otherwise
+        "UPDATE failures SET path_empty = 1 WHERE error LIKE 'the swap was declined%' "
+        "AND instr(error, 'the original is at')",
     ],
 }
 
