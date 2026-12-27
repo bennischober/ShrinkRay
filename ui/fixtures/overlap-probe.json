@@ -383,7 +383,13 @@
       {
         "id": 1,
         "path": "/media/Filme/Anderer Probe Titel (2021).mkv",
-        "error": "Encode failed (error 3).\nHandBrake has exited."
+        "error": "Encode failed (error 3).\nHandBrake has exited.",
+        "failed_at": "2026-11-14 11:10:00",
+        "kind": "failed",
+        "free_bytes": null,
+        "needed_bytes": null,
+        "path_empty": false,
+        "empty_now": null
       }
     ]
   },

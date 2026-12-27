@@ -646,7 +646,13 @@
       {
         "id": 1,
         "path": "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv",
-        "error": "Encode failed (error 3).\nHandBrake has exited."
+        "error": "Encode failed (error 3).\nHandBrake has exited.",
+        "failed_at": "2026-11-14 11:11:30",
+        "kind": "failed",
+        "free_bytes": null,
+        "needed_bytes": null,
+        "path_empty": false,
+        "empty_now": null
       }
     ]
   },

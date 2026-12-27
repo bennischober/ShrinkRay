@@ -457,6 +457,9 @@ class QualityResult:
     # the record and the plan cache
     encoder: str = DEFAULT_ENCODER
     encode_fingerprint: str | None = None
+    # set when the space check before the encode refused it (issue #923)
+    disk_free_bytes: int | None = None
+    disk_needed_bytes: int | None = None
 
     @property
     def saved_percent(self) -> float:

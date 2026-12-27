@@ -10,12 +10,12 @@ import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -72,7 +72,13 @@ CREATE TABLE IF NOT EXISTS failures (
     -- the failure is that the file's path stands empty, until it is filled again
     path_empty INTEGER NOT NULL,
     -- the scans in a row that did not find the file (prune_missing)
-    missing_scans INTEGER NOT NULL DEFAULT 0
+    missing_scans INTEGER NOT NULL DEFAULT 0,
+    -- when it failed (UTC) and its kind (FailureKind); NULL: not recorded
+    failed_at TEXT,
+    kind TEXT,
+    -- "no_space" only, and only when the check before an encode measured them
+    free_bytes INTEGER,
+    needed_bytes INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS encodes (
@@ -545,6 +551,14 @@ MIGRATIONS = {
         # cannot name theirs: they stay NULL, and such a file is encoded once
         # more, as before.
         "ALTER TABLE encodes ADD COLUMN encode_fingerprint TEXT",
+    ],
+    25: [
+        # what the dashboard says about a failure besides its text (issue
+        # #923). Older rows cannot say it: they stay NULL, which is unknown.
+        "ALTER TABLE failures ADD COLUMN failed_at TEXT",
+        "ALTER TABLE failures ADD COLUMN kind TEXT",
+        "ALTER TABLE failures ADD COLUMN free_bytes INTEGER",
+        "ALTER TABLE failures ADD COLUMN needed_bytes INTEGER",
     ],
 }
 
@@ -1244,6 +1258,12 @@ def _storable(path: str) -> str | None:
     return path
 
 
+# what a failure is, as the dashboard words it (issue #923): too little disk
+# space, a folder that cannot be written to, a finished encode that was not
+# used, an interrupted swap that could not be undone, or anything else
+FailureKind = Literal["failed", "no_space", "folder_unusable", "not_used", "swap_interrupted"]
+
+
 def record_failure(
     connection: sqlite3.Connection,
     path: Path,
@@ -1251,6 +1271,9 @@ def record_failure(
     *,
     encode_failed: bool = False,
     path_empty: bool = False,
+    kind: FailureKind = "failed",
+    free_bytes: int | None = None,
+    needed_bytes: int | None = None,
 ) -> None:
     """Records that a file failed, in place of its earlier failure (issue #799).
 
@@ -1268,6 +1291,9 @@ def record_failure(
         path_empty (bool): An interrupted swap left the path empty. The failure
             is over once something puts the file back, unless an encode of the
             file had failed before.
+        kind (FailureKind): What the failure is, where the caller knows.
+        free_bytes (int | None): The free space that was too little.
+        needed_bytes (int | None): The space the encode could have needed.
     """
     # not Path.resolve: it raises for a link to itself before Python 3.13
     resolved = os.path.realpath(path)
@@ -1276,8 +1302,10 @@ def record_failure(
         return
     with shared_write(connection):
         connection.execute(
-            "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty) VALUES "
-            "(?, ?, ? OR EXISTS (SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?)",
+            "INSERT OR REPLACE INTO failures (path, error, encode_failed, path_empty, failed_at, "
+            "kind, free_bytes, needed_bytes) VALUES (?, ?, ? OR EXISTS "
+            "(SELECT 1 FROM failures WHERE path = ? AND encode_failed), ?, datetime('now'), "
+            "?, ?, ?)",
             (
                 resolved,
                 # it can name another file, whose name is not valid UTF-8
@@ -1285,6 +1313,9 @@ def record_failure(
                 encode_failed,
                 resolved,
                 path_empty,
+                kind,
+                free_bytes,
+                needed_bytes,
             ),
         )
 
@@ -1384,14 +1415,33 @@ def open_failures(
 
     Returns:
         tuple[list[int], list[sqlite3.Row]]: The ids of all of them, and the
-        rows (id, path, error, encode_failed, path_empty).
+        rows (id, path, error, encode_failed, path_empty, failed_at, kind,
+        free_bytes, needed_bytes).
     """
     ids = [row["id"] for row in connection.execute("SELECT id FROM failures ORDER BY id DESC")]
     rows = connection.execute(
-        "SELECT id, path, error, encode_failed, path_empty FROM failures ORDER BY id DESC LIMIT ?",
+        "SELECT id, path, error, encode_failed, path_empty, failed_at, kind, free_bytes, "
+        "needed_bytes FROM failures ORDER BY id DESC LIMIT ?",
         (limit,),
     ).fetchall()
     return ids, rows
+
+
+def emptied_failures(connection: sqlite3.Connection, limit: int) -> list[sqlite3.Row]:
+    """Returns those of the newest failures that left the file's path empty.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        limit (int): How many of the newest failures to look at.
+
+    Returns:
+        list[sqlite3.Row]: The rows (id, path).
+    """
+    return connection.execute(
+        "SELECT id, path FROM (SELECT id, path, path_empty FROM failures ORDER BY id DESC "
+        "LIMIT ?) WHERE path_empty",
+        (limit,),
+    ).fetchall()
 
 
 def add_encode(

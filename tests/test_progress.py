@@ -353,7 +353,7 @@ class TestStructuredEventSequence(unittest.TestCase):
                 patch.object(engine_plan, "is_hdr_file", return_value=False),
                 patch.object(engine_pipeline, "source_bit_depth", return_value=8),
                 patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
                 patch.object(engine_pipeline, "build_encode_command", return_value=["hb"]),
                 patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode),
@@ -409,7 +409,7 @@ class TestStructuredEventSequence(unittest.TestCase):
                 patch.object(engine_plan, "is_hdr_file", return_value=False),
                 patch.object(engine_pipeline, "source_bit_depth", return_value=8),
                 patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=100.0),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
             ):
                 stack.enter_context(patcher)
             skipped = engine_pipeline.encode_with_quality(
@@ -558,7 +558,7 @@ class TestStructuredEventSequence(unittest.TestCase):
                         "bitrate": None,
                     },
                 ),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
                 patch.object(engine_pipeline, "source_bit_depth", return_value=8),
                 patch.object(engine_pipeline, "source_codec", return_value="h264"),

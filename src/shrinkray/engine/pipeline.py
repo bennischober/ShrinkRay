@@ -219,7 +219,7 @@ def cap_threads(max_threads: int | None) -> int | None:
     return max_threads
 
 
-def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[bool, str]:
+def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[bool, str, int | None]:
     """Checks whether the target's drive can hold the required bytes.
 
     The honest worst-case bound for a re-encode run is the SUM of the
@@ -233,9 +233,10 @@ def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[bool, str]:
         required_bytes (int): The worst-case bytes needed.
 
     Returns:
-        tuple[bool, str]: (ok, message). ok=False => the encode cannot
-            finish; ok=True with a non-empty message => tight but possible
-            (the caller warns); ok=True with an empty message => plenty.
+        tuple[bool, str, int | None]: (ok, message, free bytes). ok=False =>
+            the encode cannot finish; ok=True with a non-empty message => tight
+            but possible (the caller warns); ok=True with an empty message =>
+            plenty. The free bytes are None when the drive could not be read.
     """
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -243,22 +244,30 @@ def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[bool, str]:
     except OSError as e:
         # unreadable drive (network share without statvfs etc.): degrade
         # gracefully - never block an encode on a broken probe
-        return True, f"disk space could not be checked ({e})"
+        return True, f"disk space could not be checked ({e})", None
     if free < required_bytes:
-        return False, (
+        return (
+            False,
             f"not enough disk space on '{target_dir}': "
             f"{free / (1024**3):.1f} GB free, need up to {required_bytes / (1024**3):.1f} GB "
-            f"(worst case = the pending inputs' total size)"
+            f"(worst case = the pending inputs' total size)",
+            free,
         )
     if free < required_bytes * 1.5:
-        return True, (
+        return (
+            True,
             f"disk space is tight on '{target_dir}': {free / (1024**3):.1f} GB free, "
-            f"up to {required_bytes / (1024**3):.1f} GB needed"
+            f"up to {required_bytes / (1024**3):.1f} GB needed",
+            free,
         )
-    return True, ""
+    return True, "", free
 
 
 DISK_FREE_FLOOR_BYTES = 1 * 1024**3
+
+
+class DiskFull(Cancelled):
+    """The disk watchdog ended the final encode: nobody asked for a cancel."""
 
 
 def _terminate(popen: subprocess.Popen) -> None:
@@ -299,6 +308,7 @@ class EncodeResult:
         error (str | None): The error message if the encode failed.
         cancelled (bool): True when the encode was aborted by the job's
             cancel event (the output is partial and was removed).
+        disk_full (bool): The cancel came from the disk watchdog.
     """
 
     input: Path
@@ -308,6 +318,7 @@ class EncodeResult:
     output_size: int = 0
     error: str | None = None
     cancelled: bool = False
+    disk_full: bool = False
     input_width: int | None = None
     input_height: int | None = None
     input_codec: str | None = None
@@ -558,6 +569,7 @@ def _encode_with_command(
     cancelled = False
     stall_failed = False
     cancel_reason = "cancelled by user"
+    disk_full = False
     stderr_chunks: list[bytes] = []
     try:
         if progress is None:
@@ -679,7 +691,7 @@ def _encode_with_command(
                     bool: True when the encode must abort (disk floor hit);
                     the main loop breaks then.
                 """
-                nonlocal cancelled, returncode, cancel_reason, stderr_bytes
+                nonlocal cancelled, returncode, cancel_reason, stderr_bytes, disk_full
                 parsed = parse_progress_line(line)
                 if parsed is None:
                     return False
@@ -699,6 +711,7 @@ def _encode_with_command(
                     cancelled = True
                     returncode = -1
                     cancel_reason = "cancelled: disk space exhausted"
+                    disk_full = True
                     stderr_bytes = b"cancelled: disk space exhausted"
                     return True
                 progress(
@@ -840,6 +853,7 @@ def _encode_with_command(
             output=output_file,
             success=False,
             cancelled=True,
+            disk_full=disk_full,
             error=cancel_reason,
         )
     if stall_failed:
@@ -1482,7 +1496,8 @@ def encode_with_quality(
     # input (CRF 0 can grow slightly above it); failing 90 minutes into a
     # 4-hour encode on a full drive is the failure mode this prevents
 
-    ok, space_message = check_disk_space(output_file.parent, input_file.stat().st_size)
+    needed_bytes = input_file.stat().st_size
+    ok, space_message, free_bytes = check_disk_space(output_file.parent, needed_bytes)
     if not ok:
         return QualityResult(
             input=input_file,
@@ -1490,6 +1505,8 @@ def encode_with_quality(
             success=False,
             target_vmaf=target_vmaf,
             error=space_message,
+            disk_free_bytes=free_bytes,
+            disk_needed_bytes=needed_bytes,
             input_size=identity.size,
             input_mtime=identity.mtime,
             hdr=hdr,
@@ -1734,7 +1751,8 @@ def encode_with_quality(
     if encode_result.cancelled:
         # _encode_with_command already removed the partial output; only the
         # engine-level skip-vs-fail classification remains
-        raise Cancelled(encode_result.error or "cancelled during final encode")
+        stopped = DiskFull if encode_result.disk_full else Cancelled
+        raise stopped(encode_result.error or "cancelled during final encode")
     if not encode_result.success:
         return QualityResult(
             input=input_file,

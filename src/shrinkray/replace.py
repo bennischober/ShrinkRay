@@ -340,6 +340,26 @@ def swap_leftover(source: Path) -> bool:
     return os.path.lexists(retained_path_for(source)) or os.path.lexists(staging_path_for(source))
 
 
+def place_is_empty(source: Path) -> bool | None:
+    """Tells whether a source's place is empty now, where the disk can say it.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool | None: False when something stands there; True when nothing does
+            and its original or a staging copy is beside it. None otherwise: a
+            folder that is gone or unreadable looks like a file that is.
+    """
+    try:
+        source.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True if swap_leftover(source) else None
+    except OSError:
+        return None
+    return False
+
+
 def staging_only(source: Path) -> bool:
     """Tells whether a source's path is empty with only its staging copy left.
 

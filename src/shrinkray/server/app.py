@@ -50,7 +50,7 @@ from shrinkray.engine.pause import (
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error, log_warning
-from shrinkray.replace import RecoveryReport
+from shrinkray.replace import RecoveryReport, place_is_empty
 from shrinkray.server.jobs import (
     Job,
     JobKind,
@@ -1232,18 +1232,44 @@ def get_job(job_id: int, conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return job.to_dict()
 
 
-def _open_failures(connection: sqlite3.Connection) -> dict:
+def _open_failures(connection: sqlite3.Connection, empty_now: dict[int, bool | None]) -> dict:
     """Returns the files whose last failure nothing has settled.
 
     Args:
         connection (sqlite3.Connection): The database connection.
+        empty_now (dict[int, bool | None]): For the failures that left their
+            path empty, whether it still is (`_empty_places`).
 
     Returns:
         dict: The ids of all of them, because the dashboard counts those that
         were not dismissed, and the newest `LISTED_FAILURES` of them.
     """
     ids, newest = db.open_failures(connection, LISTED_FAILURES)
-    return {"ids": ids, "newest": [{k: row[k] for k in ("id", "path", "error")} for row in newest]}
+    sent = ("id", "path", "error", "failed_at", "kind", "free_bytes", "needed_bytes")
+    return {
+        "ids": ids,
+        "newest": [
+            {k: row[k] for k in sent}
+            | {"path_empty": bool(row["path_empty"]), "empty_now": empty_now.get(row["id"])}
+            for row in newest
+        ],
+    }
+
+
+def _empty_places(state: AppState) -> dict[int, bool | None]:
+    """Looks whether the paths that a failure left empty still are (issue #923).
+
+    Asked on every poll, because nothing is written when a file is put back.
+    The disk is asked outside the database lock.
+
+    Args:
+        state (AppState): The app's state.
+
+    Returns:
+        dict[int, bool | None]: The failure's id and `place_is_empty` of its path.
+    """
+    rows = state.with_lock(lambda c: db.emptied_failures(c, LISTED_FAILURES))
+    return {row["id"]: place_is_empty(Path(row["path"])) for row in rows}
 
 
 # response_model=None: the handler returns either a dict payload or a 304
@@ -1280,7 +1306,8 @@ def snapshot(
         dict: {"status": ..., "jobs": [...] | None, "failures": {...} | None,
         "jobs_etag": str, "library": [...] | None, "library_etag": str}; the
         open failures come with the jobs: {"ids": [int], "newest": [{"id",
-        "path", "error"}]}
+        "path", "error", "failed_at", "kind", "free_bytes", "needed_bytes",
+        "path_empty", "empty_now"}]}
     """
     import hashlib
 
@@ -1302,6 +1329,8 @@ def snapshot(
     # If-None-Match may carry a list: '"lib-x", "jobs-y"'
     sent = {t.strip() for t in (if_none_match or "").split(",") if t.strip()}
 
+    empty_now = _empty_places(s)
+
     def read(c: sqlite3.Connection) -> dict:
         """Reads jobs, status and both fingerprints in one pass."""
         # (id, state) is a sound change signal: a running row never
@@ -1311,7 +1340,10 @@ def snapshot(
         # moved, because that reads the results of every listed run. The open
         # failures are sent with them: a run on the command line can settle one
         failures = tuple(c.execute("SELECT COUNT(*), MAX(id) FROM failures").fetchone())
-        etag_jobs = tag("jobs-", (s.queue.history_window(limit=jobs_limit), failures))
+        etag_jobs = tag(
+            "jobs-",
+            (s.queue.history_window(limit=jobs_limit), failures, sorted(empty_now.items())),
+        )
         jobs = None if etag_jobs in sent else s.queue.all_jobs(limit=jobs_limit)
         # the queue's live rows, never a filter over the job history (issue
         # #799): queued_jobs() returns exactly the running and queued ones,
@@ -1339,7 +1371,7 @@ def snapshot(
         ).fetchone()
         return {
             "jobs": jobs,
-            "failures": None if jobs is None else _open_failures(c),
+            "failures": None if jobs is None else _open_failures(c, empty_now),
             "jobs_etag": etag_jobs,
             "running": running,
             "fingerprint": tuple(fingerprint),
@@ -2094,7 +2126,9 @@ def _record_empty_path(source: Path, reason: str) -> None:
         return
     error = f"interrupted swap not recovered: {reason}"
     try:
-        state.with_lock(lambda c: db.record_failure(c, source, error, path_empty=True))
+        state.with_lock(
+            lambda c: db.record_failure(c, source, error, path_empty=True, kind="swap_interrupted")
+        )
     except sqlite3.Error as e:
         # the walk goes on: the other files still need it
         log_error(f"swap recovery: the failure of '{source}' could not be recorded: {e}")

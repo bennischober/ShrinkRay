@@ -520,7 +520,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -619,7 +619,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -777,7 +777,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -2355,7 +2355,7 @@ class TestMinSavingThreshold(unittest.TestCase):
                     "_probe_movie",
                     side_effect=SkipEncode("predicted saving 6.2% < required 15%"),
                 ),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
             ):
                 ident.return_value.size = self.movie.stat().st_size
                 ident.return_value.mtime = self.movie.stat().st_mtime
@@ -3400,7 +3400,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                         patch.object(
                             engine_pipeline,
                             "check_disk_space",
-                            return_value=(False, "past the codec gate"),
+                            return_value=(False, "past the codec gate", 38),
                         ),
                     ):
                         encoded = engine_pipeline.encode_with_quality(
@@ -3408,6 +3408,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                         )
                 self.assertNotEqual(planned.skipped_reason, "source codec not a candidate")
                 self.assertEqual(encoded.error, "past the codec gate")
+                self.assertEqual((encoded.disk_free_bytes, encoded.disk_needed_bytes), (38, 8))
 
     def test_codec_gate_config_extends_the_whitelist(self):
         """A config codec joins the product whitelist; neither replaces the other.
@@ -3684,7 +3685,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                 patch.object(engine_plan, "is_hdr_file", return_value=False),
                 patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
                 patch.object(
                     engine_pipeline,
                     "_encode_with_command",
