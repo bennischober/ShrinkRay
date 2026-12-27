@@ -599,7 +599,7 @@
                       {#if retained}
                         <div class="fact">
                           <span class="legend">ORIGINAL <HintMark text="The swap keeps the original beside the encode, renamed with the .shrinkray-original suffix — nothing is deleted." /></span>
-                          <span class="mono path" class:dim={!retained.present}>{retained.retained_path} — {retained.present ? 'still present' : 'removed'}</span>
+                          <span class="mono path" class:dim={retained.present === false}>{retained.retained_path} — {retained.present === null ? 'cannot be checked' : retained.present ? 'still present' : 'removed'}</span>
                         </div>
                       {/if}
                     {/if}
