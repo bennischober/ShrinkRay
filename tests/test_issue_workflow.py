@@ -370,7 +370,7 @@ class TestIssueWorkflow(unittest.TestCase):
             with self.subTest(reviewed=reviewed):
                 earlier = resumed(3, reviewed_head=reviewed)
                 result, calls = run(**{"implement #12": earlier})
-                self.assert_parked(result, calls)
+                self.assertIn("ONE recommendation", self.assert_parked(result, calls))
                 self.assertEqual(labels_of(calls), ["start #12", "implement #12", "park #12"])
 
     def test_a_second_run_counts_the_rounds_already_posted(self) -> None:
@@ -461,7 +461,10 @@ class TestIssueWorkflow(unittest.TestCase):
     ) -> None:
         earlier = resumed(3, reviewed_head=SHA, owed=["security"])
         result, calls = run(**{"implement #12": earlier})
-        self.assertIn("never counted: security", self.assert_parked(result, calls))
+        park = self.assert_parked(result, calls)
+        self.assertIn("never counted: security", park)
+        # A missing report is no finding: nothing says the change should be cut down or dropped.
+        self.assertNotIn("ONE recommendation", park)
         self.assertEqual(labels_of(calls), ["start #12", "implement #12", "park #12"])
 
     def test_an_owed_user_review_of_a_second_run_still_has_to_try_the_app(self) -> None:

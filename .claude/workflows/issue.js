@@ -526,7 +526,8 @@ if (!alreadyPassed) {
     if (!await select(null)) return result(NO_SELECTION, NO_SELECTION, { pr })
     for (const key of owed) if (!due.has(key)) due.set(key, 'its report in an earlier run does not count and was not repeated')
   } else if (!shortDue()) {
-    await parkPr(`The pull request already has ${used} review rounds that count, the limit is ${MAX_ROUNDS}, and it has not passed. No new round is started.${owed.size ? ` These reviews of an earlier run never counted: ${[...owed].join(', ')}.` : ''}`, head, true)
+    // With a report missing the review is unfinished, not failed: that is no ground for a recommendation.
+    await parkPr(`The pull request already has ${used} review rounds that count, the limit is ${MAX_ROUNDS}, and it has not passed. No new round is started.${owed.size ? ` These reviews of an earlier run never counted: ${[...owed].join(', ')}. Findings that the review comments leave open still hold.` : ''}`, head, !owed.size)
     return result(outcome, note, { pr })
   } else if (owed.has('user') && !await select(null)) {
     // The short check takes the owed reviews along; only a selection says whether user has to try the app.
