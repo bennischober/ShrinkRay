@@ -34,6 +34,7 @@ All notable changes to ShrinkRay are documented here. Releases are tagged in git
 
 - **The readiness sweep files its issues with the new labels** ([#909](https://github.com/bennischober/ShrinkRay/pull/909)): `filing.md` now asks for one type, an `area:` label for anything about the product, and an `impact:` label for every bug. The names it listed before (`ui`, `quality`, `scanner`, `db`, `correctness`) were renamed or are no longer used for open issues.
 - **The new dashboard is specified in the repository, and the old pages are frozen** ([#899](https://github.com/bennischober/ShrinkRay/issues/899), [#911](https://github.com/bennischober/ShrinkRay/pull/911)): [docs/dashboard-redesign](https://github.com/bennischober/ShrinkRay/blob/main/docs/dashboard-redesign/README.md) says for every page and state what it shows, in which words and colours, and which API field each value comes from or that it is missing, with the 31 pictures of the design. An issue labelled `old-ui` is no longer worked on by itself, and the issue workflow stops on one before it claims it.
+- **The dashboard development fixtures have the start-up window** ([#840](https://github.com/bennischober/ShrinkRay/issues/840)): `?fixture=starting` shows what the server sends while it checks for interrupted swaps (`starting`, the worker and the watcher not running yet, no error), and a test pins both status routes during that check and after it.
 
 ## [0.8.0] - 2026-12-26
 

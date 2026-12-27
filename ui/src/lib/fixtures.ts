@@ -1,4 +1,5 @@
 import emptyJson from '../../fixtures/empty.json' with { type: 'json' }
+import startingJson from '../../fixtures/starting.json' with { type: 'json' }
 import nastyNamesJson from '../../fixtures/nasty-names.json' with { type: 'json' }
 import failuresJson from '../../fixtures/failures.json' with { type: 'json' }
 import overlapProbeJson from '../../fixtures/overlap-probe.json' with { type: 'json' }
@@ -49,6 +50,7 @@ type FixtureBody = {
 // the dev mock reads the JSON files itself, so these statements are the
 // drift check the DoD asks for, not a runtime map.
 emptyJson satisfies Fixture
+startingJson satisfies Fixture
 nastyNamesJson satisfies Fixture
 failuresJson satisfies Fixture
 overlapProbeJson satisfies Fixture
@@ -59,6 +61,8 @@ overlapProbeJson satisfies Fixture
  * its JSON (or generator, or status mapping) plus its name here. */
 export const FIXTURES = [
   'empty',
+  // the boot window: the recovery walk runs, nothing has started (issue #840)
+  'starting',
   'nasty-names',
   'failures',
   'busy',

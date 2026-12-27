@@ -1,0 +1,38 @@
+{
+  "status": {
+    "run": null,
+    "first_scan_done": false,
+    "watcher": "stopped",
+    "watcher_error": null,
+    "worker": "stopped",
+    "worker_error": null,
+    "starting": true,
+    "database": "/data/metadata.db",
+    "roots": [
+      "/media"
+    ],
+    "rss_mib": 48.2,
+    "recent_encodes": [],
+    "config_error": null,
+    "paused": null,
+    "paused_by": null,
+    "paused_since": null,
+    "space_wait_free_bytes": null,
+    "in_container": true,
+    "encode_window": null,
+    "reveal_available": false,
+    "version": "0.8.0",
+    "data_folder": "/data",
+    "output_folder": null
+  },
+  "library": [],
+  "jobs": [],
+  "failures": {
+    "ids": [],
+    "newest": []
+  },
+  "retained": [],
+  "config": {},
+  "plans": {},
+  "events": []
+}
