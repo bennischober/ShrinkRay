@@ -1004,6 +1004,19 @@ class TestTheJobs(FailuresCase):
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), [])
 
+    def test_a_staging_folder_that_cannot_be_made_has_its_kind(self) -> None:
+        """A watcher job makes it in the film's own folder, before the lock."""
+        for error, kind in (
+            (PermissionError(errno.EACCES, "Permission denied"), "folder_unusable"),
+            (OSError(errno.ENOSPC, "No space left on device"), "no_space"),
+        ):
+            with self.subTest(kind):
+                self.connection.execute("DELETE FROM failures")
+                with patch("tempfile.TemporaryDirectory", side_effect=error):
+                    self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+                (row,) = db.open_failures(self.connection, 1)[1]
+                self.assertEqual(row["kind"], kind)
+
     def test_a_swap_that_the_start_cannot_recover_is_a_failure(self) -> None:
         """A folder run cannot see the file: its path stands empty."""
         original = retained_path_for(self.movie)
@@ -1027,6 +1040,7 @@ class TestTheJobs(FailuresCase):
                 self.assertIn("interrupted swap not recovered", error)
                 (row,) = db.open_failures(self.connection, 1)[1]
                 self.assertTrue(row["path_empty"])
+                self.assertEqual(row["kind"], "swap_interrupted")
         # a job for the file fails earlier than its own look at the swap
         with patch("tempfile.TemporaryDirectory", side_effect=refused):
             self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)

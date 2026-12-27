@@ -1560,6 +1560,8 @@ class _AtWork:
     encoding: bool = False
     stage: Job | None = None
     placed: Path | None = None
+    # the kind of the run's error, where the error itself does not say it
+    end_kind: db.FailureKind | None = None
 
     def move_to(self, file: Path | None) -> None:
         """Goes to the next file, or to none."""
@@ -2016,11 +2018,17 @@ def execute_encode(
         # parent form, so its staging stays on the file's own filesystem.
         if first[0].is_dir():
             root = first[0]
-    staging: contextlib.AbstractContextManager[str] = (
-        contextlib.nullcontext(str(output_dir))
-        if output_dir is not None
-        else tempfile.TemporaryDirectory(prefix=STAGING_DIR_PREFIX, dir=root)
-    )
+    staging: contextlib.AbstractContextManager[str]
+    if output_dir is not None:
+        staging = contextlib.nullcontext(str(output_dir))
+    else:
+        try:
+            staging = tempfile.TemporaryDirectory(prefix=STAGING_DIR_PREFIX, dir=root)
+        except OSError as e:
+            # the folder the encode has to write to; a full disk says so itself
+            if at_work is not None and e.errno != errno.ENOSPC:
+                at_work.end_kind = "folder_unusable"
+            raise
     with staging as staging_str:
         write_dir = Path(staging_str)
         # one payload scan per encode job (issue #374): _encode_measured
@@ -3178,7 +3186,7 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = reason = f"{type(e).__name__}: {e}"
-            kind = _failure_kind(e)
+            kind = at_work.end_kind or _failure_kind(e)
 
             def end_failed() -> None:
                 record_end(reason, kind)
