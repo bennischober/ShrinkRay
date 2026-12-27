@@ -15,6 +15,21 @@
   const firstFolder = $derived(status?.roots?.[0] ? quoted(status.roots[0]) : null)
   const runs = $derived(data.noFilms ? failedRuns(data.jobs, status?.roots ?? []) : [])
   const stopped = $derived(status?.watcher === 'stopped')
+  // the error blocks that stand beside a state; only "No films" keeps them yet
+  const notices = $derived(
+    [
+      stopped && {
+        title: 'New films are not noticed',
+        text: 'ShrinkRay stopped watching your folder. Restart it on the server.',
+        reason: status?.watcher_error,
+      },
+      status?.config_error && {
+        title: 'Settings not applied',
+        text: 'ShrinkRay keeps using the previous settings.',
+        reason: status.config_error,
+      },
+    ].filter((notice) => !!notice),
+  )
   const contact = $derived(data.lastOkAt === null ? null : dayAndTime(data.lastOkAt))
 
   const heading = $derived(data.stateLine || (data.noFilms ? 'No films listed' : 'Overview'))
@@ -114,6 +129,20 @@
     </p>
   </section>
 {:else if data.noFilms}
+  {#if notices.length}
+    <div>
+      {#each notices as notice (notice.title)}
+        <ErrorBlock title={notice.title} answers={[{ label: 'Error', text: notice.text }]}>
+          {#if notice.reason}
+            <details>
+              <summary>Technical details</summary>
+              <p>{notice.reason}</p>
+            </details>
+          {/if}
+        </ErrorBlock>
+      {/each}
+    </div>
+  {/if}
   {#if runs.length}
     <section>
       <h2>Errors ({runs.length})</h2>
@@ -151,7 +180,12 @@
       </li>
     </ol>
     {#if !stopped}
-      <p class="note">ShrinkRay looks again every few minutes. Once a film is in its list, this message disappears.</p>
+      <p class="note">
+        {status?.encode_window === 'closed'
+          ? 'ShrinkRay does not look for new films until its time window opens. Settings shows the hours under “Time of day”.'
+          : 'ShrinkRay looks again every few minutes.'}
+        Once a film is in its list, this message disappears.
+      </p>
     {/if}
   </section>
 {:else if data.trouble === null}

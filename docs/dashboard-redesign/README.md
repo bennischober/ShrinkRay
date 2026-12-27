@@ -206,7 +206,7 @@ Under the first command of a page: "If your container has another name, use that
 
 **What to check**, server answers with an error: 1. "Did ShrinkRay just start? Wait a minute. This page tries again by itself." 2. "Do you open this page through a reverse proxy? Then the error can come from the proxy because ShrinkRay is not running." 3. "If it stays, look at what ShrinkRay reports, with the command on this page." The two sentences below the list are "Your films don’t depend on this page. An unfinished conversion never replaces a film."
 
-**What to check**, no films: 1. "Are your films really in /media? A different folder on the server may be connected under that name." 2. "Is the disk with your films switched on and connected?" 3. "Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films." Then: "ShrinkRay looks again every few minutes. Once a film is in its list, this message disappears." (The watcher looks every 1 to 4 minutes.) With `status.watcher` `stopped` these two sentences are left out: nothing looks.
+**What to check**, no films: 1. "Are your films really in /media? A different folder on the server may be connected under that name." 2. "Is the disk with your films switched on and connected?" 3. "Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films." Then: "ShrinkRay looks again every few minutes. Once a film is in its list, this message disappears." (The watcher looks every 1 to 4 minutes.) With `status.watcher` `stopped` these two sentences are left out: nothing looks. With `status.encode_window` `closed` the first is "ShrinkRay does not look for new films until its time window opens. Settings shows the hours under “Time of day”."
 
 #### States the mockup does not draw
 
@@ -251,7 +251,7 @@ Several conditions can be true at once: a film goes on being converted after the
 14. All done, with errors "Idle with errors".
 15. Nothing running, films waiting. No job is running here; a running one is in step 6, 9 or 10.
 
-The error blocks "Not watching" and "Settings file not accepted" are not part of this order. They stand beside whichever state is shown from 4 on, like the errors of single films, but not where the state replaces the rest of the page.
+The error blocks "Not watching" and "Settings file not accepted" are not part of this order. They stand beside whichever state is shown from 4 on, like the errors of single films, but not where the state replaces the rest of the page. "No films" does not: it shows the two blocks above its errors.
 
 The stage is `event.stage`, and it counts only while `status.queue` holds that job as running. While the live events are interrupted, the stage comes from `status.queue` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning. A running row of the kind `plan` or `encode` without `payload.pipeline` is the run over the folder (or the watcher’s one film); with no running row beside it that has `payload.pipeline`, it means preparing. Between two films or two steps a poll can meet the same picture for a moment, and the sentence is true then as well.
 

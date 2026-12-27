@@ -231,6 +231,35 @@ describe('the pages of the new dashboard', () => {
     expect(heading()).toBe('Overview')
   })
 
+  it('does not say it looks every few minutes while the time window is closed', async () => {
+    poll.mockResolvedValue(snapshot({ encode_window: 'closed' }))
+    await open()
+    expect(heading()).toBe('No films listed')
+    expect(text()).not.toContain('every few minutes')
+    expect(text()).toContain(
+      'ShrinkRay does not look for new films until its time window opens. Settings shows the hours under “Time of day”.',
+    )
+  })
+
+  it('says that nothing is watched, and why, where no film is listed', async () => {
+    poll.mockResolvedValue(
+      snapshot({ watcher: 'stopped', watcher_error: 'another watcher holds the lock' }),
+    )
+    await open()
+    expect(heading()).toBe('No films listed')
+    expect(text()).toContain('New films are not noticed')
+    expect(text()).toContain('ShrinkRay stopped watching your folder. Restart it on the server.')
+    expect(text()).toContain('another watcher holds the lock')
+  })
+
+  it('says that the settings file was not accepted where no film is listed', async () => {
+    poll.mockResolvedValue(snapshot({ config_error: 'bad json' }))
+    await open()
+    expect(text()).toContain('Settings not applied')
+    expect(text()).toContain('bad json')
+    expect(text()).not.toContain('New films are not noticed')
+  })
+
   it('keeps a failed run in sight where no film is listed', async () => {
     const run = {
       id: 3,
