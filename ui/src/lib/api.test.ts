@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   failedRuns,
   humanizeError,
-  isAuthFailure,
   jobPaths,
   storeToken,
   storedToken,
@@ -130,12 +129,6 @@ describe('token storage (issue #36 auth)', () => {
     expect(storedToken()).toBe('secret')
     storeToken(null)
     expect(storedToken()).toBeNull()
-  })
-
-  it('isAuthFailure only fires on 401 errors', () => {
-    expect(isAuthFailure(new Error('API 401: unauthorized'))).toBe(true)
-    expect(isAuthFailure(new Error('API 500: boom'))).toBe(false)
-    expect(isAuthFailure('401')).toBe(false)
   })
 })
 

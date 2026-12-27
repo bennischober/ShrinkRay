@@ -111,9 +111,9 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
         self.assertIsNone(body["watcher_error"])
 
     def test_the_snapshot_status_carries_the_reason_too(self) -> None:
-        """The dashboard reads /api/snapshot's status dict (App.svelte's
-        strip and WATCHER chip), not /api/status - the field must survive
-        there as well (issue #648 round 2)."""
+        """The dashboard reads /api/snapshot's status dict (data.svelte.ts
+        and the Overview), not /api/status - the field must survive there as
+        well (issue #648 round 2)."""
         client = TestClient(fast_app)
         with mock.patch.object(
             watch_mod,

@@ -57,9 +57,9 @@ the header.
 
 The one state-changing route is `POST /api/reveal` (opens a file-manager
 window on the SERVER host for an allowlisted path). It is capability-gated:
-`/api/status` reports `reveal_available` (the opener binary exists), and
-the dashboard hides the button where it cannot work (a container). It spawns
-the opener, never deletes or moves anything.
+`/api/status` reports `reveal_available` (the opener binary exists on this
+host). No dashboard page calls the route. It spawns the opener, never deletes
+or moves anything.
 
 The control surface is the TERMINAL (`shrinkray setup`), not a route: it
 edits settings and pauses the backlog through state the resident process

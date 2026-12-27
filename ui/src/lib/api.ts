@@ -545,12 +545,6 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-/** True when a 401 came back: the UI shows the token prompt instead of an
- * error strip, because a missing token is not a failure to report as one. */
-export function isAuthFailure(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('401')
-}
-
 /** Raw error text → operator language. The audit trail keeps the raw
  * exception (diagnosis needs it); the surfaces that INTERRUPT (the red
  * strip) translate known cases into what happened and what to do.

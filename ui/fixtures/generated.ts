@@ -670,7 +670,7 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
 
 /** `busy`: one file mid-encode, 40 queued files, 300 finished jobs with mixed
  * outcomes and a 2 000-title library. The newest encodes took 60 s each, so the
- * queue outlook has a pace (issue #631). */
+ * recent encodes have a pace (issue #631). */
 export function busy(): Fixture {
   return workload({ titles: 2_000, finished: 300 })
 }

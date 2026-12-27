@@ -1635,9 +1635,8 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(events[0], (1, {"percent": 100 - jobs.MAILBOX_SIZE}))
 
     def test_cancelled_job_keeps_partial_result(self):
-        """A graceful cancel carries the engine's partial result — the UI
-        renders outcomes on cancelled encode rows (App.svelte reads
-        outcomes from done OR cancelled rows)."""
+        """A graceful cancel carries the engine's partial result — a client
+        reads outcomes from done OR cancelled rows."""
         self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={}))
         taken = self.queue.take_next()
         self.queue.mark_cancelled(taken, {"outcomes": [{"movie": "a.mkv", "state": "encoded"}]})

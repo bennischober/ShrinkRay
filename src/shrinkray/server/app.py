@@ -104,10 +104,11 @@ LISTED_FAILURES = 100
 
 _T = TypeVar("_T")
 
-# issue #646: the dashboard's reclaimed figure is the true per-title library
-# delta plus the savings output-directory/legacy rows recorded outside the
-# library. Both surfaces read it from ONE set-based join over encodes+files - no
-# per-title chain walk runs inside the snapshot lock. An applied in-place row
+# issue #646: the per-title reclaimed figure the dashboard's space story reads
+# is the true per-title library delta plus the savings output-directory/legacy
+# rows recorded outside the library. Both surfaces read it from ONE set-based
+# join over encodes+files - no per-title chain walk runs inside the snapshot
+# lock. An applied in-place row
 # that claims the file's own path AND matches its current size corroborates the
 # library's current state (both halves of the #647 predicate; a restored original
 # matches none, so it reclaims nothing), so the library delta starts at the
@@ -1191,9 +1192,9 @@ def _reveal_available() -> bool:
     """Whether this host can open a file manager window (issue #239).
 
     The reveal action spawns the OS opener; a container has no desktop
-    and no opener binary, so the button hides instead of promising a
-    folder window that would end in a 500. Windows has os.startfile
-    built in; elsewhere the opener binary decides.
+    and no opener binary, so a client can avoid promising a folder window
+    that would end in a 500 (no dashboard page calls the route). Windows
+    has os.startfile built in; elsewhere the opener binary decides.
 
     Returns:
         bool: True when a reveal can plausibly work here.
@@ -1346,9 +1347,9 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "database": servable(str(s.db_file)),
         "roots": servable([str(root) for root in _allowed_roots]),
         "rss_mib": round(rss, 1) if rss is not None else None,
-        # the last real encodes by RECENCY, for the queue outlook's rough
-        # time (issue #631): /api/library is ordered by category/name, so the
-        # UI cannot derive the newest five from it
+        # the last real encodes by RECENCY (issue #631): /api/library is
+        # ordered by category/name, so a caller cannot derive the newest five
+        # from it; no dashboard page reads this today
         "recent_encodes": recent_encodes,
         # an edited config.json that was NOT applied (issue #247): the app
         # keeps running on the previous settings, and the operator must see why
@@ -1358,8 +1359,8 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # unaware of why nothing starts (open/closed, or None unconfigured)
         "encode_window": _encode_window_state(),
         # the reveal capability (issue #239): a container has no desktop and
-        # no opener binary, so the button hides instead of promising a
-        # folder window that would end in a 500
+        # no opener binary, so a client can avoid promising a folder window
+        # that would end in a 500; no dashboard page calls the route
         "reveal_available": _reveal_available(),
         **_setup_fields(s),
     }
@@ -1484,10 +1485,11 @@ def snapshot(
     from shrinkray import config as config_module
 
     # prompt detection (issue #541): THIS is the poll the open dashboard
-    # actually makes (App.svelte's snapshot loop), so a broken config.json
-    # edit is judged here - one stat when nothing changed - and the status
-    # block below carries the fresh config_error. /api/status keeps the same
-    # call for its own consumers; applying a change stays at file boundaries.
+    # actually makes (the snapshot loop in ui/src/data.svelte.ts), so a broken
+    # config.json edit is judged here - one stat when nothing changed - and the
+    # status block below carries the fresh config_error. /api/status keeps the
+    # same call for its own consumers; applying a change stays at file
+    # boundaries.
     config_module.refresh_config()
     from shrinkray.tools.process import rss_mib
 
@@ -1542,8 +1544,9 @@ def snapshot(
             # a stored plan is library state too (issue #802)
             "fingerprint": (*fingerprint, *c.execute(_PLAN_FINGERPRINT_QUERY).fetchone()),
             "rss_mib": rss_mib(),
-            # the queue outlook's measured pace is the NEWEST encodes by
-            # recency, not the library's category/name order (issue #631)
+            # recent_encodes is the NEWEST encodes by recency, not the
+            # library's category/name order (issue #631); no dashboard page
+            # reads it today
             "recent_encodes": _recent_encodes(c),
         }
 
@@ -1651,14 +1654,14 @@ def snapshot(
             "database": servable(str(s.db_file)),
             "roots": servable([str(root) for root in _allowed_roots]),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
-            # the last real encodes by recency, for the queue outlook (issue
-            # #631): the library list is category/name-ordered, not recent
+            # the last real encodes by recency (issue #631): the library list
+            # is category/name-ordered, not recent; no dashboard page reads it
             "recent_encodes": data["recent_encodes"],
-            # the snapshot is the UI's one state channel (App.svelte reads
-            # snap.status alone): it must carry the same fields /api/status
-            # does, or the built surfaces behind them can never render
-            # (issue #323) - the config-error strip (#247), the pause notice
-            # (#250) and the reveal button (#239)
+            # the snapshot is the UI's one state channel (data.svelte.ts polls
+            # it): it must carry the same status fields /api/status does, or
+            # the surfaces behind them can never render (issue #323) - the
+            # config-error block (#247) and the state sentence's pause and
+            # space reasons (#250, #921)
             "config_error": servable(config_module.config_error),
             **_hold_fields(s),
             "encode_window": _encode_window_state(),
@@ -2200,8 +2203,9 @@ def _plan_probes(raw: str | None) -> list[dict]:
     return probes
 
 
-# how many recent encodes the queue outlook reads (issue #631): enough for
-# a measured seconds-per-GB pace, small enough to be the "recent" window
+# how many recent encodes /api/status and /api/snapshot carry (issue #631):
+# enough for a measured seconds-per-GB pace, small enough to be the "recent"
+# window; no dashboard page reads them today
 RECENT_ENCODES_LIMIT = 5
 
 
