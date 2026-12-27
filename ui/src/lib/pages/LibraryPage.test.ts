@@ -168,6 +168,20 @@ describe('LibraryPage', () => {
     expect(screen.queryByText(/^Failed — /) != null).toBe(failed)
   })
 
+  it.each<[NonNullable<JobOutcome['failure']>, string, RegExp]>([
+    ['decision', '2026-11-27 11:00:00', /^Failed — /],
+    ['encode', '2026-11-27 11:00:00', /^Failed — /],
+    // the discarded record tells it: one event
+    ['not_used', '2026-11-27 11:00:00', /^Discarded — /],
+    // the record is a later attempt's
+    ['encode', '2026-11-27 09:00:00', /^Discarded — /],
+  ])('reads a %s failure of the job trail, ended %s, beside a discarded record (issue #801)', (failure, at, status) => {
+    const record = encode({ outcome: 'discarded', outcome_reason: 'output not smaller', encoded_at: '2026-11-27 10:00:00' })
+    const [job] = trail(['encode', { error: 'CRF search failed', failure }])
+    renderLibrary({ movies: [movie({ encode: record })], jobs: [{ ...job, finished_at: at }], moreFailures: true })
+    expect(screen.getByText(status)).toBeTruthy()
+  })
+
   it('reads an open failure before the run that found it has ended (issue #800)', () => {
     render(LibraryPage, {
       movies: [movie()],

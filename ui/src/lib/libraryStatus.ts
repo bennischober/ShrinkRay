@@ -48,7 +48,7 @@ export interface LibraryStatusContext {
   /** Why this title failed (`failureOf`): its open failure's error, or
    * the raw error or reason of its unsettled job-trail failure. */
   failedReason?: string | null
-  /** The failure is an open one that a discarded record neither tells nor
+  /** The failure is one that a discarded record neither tells nor
    * follows (`failureOf`). */
   failedSinceDiscard?: boolean
   /** The clock for "Missing since" — injectable, so tests never wait. */
@@ -65,9 +65,10 @@ export interface LibraryStatusContext {
  *    encode) describes an absent file, so it wins over both;
  * 4. the encode record was discarded — a declined swap is reported as
  *    lost work (issue #625), not as a failure or a measurement, and this
- *    check runs before the failure so the one event never reads twice. An
- *    open failure that the record neither tells nor follows is a later
- *    attempt's, and wins over the old discard (issue #800);
+ *    check runs before the failure so the one event never reads twice. A
+ *    failure (open, or else from the job trail) that the record neither
+ *    tells nor follows is a later attempt's, and wins over the old discard
+ *    (issue #800);
  * 5. the file's open failure, which the server lists from the moment it
  *    happens (issue #800). Where the server has more open failures than it
  *    names, also a failure that the job trail recorded for this title and
@@ -179,6 +180,14 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
   untouched: 'Not yet decided',
 }
 
+/** A failure as a job's result records it: the raw reason, when the job
+ * ended, and the server's mark. */
+interface TrailFailure {
+  reason: string
+  at: string | null
+  kind: NonNullable<JobOutcome['failure']>
+}
+
 /** The job-trail context the status derivation reads, resolved once for
  * a whole job list (the library page builds it per poll; the title page
  * reads the single entry it needs from the same maps — one derivation,
@@ -188,10 +197,9 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** `pathKey` of the file → the raw reason of its newest failure that
-   * nothing newer has settled, and when its job ended (issue #665). Empty
-   * while the server names every open failure. */
-  failedReasons: Map<string, { reason: string; at: string | null }>
+  /** `pathKey` of the file → its newest failure that nothing newer has
+   * settled (issue #665). Empty while the server names every open failure. */
+  failedReasons: Map<string, TrailFailure>
   /** normalized path → the file's open failure */
   openFailures: Map<string, FileFailure>
 }
@@ -225,11 +233,13 @@ export function failureOf(
     failedReason: open?.error ?? (settled ? null : (past?.reason ?? null)),
     // a failure without a kind is older than the server's kinds: it may be
     // the discard itself. A record written after the failure is a later
-    // attempt's (`shrinkray encode` leaves the older failure open)
-    failedSinceDiscard:
-      open?.kind != null &&
-      !tellsFailure(movie.encode, open) &&
-      !(storedMs(movie.encode?.encoded_at) > storedMs(open.failed_at)),
+    // attempt's (`shrinkray encode` leaves the older failure open). In the
+    // job trail, a version not used is the discard's own event
+    failedSinceDiscard: open
+      ? open.kind != null &&
+        !tellsFailure(movie.encode, open) &&
+        !(storedMs(movie.encode?.encoded_at) > storedMs(open.failed_at))
+      : past != null && past.kind !== 'not_used' && storedMs(past.at) > storedMs(movie.encode?.encoded_at),
   }
 }
 
@@ -262,7 +272,7 @@ export function jobStatusContexts(
   // (`shrinkray encode`), so a list that names all of them is the whole truth.
   // A truncated list switches the trail on for every title, so a failure settled
   // without a newer encode record can still read from an old result (#952).
-  const newest = new Map<string, { reason: string; at: string | null } | null>()
+  const newest = new Map<string, TrailFailure | null>()
   const planned = new Set<string>()
   for (const job of moreFailures ? jobs : []) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
@@ -279,6 +289,7 @@ export function jobStatusContexts(
         newest.set(key, {
           reason: o.error ?? o.reason ?? 'the encode failed',
           at: job.finished_at ?? null,
+          kind: o.failure,
         })
       } else if (job.kind === 'plan') {
         planned.add(key)
@@ -287,7 +298,7 @@ export function jobStatusContexts(
       }
     }
   }
-  const failedReasons = new Map<string, { reason: string; at: string | null }>()
+  const failedReasons = new Map<string, TrailFailure>()
   for (const [key, o] of newest) if (o) failedReasons.set(key, o)
   const openFailures = new Map(failures.map((f) => [norm(f.path), f]))
   return { queuedPositions, failedReasons, openFailures }
