@@ -2,6 +2,7 @@
  * page opens at its top with focus on its heading; going back restores the
  * scroll, the number of rows shown and the focused row. */
 import { tick } from 'svelte'
+import type { Filter } from './films'
 import { isNextHash, parseRoute, type Route } from './route'
 
 /** A list shows this many rows, and "Show 30 more" adds as many. */
@@ -14,6 +15,9 @@ interface Place {
   y: number
   shown: number
   focus: string | null
+  /** the search and the filter of the Films list */
+  query?: string
+  filter?: Filter
 }
 
 /** What a history entry of this dashboard carries. */
@@ -32,6 +36,8 @@ export function isPlainClick(e: MouseEvent): boolean {
 export class Navigation {
   route = $state.raw<Route>(parseRoute(location.hash))
   shown = $state(PAGE_SIZE)
+  query = $state('')
+  filter = $state<Filter>('all')
   private places = new Map<number, Place>()
   private listsThere = new Set<Route['page']>()
   /** a list's place that waits for the list: it has no rows to restore yet */
@@ -85,7 +91,14 @@ export class Navigation {
     else this.go('#/next/films')
   }
 
-  go(hash: string, focus?: string): void {
+  /** A new search or filter shows its first rows. */
+  search(query: string, filter: Filter): void {
+    this.query = query
+    this.filter = filter
+    this.shown = PAGE_SIZE
+  }
+
+  go(hash: string, focus?: string, filter?: Filter): void {
     if (hash === location.hash) {
       scrollTo(0, 0)
       return
@@ -94,6 +107,7 @@ export class Navigation {
     this.entry = { key: ++this.lastKey, from: this.route.page }
     history.pushState(this.entry, '', hash)
     void this.show(null)
+    if (filter) this.filter = filter
   }
 
   /** The current history entry's own state, or a new one for an entry the
@@ -123,6 +137,8 @@ export class Navigation {
       y: scrollY,
       shown: this.shown,
       focus: focus ?? (document.activeElement as HTMLElement | null)?.dataset.key ?? null,
+      query: this.query,
+      filter: this.filter,
     }
     this.places.set(this.entry.key, place)
     try {
@@ -147,7 +163,7 @@ export class Navigation {
     const link = (e.target as Element).closest<HTMLAnchorElement>('a[href^="#/next"]')
     if (!link) return
     e.preventDefault()
-    this.go(link.getAttribute('href')!, link.dataset.key)
+    this.go(link.getAttribute('href')!, link.dataset.key, link.dataset.filter as Filter | undefined)
   }
 
   private popstate(): void {
@@ -160,6 +176,8 @@ export class Navigation {
   private async show(place: Place | null): Promise<void> {
     this.route = parseRoute(location.hash)
     this.shown = place?.shown ?? PAGE_SIZE
+    this.query = place?.query ?? ''
+    this.filter = place?.filter ?? 'all'
     const { page } = this.route
     const waits = (page === 'films' || page === 'originals') && !this.listsThere.has(page)
     this.pending = waits ? place : null

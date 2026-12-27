@@ -16,7 +16,7 @@
   import FilmRow from '../parts/FilmRow.svelte'
   import RunningFilm from '../parts/RunningFilm.svelte'
   import SpaceStorySection from '../parts/SpaceStory.svelte'
-  import { resultLine, verdict, waitingLine } from '../status'
+  import { statusLine, verdict } from '../status'
   import { counted, dayAndTime, fileSize, listed, quoted } from '../words'
 
   let { data, originals }: { data: DashboardData; originals: Originals } = $props()
@@ -337,11 +337,11 @@
         <h2>Up next</h2>
         <ul>
           {#each next as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={waitingLine(movie, undefined)} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
           {/each}
         </ul>
         {#if waiting.length >= 5}
-          <a class="button" href="#/next/films">See all {waiting.length.toLocaleString('en-US')} waiting films</a>
+          <a class="button" href="#/next/films" data-filter="waiting">See all {waiting.length.toLocaleString('en-US')} waiting films</a>
         {/if}
       </section>
     {/if}
@@ -351,7 +351,7 @@
         <h2>Finished last</h2>
         <ul>
           {#each last as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={resultLine(movie, data.config, now)} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
           {/each}
         </ul>
         <a class="button" href="#/next/films">See all films</a>

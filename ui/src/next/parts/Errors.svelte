@@ -50,7 +50,8 @@
             </a>
           {/if}
         {/each}
-        {#if entry.details !== null}
+        <!-- with a film page, the server's text stands there -->
+        {#if entry.details !== null && entry.path === null}
           <details>
             <summary>Technical details</summary>
             <p>{entry.details}</p>

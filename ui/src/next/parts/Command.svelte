@@ -2,7 +2,7 @@
   /** A command to type on the server, with its Copy button. It reads "Copied"
    * only when the browser did copy: over plain http on a LAN address there is
    * no clipboard, and the text is selected for the operator instead. */
-  let { text }: { text: string } = $props()
+  let { text, label = 'Copy' }: { text: string; label?: string } = $props()
 
   let copied = $state(false)
   let code: HTMLElement
@@ -20,7 +20,7 @@
 
 <div class="command">
   <code bind:this={code}>{text}</code>
-  <button type="button" class="button" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+  <button type="button" class="button" onclick={copy}>{copied ? 'Copied' : label}</button>
 </div>
 
 <style>

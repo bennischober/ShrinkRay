@@ -15,6 +15,8 @@ export type Extra =
 export interface ErrorEntry {
   key: string
   title: string
+  /** the title without the film's name, for the film's own page */
+  heading: string
   answers: { label: string; text: string }[]
   extras: Extra[]
   /** the film "Show details" opens; null where there is no film page */
@@ -31,6 +33,8 @@ export interface ErrorInput {
   /** null while the list of originals is not loaded */
   originals: RetainedFile[] | null
 }
+
+const titled = (heading: string, name: string) => ({ heading, title: `${heading}: ${name}` })
 
 const RESTART = 'docker restart shrinkray'
 const AFTER_SPACE = 'Then restart ShrinkRay. It tries the film again; a film being converted starts over.'
@@ -59,9 +63,11 @@ function answers(error: string, status: string, action: string) {
 }
 
 function runEntry(run: Job, container: boolean, folders: string): ErrorEntry {
+  const title = RUNS[run.kind]?.title(listed(jobPaths(run)) || folders) ?? 'A run failed'
   return {
     key: `run ${run.id}`,
-    title: RUNS[run.kind]?.title(listed(jobPaths(run)) || folders) ?? 'A run failed',
+    title,
+    heading: title,
     answers: answers(
       RUNS[run.kind]?.error ?? 'The run failed.',
       'Films it did not reach are unchanged.',
@@ -94,7 +100,7 @@ function spaceExtras(input: ErrorInput, container: boolean): { action: string; e
 const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
 
 /** Why a new version was not used, read from the server's text. */
-function notUsedReason(error: string): string {
+export function notUsedReason(error: string): string {
   if (error.includes('the source changed during the encode'))
     return ' The film’s file changed while it was being converted.'
   if (error.includes('the encode failed verification'))
@@ -123,7 +129,7 @@ function emptyPlace(failure: FileFailure, name: string, container: boolean): Err
   if (failure.empty_now === false)
     return {
       ...entry,
-      title: `Replacing did not finish: ${name}`,
+      ...titled('Replacing did not finish', name),
       answers: answers(
         'ShrinkRay could not finish replacing the film and left its place empty for a while.',
         'A file is in the film’s place again. ShrinkRay cannot say whether it is the film as it was before.',
@@ -135,18 +141,18 @@ function emptyPlace(failure: FileFailure, name: string, container: boolean): Err
   if (failure.empty_now === null)
     return {
       ...entry,
-      title: `Film may not be in its place: ${name}`,
+      ...titled('Film may not be in its place', name),
       answers: answers(
         error,
         'ShrinkRay left the film’s place empty. It cannot see now whether the film or its original is there.',
         `${staging ? 'Do not delete a copy ending in .shrinkray-staging. ' : ''}Check that the film’s folder is there, and look in it for the film. Technical details say what stopped ShrinkRay and where the original was.`,
       ),
     }
-  const title = `Film not in its place: ${name}`
+  const title = titled('Film not in its place', name)
   if (staging)
     return {
       ...entry,
-      title,
+      ...title,
       answers: answers(
         error,
         'The film’s place is empty. Beside it is one copy, ending in .shrinkray-staging, which may be the only one.',
@@ -157,7 +163,7 @@ function emptyPlace(failure: FileFailure, name: string, container: boolean): Err
   const command = container && folder
   return {
     ...entry,
-    title,
+    ...title,
     answers: answers(
       error,
       'The film’s place is empty. Its original is kept beside it.',
@@ -190,7 +196,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
       const { action, extras } = spaceExtras(input, container)
       return {
         ...entry,
-        title: `Not enough disk space: ${name}`,
+        ...titled('Not enough disk space', name),
         answers: answers(
           measured
             ? `${fileSize(failure.free_bytes!)} free, up to ${fileSize(failure.needed_bytes!)} needed.`
@@ -204,7 +210,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
     case 'folder_unusable':
       return {
         ...entry,
-        title: `Folder not usable: ${name}`,
+        ...titled('Folder not usable', name),
         answers: answers(
           'ShrinkRay could not use the folder it has to write to, so the conversion did not start.',
           'Original unchanged.',
@@ -215,10 +221,10 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
     case 'not_used': {
       const said = `The conversion finished, but ShrinkRay did not use the new version.${notUsedReason(failure.error)}`
       const untouched = 'ShrinkRay did not touch the film and does not keep the new version.'
-      const title = `New version not used: ${name}`
+      const title = titled('New version not used', name)
       if (noRoom(failure.error)) {
         const { action, extras } = spaceExtras(input, container)
-        return { ...entry, title, answers: answers(said, untouched, action), extras }
+        return { ...entry, ...title, answers: answers(said, untouched, action), extras }
       }
       if (olderOriginal(failure.error)) {
         const extras: Extra[] = [
@@ -229,7 +235,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
         extras.push({ type: 'text', text: 'Until then, every restart converts this film again without a result.' })
         return {
           ...entry,
-          title,
+          ...title,
           answers: answers(
             said,
             'ShrinkRay did not touch the film. A copy of the new version, ending in .shrinkray-staging, can remain beside it; ShrinkRay removes it when it next converts a film in that folder.',
@@ -238,12 +244,12 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
           extras,
         }
       }
-      return { ...entry, title, answers: answers(said, untouched, AGAIN) }
+      return { ...entry, ...title, answers: answers(said, untouched, AGAIN) }
     }
     case 'after_replace':
       return {
         ...entry,
-        title: `Error after converting: ${name}`,
+        ...titled('Error after converting', name),
         answers: answers(
           'The conversion finished and the new version was saved. Then ShrinkRay reported an error.',
           'The film has been converted. If the new version took the original’s place, the original is kept beside it.',
@@ -258,7 +264,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
       const all = answers('The file could not be converted.', 'Original unchanged.', action)
       return {
         ...entry,
-        title: `Conversion failed: ${name}`,
+        ...titled('Conversion failed', name),
         answers: failure.kind === 'failed' ? all : all.filter((a) => a.label !== 'File status'),
       }
     }
@@ -272,22 +278,20 @@ function missingEntry(movie: Movie, input: ErrorInput): ErrorEntry {
   const extras: Extra[] = []
   const original = input.originals?.find((o) => o.source_path === movie.path && o.present === true)
   if (original) {
-    // the film's page cannot show a way back yet (issue #903); the Originals
-    // page does, unless another file or the new version is in the film's place
+    // the film's page shows the way back, unless another file or the new
+    // version is in the film's place
     const back = original.new_version !== 'other' && original.new_version !== 'there'
-    extras.push(
-      {
-        type: 'text',
-        text: `Its original is still there and may be the only copy. Do not delete it. The Originals page lists it${back ? ' and shows how to bring it back' : ''}.`,
-      },
-      { type: 'originals' },
-    )
+    extras.push({
+      type: 'text',
+      text: `Its original is still there and may be the only copy. Do not delete it. ${back ? 'The film’s page shows how to bring it back.' : 'The Originals page lists it.'}`,
+    })
+    if (!back) extras.push({ type: 'originals' })
   }
   return {
     key: movie.path,
     path: movie.path,
     details: null,
-    title: `File missing: ${splitName(fileName(movie.path)).head}`,
+    ...titled('File missing', splitName(fileName(movie.path)).head),
     answers: answers(
       `File not found in ${root}${since === null ? '' : ` since ${clockTime(since)}`}.`,
       'Unknown. The file was moved, renamed or deleted outside ShrinkRay.',
@@ -295,6 +299,32 @@ function missingEntry(movie: Movie, input: ErrorInput): ErrorEntry {
     ),
     extras,
   }
+}
+
+/** The entry of one film's error, for its page. */
+export function filmError(path: string, input: ErrorInput): ErrorEntry | undefined {
+  return errorList({ ...input, jobs: [] }).entries.find((e) => e.key === path)
+}
+
+/** A version that was not used and left no open failure (a conversion started
+ * by hand records none): the same words, from the record's reason. */
+export function notUsed(path: string, reason: string, input: ErrorInput): { said: string; entry: ErrorEntry; again: boolean } {
+  const entry = filmEntry(
+    {
+      id: 0,
+      path,
+      error: reason,
+      failed_at: null,
+      kind: 'not_used',
+      free_bytes: null,
+      needed_bytes: null,
+      path_empty: false,
+      empty_now: null,
+    },
+    input,
+  )
+  const [said, , action] = entry.answers.map((a) => a.text)
+  return { said, entry, again: action === AGAIN }
 }
 
 /** The errors, a failed run first, and how many there are: only the newest
@@ -314,8 +344,7 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
       movie?.missing && !failure.path_empty
         ? { ...missingEntry(movie, input), details: failure.error }
         : filmEntry(failure, input)
-    // the text stays here until the film's page can show it (issue #903);
-    // without a row there is no film page at all
+    // without a row there is no film page, so the server's text stays here
     entries.push(movie ? entry : { ...entry, path: null })
   }
   const unlisted = input.failures.ids.length - input.failures.newest.length

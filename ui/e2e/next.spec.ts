@@ -312,7 +312,7 @@ for (const list of ['there', 'still on its way'] as const) {
     }
     await page.reload()
     const all = page.getByRole('link', { name: 'All films' })
-    if (list === 'there') await expect(page.getByText('not built yet')).toBeVisible()
+    if (list === 'there') await expect(page.locator('h1')).not.toHaveText('Films')
     await all.click()
     if (list === 'still on its way') {
       await expect(page.getByText('Waiting for the server.')).toBeVisible()
@@ -340,9 +340,9 @@ test('after browser Forward and a reload, going back restores the newer place', 
   await row.focus()
   const before = await page.evaluate(() => scrollY)
   await page.goForward()
-  await expect(page.getByText('not built yet')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
   await page.reload()
-  await expect(page.getByText('not built yet')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
   await page.getByRole('link', { name: 'All films' }).click()
   await expect(rows).toHaveCount(60)
   await expect(row).toBeFocused()
@@ -658,3 +658,62 @@ test('pictures of the Settings, key, lost and empty pages', async ({ page }, tes
     await shot(`key-${theme}`)
   }
 })
+
+/** The Films list and the page of one film (issue #903) in each of the states
+ * it asks for, found through the filters as an operator finds them. The
+ * pictures are compared with docs/dashboard-redesign/screens by eye. */
+for (const theme of ['light', 'dark'] as const) {
+  test(`Films and one film of each kind · ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(180_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const shot = (name: string) =>
+      page.screenshot({
+        path: `test-results/screenshots/903-${name}-${theme}-${testInfo.project.name}.png`,
+        fullPage: true,
+      })
+    const sound = async (name: string) => {
+      await page.evaluate(() => document.fonts.ready)
+      await expectSoundLayout(page)
+      await expectAccessible(page)
+      await shot(name)
+    }
+    await page.goto('/?fixture=busy#/next/films')
+    const rows = page.locator('main li a')
+    await expect(rows).toHaveCount(30)
+    await sound('films')
+    const kinds: [string, RegExp, RegExp][] = [
+      ['smaller', /^Made smaller /, /% smaller, replaced/],
+      ['left', /^Left alone /, /Left alone\./],
+      ['errors', /^Errors /, /Conversion failed|New version not used/],
+      ['waiting', /^Waiting /, /Waiting to be tested|Being |Left alone|New version/],
+    ]
+    for (const [kind, filter, heading] of kinds) {
+      await page.getByRole('button', { name: filter }).click()
+      // the film at work leads "Waiting"; the next one waits
+      await rows.nth(kind === 'waiting' ? 1 : 0).click()
+      await expect(page.locator('main h2').first()).toHaveText(heading)
+      await sound(`film-${kind}`)
+      await page.getByRole('link', { name: 'All films' }).click()
+      await expect(page.getByRole('button', { name: filter })).toHaveAttribute('aria-pressed', 'true')
+    }
+    await page.getByRole('button', { name: /^All / }).click()
+    await page.getByLabel('Part of the file name').fill('titel 1')
+    await expect(page.getByText(/films? of 2,000\./)).toBeVisible()
+    await sound('search')
+    await page.goto(
+      `/?fixture=nasty-names${filmHash('/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv')}`,
+    )
+    await expect(page.locator('main h2').first()).toBeVisible()
+    await sound('film-long-name')
+    // in the list a long name keeps its end in sight and reads as one name
+    // (issues #814 and #817)
+    await page.getByRole('link', { name: 'All films' }).click()
+    const long = page.locator('main li a[title*="10bit HDR DTS-HD MA 7.1-GRP"]')
+    await long.scrollIntoViewIfNeeded()
+    await expect(long.locator('.end').last()).toBeInViewport({ ratio: 1 })
+    await expect(long).toHaveAccessibleName(/10bit HDR DTS-HD MA 7\.1-GRP\.mkv/)
+    await expect(long).toHaveAccessibleName(/^Ein sehr langer Filmtitel mit Untertitel und Jahreszahl \(2019\) \[EN\+FR\+DE\+ES\+IT\+JA\+KO\+ZH\] 2160p UHD BluRay x265 10bit/)
+    expect(errors).toEqual([])
+  })
+}

@@ -78,3 +78,18 @@ export function timeLeft(seconds: number): string {
   if (seconds >= 60) return `About ${counted(Math.round(seconds / 60), 'minute')} left`
   return 'Less than a minute left'
 }
+
+/** "6 hours 10 minutes", "54 minutes": how long something took. */
+export function spoken(seconds: number): string {
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 1) return 'less than a minute'
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return [hours ? counted(hours, 'hour') : '', rest ? counted(rest, 'minute') : ''].filter(Boolean).join(' ')
+}
+
+/** "today", "yesterday", "on 19 Dec". */
+export function onDay(at: number, now = Date.now()): string {
+  const { day } = dayAndTime(at, now)
+  return day === 'today' || day === 'yesterday' ? day : `on ${day}`
+}

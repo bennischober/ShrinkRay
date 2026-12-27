@@ -145,7 +145,7 @@ ui/
   `next/imports.test.ts` fails otherwise. `navigation.svelte.ts` owns the history
   (place, scroll, Back), so a page links with a plain `<a href="#/next…">` and a
   list row carries `data-key` to get the focus back. `data.svelte.ts` is its poll
-  loop and the key; `originals.svelte.ts` holds the list of originals across visits of its page. The pages' shared wording and units are in `words.ts`. The Overview's
+  loop and the key; `originals.svelte.ts` holds the list of originals across visits of its page. The Films list's order, filters and search are `films.ts`, what a film's page says is `film.ts` (sizes, history, technical details; the failure boxes are `errors.ts`'s entries). Their tests are `films.test.ts` and `film.test.ts`; search and page switch at 20,000 films are measured by `e2e/next-performance.spec.ts`. The pages' shared wording and units are in `words.ts`. The Overview's
   facts are pure modules beside it: `state.ts` (the state sentence, in the specification's
   order), `errors.ts`, `library.ts` (space story and lists) and `status.ts` (a film's status
   line). Their tests are `pages.test.ts`, the Originals page's `originals.test.ts`, and for

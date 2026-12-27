@@ -1,0 +1,244 @@
+/** The page of one film (issue #903), rendered against what the server sends:
+ * a converted film reads as converted once, its history shows each event once
+ * and in order, and a quality is shown only for it. */
+import { flushSync, mount, unmount } from 'svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, type EncodeRecord, type Job, type Movie, type MovieDetail, type RetainedFile } from '../lib/api'
+import App from './App.svelte'
+import { filmHref } from './route'
+
+vi.mock('../lib/progress.svelte', () => ({
+  connectEvents: vi.fn(),
+  resetEvents: vi.fn(),
+  eventsConnected: () => true,
+  fileProgressFor: () => null,
+  encodeEta: () => null,
+}))
+
+const path = "/media/Night's Train (2009) - 1080p.mkv"
+
+const record = (more: Partial<EncodeRecord> = {}): EncodeRecord =>
+  ({
+    id: 1,
+    preset: 'VMAF>96.0',
+    outcome: 'applied',
+    encoded_at: '2026-12-25 16:31:00',
+    encode_seconds: 22_200,
+    input_size: 27e9,
+    output_size: 10e9,
+    input_bitrate: 30,
+    vmaf: 96.12,
+    target_vmaf: 96,
+    crf: 27,
+    probe_count: 5,
+    source_codec: 'h264',
+    source_file: path,
+    output_file: path,
+    output_elsewhere: null,
+    black_bars: [0, 0, 0, 0],
+    ...more,
+  }) as EncodeRecord
+
+const row = (more: Partial<Movie> = {}): Movie =>
+  ({
+    path,
+    name: 'x',
+    size: 10e9,
+    duration: '01:58:00',
+    codec: 'av1',
+    missing: false,
+    plan: null,
+    encode: record(),
+    ...more,
+  }) as Movie
+
+const job = (id: number, kind: Job['kind'], from: string, to: string, result: Job['result'], pipeline = 'plan'): Job => ({
+  id,
+  kind,
+  state: 'done',
+  payload: { paths: [path], pipeline },
+  result,
+  error: null,
+  started_at: from,
+  finished_at: to,
+})
+
+// the run that tested the film, and the one that converted it and wrote both again
+const jobs = [
+  job(5, 'crf-search', '2026-12-25 10:15:00', '2026-12-25 10:15:00', { source: 'plan' }, 'encode'),
+  job(4, 'decision', '2026-12-25 10:15:00', '2026-12-25 10:15:00', { eligible: true }, 'encode'),
+  job(2, 'crf-search', '2026-12-25 09:21:00', '2026-12-25 10:15:00', { source: 'measured' }),
+  job(1, 'decision', '2026-12-25 09:20:00', '2026-12-25 09:20:00', { eligible: true }),
+]
+
+const original: RetainedFile = {
+  source_path: path,
+  retained_path: `${path}.shrinkray-original`,
+  size_before: 27e9,
+  size_after: 10e9,
+  created_at: '2026-12-25 16:30:58',
+  present: true,
+  new_version: 'there',
+}
+
+describe('the page of one film', () => {
+  let app: Record<string, unknown> | null = null
+  let film: Movie
+  let detail: MovieDetail
+  let retained: RetainedFile[]
+  let failures: object[]
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T12:00:00Z'))
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    film = row()
+    detail = {
+      file: { ...row(), scanned_at: '2026-12-26 03:10:00', generation: 1 },
+      history: [record()],
+      plan: null,
+    } as unknown as MovieDetail
+    retained = [original]
+    failures = []
+    vi.spyOn(api, 'snapshot').mockImplementation(
+      async () =>
+        ({
+          status: { in_container: true, roots: ['/media'], first_scan_done: true },
+          jobs,
+          library: [film],
+          failures: { ids: failures.map((_, i) => i), newest: failures },
+        }) as never,
+    )
+    vi.spyOn(api, 'movie').mockImplementation(async () => detail)
+    vi.spyOn(api, 'retained').mockImplementation(async () => retained)
+    vi.spyOn(api, 'config').mockRejectedValue(new Error('API 500: config'))
+  })
+
+  afterEach(() => {
+    if (app) void unmount(app)
+    app = null
+    document.body.innerHTML = ''
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  async function open(hash = filmHref(path)) {
+    history.replaceState(null, '', hash)
+    app = mount(App, { target: document.body.appendChild(document.createElement('div')) })
+    flushSync()
+    await vi.advanceTimersByTimeAsync(0)
+    flushSync()
+  }
+
+  const clean = (text: string) => text.replace(/\s+/g, ' ').trim() // no-break spaces too
+  const main = () => clean(document.querySelector('main')!.textContent!)
+  const headings = () => [...document.querySelectorAll('main h2')].map((h) => clean(h.textContent!))
+  const events = () => [...document.querySelectorAll('ol li span:last-child')].map((s) => clean(s.textContent!))
+  const commands = () => [...document.querySelectorAll('.command code')].map((c) => c.textContent)
+
+  it('reads a converted film as converted once, each event once and in order', async () => {
+    await open()
+    expect(headings()).toEqual([
+      '63% smaller, replaced yesterday',
+      'Quality: 96.1 out of 100',
+      'Your original is still there',
+      'History',
+    ])
+    expect(events()).toEqual([
+      'Checked. Worth trying.',
+      'Tested short pieces for 54 minutes.',
+      'Converted the whole film in 6 hours 10 minutes.',
+      'Took the original’s place. The original was kept.',
+    ])
+    expect(main()).toContain('Original27 GB')
+    expect(main()).toContain('Now10 GB')
+    expect(commands()).toEqual([
+      `${path}.shrinkray-original`,
+      `docker exec shrinkray mv '/media/Night'\\''s Train (2009) - 1080p.mkv.shrinkray-original' '/media/Night'\\''s Train (2009) - 1080p.mkv'`,
+    ])
+    const technical = clean(document.querySelector('details')!.textContent!)
+    for (const line of ['h264, 27 GB, 30.0 Mbps', 'VMAF 96.1 (target 96)', 'Black bars none', 'Last looked at'])
+      expect(technical).toContain(line)
+  })
+
+  it('disables the delete button and offers none for what may be the only copy', async () => {
+    await open()
+    expect(document.querySelector('button[aria-disabled="true"]')!.textContent).toMatch(/Delete original \(27\sGB\)/)
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained = [{ ...original, new_version: 'gone' }]
+    await open()
+    expect(document.querySelector('button[aria-disabled="true"]')).toBeNull()
+    expect(main()).toContain('this may be the only copy of the film. Do not delete it.')
+    expect(commands()[1]).toMatch(/^docker exec shrinkray mv -n /)
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained = [{ ...original, new_version: 'other' }]
+    await open()
+    expect(main()).toContain('Do not delete it before you have compared the two.')
+    expect(commands()).toEqual([`${path}.shrinkray-original`])
+  })
+
+  it('shows no quality for a film that was not converted', async () => {
+    const skipped = record({ outcome: 'skipped', outcome_reason: 'hdr not supported', vmaf: 97, encode_seconds: null })
+    film = row({ encode: skipped, size: 27e9 })
+    detail = { ...detail, history: [skipped] }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It is an HDR film, which ShrinkRay can’t handle yet.')
+    expect(main()).not.toContain('Quality')
+    expect(main()).not.toContain('original of this film')
+  })
+
+  it('shows a failure with what it means for the file and what to do', async () => {
+    film = row({ encode: null, size: 27e9 })
+    detail = { ...detail, history: [] }
+    retained = []
+    failures = [
+      { id: 1, path, error: 'HandBrake has exited', kind: 'failed', failed_at: '2026-12-26 00:35:00', path_empty: false, empty_now: null, free_bytes: null, needed_bytes: null },
+    ]
+    await open()
+    expect(headings()[0]).toBe('Conversion failed')
+    expect([...document.querySelectorAll('h3')].map((h) => h.textContent)).toEqual(['File status', 'Action'])
+    expect(events()).toContain('Conversion failed. Original unchanged.')
+    expect(clean(document.querySelector('details')!.textContent!)).toContain('HandBrake has exited')
+  })
+
+  it('offers the way back for an emptied place that the scan also calls missing', async () => {
+    film = row({ encode: null, missing: true, missing_since: '2026-12-26 01:00:00' })
+    detail = { ...detail, history: [] }
+    retained = []
+    failures = [
+      { id: 1, path, error: 'interrupted', kind: 'swap_interrupted', failed_at: '2026-12-26 00:35:00', path_empty: true, empty_now: true, free_bytes: null, needed_bytes: null },
+    ]
+    await open()
+    expect(headings()[0]).toBe('Film not in its place')
+    expect(commands()).toEqual(["docker exec shrinkray shrinkray retained recover --dir '/media'"])
+    expect(events()).toEqual(expect.arrayContaining(['File not found.']))
+    expect(events()).not.toContain('Conversion failed. Original unchanged.')
+  })
+
+  it('takes no event of a film whose path differs only in letter case (issue #873)', async () => {
+    const lower = path.toLowerCase()
+    film = row({ path: lower })
+    detail = { ...detail, history: [] }
+    await open(filmHref(lower))
+    expect(events()).toEqual([])
+  })
+
+  it('keeps the search and the filter on the way back to the list', async () => {
+    await open('#/next/films')
+    const input = document.querySelector('input')!
+    input.value = 'train'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    flushSync()
+    expect(main()).toContain('1 film of 1.')
+    document.querySelector<HTMLAnchorElement>('main li a')!.click()
+    await vi.advanceTimersByTimeAsync(0)
+    flushSync()
+    history.back()
+    await vi.advanceTimersByTimeAsync(100)
+    flushSync()
+    expect(document.querySelector('input')!.value).toBe('train')
+  })
+})
