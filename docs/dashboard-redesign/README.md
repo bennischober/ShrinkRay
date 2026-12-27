@@ -253,7 +253,7 @@ Several conditions can be true at once: a film goes on being converted after the
 
 The error blocks "Not watching" and "Settings file not accepted" are not part of this order. They stand beside whichever state is shown from 4 on, like the errors of single films, but not where the state replaces the rest of the page. "No films" does not: it shows the two blocks above its errors.
 
-The stage is `event.stage`, and it counts only while `status.queue` holds that job as running. While the live events are interrupted, the stage comes from `status.queue` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning. A running row of the kind `plan` or `encode` without `payload.pipeline` is the run over the folder (or the watcher’s one film); with no running row beside it that has `payload.pipeline`, it means preparing. Between two films or two steps a poll can meet the same picture for a moment, and the sentence is true then as well.
+The stage is `event.stage`, and it counts only while `jobs` holds that job as running. While the live events are interrupted, the stage comes from `jobs` alone (sent): a running row whose `payload.pipeline` is set belongs to one film, `payload.paths[0]`. Its kind `encode` means converting and includes the last checks; `decision` and `crf-search` mean testing. A running row of the kind `scan` means scanning. A running row of the kind `plan` or `encode` without `payload.pipeline` is the run over the folder (or the watcher’s one film); with no running row beside it that has `payload.pipeline`, it means preparing. Between two films or two steps a poll can meet the same picture for a moment, and the sentence is true then as well.
 
 #### The running film
 
@@ -370,7 +370,7 @@ Each row: name, size now, second half of the name (for both see "On every page")
 | List | Rows | Button | Source | State |
 |---|---|---|---|---|
 | New in your folder | the newest arrivals: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | nothing | **missing**: when a file was first seen (`scanned_at` is the last scan), and that it is still being copied ([#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
-| Up next | the next 3 | See all 2,444 waiting films (from 5 on) | queued `jobs`, oldest first | partly: a job for a folder names the folder, not the order of its films; size of the answer: [#870](https://github.com/bennischober/ShrinkRay/issues/870) |
+| Up next | the next 3 | See all 2,444 waiting films (from 5 on) | queued `jobs`, oldest first | partly: a job for a folder names the folder, not the order of its films |
 | Finished last | the last 3 made smaller or left alone | See all films | `library[].encode.encoded_at` | sent |
 
 ### Films

@@ -1,6 +1,5 @@
 {
   "status": {
-    "queue": [],
     "run": null,
     "first_scan_done": true,
     "watcher": "running",

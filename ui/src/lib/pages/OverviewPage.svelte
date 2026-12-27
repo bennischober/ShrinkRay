@@ -304,7 +304,7 @@
     {statusAnswer({
       running: runningJob ? { movie: runningProgress?.movie ?? null } : null,
       etaSeconds: progressEta(runningProgress),
-      queued: status?.queue?.filter((j) => j.state === 'queued').length ?? 0,
+      queued: history.filter((j) => j.state === 'queued').length,
       needYou: failureCount,
       watching: status?.watcher === 'running',
       // stale data is not a snapshot of the queue's current state (issue #633)
@@ -377,7 +377,7 @@
     {/if}
   {/if}
 
-  <QueueOutlook jobs={status?.queue ?? []} recent={status?.recent_encodes ?? []} />
+  <QueueOutlook jobs={history} recent={status?.recent_encodes ?? []} />
 
   <div class="cols">
     <!-- ══ failures ══ -->

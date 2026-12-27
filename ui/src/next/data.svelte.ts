@@ -93,7 +93,7 @@ export class DashboardData {
     if (this.trouble !== null || status === null || this.library?.length !== 0) return false
     if (status.starting || status.worker === 'stopped') return false
     if (status.paused_by || typeof status.space_wait_free_bytes === 'number') return false
-    if (status.queue?.some((job) => job.state === 'running')) return false
+    if (this.jobs.some((job) => job.state === 'running')) return false
     // an empty list says nothing before the first scan, unless nobody scans
     return status.first_scan_done === true || status.watcher === 'stopped'
   })

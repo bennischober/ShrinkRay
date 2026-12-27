@@ -1216,7 +1216,10 @@ def _setup_fields(s: "AppState") -> dict:
 
 @app.get("/api/status")
 def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
-    """Returns the app status: queue depth, running job, watcher state.
+    """Returns the app status: the run's position, worker and watcher state.
+
+    The queued and running jobs are not part of it: `/api/jobs` and the
+    snapshot's `jobs` list them (issue #870).
 
     Args:
         conn: The database connection (db_access dependency).
@@ -1236,10 +1239,6 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     # it). Applying a change stays at file boundaries: a running encode keeps
     # the settings it started with.
     config_module.refresh_config()
-    # the queue's live rows, never a filter over the job history (issue #799):
-    # queued_jobs() returns exactly the running and queued ones, oldest first
-    running = s.with_lock(lambda c: s.queue.queued_jobs())
-
     recent_encodes = s.with_lock(_recent_encodes)
     rss = rss_mib()
     # the worker fields come from one fixed-order read pair (issue #660
@@ -1253,7 +1252,6 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     starting = s.starting.is_set()
     alive, fatal = _worker_state(s)
     return {
-        "queue": [j.to_dict() for j in running],
         "run": s.queue.run_position(),
         "first_scan_done": watch_mod.FIRST_SCAN_DONE,
         "watcher": "running" if _watcher_running(s) else "stopped",
@@ -1388,7 +1386,9 @@ def snapshot(
     pair is a sound change signal; and the number and the newest id of the
     open failures, whose rows are only added and deleted. An older run comes
     without its per-file results (`result_omitted`, see `JobQueue.all_jobs`);
-    `/api/jobs/{id}` returns them. The three individual endpoints remain
+    `/api/jobs/{id}` returns them. The queued and running jobs are sent in
+    `jobs` only, never in `status`: a long queue is then left out of a poll
+    that brings no news (issue #870). The three individual endpoints remain
     available (curl, scripts, tests).
 
     Args:
@@ -1440,10 +1440,6 @@ def snapshot(
             (s.queue.history_window(limit=jobs_limit), failures, sorted(empty_now.items())),
         )
         jobs = None if etag_jobs in sent else s.queue.all_jobs(limit=jobs_limit)
-        # the queue's live rows, never a filter over the job history (issue
-        # #799): queued_jobs() returns exactly the running and queued ones,
-        # oldest first
-        running = s.queue.queued_jobs()
         fingerprint = c.execute(
             """
             SELECT COUNT(*), COALESCE(MAX(f.rowid), 0),
@@ -1468,7 +1464,6 @@ def snapshot(
             "jobs": jobs,
             "failures": None if jobs is None else _open_failures(c, empty_now),
             "jobs_etag": etag_jobs,
-            "running": running,
             "fingerprint": tuple(fingerprint),
             "rss_mib": rss_mib(),
             # the queue outlook's measured pace is the NEWEST encodes by
@@ -1562,7 +1557,6 @@ def snapshot(
     alive, fatal = _worker_state(s)
     return {
         "status": {
-            "queue": [j.to_dict() for j in data["running"]],
             "run": s.queue.run_position(),
             "first_scan_done": watch_mod.FIRST_SCAN_DONE,
             "watcher": "running" if _watcher_running(s) else "stopped",

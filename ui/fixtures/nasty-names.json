@@ -1,25 +1,5 @@
 {
   "status": {
-    "queue": [
-      {
-        "id": 15,
-        "kind": "encode",
-        "state": "queued",
-        "payload": {
-          "paths": [
-            "/media/Filme/Asien/東京物語 (1953) 1080p BluRay x264-GRP.mkv"
-          ],
-          "quality": true,
-          "watcher": true
-        },
-        "result": null,
-        "error": null,
-        "created_at": "2026-11-14 11:59:59",
-        "started_at": null,
-        "finished_at": null,
-        "result_omitted": false
-      }
-    ],
     "run": null,
     "first_scan_done": true,
     "watcher": "running",
