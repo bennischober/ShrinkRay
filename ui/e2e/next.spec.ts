@@ -19,7 +19,7 @@ const PAGES = [
 
 const SCENARIOS = [
   { name: 'busy', film: FILM },
-  { name: 'empty', film: null },
+  { name: 'empty', film: null, overview: 'No films listed' },
   {
     name: 'nasty-names',
     film: '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
@@ -97,7 +97,12 @@ for (const scenario of SCENARIOS) {
       for (const { hash, heading } of pages) {
         await page.evaluate((h) => (location.hash = h), hash)
         await expect(page.locator('h1')).toHaveCount(1)
-        const h1 = scenario.name === 'locked' ? 'Enter your access key' : heading
+        const h1 =
+          scenario.name === 'locked'
+            ? 'Enter your access key'
+            : hash === '#/next' && scenario.overview
+              ? scenario.overview
+              : heading
         if (h1) await expect(page.locator('h1')).toHaveText(h1)
         await page.evaluate(() => document.fonts.ready)
         await expectSoundLayout(page)
@@ -161,7 +166,7 @@ test('a page opened by its address, or reloaded, has the focus on its heading', 
   await page.goto('about:blank')
   await page.goto('/?fixture=locked#/next')
   await expect(page.locator('h1')).toHaveText('Enter your access key')
-  await expect(page.locator('h1')).toBeFocused()
+  await expect(page.getByLabel('Access key')).toBeFocused()
 })
 
 test('"Film not found" takes the focus from the heading it replaces', async ({ page }) => {
@@ -386,4 +391,96 @@ test('the live stream is opened again after a 502 (issue #811)', async ({ page }
   await expect.poll(() => requests).toBeGreaterThan(1)
   await expect(page.locator('.freshness')).toHaveText('Live')
   await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
+})
+
+test('a wrong key is refused, and the right one opens the dashboard (issue #818)', async ({
+  page,
+}) => {
+  await page.route('**/api/{snapshot,events}*', (route) => {
+    const request = route.request()
+    const sent =
+      request.headers().authorization?.replace('Bearer ', '') ??
+      new URL(request.url()).searchParams.get('token')
+    return sent === 'right' ? route.continue() : route.fulfill({ status: 401 })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  const field = page.getByLabel('Access key')
+  await expect(field).toBeFocused()
+  expect(await field.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16)
+  await field.fill('wrong')
+  await field.press('Enter')
+  await expect(page.getByRole('status')).toHaveText(
+    'This key was not accepted. Check that you copied all of it.',
+  )
+  await expect(field).toHaveValue('wrong')
+  await expect(field).toBeFocused()
+  expect(await page.evaluate(() => localStorage.getItem('shrinkray.token'))).toBeNull()
+  await expectAccessible(page)
+  await field.fill('right')
+  await page.getByRole('button', { name: 'Open the dashboard' }).click()
+  await expect(page.locator('main li a')).toHaveCount(30)
+  await expect(page.locator('h1')).toBeFocused()
+})
+
+for (const [way, answer, heading] of [
+  ['an error answer', 502, 'The server answers with an error'],
+  ['no answer', 0, 'No connection to server'],
+] as const) {
+  test(`a first load that fails with ${way} says so, then recovers (issue #811)`, async ({
+    page,
+  }) => {
+    let up = false
+    await page.route('**/api/snapshot*', (route) =>
+      up
+        ? route.continue()
+        : answer
+          ? route.fulfill({ status: answer })
+          : route.abort('connectionrefused'),
+    )
+    await page.goto('/?fixture=empty#/next')
+    await expect(page.locator('h1')).toHaveText(heading)
+    await expect(page.getByText('Current status unknown.')).toBeVisible()
+    await expect(page.getByText('This page tries again by itself.')).toBeVisible()
+    await expect(page.getByText('What to check')).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    up = true
+    await expect(page.locator('h1')).toHaveText('No films listed')
+  })
+}
+
+// the pictures of the pages of issue #905, to compare with docs/dashboard-redesign/screens
+test('pictures of the Settings, key, lost and empty pages', async ({ page }, testInfo) => {
+  test.setTimeout(120_000)
+  const shot = (name: string) =>
+    page.screenshot({
+      path: `test-results/screenshots/905-${name}-${testInfo.project.name}.png`,
+      fullPage: true,
+    })
+  await page.clock.install()
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('about:blank')
+    await page.goto('/?fixture=empty#/next/settings')
+    await expect(page.getByRole('heading', { name: /^Quality/ })).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await shot(`settings-${theme}`)
+    await page.evaluate(() => (location.hash = '#/next'))
+    await expect(page.locator('h1')).toHaveText('No films listed')
+    await shot(`nofilms-${theme}`)
+    // a server that goes away after it answered: the page still knows it runs
+    // in a container, and names the command
+    await page.route('**/api/snapshot*', (route) => route.abort('connectionrefused'))
+    await page.clock.fastForward(30_000)
+    await expect(page.locator('h1')).toHaveText('No connection to server')
+    await expect(page.getByText('docker start shrinkray')).toBeVisible()
+    await expectSoundLayout(page)
+    await shot(`lost-${theme}`)
+    await page.unroute('**/api/snapshot*')
+    await page.goto('about:blank')
+    await page.goto('/?fixture=locked#/next')
+    await expect(page.getByLabel('Access key')).toBeVisible()
+    await shot(`key-${theme}`)
+  }
 })

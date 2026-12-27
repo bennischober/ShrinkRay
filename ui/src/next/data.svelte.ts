@@ -1,22 +1,51 @@
 /** The new dashboard's share of the data layer: it polls `api.snapshot` at the
  * cadences of `connection.ts` and holds the event stream of
  * `progress.svelte.ts` open. It adds no request of its own. */
-import { api, isAuthFailure, type FileFailures, type Movie } from '../lib/api'
+import {
+  api,
+  storedToken,
+  storeToken,
+  type FileFailures,
+  type Job,
+  type Movie,
+  type Status,
+} from '../lib/api'
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
-import { connectEvents } from '../lib/progress.svelte'
+import { connectEvents, resetEvents } from '../lib/progress.svelte'
 
 /** How long "Connecting" may wait for a first answer (the specification's
  * "First load"). */
 const FIRST_LOAD_MS = 10_000
 
+/** Why the page cannot show the current state: still asking, no answer at all,
+ * or an answer that is not the state. */
+export type Trouble = 'connecting' | 'lost' | 'answer'
+
+export const TROUBLE_LINES: Record<Trouble, string> = {
+  connecting: 'Connecting',
+  lost: 'No connection to server',
+  answer: 'The server answers with an error',
+}
+
+/** Printable ASCII, the only keys the server can accept. Outside it `fetch`
+ * either refuses to send, which would read as a server that is not there, or
+ * the server answers 500 instead of 401. */
+const SENDABLE = /^[\x20-\x7e]+$/
+
 export class DashboardData {
   /** null until the first answered poll */
   library = $state.raw<Movie[] | null>(null)
+  /** the last status that arrived, kept while there is no contact */
+  status = $state.raw<Status | null>(null)
+  jobs = $state.raw<Job[]>([])
   failures = $state.raw<FileFailures>({ ids: [], newest: [] })
   locked = $state(false)
-  private lastOkAt = $state<number | null>(null)
-  /** why the last poll failed, in the words the header shows */
-  private failure = $state<string | null>(null)
+  /** the server did not accept the last key */
+  refused = $state(false)
+  /** when the last poll was answered */
+  lastOkAt = $state<number | null>(null)
+  /** why the last poll failed; `status` is the code of an error answer */
+  private failure = $state.raw<{ trouble: 'lost' | 'answer'; status: string | null } | null>(null)
   private now = $state(Date.now())
   private busy = false
   private startedAt = Date.now()
@@ -33,14 +62,38 @@ export class DashboardData {
     }),
   )
 
-  /** What the shell says about the connection; empty while the data is current. */
-  stateLine = $derived.by(() => {
-    if (this.connection === 'live' || this.connection === 'locked') return ''
-    if (this.failure !== null) return this.failure
+  /** null while the data is current. */
+  trouble = $derived.by((): Trouble | null => {
+    if (this.connection === 'live' || this.connection === 'locked') return null
+    if (this.failure !== null) return this.failure.trouble
     // a poll that never returns fails nothing: only the clock can tell
     if (this.connection === 'loading' && this.now - this.startedAt < FIRST_LOAD_MS)
-      return 'Connecting'
-    return 'No connection to server'
+      return 'connecting'
+    return 'lost'
+  })
+
+  /** What the shell says about the connection; empty while the data is current. */
+  stateLine = $derived(this.trouble === null ? '' : TROUBLE_LINES[this.trouble])
+
+  /** What the error answer was, as a sentence. */
+  answerError = $derived(
+    this.failure?.status ? `Error ${this.failure.status}.` : 'The answer could not be read.',
+  )
+
+  /** Why a key that was just sent got no verdict; empty otherwise. A failed
+   * background poll says nothing about a key, so only `unlock` sets it. */
+  keyUnanswered = $state('')
+
+  /** True when the server says it has nothing to list, and nothing that comes
+   * first in the specification's order of states says otherwise. */
+  noFilms = $derived.by(() => {
+    const status = this.status
+    if (this.trouble !== null || status === null || this.library?.length !== 0) return false
+    if (status.starting || status.worker === 'stopped') return false
+    if (status.paused_by || typeof status.space_wait_free_bytes === 'number') return false
+    if (status.queue?.some((job) => job.state === 'running')) return false
+    // an empty list says nothing before the first scan, unless nobody scans
+    return status.first_scan_done === true || status.watcher === 'stopped'
   })
 
   /** Films with an open error (the badge on "Films"), or 0 while the data is
@@ -73,26 +126,77 @@ export class DashboardData {
     }
   }
 
+  /** Tries the key the operator typed. A refused one leaves `refused` set. */
+  async unlock(typed: string): Promise<void> {
+    this.refused = false
+    this.failure = null
+    this.keyUnanswered = ''
+    const key = typed.trim()
+    if (!key) return
+    if (!SENDABLE.test(key)) {
+      this.refused = true
+      return
+    }
+    storeToken(key)
+    await this.refresh()
+    if (this.locked) {
+      // the cast undoes TypeScript's narrowing by the assignment above
+      const failure = this.failure as DashboardData['failure']
+      this.keyUnanswered = failure === null ? '' : TROUBLE_LINES[failure.trouble]
+      return
+    }
+    // the stream was refused without the key: open it again now, not after
+    // its backoff
+    resetEvents()
+    connectEvents()
+  }
+
   private async refresh(): Promise<void> {
+    let key = storedToken()
+    // one the current dashboard stored may be such a key
+    if (key !== null && !SENDABLE.test(key)) {
+      storeToken(null)
+      this.refused = true
+      key = null
+    }
     try {
       const snap = await api.snapshot()
+      // a 200 from something else, such as a proxy's page
+      if (!snap?.status) throw new SyntaxError('not a snapshot')
+      this.status = snap.status
       // null means unchanged since the last poll: keep the copy
       if (snap.library !== null) this.library = snap.library
       if (snap.failures !== null) this.failures = snap.failures
-      if (snap.jobs !== null)
+      if (snap.jobs !== null) {
+        this.jobs = snap.jobs
         this.busy = snap.jobs.some((j) => j.state === 'queued' || j.state === 'running')
+      }
       this.locked = false
+      this.refused = false
       this.failure = null
+      this.keyUnanswered = ''
       this.now = this.lastOkAt = Date.now()
     } catch (error) {
-      if (isAuthFailure(error)) {
+      // the status alone: a parse error's text can hold "401" (a position)
+      const status = /^API (\d+)/.exec((error as Error).message)?.[1] ?? null
+      if (status === '401') {
+        // an answer to an earlier key says nothing about the one stored now
+        if (storedToken() !== key) return
+        if (key) {
+          storeToken(null)
+          this.refused = true
+        }
+        this.failure = null
+        this.keyUnanswered = ''
         this.locked = true
         return
       }
       console.warn(error)
       // fetch rejects with a TypeError when no answer arrived at all
       this.failure =
-        error instanceof TypeError ? 'No connection to server' : 'The server answers with an error'
+        error instanceof TypeError
+          ? { trouble: 'lost', status: null }
+          : { trouble: 'answer', status }
     }
   }
 }
