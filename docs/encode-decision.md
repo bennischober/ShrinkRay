@@ -359,7 +359,8 @@ entry when the row claims the file's own path (`output_file` = the entry's path)
 and the scan's recorded size no longer matches the row's `output_size`, and the
 generation derivation (`db.latest_ancestry`, shared by `derive_generation` and
 the movie route) refuses a path claim whose recorded output is not the file the
-path now carries — a restored original is generation 1 again — and the movie
+path now carries — a restored original is generation 1 again (`/api/movie` counts the
+encodes that made the file's content: 0 for it, 1 for an encode of it) — and the movie
 page's provenance badge marks the most recent RECORD whose claim matches (the
 history is generation-ordered, so a re-encode of a restored original does NOT
 sort last - it lands among the older rows, before an older generation-2 row;

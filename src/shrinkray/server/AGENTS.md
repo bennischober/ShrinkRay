@@ -29,7 +29,8 @@ product-rule violation, not a feature.
   as `/api/library` does (`_library_plan`, #802): `stale` is judged from the
   database alone (`_PLAN_STALE`: the scanned mtime and size, and a conversion in
   place recorded since the last scan), and a prediction for an AV1 file is answered as the
-  codec rule's skip, as `/api/movie` does. A plan stays stored after an encode
+  codec rule's skip, as `/api/movie` does (except for a file ShrinkRay made, for
+  which `/api/movie` answers the search that led to it, see below). A plan stays stored after an encode
   in place, so an AV1 row has a plan beside its applied record: a reader lets
   the record win (`recordStands` in `ui/src/lib/format.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
@@ -105,6 +106,17 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   title page renders that trail.
 - Every per-file entry of a plan job's `plans` and an encode job's `outcomes` names its file twice (#801): `movie` is the file name, for display, and `path` is spelled as the library row's, which is what a page joins on (`jobs._file_of`). A row's `name` is the stem or the folder's name, so it never matches `movie`. Entries stored before this have no `path`. Neither have the entries that decide about no file: the `*` entry of a job that names no file, and those of a job refused for a stale output folder, whose `movie` is the payload's target (a file or a folder) in full.
 - The same entries say what they mean for the file's open failure (`db.record_failure` / `clear_failure`), because `state` does not: a failed decision or search is `skipped` in an encode job, like a busy slot. `failure` is `decision`, `encode` (recorded with `encode_failed`) or `not_used` (a lost version); `undecided: true` marks an entry that neither recorded nor settled anything; an entry with neither settled the file (a plan entry: only a failed decision). A new way out of either loop sets the mark that matches what it does to the failure.
+- For a file ShrinkRay made (`db.latest_ancestry`), `/api/movie` answers from the
+  encode's record, not from what the path holds now (#804): `file.generation`
+  counts the encodes of the content (0 for any other file), `plan` is the search
+  that led to it (`_plan_of_encode`: no estimate, stale when the file on disk
+  is no longer the output's size, `created_at` falls back to the record's
+  `encoded_at` where the search kept no time of its own) instead of the
+  output's "already AV1" verdict, and every skip row recorded after that encode
+  (a gate's verdict on the output, whichever gate) is left out of `history`. History rows carry `source_codec`, `source_resolution`,
+  `target_vmaf` and `black_bars` (`[top, bottom, left, right]`, zeros for none);
+  they are `null` on a skip record and where an older record does not say. The
+  record keeps them because the output's plan replaces the source's.
 - `/api/status` and `/api/snapshot` take why nothing is converted from one read
   (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
   (`engine.pause.current_pause`), `space_wait_free_bytes`

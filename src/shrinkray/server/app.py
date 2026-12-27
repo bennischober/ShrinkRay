@@ -1896,9 +1896,13 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         dict: {"file": {..., "generation": N}, "history": [one entry per
         encode touching this title — its own rows plus the chain rows whose
         output produced it or whose input it produced — in generation
-        order, ties by id], "plan": {crf, achieved_vmaf, skipped_reason,
+        order, ties by id; for a file ShrinkRay made, without the skips
+        recorded after the conversion], "plan": {crf, achieved_vmaf, skipped_reason,
         estimated_size, created_at, encoder, encoder_preset, target_vmaf,
         stale} | None} — 404 when the path is unknown to the database.
+        `generation` counts the encodes that made the file's content, 0 for a
+        file ShrinkRay did not make. For a file it made, `plan` is the search
+        that led to it (issue #804).
     """
     p = validate_path(path, "path")
     s = get_state()
@@ -1917,6 +1921,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="movie not found in the library")
+        # the encode that made the file now at the path, if one did. The claim
+        # must match its size (issue #647, the rule the surfaces use)
+        made_by = db.latest_ancestry(s.connection, str(p), row["size"])
         history = [
             {
                 "preset": r["preset"],
@@ -1947,6 +1954,15 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 # measurements and name why nothing was reclaimed
                 "outcome": r["outcome"],
                 "outcome_reason": r["outcome_reason"],
+                # what the encode was made from and with (issue #804)
+                "source_codec": r["source_codec"],
+                "source_resolution": (
+                    [r["source_width"], r["source_height"]] if r["source_width"] else None
+                ),
+                "target_vmaf": r["target_vmaf"],
+                "black_bars": (
+                    None if r["crop"] is None else [int(v) for v in r["crop"].split(",")]
+                ),
             }
             for r in s.connection.execute(
                 """
@@ -1958,13 +1974,11 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 """,
                 (row["id"], str(p), str(p)),
             ).fetchall()
+            # a gate leaving ShrinkRay's own output alone, whichever gate it
+            # is, is not an event of the title (issue #804)
+            if not (made_by is not None and r["id"] > made_by["id"] and r["outcome"] == "skipped")
         ]
-        # the movie's own generation: its path as a previous row's output
-        # means this file IS that encode's output (generation N+1)
-        # the identity rule (issue #647): the ancestry claim must match the
-        # file the path now carries (the same rule the surfaces use)
-        gen_row = db.latest_ancestry(s.connection, str(p), row["size"])
-        generation = int(gen_row["generation"]) + 1 if gen_row is not None else 1
+        generation = 0 if made_by is None else int(made_by["generation"])
 
         # the stored plan ("quicksave"): what a future encode would do —
         # the prediction display's data. Staleness is FILE-level only
@@ -1981,7 +1995,17 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             (str(p),),
         ).fetchone()
         plan = None
-        if plan_row is not None and row["codec"] == "av1" and plan_row["skipped_reason"] is None:
+        if made_by is not None:
+            # ShrinkRay's own output: the stored plan is about the source or,
+            # once the output was looked at, the codec rule's skip. What the
+            # operator asks is what led to this file (issue #804)
+            # the scan record can be behind the disk, as for any other plan
+            try:
+                changed = not p.is_file() or p.stat().st_size != made_by["output_size"]
+            except OSError:
+                changed = True
+            plan = _plan_of_encode(made_by, stale=changed)
+        elif plan_row is not None and row["codec"] == "av1" and plan_row["skipped_reason"] is None:
             # the output format is never a source (issue #650): a stored
             # PREDICTION for an AV1 file predates the rule and is never a
             # prediction - the file cannot be re-encoded, so the dashboard
@@ -2098,6 +2122,39 @@ def reveal(request: RevealRequest) -> dict:
 # the /report route was removed with issue #202 (Zef-X: "report is a fossil");
 # `shrinkray report` was removed with it. The provenance surface is the
 # dashboard's per-title chain and `shrinkray retained`.
+
+
+def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
+    """Shapes an encode record as the plan that led to it (issue #804).
+
+    Args:
+        row (sqlite3.Row): An applied encode row.
+        stale (bool): The file on disk is no longer the encode's output.
+
+    Returns:
+        dict | None: `/api/movie`'s plan, or None for a record without a CRF
+        (no search to tell). No estimate: the real size is in the history. A
+        value the record does not hold is None.
+    """
+    if row["chosen_crf"] is None:
+        return None
+    return {
+        "crf": row["chosen_crf"],
+        "achieved_vmaf": row["achieved_vmaf"],
+        "skipped_reason": None,
+        "estimated_size": None,
+        # when the reused plan was measured. An encode call that had no stored
+        # plan to reuse kept no time for its search: the record's own time then
+        # places it at the conversion (no time would sort it as the oldest)
+        "created_at": row["plan_created_at"] or row["encoded_at"],
+        "encoder": row["encoder"],
+        "encoder_preset": row["probe_encoder_preset"],
+        "probe_encoder_preset": row["probe_encoder_preset"],
+        "target_vmaf": row["target_vmaf"],
+        "stale": stale,
+        "estimate_note": None,
+        "probes": _plan_probes(row["probes"]),
+    }
 
 
 def _plan_probes(raw: str | None) -> list[dict]:

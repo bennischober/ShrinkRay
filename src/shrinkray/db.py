@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -125,7 +125,14 @@ CREATE TABLE IF NOT EXISTS encodes (
     encoded_at TEXT NOT NULL DEFAULT (datetime('now')),
     -- what a finished encode was made from and with (engine.plan.encode_fingerprint);
     -- only the skip of an output that was not smaller names it
-    encode_fingerprint TEXT
+    encode_fingerprint TEXT,
+    -- what led to the encode, kept here because the plan of the output
+    -- replaces the source's (issue #804): the black bars removed
+    -- ('top,bottom,left,right', zeros for none), the search's probes (as in
+    -- plans.probes) and its quality target. NULL: not recorded
+    crop TEXT,
+    probes TEXT,
+    target_vmaf REAL
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -564,6 +571,16 @@ MIGRATIONS = {
         "UPDATE failures SET path_empty = 1 WHERE error LIKE 'the swap was declined%' "
         "AND instr(error, 'the original is at')",
     ],
+    26: [
+        # what an encode removed and was decided by (issue #804). Older rows
+        # cannot say bars and probes: NULL, which is unknown. Their target
+        # stands in the preset label
+        "ALTER TABLE encodes ADD COLUMN crop TEXT",
+        "ALTER TABLE encodes ADD COLUMN probes TEXT",
+        "ALTER TABLE encodes ADD COLUMN target_vmaf REAL",
+        "UPDATE encodes SET target_vmaf = CAST(substr(preset, 6) AS REAL) "
+        "WHERE preset LIKE 'VMAF>%'",
+    ],
 }
 
 
@@ -873,6 +890,23 @@ def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row 
     )
 
 
+def _probes_json(probes: list) -> str:
+    """Serializes a search's probes for the `probes` columns.
+
+    Args:
+        probes (list): The sample probes ([SampleProbe]).
+
+    Returns:
+        str: [[crf, vmaf, measured_at, cached], ...] as JSON.
+    """
+    return json.dumps(
+        [
+            (p.crf, p.vmaf, getattr(p, "measured_at", None), bool(getattr(p, "cached", False)))
+            for p in probes
+        ]
+    )
+
+
 def save_plan(
     connection: sqlite3.Connection,
     file_id: int,
@@ -948,17 +982,7 @@ def save_plan(
             chosen_crf,
             achieved_vmaf,
             None if crop is None else ",".join(str(v) for v in crop),
-            json.dumps(
-                [
-                    (
-                        p.crf,
-                        p.vmaf,
-                        getattr(p, "measured_at", None),
-                        bool(getattr(p, "cached", False)),
-                    )
-                    for p in probes
-                ]
-            ),
+            _probes_json(probes),
             skipped_reason,
             estimated_size,
             input_mtime,
@@ -1482,6 +1506,9 @@ def add_encode(
     outcome: str = "applied",
     outcome_reason: str | None = None,
     encode_fingerprint: str | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    probes: list | None = None,
+    target_vmaf: float | None = None,
 ) -> int:
     """Records an encode in the history table.
 
@@ -1520,6 +1547,11 @@ def add_encode(
             a skip marker.
         encode_fingerprint (str | None): What the output was made from and
             with (see add_skip).
+        crop (tuple | None): The black bars removed, (top, bottom, left,
+            right), all zero for none; None when not recorded.
+        probes (list | None): The search's sample probes; None when not
+            recorded.
+        target_vmaf (float | None): The quality target of the search.
 
     Returns:
         int: The encode id.
@@ -1533,9 +1565,13 @@ def add_encode(
             probe_count, probe_seconds, hdr, source_width, source_height,
             source_codec, source_bit_depth, source_duration, tool_versions,
             input_bitrate, output_bitrate, source_file, output_file, generation,
-            crf_source, plan_created_at, outcome, outcome_reason, encode_fingerprint
+            crf_source, plan_created_at, outcome, outcome_reason, encode_fingerprint,
+            crop, probes, target_vmaf
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?
+        )
         """,
         (
             file_id,
@@ -1568,6 +1604,9 @@ def add_encode(
             outcome,
             outcome_reason,
             encode_fingerprint,
+            None if crop is None else ",".join(str(v) for v in crop),
+            None if probes is None else _probes_json(probes),
+            target_vmaf,
         ),
     )
     connection.commit()

@@ -479,6 +479,9 @@ def save_encode(
     plan_created_at: str | None = None,
     outcome: str = "applied",
     outcome_reason: str | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    probes: list | None = None,
+    target_vmaf: float | None = None,
 ) -> int:
     """Stores an encode record for the given movie in the database.
 
@@ -516,6 +519,9 @@ def save_encode(
             ('plan' provenance only).
         outcome (str): What the artifact became (see db.add_encode).
         outcome_reason (str | None): Why, unless it was applied.
+        crop (tuple | None): The black bars removed (see db.add_encode).
+        probes (list | None): The search's sample probes.
+        target_vmaf (float | None): The quality target of the search.
     """
     file_id = ensure_file_row(connection, movie)
     saved_percent = round((1 - output_size / input_size) * 100, 2) if input_size else 0.0
@@ -557,6 +563,9 @@ def save_encode(
         plan_created_at=plan_created_at,
         outcome=outcome,
         outcome_reason=outcome_reason,
+        crop=crop,
+        probes=probes,
+        target_vmaf=target_vmaf,
     )
 
 
@@ -1663,6 +1672,10 @@ def record_quality_results(
             plan_created_at=result.plan_created_at,
             outcome="discarded" if unmoved else "applied",
             outcome_reason=ENDED_BEFORE_OUTPUT if unmoved else None,
+            # a success carries the bars it cut: None is "none removed"
+            crop=result.crop or (0, 0, 0, 0),
+            probes=result.probes,
+            target_vmaf=result.target_vmaf,
         )
         return EncodeOutcome(movie=str(movie), encoded=True, encode_id=encode_id)
     if result.skipped_reason is not None:
