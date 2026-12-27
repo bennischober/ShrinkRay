@@ -377,7 +377,8 @@ export interface Status {
   run?: RunPosition | null
   /** whether the watcher has looked through every watched folder once since
    * the start; until then an empty library may only be one not yet listed. A
-   * folder that cannot be read keeps it false */
+   * folder that cannot be read keeps it false. A file the watcher skips is not
+   * in the library, so an empty one does not mean an empty folder */
   first_scan_done?: boolean
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null

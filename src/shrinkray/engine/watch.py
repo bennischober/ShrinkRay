@@ -1007,7 +1007,8 @@ SPACE_WAIT_FREE_BYTES: int | None = None
 
 # whether a watch pass has listed every folder and looked at every file since
 # the watcher started (issue #922): until then an empty library may only be
-# one not yet listed. A folder that cannot be read keeps it False
+# one not yet listed. A folder that cannot be read keeps it False. It says
+# nothing about the library: a skipped file has no row (issue #936)
 FIRST_SCAN_DONE = False
 
 # the descriptor the OS lock is held on (issue #648): the lock lives on the
