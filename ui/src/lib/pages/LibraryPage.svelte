@@ -7,7 +7,7 @@
     STATUS_CHIP_CLASS,
     STATUS_SORT_RANK,
     STATUS_TONE_CLASS,
-    failedReason,
+    failureOf,
     jobStatusContexts,
     libraryStatus,
     libraryTotals,
@@ -119,7 +119,7 @@
           runningStage: running?.stage ?? null,
           queuedHere: queuedPositions.has(normPath(m.path)),
           queuedPosition: queuedPositions.get(normPath(m.path)) ?? null,
-          failedReason: failedReason(jobCtx, m),
+          ...failureOf(jobCtx, m),
         }),
       )
     }

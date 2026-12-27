@@ -158,6 +158,15 @@ describe('TitlePage timeline (issue #635)', () => {
     expect(failedEntries(container)).toBe(0)
   })
 
+  it('heads the page with a later failure, not an older discarded record (issue #800)', async () => {
+    const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie({ encode: rec as never }), history: [rec], plan: null })
+    const { container } = renderPage({ movie: movie({ encode: rec as never }), failures: [open('failed')] })
+    await waitFor(() => expect(failedEntries(container)).toBeGreaterThan(0))
+    expect(container.querySelector('.status-line')!.textContent).toContain('Failed')
+    expect(container.querySelector('.status-line')!.textContent).not.toContain('Discarded')
+  })
+
   it('renders an eligible, encoded title from the history record and the plan', async () => {
     vi.mocked(api.movie).mockResolvedValue({
       file: movie({ encode: encodeRec() as never }),

@@ -45,10 +45,13 @@ export interface LibraryStatusContext {
   /** This title's 1-based position in the queue, when queuedHere — the
    * issue's "Queued (#2 in line)". Null when the trail carries no id. */
   queuedPosition?: number | null
-  /** Why this title failed (`failedReason`): its open failure's error, or
+  /** Why this title failed (`failureOf`): its open failure's error, or
    * its newest job-trail outcome's raw error or reason when that outcome
    * failed. */
   failedReason?: string | null
+  /** The failure is an open one that is not about a version that was not
+   * used, so a discarded record does not tell it (`failureOf`). */
+  failedSinceDiscard?: boolean
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
 }
@@ -63,8 +66,9 @@ export interface LibraryStatusContext {
  *    encode) describes an absent file, so it wins over both;
  * 4. the encode record was discarded — a declined swap is reported as
  *    lost work (issue #625), not as a failure or a measurement, and this
- *    check runs before the job trail's failed outcome so the one event
- *    never reads twice;
+ *    check runs before the failure so the one event never reads twice. An
+ *    open failure of another kind is a later attempt's, which writes no
+ *    record, and wins over the old discard (issue #800);
  * 5. the file's open failure, which the server lists from the moment it
  *    happens (issue #800), or else the job trail's newest outcome for
  *    this title, when it failed — the trail is newest-first, so a newer
@@ -95,7 +99,7 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     }
   }
   const encode = movie.encode
-  if (encode?.outcome === 'discarded') {
+  if (encode?.outcome === 'discarded' && !ctx.failedSinceDiscard) {
     return {
       key: 'discarded',
       text: `Discarded — ${reasonText(encode.outcome_reason ?? 'the swap was declined')}`,
@@ -167,16 +171,25 @@ export interface JobStatusContexts {
   /** movie name → the newest FAILED outcome's raw reason (a newer
    * success or skip supersedes an older failure, issue #665) */
   failedReasons: Map<string, string>
-  /** normalized path → the error of the file's open failure */
-  openFailures: Map<string, string>
+  /** normalized path → the file's open failure */
+  openFailures: Map<string, FileFailure>
 }
 
 const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
 
-/** Why a title failed, or null. The open failure comes first: a run that is
- * still going has no outcome list yet. */
-export function failedReason(ctx: JobStatusContexts, movie: Movie): string | null {
-  return ctx.openFailures.get(norm(movie.path)) ?? ctx.failedReasons.get(movie.name) ?? null
+/** The failure part of a title's status context. The open failure comes
+ * first: a run that is still going has no outcome list yet. */
+export function failureOf(
+  ctx: JobStatusContexts,
+  movie: Movie,
+): Pick<LibraryStatusContext, 'failedReason' | 'failedSinceDiscard'> {
+  const open = ctx.openFailures.get(norm(movie.path))
+  return {
+    failedReason: open?.error ?? ctx.failedReasons.get(movie.name) ?? null,
+    // a failure without a kind is older than the server's kinds: it may be
+    // the discard itself
+    failedSinceDiscard: open?.kind != null && open.kind !== 'not_used',
+  }
 }
 
 export function jobStatusContexts(
@@ -216,7 +229,7 @@ export function jobStatusContexts(
   }
   const failedReasons = new Map<string, string>()
   for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
-  const openFailures = new Map(failures.map((f) => [norm(f.path), f.error]))
+  const openFailures = new Map(failures.map((f) => [norm(f.path), f]))
   return { queuedPositions, failedReasons, openFailures }
 }
 

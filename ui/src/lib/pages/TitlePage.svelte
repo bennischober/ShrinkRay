@@ -27,7 +27,7 @@
   } from '../format'
   import {
     STATUS_WORDS,
-    failedReason,
+    failureOf,
     jobStatusContexts,
     libraryStatus,
     type LibraryStatusKey,
@@ -108,7 +108,7 @@
       runningStage: runningProgress?.stage ?? null,
       queuedHere: jobCtx.queuedPositions.has(normPath(movie.path)),
       queuedPosition: jobCtx.queuedPositions.get(normPath(movie.path)) ?? null,
-      failedReason: failedReason(jobCtx, movie),
+      ...failureOf(jobCtx, movie),
     }),
   )
   const statusWord = $derived(STATUS_WORDS[status.key])
