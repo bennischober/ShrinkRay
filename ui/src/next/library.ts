@@ -1,8 +1,58 @@
 /** What the Overview says about the whole collection: the space it took and
  * takes, how far it is, what comes next and what finished last. */
-import type { Job, Movie, RetainedFile } from '../lib/api'
+import type { CopyingFile, Job, Movie, RetainedFile } from '../lib/api'
+import { fileName } from './names'
 import { finished, verdict } from './status'
 import { serverTime } from './words'
+
+/** A file the watcher is waiting on while it is copied, shown as a film before
+ * it has a library row (issue #945). */
+export function copyingMovie(file: CopyingFile): Movie {
+  return {
+    path: file.path,
+    name: fileName(file.path).replace(/\.[^.]+$/, ''),
+    category: '',
+    duration: null,
+    codec: null,
+    resolution: null,
+    size: null,
+    reclaimed_bytes: 0,
+    hdr: false,
+    missing: false,
+    missing_since: null,
+    first_seen: file.first_seen,
+    encode: null,
+    plan: null,
+  }
+}
+
+export interface Arrival {
+  movie: Movie
+  copying: CopyingFile | null
+}
+
+/** The newest arrivals that have not finished yet, up to `limit`, newest
+ * first: still being copied, or waiting to be tested (issue #945). A film
+ * whose first sighting is unknown cannot be ranked and is left out. */
+export function newestArrivals(
+  films: readonly Movie[],
+  copying: ReadonlyMap<string, CopyingFile>,
+  errors: ReadonlySet<string>,
+  atWork: string | null,
+  limit = 3,
+): Arrival[] {
+  const found: (Arrival & { at: number })[] = []
+  for (const movie of films) {
+    if (errors.has(movie.path) || movie.missing || movie.path === atWork) continue
+    const copy = copying.get(movie.path) ?? null
+    if (!copy && verdict(movie).result !== 'waiting') continue
+    const at = serverTime(movie.first_seen ?? copy?.first_seen)
+    if (at === null) continue
+    found.push({ movie, copying: copy, at })
+  }
+  found.sort((a, b) => b.at - a.at)
+  return found.slice(0, limit).map(({ movie, copying }) => ({ movie, copying }))
+}
 
 /** Films that are done: every one that is not under "Waiting". */
 export function waitingFilms(library: Movie[], errors: ReadonlySet<string>, atWork: string | null): Movie[] {

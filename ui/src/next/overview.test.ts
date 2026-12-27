@@ -93,15 +93,33 @@ describe('the Overview', () => {
     expect(sections()).toEqual([
       expect.stringMatching(/^\d+ films? now takes? .+ instead of .+$/),
       expect.stringMatching(/^\d+ films done, \d+ still waiting$/),
+      'New in your folder',
       'Up next',
       'Finished last',
     ])
     expect(main()).toContain('Once you delete the originals')
     expect(main()).toContain('On your disk today')
     expect(main()).toMatch(/because ShrinkRay keeps the originals\. The space becomes free only when you delete them\./)
-    expect(main()).toContain('Waiting to be tested')
+    expect(main()).toMatch(/Seen (today|yesterday|on .+) at \d\d:\d\d, waiting to be tested/)
     expect(main()).toMatch(/See all \d+ waiting films/)
     expect(main()).toMatch(/Made smaller \S+.*, from .+ to /)
+  })
+
+  it('names a file that is still being copied and says when it was seen', async () => {
+    const path = '/media/Copying.mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-waiting', (snapshot) => {
+      snapshot.status.copying = [{ path, first_seen }]
+    })
+    expect(main()).toContain('New in your folder')
+    expect(main()).toContain('Copying.mkv')
+    expect(main()).toMatch(/Seen today at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./)
+  })
+
+  it('leaves out a film whose first sighting is unknown from the new arrivals', async () => {
+    await open('overview-waiting', (snapshot) => {
+      for (const movie of snapshot.library ?? []) movie.first_seen = null
+    })
     expect(main()).not.toContain('New in your folder')
   })
 

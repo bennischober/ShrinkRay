@@ -196,7 +196,10 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
     try:
         connection = db.connect(db_file)
         try:
-            db.upsert_file(connection, movie_record_from_data(movie, data))
+            record = movie_record_from_data(movie, data)
+            # keep the sighting from the passes that waited for the copy (#945)
+            record.first_seen = COPYING.get(str(movie))
+            db.upsert_file(connection, record)
             connection.commit()
         finally:
             connection.close()
@@ -1011,6 +1014,22 @@ SPACE_WAIT_FREE_BYTES: int | None = None
 # nothing about the library: a skipped file has no row (issue #936)
 FIRST_SCAN_DONE = False
 
+# the files the watcher is waiting for because they are still being copied
+# (issue #945): path -> when the watcher first saw it, UTC. Kept in memory
+# because an unsettled file has no library row yet; replaced as a whole every
+# pass, cleared while the watcher is held back or stops.
+COPYING: dict[str, str] = {}
+
+
+def _now_stamp() -> str:
+    """The current UTC time in the shape the database writes timestamps.
+
+    Returns:
+        str: `YYYY-MM-DD HH:MM:SS` in UTC.
+    """
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time()))
+
+
 # the descriptor the OS lock is held on (issue #648): the lock lives on the
 # open file description, so the descriptor stays open for the process
 # lifetime and the OS releases the lock when the process dies
@@ -1189,8 +1208,9 @@ def watch(
                 f"must not live inside the inbox): inbox='{roots[0]}', output='{output_dir}'"
             )
 
-    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE
+    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE, COPYING
     FIRST_SCAN_DONE = False
+    COPYING = {}
     reported_unreadable: str | None = None
     try:
         acquired = acquire_lock(lock_file)
@@ -1256,6 +1276,7 @@ def watch(
                         log(f"Watcher paused: {reason}. Files stay eligible.")
                     paused_reason = reason
                     SPACE_WAIT_FREE_BYTES = None
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1278,6 +1299,7 @@ def watch(
                         )
                         window_reason = "outside the encode window"
                     SPACE_WAIT_FREE_BYTES = None
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1299,6 +1321,7 @@ def watch(
                         f"(floor 1.0 GB) => waiting. Movies stay eligible; the "
                         "watcher retries when space frees up."
                     )
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
@@ -1308,6 +1331,8 @@ def watch(
                     for root in roots
                     for movie in find_new_movies(root, extensions, known)
                 ]
+                copying_now: dict[str, str] = {}
+                previous_copying = COPYING
                 for movie_root, movie in candidates:
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
@@ -1325,6 +1350,9 @@ def watch(
                         # eligible (it must be reconsidered once stable - the
                         # old code added it to `known` first and never looked
                         # at it again, starving every normal copy arrival)
+                        if stability is not None and stability.young_for > 0:
+                            key = str(movie)
+                            copying_now[key] = previous_copying.get(key) or _now_stamp()
                         log(f"'{movie.name}' is not stable yet (still copying?) => later.")
                         continue
                     if stability.incomplete is not None:
@@ -1344,10 +1372,12 @@ def watch(
                     # mid-pass: hold this file and the rest back; the next pass
                     # reports it (issue #434)
                     if pause_reason(state_dir) is not None:
+                        copying_now = {}
                         break
                     if not encode_window_open(
                         current.encode_window_start, current.encode_window_end
                     ):
+                        copying_now = {}
                         break
                     try:
                         known.add(_identity(movie))
@@ -1547,6 +1577,9 @@ def watch(
                             )
                             reported_unreadable = unreadable
 
+                # what this pass found still young; a pause that broke the pass
+                # keeps only what was looked at before it
+                COPYING = dict(copying_now)
                 sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
                 if once:
                     return
@@ -1557,6 +1590,7 @@ def watch(
         if waiter is not None:
             waiter.stop()
         SPACE_WAIT_FREE_BYTES = None
+        COPYING = {}
         release_lock(lock_file)
 
 

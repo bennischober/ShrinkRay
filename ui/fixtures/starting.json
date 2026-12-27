@@ -1,5 +1,6 @@
 {
   "status": {
+    "copying": [],
     "run": null,
     "first_scan_done": false,
     "watcher": "stopped",

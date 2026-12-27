@@ -29,6 +29,8 @@
 
   const current = $derived(data.stateLine === '')
   const movie = $derived(data.films.get(path))
+  const inLibrary = $derived(data.libraryFilms.has(path))
+  const copying = $derived(data.copyingOf.get(path))
   const parts = $derived(splitName(fileName(path)))
   const failure = $derived(data.failureOf.get(path))
   const work = $derived(data.state.work?.path === path ? data.state.work : null)
@@ -40,10 +42,14 @@
   /** changes when the server would answer differently about this film */
   const changes = $derived(
     JSON.stringify([
+      inLibrary,
       movie?.size,
       movie?.encode,
       movie?.plan,
       movie?.missing,
+      movie?.first_seen,
+      copying?.first_seen,
+      copying !== undefined,
       failure?.id,
       work?.phase,
       data.jobs
@@ -70,7 +76,7 @@
   }
 
   $effect(() => {
-    if (!current || !listed) return
+    if (!current || !listed || !inLibrary) return
     void changes
     untrack(() => void load())
   })
@@ -192,7 +198,16 @@
   const box = $derived.by((): Box | null => {
     if (!movie || !errorInput) return null
     if (work) return atWorkBox()
-    if (failure || movie.missing) {
+    if (failure?.path_empty || movie.missing) {
+      const entry = filmError(path, errorInput)
+      if (entry) return { heading: entry.heading, text: [entry.answers[0].text], warning: true, error: entry }
+    }
+    if (copying)
+      return {
+        heading: 'Still being copied',
+        text: ['The file is still growing. ShrinkRay waits until the copy is complete.'],
+      }
+    if (failure) {
       const entry = filmError(path, errorInput)
       if (entry) return { heading: entry.heading, text: [entry.answers[0].text], warning: true, error: entry }
     }
@@ -261,7 +276,7 @@
   )
 
   const lines = $derived(
-    movie && detail && errorInput
+    movie && errorInput
       ? history({
           movie,
           detail,

@@ -1268,6 +1268,27 @@ def _hold_fields(s: "AppState") -> dict:
     }
 
 
+def _copying_field() -> dict:
+    """The files the watcher is waiting for because they are still being copied.
+
+    One read for both /api/status and /api/snapshot (issue #945). The watcher
+    keeps them in memory until a file settles or has a library row; a file
+    whose name is not valid UTF-8 is escaped like every other response string.
+
+    Returns:
+        dict: `copying`: a list of `{"path", "first_seen"}` (UTC), empty when
+            nothing is being copied.
+    """
+    return {
+        "copying": servable(
+            [
+                {"path": path, "first_seen": first_seen}
+                for path, first_seen in sorted(watch_mod.COPYING.items())
+            ]
+        )
+    }
+
+
 def _setup_fields(s: "AppState") -> dict:
     """What this server is and where it writes (issue #924).
 
@@ -1354,6 +1375,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # keeps running on the previous settings, and the operator must see why
         "config_error": servable(config_module.config_error),
         **_hold_fields(s),
+        **_copying_field(),
         # the daily encode window (issue #434): the dashboard must not be
         # unaware of why nothing starts (open/closed, or None unconfigured)
         "encode_window": _encode_window_state(),
@@ -1567,6 +1589,7 @@ def snapshot(
                     "hdr": bool(r["hdr"]),
                     "missing": bool(r["missing_scans"]),
                     "missing_since": r["missing_since"],
+                    "first_seen": r["first_seen"],
                     "encode": {
                         "preset": r["preset"],
                         "crf": r["chosen_crf"],
@@ -1609,7 +1632,7 @@ def snapshot(
                 for r in c.execute(
                     f"""
                     SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                           f.size, f.hdr, f.missing_scans, f.missing_since,
+                           f.size, f.hdr, f.missing_scans, f.missing_since, f.first_seen,
                            e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                            e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                            e.encode_seconds,
@@ -1661,6 +1684,7 @@ def snapshot(
             # (#250) and the reveal button (#239)
             "config_error": servable(config_module.config_error),
             **_hold_fields(s),
+            **_copying_field(),
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
             **_setup_fields(s),
@@ -1813,7 +1837,7 @@ def library(
         lambda c: c.execute(
             f"""
             SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                   f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
+                   f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime, f.first_seen,
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                    e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
@@ -1838,6 +1862,7 @@ def library(
             "hdr": bool(r["hdr"]),
             "missing": bool(r["missing_scans"]),
             "missing_since": r["missing_since"],
+            "first_seen": r["first_seen"],
             "encode": {
                 "preset": r["preset"],
                 "crf": r["chosen_crf"],
@@ -1914,7 +1939,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             """
             SELECT f.id, f.path, f.name, f.category, f.duration, f.codec,
                    f.width, f.height, f.size, f.hdr, f.missing_scans,
-                   f.missing_since, f.scanned_at
+                   f.missing_since, f.scanned_at, f.first_seen
             FROM files f WHERE f.path = ?
             """,
             (str(p),),
@@ -2079,6 +2104,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             "missing": bool(row["missing_scans"]),
             "missing_since": row["missing_since"],
             "scanned_at": row["scanned_at"],
+            "first_seen": row["first_seen"],
             "generation": generation,
         },
         "history": history,

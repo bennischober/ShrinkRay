@@ -123,6 +123,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
   space; sent as `null` during a pause or outside the time window, which do not
   wake the watcher) and `in_container` (`true` or `null`, never `false`).
+- `/api/status` and `/api/snapshot` carry `copying` (#945): the files the watcher
+  is waiting for because they are still being copied, from its in-memory
+  `engine.watch.COPYING` as `[{path, first_seen}]` (UTC); cleared while the
+  watcher is held back or stops. A library row and `/api/movie`'s file carry
+  `first_seen` (#945), the time the file was first catalogued (`NULL` for a
+  pre-migration row: unknown, never a guess).
 - `/api/status` and `/api/snapshot` carry `starting` (#773, #840): true from before
   the boot's swap-recovery thread starts until the worker and the watcher have had
   their first start. Both read `stopped` with a null error meanwhile, so a reader

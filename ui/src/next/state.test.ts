@@ -42,6 +42,11 @@ describe('the state', () => {
     ['Preparing', {}, { jobs: [run] }],
     ['Preparing', {}, working('paused')],
     ['No films listed', { watcher: 'stopped', first_scan_done: false }, { library: [] }],
+    [
+      'Being copied',
+      { copying: [{ path: '/media/new.mkv', first_seen: '2026-12-27 11:00:00' }] },
+      { library: [] },
+    ],
     ['Idle, 1 of 1 done', {}, {}],
     ['Idle, 2 errors', {}, { errors: 2 }],
   ])('is "%s" with %o', (sentence, status, more) => {
@@ -67,5 +72,16 @@ describe('the state', () => {
     expect(stateOf(input({}, { waiting: 2, failedRuns: [failed], errors: 1 })).line).toBe(
       '2 films are waiting. The run that converts them failed.',
     )
+  })
+
+  it('does not claim no films or all done while one is still being copied', () => {
+    const copying = [{ path: '/media/new.mkv', first_seen: '2026-12-27 11:00:00' }]
+    const empty = stateOf(input({ copying }, { library: [] }))
+    expect(empty.sentence).toBe('Being copied')
+    expect(empty.line).toBe(
+      '1 film is still being copied. Its turn comes once the copy is complete.',
+    )
+    const done = stateOf(input({ copying }, { waiting: 0 }))
+    expect(done.sentence).toBe('Being copied')
   })
 })

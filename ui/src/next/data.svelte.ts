@@ -16,7 +16,7 @@ import {
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
 import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from '../lib/progress.svelte'
 import { filmIndex } from './films'
-import { waitingFilms } from './library'
+import { copyingMovie, waitingFilms } from './library'
 import { stateOf } from './state'
 
 /** How long "Connecting" may wait for a first answer (the specification's
@@ -131,12 +131,31 @@ export class DashboardData {
   /** The newest open failure of each file that has one. */
   failureOf = $derived(new Map(this.failures.newest.map((f) => [f.path, f])))
 
-  /** The films by path. */
-  films = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
+  /** The files the watcher waits for because they are still being copied
+   * (issue #945), and the one at each path. */
+  copying = $derived(this.status?.copying ?? [])
+  copyingOf = $derived(new Map(this.copying.map((file) => [file.path, file])))
 
-  /** The Films list's index, made again only when the library or the failures
-   * change. */
-  filmIndex = $derived(filmIndex(this.library ?? [], this.failureOf))
+  /** The catalogued films by path, as the server's library has them. */
+  libraryFilms = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
+
+  /** Every film the dashboard shows: the library plus a still-copied file
+   * that has no row yet (issue #945). */
+  displayFilms = $derived.by(() => {
+    const library = this.library ?? []
+    const known = new Set(library.map((movie) => movie.path))
+    return [
+      ...library,
+      ...this.copying.filter((file) => !known.has(file.path)).map(copyingMovie),
+    ]
+  })
+
+  /** The films by path, the still-copied ones included. */
+  films = $derived(new Map(this.displayFilms.map((m) => [m.path, m])))
+
+  /** The Films list's index, made again only when the library, the copying
+   * files or the failures change. */
+  filmIndex = $derived(filmIndex(this.displayFilms, this.failureOf))
 
   /** The path of the film at work; a path, so that a tick changes nothing. */
   atWork = $derived.by((): string | null => this.state.work?.path ?? null)

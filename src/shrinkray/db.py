@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -57,7 +57,10 @@ CREATE TABLE IF NOT EXISTS files (
     audio_languages TEXT,
     missing_scans INTEGER NOT NULL DEFAULT 0,
     missing_since TEXT,
-    scanned_at TEXT NOT NULL DEFAULT (datetime('now'))
+    scanned_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- when the film was first catalogued; NULL for a row older than the column
+    -- (unknown, never guessed when it is next scanned, issue #945)
+    first_seen TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
@@ -581,6 +584,11 @@ MIGRATIONS = {
         "UPDATE encodes SET target_vmaf = CAST(substr(preset, 6) AS REAL) "
         "WHERE preset LIKE 'VMAF>%'",
     ],
+    27: [
+        # when a film was first seen (issue #945): scanned_at is the last scan,
+        # so it cannot say. Older rows keep NULL: unknown, never a guess.
+        "ALTER TABLE files ADD COLUMN first_seen TEXT",
+    ],
 }
 
 
@@ -697,6 +705,8 @@ class MovieRecord:
         other_codecs (str): Comma separated other codec names.
         audio_languages (str): Comma separated audio languages.
         scanned_at (str | None): ISO timestamp of the last scan.
+        first_seen (str | None): When the film was first seen; None on insert
+            means now, and an update never moves it.
     """
 
     path: Path
@@ -718,6 +728,7 @@ class MovieRecord:
     other_codecs: str = ""
     audio_languages: str = ""
     scanned_at: str | None = None
+    first_seen: str | None = None
 
 
 @dataclass
@@ -825,8 +836,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
             codec, bitrate, aspect_ratio, width, height, crop, hdr,
-            other_codecs, audio_languages, scanned_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            other_codecs, audio_languages, scanned_at, first_seen
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), COALESCE(?, datetime('now')))
         ON CONFLICT(path) DO UPDATE SET
             mtime = excluded.mtime,
             size = excluded.size,
@@ -868,6 +879,7 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.hdr,
             record.other_codecs,
             record.audio_languages,
+            record.first_seen,
         ),
     )
     connection.commit()

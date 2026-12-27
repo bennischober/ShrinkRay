@@ -313,8 +313,8 @@ export interface MovieDetail {
     /** how many encodes made the file's content: 0 for a file ShrinkRay did
      * not make */
     generation?: number
-    /** the file row's scan timestamp (the title page's Scanned entry;
-     * first seen / last scanned as separate fields do not exist yet) */
+    /** the file row's last scan timestamp (the title page's Scanned entry);
+     * `first_seen` is when it was first catalogued (issue #945) */
     scanned_at?: string | null
   }
   history: EncodeRecord[]
@@ -383,6 +383,9 @@ export interface Movie {
    * carries it today; the library list does not). The title page's
    * timeline Scanned entry reads it. */
   scanned_at?: string | null
+  /** When the film was first catalogued (issue #945), in UTC; null for a
+   * film catalogued before the column existed (unknown, never a guess). */
+  first_seen?: string | null
   encode: EncodeInfo | null
   /** The stored plan per title (issue #634), which the status of a title
    * reads. Null when the title has no plan. */
@@ -417,7 +420,18 @@ export interface RunPosition {
   total: number
 }
 
+/** A file the watcher is waiting for because it is still being copied
+ * (issue #945): it has no library row yet, or its row is still stat-only. */
+export interface CopyingFile {
+  path: string
+  /** when the watcher first saw it, in UTC */
+  first_seen: string
+}
+
 export interface Status {
+  /** files the watcher is waiting for because they are still being copied
+   * (issue #945); empty when none. As of the watcher's last pass. */
+  copying?: CopyingFile[]
   /** null while no plan or encode job has a file at work: nothing runs, the
    * folder is scanned, or the job is still listing its files */
   run?: RunPosition | null

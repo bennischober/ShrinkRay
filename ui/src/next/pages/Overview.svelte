@@ -7,7 +7,7 @@
   import { POLL_IDLE } from '../../lib/connection'
   import type { DashboardData } from '../data.svelte'
   import { errorList, freeSpaceExtras } from '../errors'
-  import { finishedLast, spaceStory, upNext, waitingFilms } from '../library'
+  import { finishedLast, newestArrivals, spaceStory, upNext, waitingFilms } from '../library'
   import type { Originals } from '../originals.svelte'
   import Bar from '../parts/Bar.svelte'
   import Command from '../parts/Command.svelte'
@@ -113,6 +113,9 @@
   )
   const alone = $derived(
     library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
+  )
+  const newest = $derived(
+    newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork),
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
   const last = $derived(finishedLast(library, data.errorPaths, atWork).slice(0, 3))
@@ -332,12 +335,23 @@
       </section>
     {/if}
 
+    {#if newest.length}
+      <section>
+        <h2>New in your folder</h2>
+        <ul>
+          {#each newest as { movie, copying } (movie.path)}
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
     {#if next.length && kind !== 'done'}
       <section>
         <h2>Up next</h2>
         <ul>
           {#each next as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying: data.copyingOf.get(movie.path), config: data.config, now })} /></li>
           {/each}
         </ul>
         {#if waiting.length >= 5}
@@ -351,7 +365,7 @@
         <h2>Finished last</h2>
         <ul>
           {#each last as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying: data.copyingOf.get(movie.path), config: data.config, now })} /></li>
           {/each}
         </ul>
         <a class="button" href="#/next/films">See all films</a>

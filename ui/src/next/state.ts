@@ -22,6 +22,7 @@ export type StateKind =
   | 'scanning'
   | 'preparing'
   | 'disk'
+  | 'copying'
   | 'no-films'
   | 'window'
   | 'done'
@@ -178,6 +179,17 @@ export function stateOf(input: StateInput): State {
       'Stopped: disk almost full',
       `${free}\u00a0GB left. New films wait until at least 1.1\u00a0GB is free. ShrinkRay then goes on by itself.`,
       'err',
+    )
+  }
+  const copying = status.copying ?? []
+  if (copying.length > 0 && (library.length === 0 || waiting === 0)) {
+    const n = copying.length
+    return make(
+      'copying',
+      withErrors('Being copied'),
+      `${counted(n, 'film')} ${n === 1 ? 'is' : 'are'} still being copied. ` +
+        `${n === 1 ? 'Its turn comes' : 'Their turns come'} once ` +
+        `${n === 1 ? 'the copy is' : 'the copies are'} complete.`,
     )
   }
   if (library.length === 0 && (status.first_scan_done || status.watcher === 'stopped'))

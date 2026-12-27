@@ -1,5 +1,6 @@
 {
   "status": {
+    "copying": [],
     "run": null,
     "first_scan_done": true,
     "watcher": "stopped",
@@ -43,6 +44,7 @@
       "hdr": false,
       "missing": false,
       "missing_since": null,
+      "first_seen": "2026-11-10 08:00:00",
       "encode": {
         "preset": "VMAF>96.0",
         "crf": 31,
@@ -76,6 +78,7 @@
       "hdr": false,
       "missing": true,
       "missing_since": "2026-11-14 11:30:00",
+      "first_seen": "2026-11-10 08:00:00",
       "encode": null
     },
     {
@@ -90,6 +93,7 @@
       "hdr": false,
       "missing": false,
       "missing_since": null,
+      "first_seen": "2026-11-10 08:00:00",
       "encode": {
         "preset": "VMAF>96.0",
         "crf": 27,
