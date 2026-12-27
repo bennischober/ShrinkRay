@@ -145,7 +145,7 @@ ui/
   `next/imports.test.ts` fails otherwise. `navigation.svelte.ts` owns the history
   (place, scroll, Back), so a page links with a plain `<a href="#/next…">` and a
   list row carries `data-key` to get the focus back. `data.svelte.ts` is its poll
-  loop. The image holds only `dist`, so the licence of its typeface is in
+  loop; `originals.svelte.ts` holds the list of originals across visits of its page. The pages' shared wording and units are in `words.ts`. The image holds only `dist`, so the licence of its typeface is in
   `public/` (`next/licence.test.ts`). Styles: `next/tokens.css`, never the old `tokens.css` or `app.css`. Its
   browser checks are `e2e/next.spec.ts`.
 - `api` declares `status`, `library`, `libraryChanged`, `jobs` with no caller; the live

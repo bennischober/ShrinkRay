@@ -509,7 +509,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 
 `h1` "182 originals take up 4.6 TB", without any "No originals". Then: "ShrinkRay kept each one when it put a smaller version in its place. Before you delete an original, open the new version and watch a few minutes: ShrinkRay may not have noticed if it is gone, and once you delete an original, you can’t go back to it."
 
-The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay.
+The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay. After the command, while the list holds an original that may be deleted: "To bring one back, on the server, give the original its old name in place of the smaller version. For now, ShrinkRay converts the film again after its next restart." The second sentence is true until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided.
 
 **An original may be the only copy** unless the `new_version` of its `/api/retained` row is `there`: `gone` (nothing is in the film’s place), `other` (**another file is in the film’s place**, or nothing records that the file there was made from this original, as for a file that was set aside in an output folder) or empty (the path cannot be read). The server looks at the disk on each request and sends one row per original. The page then does not advise deleting it:
 
@@ -517,7 +517,10 @@ The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard
 - It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy." and, before the command, "The list also contains originals that may be the only copy."
 - It is left out of the Overview's advice under "Too little space" and out of the space story.
 
-A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals".
+A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals"; where no other original is counted, the `h1` is "Originals". Unless its `new_version` is `there`, it stands in the group of those that may be the only copy. A row whose `present` is false is not listed. Below that group the other rows stand under "The others". The 30 rows of a list count both together.
+
+While the list is loading the page says "Loading the list." under the `h1` "Originals". Without contact with the server it shows no list and says "The originals show once there is contact with the server."
+
 
 Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why).
 
@@ -531,7 +534,7 @@ Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second 
 | Quality | the film's `library[].encode.vmaf`, by `source_path` | computed; left out when the film has no conversion on record |
 | Path to copy | `retained_path` | sent |
 
-A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded again after a reconnect and after a new conversion.
+A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded when the page is opened, again after a reconnect and after a new conversion, and after a failed load every few seconds.
 
 ### Settings
 

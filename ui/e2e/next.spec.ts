@@ -11,7 +11,8 @@ const filmHash = (path: string) => `#/next/film/${encodeURIComponent(path)}`
 const PAGES = [
   { hash: '#/next', heading: 'Overview' },
   { hash: '#/next/films', heading: 'Films' },
-  { hash: '#/next/originals', heading: 'Originals' },
+  // says what the originals take up (issue #904)
+  { hash: '#/next/originals', heading: /^(No originals|[\d,]+ originals? takes? up \d[\d,.]*\s[GT]B)$/ },
   { hash: '#/next/settings', heading: 'Settings' },
   { hash: '#/next/nowhere', heading: 'Page not found' },
   { hash: filmHash('/media/not there.mkv'), heading: 'Film not found' },
@@ -53,7 +54,7 @@ async function expectSoundLayout(page: Page): Promise<void> {
       if (rect.right > width + 1) out.push(`${el.tagName} ${el.className} ends at ${rect.right}`)
     }
     // the children of a row, of the navigation and of the header never overlap
-    for (const row of document.querySelectorAll('nav, nav a, header, main a, .command')) {
+    for (const row of document.querySelectorAll('nav, nav a, header, main a, main li, .command')) {
       const rects = [...row.children]
         .map((el) => el.getBoundingClientRect())
         .filter((r) => r.width > 1 && r.height > 0)
@@ -386,4 +387,100 @@ test('the live stream is opened again after a 502 (issue #811)', async ({ page }
   await expect.poll(() => requests).toBeGreaterThan(1)
   await expect(page.locator('.freshness')).toHaveText('Live')
   await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
+})
+
+/** The originals of the busy fixture, with each way the server can answer for
+ * one of them mixed in, and a name too long for a line. */
+async function mixedOriginals(page: Page): Promise<void> {
+  await page.route('**/api/retained', async (route) => {
+    const list = await (await route.fetch()).json()
+    const longName = `/media/Filme/${'Ein sehr langer Filmtitel '.repeat(8)}(2019).mkv`
+    const odd = [
+      { new_version: 'gone' },
+      { new_version: 'other' },
+      { new_version: null },
+      { present: null, new_version: null },
+    ].map((more, i) => ({
+      ...list[i],
+      size_before: 90e9,
+      source_path: i ? list[i].source_path : longName,
+      retained_path: `${i ? list[i].source_path : longName}.shrinkray-original`,
+      ...more,
+    }))
+    await route.fulfill({ json: [...odd, ...list.slice(odd.length)] })
+  })
+}
+
+// the pictures of the Originals page, to compare with docs/dashboard-redesign/screens
+for (const theme of ['light', 'dark'] as const) {
+  test(`the Originals page, with what may be the only copy · ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const requests: string[] = []
+    page.on('request', (r) => r.url().includes('/api/') && requests.push(`${r.method()} ${r.url()}`))
+    const shot = (name: string) =>
+      page.screenshot({
+        path: `test-results/screenshots/904-${name}-${theme}-${testInfo.project.name}.png`,
+      })
+    await page.goto('/?fixture=busy#/next/originals')
+    await expect(page.locator('h1')).toContainText('originals take up')
+    await page.evaluate(() => document.fonts.ready)
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await shot('list')
+
+    const all = page.getByRole('button', { name: /^Delete all originals/ })
+    await expect(all).toBeDisabled()
+    await expect(all).toHaveAccessibleDescription(/Deleting from the dashboard isn’t available yet/)
+    const one = page.getByRole('button', { name: /^Delete the original of/ }).first()
+    await expect(one).toBeDisabled()
+    await expect(one).toHaveAccessibleDescription(/Deleting from the dashboard isn’t available yet/)
+    // focusable, so that the keyboard reaches the reason; using it does nothing
+    await one.focus()
+    await expect(one).toBeFocused()
+    const sent = () => requests.filter((r) => !/\/api\/(snapshot|events)/.test(r))
+    const before = sent().length
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Space')
+    await one.click({ force: true })
+    await all.click({ force: true })
+    expect(sent().length).toBe(before)
+    expect(requests.filter((r) => !r.startsWith('GET '))).toEqual([])
+
+    await mixedOriginals(page)
+    await page.reload()
+    await expect(page.getByRole('heading', { name: 'These may be the only copy' })).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.getByRole('heading', { name: 'These may be the only copy' }).scrollIntoViewIfNeeded()
+    await shot('only-copy')
+    expect(errors).toEqual([])
+  })
+}
+
+test('thousands of originals are listed 30 at a time, and Back finds the place', async ({ page }) => {
+  await page.route('**/api/retained', async (route) => {
+    const list = await (await route.fetch()).json()
+    const many = Array.from({ length: 3000 }, (_, i) => ({
+      ...list[i % list.length],
+      source_path: `/media/Filme/Film ${i}.mkv`,
+      retained_path: `/media/Filme/Film ${i}.mkv.shrinkray-original`,
+    }))
+    await route.fulfill({ json: many })
+  })
+  await page.goto('/?fixture=busy#/next/originals')
+  await expect(page.locator('h1')).toContainText('3,000 originals take up')
+  const rows = page.locator('main li')
+  await expect(rows).toHaveCount(30)
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  await expect(rows).toHaveCount(60)
+  await rows.nth(44).scrollIntoViewIfNeeded()
+  const before = await page.evaluate(() => scrollY)
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.goBack()
+  await expect(rows).toHaveCount(60)
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
 })
