@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, storedToken, storeToken } from '../lib/api'
 import App from './App.svelte'
 
-vi.mock('../lib/progress.svelte', () => ({ connectEvents: vi.fn(), resetEvents: vi.fn() }))
+vi.mock('../lib/progress.svelte', () => ({
+  connectEvents: vi.fn(),
+  resetEvents: vi.fn(),
+  eventsConnected: () => true,
+  fileProgressFor: () => null,
+}))
 
 const status = (more: object = {}) => ({
   first_scan_done: true,
@@ -42,6 +47,7 @@ describe('the pages of the new dashboard', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     vi.spyOn(api, 'snapshot').mockImplementation(poll)
     vi.spyOn(api, 'config').mockResolvedValue(config)
+    vi.spyOn(api, 'retained').mockResolvedValue([])
     poll.mockReset()
     localStorage.clear()
   })
@@ -226,7 +232,7 @@ describe('the pages of the new dashboard', () => {
   ])('does not claim an empty list while %o', async (more) => {
     poll.mockResolvedValue(snapshot(more))
     await open()
-    expect(heading()).toBe('Overview')
+    expect(heading()).not.toBe('No films listed')
   })
 
   it('does not claim an empty list while a job runs', async () => {
@@ -234,7 +240,7 @@ describe('the pages of the new dashboard', () => {
       snapshot({}, { jobs: [{ id: 1, kind: 'scan', state: 'running', payload: {} }] }),
     )
     await open()
-    expect(heading()).toBe('Overview')
+    expect(heading()).not.toBe('No films listed')
   })
 
   it('does not say it looks every few minutes while the time window is closed', async () => {

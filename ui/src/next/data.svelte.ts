@@ -1,21 +1,33 @@
 /** The new dashboard's share of the data layer: it polls `api.snapshot` at the
  * cadences of `connection.ts` and holds the event stream of
- * `progress.svelte.ts` open. It adds no request of its own. */
+ * `progress.svelte.ts` open. Its one request beside them is `/api/config`: on
+ * start, after unlocking and every `CONFIG_MS`. */
 import {
   api,
+  failedRuns,
   storedToken,
   storeToken,
+  type Config,
   type FileFailures,
   type Job,
   type Movie,
   type Status,
 } from '../lib/api'
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
-import { connectEvents, resetEvents } from '../lib/progress.svelte'
+import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from '../lib/progress.svelte'
+import { waitingFilms } from './library'
+import { stateOf } from './state'
 
 /** How long "Connecting" may wait for a first answer (the specification's
  * "First load"). */
 const FIRST_LOAD_MS = 10_000
+
+/** How long the live events may be away before the page says so: a page that
+ * is being opened has none yet. */
+const INTERRUPTED_MS = 10_000
+
+/** A saved setting applies while the server runs, so it is asked for again. */
+const CONFIG_MS = 30_000
 
 /** Why the page cannot show the current state: still asking, no answer at all,
  * or an answer that is not the state. */
@@ -41,6 +53,10 @@ export class DashboardData {
   reconnects = $state(0)
   jobs = $state.raw<Job[]>([])
   failures = $state.raw<FileFailures>({ ids: [], newest: [] })
+  /** the settings in effect, for the words that name them; null while unknown */
+  config = $state.raw<Config | null>(null)
+  /** since when the live events are away; null while they are up */
+  private eventsDownSince = $state<number | null>(null)
   locked = $state(false)
   /** the server did not accept the last key */
   refused = $state(false)
@@ -86,18 +102,6 @@ export class DashboardData {
    * background poll says nothing about a key, so only `unlock` sets it. */
   keyUnanswered = $state('')
 
-  /** True when the server says it has nothing to list, and nothing that comes
-   * first in the specification's order of states says otherwise. */
-  noFilms = $derived.by(() => {
-    const status = this.status
-    if (this.trouble !== null || status === null || this.library?.length !== 0) return false
-    if (status.starting || status.worker === 'stopped') return false
-    if (status.paused_by || typeof status.space_wait_free_bytes === 'number') return false
-    if (this.jobs.some((job) => job.state === 'running')) return false
-    // an empty list says nothing before the first scan, unless nobody scans
-    return status.first_scan_done === true || status.watcher === 'stopped'
-  })
-
   /** Films with an open error (the badge on "Films"), or 0 while the data is
    * not current: a count is never drawn from old data. A file with both a
    * failure and `missing` counts once. */
@@ -107,6 +111,42 @@ export class DashboardData {
     const gone = (this.library ?? []).filter((m) => m.missing && !failed.has(m.path))
     return this.failures.ids.length + gone.length
   })
+
+  /** Whether the live events have been away for long enough to say so. */
+  interrupted = $derived(
+    this.eventsDownSince !== null && this.now - this.eventsDownSince >= INTERRUPTED_MS,
+  )
+
+  failedRuns = $derived(failedRuns(this.jobs, this.status?.roots ?? []))
+
+  /** The films with an open error, by path. */
+  errorPaths = $derived(
+    new Set([
+      ...this.failures.newest.map((f) => f.path),
+      ...(this.library ?? []).filter((m) => m.missing).map((m) => m.path),
+    ]),
+  )
+
+  /** The state in one sentence, on every page. */
+  state = $derived.by(() =>
+    stateOf({
+      trouble: this.trouble,
+      status: this.status,
+      jobs: this.jobs,
+      library: this.library ?? [],
+      config: this.config,
+      view: fileProgressFor,
+      eventsUp: eventsConnected(),
+      errors: this.errorFilms + (this.connection === 'live' ? this.failedRuns.length : 0),
+      failedRuns: this.failedRuns,
+      waiting: waitingFilms(this.library ?? [], this.errorPaths, null).length,
+      now: this.now,
+    }),
+  )
+
+  /** True when the server says it has nothing to list, and nothing that comes
+   * first in the specification's order of states says otherwise. */
+  noFilms = $derived(this.library !== null && this.state.kind === 'no-films')
 
   /** Changes with every conversion that is applied: its record, and then the
    * film's new size, which the server writes after the original was set
@@ -128,13 +168,20 @@ export class DashboardData {
       if (stopped) return
       timer = setTimeout(poll, document.hidden ? POLL_HIDDEN : this.busy ? POLL_ACTIVE : POLL_IDLE)
     }
-    const clock = setInterval(() => (this.now = Date.now()), 1000)
+    const clock = setInterval(() => {
+      this.now = Date.now()
+      this.eventsDownSince = eventsConnected() ? null : (this.eventsDownSince ?? this.now)
+    }, 1000)
+    this.eventsDownSince = eventsConnected() ? null : this.now
+    const settings = setInterval(() => void this.loadConfig(), CONFIG_MS)
+    void this.loadConfig()
     void poll()
     connectEvents()
     return () => {
       stopped = true
       clearTimeout(timer)
       clearInterval(clock)
+      clearInterval(settings)
     }
   }
 
@@ -161,6 +208,18 @@ export class DashboardData {
     // its backoff
     resetEvents()
     connectEvents()
+    void this.loadConfig()
+  }
+
+  /** A setting that cannot be read is left out of the sentences that name it;
+   * the Settings page says that it could not be loaded. */
+  private async loadConfig(): Promise<void> {
+    try {
+      this.config = await api.config()
+    } catch (error) {
+      console.warn(error)
+      this.config = null
+    }
   }
 
   private async refresh(): Promise<void> {

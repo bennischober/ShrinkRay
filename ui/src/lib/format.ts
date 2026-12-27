@@ -1,4 +1,4 @@
-import type { JobOutcome, Movie } from './api'
+import type { JobOutcome, LibraryPlan, Movie } from './api'
 
 const LOCALE = 'en-GB'
 
@@ -494,4 +494,25 @@ export function verdictWord(verdict: string): string {
  * it carries its own words. One job is "1 job", not "1 jobs". */
 export function queueLabel(count: number): string {
   return `${count} job${count === 1 ? '' : 's'} in the queue`
+}
+
+/** A stored timestamp in milliseconds; NaN when there is none, so that no
+ * comparison with it holds. */
+export const storedMs = (at: string | null | undefined): number =>
+  (at ? parseStored(at)?.getTime() : undefined) ?? Number.NaN
+
+/** Whether the last encode record says more about the file than its stored
+ * plan. A plan stays stored after what was done with it, and a later run can
+ * store it again without adding a record (issue #780). */
+export function recordStands(movie: Movie, plan: LibraryPlan): boolean {
+  const encode = movie.encode
+  if (!encode) return false
+  if (encode.outcome === 'skipped' || (encode.preset ?? '').startsWith('skipped')) {
+    if (!(storedMs(plan.created_at) > storedMs(encode.encoded_at))) return true
+    // a skip older than the reasons has none, as a plan to convert has none
+    if (plan.skipped_reason != null && plan.skipped_reason === encode.outcome_reason) return true
+    return encode.outcome_reason === 'output not smaller' && plan.crf === encode.crf
+  }
+  // a finished encode stands while the file is what it read or wrote
+  return encode.input_size === movie.size || encode.output_size === movie.size
 }

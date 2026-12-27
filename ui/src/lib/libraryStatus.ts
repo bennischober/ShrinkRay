@@ -8,8 +8,8 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type LibraryPlan, type Movie } from './api'
-import { absolute, bytes, crf, parseStored, reasonText, vmaf } from './format'
+import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
+import { absolute, bytes, crf, reasonText, recordStands, storedMs, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
 /** The one status a library row can carry. The keys are the Status
@@ -150,22 +150,6 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
   return { key: 'untouched', text: 'Not yet decided' }
 }
 
-/** Whether the last encode record says more about the file than its stored
- * plan. A plan stays stored after what was done with it, and a later run can
- * store it again without adding a record (issue #780). */
-function recordStands(movie: Movie, plan: LibraryPlan): boolean {
-  const encode = movie.encode
-  if (!encode) return false
-  if (encode.outcome === 'skipped' || (encode.preset ?? '').startsWith('skipped')) {
-    if (!(storedMs(plan.created_at) > storedMs(encode.encoded_at))) return true
-    // a skip older than the reasons has none, as a plan to convert has none
-    if (plan.skipped_reason != null && plan.skipped_reason === encode.outcome_reason) return true
-    return encode.outcome_reason === 'output not smaller' && plan.crf === encode.crf
-  }
-  // a finished encode stands while the file is what it read or wrote
-  return encode.input_size === movie.size || encode.output_size === movie.size
-}
-
 /** The glossary word for a status key: the title page's header badge and
  * any surface that shows the word beside the sentence (issue #635). */
 export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
@@ -215,9 +199,6 @@ export function tellsFailure(
   if (record?.outcome !== 'discarded' || open.kind !== 'not_used') return false
   return record.outcome_reason != null && open.error.includes(record.outcome_reason)
 }
-
-const storedMs = (at: string | null | undefined): number =>
-  (at ? parseStored(at)?.getTime() : undefined) ?? Number.NaN
 
 /** The failure part of a title's status context. The open failure comes
  * first: a run that is still going has no outcome list yet. */

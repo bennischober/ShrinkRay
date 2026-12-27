@@ -443,8 +443,8 @@ export interface Status {
   worker_error?: string | null
   /** true while the boot's interrupted-swap recovery walk holds the worker
    * and the watcher back; false once both have had their first start (issue
-   * #773). The current dashboard does not show it; the new one gets it with
-   * the Overview (issue #902) */
+   * #773). The current dashboard does not show it; the new one says
+   * "Starting" */
   starting?: boolean
   database: string
   /** the folders the server was started with */

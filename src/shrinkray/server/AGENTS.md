@@ -32,7 +32,7 @@ product-rule violation, not a feature.
   codec rule's skip, as `/api/movie` does (except for a file ShrinkRay made, for
   which `/api/movie` answers the search that led to it, see below). A plan stays stored after an encode
   in place, so an AV1 row has a plan beside its applied record: a reader lets
-  the record win (`recordStands` in `ui/src/lib/libraryStatus.ts`).
+  the record win (`recordStands` in `ui/src/lib/format.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
   seeding the latest progress per job on every connect, one `data:` frame per engine
   tick, a `: ping` every 15 s (`app.py`). Mailboxes are bounded
