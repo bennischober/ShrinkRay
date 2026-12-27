@@ -264,7 +264,7 @@ The stage is `event.stage`, and it counts only while `status.queue` holds that j
 | Testing: five fields, "Piece 4 of 5" | | nothing | **missing**: `event.sample` counts the pieces cut out of the film, not the ones tested; `event.probe.index` counts rounds, and how many there will be is not known |
 | Testing: time left | Less than an hour left | nothing | **missing** for the same reason |
 | Testing: sign of life | Last sign of progress a few seconds ago. | the browser's time of the last event | computed |
-| Testing: note | If the test saves less than 15%, the film is left alone. | `config.quality.min_saving_percent` | partly: the route always answers 15 ([#908](https://github.com/bennischober/ShrinkRay/issues/908)) |
+| Testing: note | If the test saves less than 15%, the film is left alone. | `config.quality.min_saving_percent` | sent |
 
 Until the test has a countable progress, the page shows no fields and says "Test 3" from `event.probe.index`, with the sign of life.
 
@@ -336,7 +336,7 @@ An error leaves the list when the server says it is settled. Nothing on the page
 | Sentence, no originals left | No originals are left, so the space saved is free. | no `/api/retained` row is `present`, also none that may be the only copy | computed |
 | Button | See the 182 originals (without originals: Originals) | as above | partly ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
 
-Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`) nothing is replaced and this story is wrong; that the server works that way is **missing** ([#810](https://github.com/bennischober/ShrinkRay/issues/810)), and the section is left out then.
+Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`, sent as `status.output_folder`) nothing is replaced and this story is wrong, and the section is left out then.
 
 #### How far the collection is
 
@@ -415,7 +415,7 @@ The reasons. The second sentence is shown on the film's page, followed by "The f
 | `too short` | It is too short | It is shorter than a minute and a half. |
 | `below min size` (not drawn) | It is smaller than the limit in your settings | ShrinkRay leaves films below that size alone. |
 
-The numbers in the reasons, here and in every other text of this file, stand for the values in force: 15 for `config.quality.min_saving_percent` (partly: the route always answers 15, [#908](https://github.com/bennischober/ShrinkRay/issues/908)) and 96 for the target the film was tested with, `movie.plan.target_vmaf`, or `config.quality.target_vmaf` without a plan. The limits for the resolution are sent. A reason was recorded with the settings of its day; after a change it can be older than the limit shown until ShrinkRay has looked at the film again.
+The numbers in the reasons, here and in every other text of this file, stand for the values in force: 15 for `config.quality.min_saving_percent` and 96 for the target the film was tested with, `movie.plan.target_vmaf`, or `config.quality.target_vmaf` without a plan. The limits for the resolution are sent. A reason was recorded with the settings of its day; after a change it can be older than the limit shown until ShrinkRay has looked at the film again.
 
 An unknown reason reads "Left alone." with the server's text under Technical details; it is never dropped.
 
@@ -529,11 +529,11 @@ A list that could not be loaded says "The list of originals could not be loaded.
 |---|---|---|---|
 | Pause | You pause and resume in the same place. The film being converted is finished first, then ShrinkRay waits until you resume. | | fixed text |
 | Quality: at least 96 out of 100 | This is meant to look the same as the original. A lower number gives smaller films that may look worse. | `config.quality.target_vmaf` | sent |
-| Smallest saving worth it: 15% | If a film would save less than this, ShrinkRay leaves it alone. | `config.quality.min_saving_percent` | partly: always 15, also when another value is in force ([#908](https://github.com/bennischober/ShrinkRay/issues/908)); not typed in `api.ts` |
+| Smallest saving worth it: 15% | If a film would save less than this, ShrinkRay leaves it alone. | `config.quality.min_saving_percent` | sent |
 | Your films are in /media | ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there. | `status.roots` (there can be several) | sent |
 | Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
 
-[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Same form, not drawn: the time window and the start of work after a restart (`config.app`, sent), the smallest file size (`config.eligibility.min_source_size_gb`, sent), and the output folder, the version, the data folder and the log's place (**missing**).
+[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Same form, not drawn: the time window and the start of work after a restart (`config.app`, sent), the smallest file size (`config.eligibility.min_source_size_gb`, sent), and the output folder (`status.output_folder`; empty means that films are replaced in place), the version (`status.version`) and the data folder (`status.data_folder`, as the server sees it: in a container, the path inside it). The log has no place to show: ShrinkRay writes no log file, it writes its log to its standard error, which in a container `docker logs shrinkray` prints.
 
 ### A link that leads nowhere
 

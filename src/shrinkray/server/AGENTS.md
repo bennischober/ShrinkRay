@@ -94,6 +94,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
   space; sent as `null` during a pause or outside the time window, which do not
   wake the watcher) and `in_container` (`true` or `null`, never `false`).
+- `/api/status` and `/api/snapshot` say what this server is and where it writes
+  from one read (`_setup_fields`, #924): `version`, `data_folder` (the
+  database's folder) and `output_folder` (the folder this start validated,
+  `JobQueue.output_folder`; `null` when conversions replace the film in place).
+  No log path is sent: the log goes to standard error only.
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
   this recency list; `/api/library` is category/name-ordered and must never be the
