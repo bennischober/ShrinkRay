@@ -161,6 +161,47 @@ describe('the page of one film', () => {
       expect(technical).toContain(line)
   })
 
+  const declined = 'could not stage the output next to the source: [Errno 13] Permission denied'
+  const open_failure = {
+    id: 1, path, error: 'HandBrake has exited', failed_at: null, kind: 'failed',
+    free_bytes: null, needed_bytes: null, path_empty: false, empty_now: null,
+  }
+  const technicalText = () => clean(document.querySelector('details')!.textContent!)
+
+  it('keeps the server’s reason for a version that was not used under Technical details', async () => {
+    const made = record({ outcome: 'discarded', outcome_reason: declined })
+    film = row({ encode: made, size: 27e9, codec: 'h264' })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [made] }
+    retained = []
+    await open()
+    expect(technicalText()).toContain(declined)
+    // an open failure has its own text, and the record's is not added to it
+    void unmount(app!)
+    document.body.innerHTML = ''
+    failures = [open_failure]
+    await open()
+    expect(technicalText()).toContain('HandBrake has exited')
+    expect(technicalText()).not.toContain(declined)
+  })
+
+  it('has a failure’s text while the film’s record cannot be loaded', async () => {
+    vi.mocked(api.movie).mockRejectedValue(new Error('API 500: movie'))
+    failures = [open_failure]
+    await open()
+    expect(technicalText()).toContain('HandBrake has exited')
+  })
+
+  it('isolates the whole name in the title of an error', async () => {
+    const name = '12 קופים (1995).mkv'
+    const at = `/media/${name}`
+    film = row({ path: at, encode: null })
+    failures = [{ ...open_failure, path: at }]
+    await open('#/next')
+    const title = document.querySelector('article h3')!
+    expect(clean(title.textContent!)).toBe(`Conversion failed: ${name}`)
+    expect([...title.querySelectorAll('bdi')].map((b) => b.textContent)).toEqual(['12 קופים'])
+  })
+
   it('disables the delete button and offers none for what may be the only copy', async () => {
     await open()
     expect(document.querySelector('button[aria-disabled="true"]')!.textContent).toMatch(/Delete original \(27\sGB\)/)

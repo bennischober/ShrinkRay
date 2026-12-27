@@ -275,7 +275,7 @@
   )
 
   const details = $derived(
-    movie && detail
+    movie
       ? technical(
           movie,
           detail,

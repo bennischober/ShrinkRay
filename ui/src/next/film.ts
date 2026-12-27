@@ -211,7 +211,7 @@ export interface Detail {
  * VMAF and internal reasons. */
 export function technical(
   movie: Movie,
-  detail: MovieDetail,
+  detail: MovieDetail | null,
   applied: EncodeRecord | undefined,
   skipReason: string | null | undefined,
   error: string | null,
@@ -222,7 +222,7 @@ export function technical(
     if (value !== null && value !== undefined && value !== '') rows.push({ label, value: String(value) })
   }
   if (applied) {
-    add('New format', applied.output_elsewhere ? 'AV1' : detail.file.codec?.toUpperCase())
+    add('New format', applied.output_elsewhere ? 'AV1' : detail?.file.codec?.toUpperCase())
     add(
       'Original',
       [
@@ -242,7 +242,9 @@ export function technical(
   }
   add('Skip reason', skipReason)
   add('Error', error)
-  const scanned = serverTime(detail.file.scanned_at)
+  // without an open failure nothing else holds why a version was not used
+  if (error === null && movie.encode?.outcome === 'discarded') add('Not used because', movie.encode.outcome_reason)
+  const scanned = serverTime(detail?.file.scanned_at)
   if (scanned !== null) add('Last looked at', clockTime(scanned, now))
   return rows
 }

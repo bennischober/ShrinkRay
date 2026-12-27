@@ -6,10 +6,14 @@
    * text side by side on a computer, label above text on a phone. */
   let {
     title,
+    name,
     answers,
     children,
   }: {
     title: string
+    /** a film's name behind the title: isolated on its own, so that a number it
+     * begins with stays with it as in the list (issue #817) */
+    name?: string
     answers: { label: string; text: string }[]
     children?: Snippet
   } = $props()
@@ -18,7 +22,7 @@
 <article>
   <h3>
     <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 20h20zM12 10v4M12 17v.01" /></svg>
-    <span><Bidi text={title} /></span>
+    <span><Bidi text={title} />{#if name}: <Bidi text={name} />{/if}</span>
   </h3>
   <dl>
     {#each answers as answer (answer.label)}

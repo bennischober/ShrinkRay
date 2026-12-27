@@ -17,6 +17,8 @@ export interface ErrorEntry {
   title: string
   /** the title without the film's name, for the film's own page */
   heading: string
+  /** the film's name, the rest of the title; a failed run has none */
+  name?: string
   answers: { label: string; text: string }[]
   extras: Extra[]
   /** the film "Show details" opens; null where there is no film page */
@@ -34,7 +36,7 @@ export interface ErrorInput {
   originals: RetainedFile[] | null
 }
 
-const titled = (heading: string, name: string) => ({ heading, title: `${heading}: ${name}` })
+const titled = (heading: string, name: string) => ({ heading, name, title: `${heading}: ${name}` })
 
 const RESTART = 'docker restart shrinkray'
 const AFTER_SPACE = 'Then restart ShrinkRay. It tries the film again; a film being converted starts over.'
