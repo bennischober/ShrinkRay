@@ -463,8 +463,7 @@ class JobQueue:
                     pending.append(job)
             if retired:
                 self._connection.commit()
-        for job in pending:
-            self._add_pending(job)
+        self._add_pending(pending, replace=True)
 
     def enqueue(self, job: Job) -> Job:
         """Adds a job to the queue and persists it.
@@ -482,28 +481,38 @@ class JobQueue:
             )
             self._connection.commit()
         job.id = int(cursor.lastrowid or 0)
-        self._add_pending(job)
+        self._add_pending([job])
         self._wake.set()
         return job
 
-    def _add_pending(self, job: Job) -> None:
-        """Appends a queued job; a watcher job gets its file's version."""
-        found: list[tuple[str, tuple[int, int] | None]] = []
-        if "watcher" in job.payload:
-            for path in payload_paths(job.payload):
+    def _add_pending(self, added: list[Job], *, replace: bool = False) -> None:
+        """Appends queued jobs; a watcher job gets its file's version.
+
+        Args:
+            added (list[Job]): The jobs, in queue order.
+            replace (bool): True when they are the whole queue, read anew.
+        """
+        found: list[tuple[Job, list[tuple[str, tuple[int, int] | None]]]] = []
+        for job in added:
+            contents: list[tuple[str, tuple[int, int] | None]] = []
+            for path in payload_paths(job.payload) if "watcher" in job.payload else []:
                 try:
                     stat = path.stat()
-                    found.append((str(path), (stat.st_mtime_ns, stat.st_size)))
+                    contents.append((str(path), (stat.st_mtime_ns, stat.st_size)))
                 except OSError:
-                    found.append((str(path), None))
+                    contents.append((str(path), None))
+            found.append((job, contents))
         with self._lock:
-            for name, content in found:
-                job.version, queued = self._watched_files.get(name, (0, content))
-                # one still waiting takes the new content along, so it is no more
-                if content != queued and all(name != n for n, _ in self._watched_waiting()):
-                    job.version += 1
-                self._watched_files[name] = (job.version, content)
-            self._pending.append(job)
+            if replace:
+                self._pending = []
+            for job, contents in found:
+                for name, content in contents:
+                    job.version, queued = self._watched_files.get(name, (0, content))
+                    # one still waiting takes the new content along: it is no more
+                    if content != queued and all(name != n for n, _ in self._watched_waiting()):
+                        job.version += 1
+                    self._watched_files[name] = (job.version, content)
+                self._pending.append(job)
 
     def at_file(self, job: Job, done: int, total: int) -> None:
         """Notes which file of its list the running folder job has reached.
