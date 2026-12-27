@@ -277,6 +277,32 @@ describe('the Originals page', () => {
     expect(scrollTo).toHaveBeenCalledWith(0, 500)
   })
 
+  it('shows each original’s folder, and names it where rows would read the same', async () => {
+    const at = (path: string) =>
+      original('x', { source_path: path, retained_path: `${path}.shrinkray-original` })
+    retained.mockResolvedValue([
+      at('/media/A/title_t00.mkv'),
+      at('/media/B/title_t00.mkv'),
+      at('D:\\Films\\Other.mkv'),
+    ])
+    await open()
+    expect(rows().map((li) => li.querySelector('.folder')!.textContent)).toEqual([
+      'In /media/A',
+      'In /media/B',
+      'In D:\\Films',
+    ])
+    expect(buttons(/^Delete$/).map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Delete the original of title_t00.mkv in /media/A',
+      'Delete the original of title_t00.mkv in /media/B',
+      'Delete the original of Other.mkv',
+    ])
+    expect(buttons(/^Copy path$/).map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Copy path of the original of title_t00.mkv in /media/A',
+      'Copy path of the original of title_t00.mkv in /media/B',
+      'Copy path of the original of Other.mkv',
+    ])
+  })
+
   it('orders the biggest first, or the oldest first', async () => {
     retained.mockResolvedValue([
       original('Small old', { size_before: 1e9, created_at: '2026-11-01 10:00:00' }),

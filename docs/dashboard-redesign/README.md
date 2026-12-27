@@ -42,6 +42,7 @@ The mockup was drawn before the code was checked against it. These points were f
 | A time left for the whole library ("Roughly 10 months left", "About 7 weeks: Every film looked at") | Left out. | How many of the waiting films will be converted or left alone is not known, a film takes seconds or most of a day accordingly, and pauses and the time window count into any past pace. |
 | The restore command puts paths in double quotes | Single quotes, with `'` written as `'\''` | A name with `$`, a backtick or `"` would otherwise run or break in the operator's shell. |
 | "No films found" / "The folder /media is empty" (`NoFilmsPhone`) | "No films listed" / "It looked through /media and has no film in its list." | The server only knows its list. A film the watcher skips is not in it ([#936](https://github.com/bennischober/ShrinkRay/issues/936)), and a watcher that did not start has not looked. |
+| Rows with name and second half only (Originals) | each row also names the folder of its film | Films in different folders can have the same file name, and their originals would read the same ([#809](https://github.com/bennischober/ShrinkRay/issues/809) asks for the folder). |
 | "Each one belongs to a film that already has a smaller version" (Originals) | "ShrinkRay kept each one when it put a smaller version in its place", and a group of its own for originals that may be the only copy | Somebody can delete or move the smaller version afterwards. The original is then the last copy, and the page must not advise deleting it. |
 | The hint about another container name stands only on Settings | On every page that shows a command, once, under the first one | `docs/docker.md` names the container `shrinkray`, the README `shrinkray-app`, and Compose makes its own name. |
 
@@ -522,7 +523,7 @@ A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not 
 While the list is loading the page says "Loading the list." under the `h1` "Originals". Without contact with the server it shows no list and says "The originals show once there is contact with the server."
 
 
-Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why).
+Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, the folder as "In /media/Little Bridge (1983)", "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why). Where two listed originals have the same name, their "Delete" and "Copy path" are read out with the whole file name and the folder ("Delete the original of title_t00.mkv in /media/A"). The rows are not grouped by folder: they stand in the chosen order.
 
 | Shown | Source (`/api/retained`) | State |
 |---|---|---|
@@ -530,6 +531,7 @@ Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second 
 | Is the new version there | `new_version` | sent; another file of exactly the same size is not noticed |
 | Would free | the sum of `size_before` over the rows with `present`, without those that may be the only copy | computed |
 | Name | the last part of `source_path` | computed |
+| Folder | what stands before the last part of `source_path` | computed |
 | Size, new version, day | `size_before`, `size_after`, `created_at` | sent |
 | Quality | the film's `library[].encode.vmaf`, by `source_path` | computed; left out when the film has no conversion on record |
 | Path to copy | `retained_path` | sent |

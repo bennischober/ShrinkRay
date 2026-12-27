@@ -3,7 +3,7 @@
   import type { Movie, RetainedFile } from '../../lib/api'
   import { POLL_IDLE } from '../../lib/connection'
   import type { DashboardData } from '../data.svelte'
-  import { fileName, splitName } from '../names'
+  import { fileName, folderName, splitName } from '../names'
   import { PAGE_SIZE } from '../navigation.svelte'
   import type { Order, Originals } from '../originals.svelte'
   import Command from '../parts/Command.svelte'
@@ -74,6 +74,18 @@
     return [...there.filter(onlyCopy), ...there.filter((row) => !onlyCopy(row))]
   })
   const firstRows = $derived(rows.slice(0, shown))
+
+  /** The headings that more than one listed row has: a button of such a row
+   * is read out with the whole name and the folder. */
+  const shared = $derived.by(() => {
+    const seen = new Set<string>()
+    const twice = new Set<string>()
+    for (const row of rows) {
+      const { head } = splitName(fileName(row.source_path))
+      ;(seen.has(head) ? twice : seen).add(head)
+    }
+    return twice
+  })
   const groups = $derived.by(() => {
     const first = firstRows.filter(onlyCopy)
     const rest = firstRows.filter((row) => !onlyCopy(row))
@@ -185,22 +197,25 @@
         {#each group.rows as row (row.retained_path)}
           {@const name = fileName(row.source_path)}
           {@const parts = splitName(name)}
+          {@const folder = folderName(row.source_path)}
+          {@const spoken = shared.has(parts.head) ? `${name} in ${folder}` : parts.head}
           {@const command = onlyCopy(row) && row.present && row.new_version !== 'other' ? restore(row) : null}
           <li>
             <div class="text" title={name}>
               <span class="head" dir="auto">{parts.head}</span>
               {#if parts.tail}<span class="tail" dir="auto">{parts.tail}</span>{/if}
+              <span class="folder" dir="auto">In {folder}</span>
               <span class="info">{row.present && !onlyCopy(row) ? newVersion(row) : warning(row)}</span>
             </div>
             <span class="size">{fileSize(row.size_before)}</span>
             <div class="actions">
-              <CopyPath path={row.retained_path} name={parts.head} />
+              <CopyPath path={row.retained_path} name={spoken} />
               {#if row.present && !onlyCopy(row)}
                 <button
                   type="button"
                   class="button"
                   aria-disabled="true"
-                  aria-label="Delete the original of {parts.head}"
+                  aria-label="Delete the original of {spoken}"
                   aria-describedby="delete-why">Delete</button>
               {/if}
             </div>
@@ -264,6 +279,12 @@
   }
   .head { font-weight: 600; }
   .tail { font-size: 15px; color: var(--mut); }
+  .folder {
+    font-size: 15px;
+    color: var(--mut);
+    overflow-wrap: anywhere; /* its end tells two folders apart: not cut off */
+    white-space: pre-wrap;
+  }
   .info { font-size: 16px; }
   .size { align-self: start; font-weight: 600; }
   .actions {
