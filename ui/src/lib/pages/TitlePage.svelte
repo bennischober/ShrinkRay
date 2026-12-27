@@ -53,6 +53,7 @@
     targetVmaf,
     allJobs,
     failures = [],
+    moreFailures = false,
     runningProgress = null,
     stale = false,
     revealAvailable = false,
@@ -67,6 +68,8 @@
     allJobs: Job[]
     /** the open failures the server names (`Snapshot.failures.newest`) */
     failures?: readonly FileFailure[]
+    /** the server has more open failures than it names */
+    moreFailures?: boolean
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
     stale?: boolean
@@ -103,7 +106,7 @@
   // the header's status: the SAME derivation the Library's Status column
   // reads (one source, so the two surfaces cannot disagree), with the
   // live WorkProgress summary taking over while the file is in work
-  const jobCtx = $derived(jobStatusContexts(allJobs, failures))
+  const jobCtx = $derived(jobStatusContexts(allJobs, failures, moreFailures))
   const status = $derived(
     libraryStatus(movie, {
       runningHere: isRunning,

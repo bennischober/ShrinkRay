@@ -1998,11 +1998,10 @@ def execute_encode(
     first = payload_paths(payload)
     stale = _stale_output_folder(output_dir, queue)
     if stale is not None:
+        # no `path`: a payload target can be a folder, and nothing was decided
+        # about any file
         return {
-            "outcomes": [
-                {"movie": str(path), "path": str(path), "state": "skipped", "error": stale}
-                for path in first
-            ]
+            "outcomes": [{"movie": str(path), "state": "skipped", "error": stale} for path in first]
             or [{"movie": "*", "state": "skipped", "error": stale}],
             "cancelled": False,
         }

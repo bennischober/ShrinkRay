@@ -65,6 +65,8 @@ function renderLibrary(
   opts: {
     movies?: Movie[]
     jobs?: Job[]
+    /** the server has more open failures than it names */
+    moreFailures?: boolean
     libraryHash?: string
     runningProgress?: FileProgressView | null
     onopenmovie?: (m: Movie) => void
@@ -74,6 +76,7 @@ function renderLibrary(
   return render(LibraryPage, {
     movies: opts.movies ?? [movie(), movie({ path: '/m/b.mkv', name: 'b.mkv' })],
     jobs: opts.jobs ?? [],
+    moreFailures: opts.moreFailures ?? false,
     targetVmaf: 96,
     libraryHash: opts.libraryHash ?? '#/library',
     runningProgress: opts.runningProgress ?? null,
@@ -104,10 +107,37 @@ describe('LibraryPage', () => {
           },
         },
       ],
+      moreFailures: true,
     })
     const [, first, second] = screen.getAllByRole('row')
     expect(within(first).queryByText(/^Failed/)).toBeNull()
     expect(within(second).getByText(/^Failed/)).toBeTruthy()
+  })
+
+  it('leaves a job failure the server no longer lists as open (issue #801)', () => {
+    // `shrinkray encode` settled it: that writes no job row
+    renderLibrary({ movies: [movie({ encode: encode() })], jobs: [failedJob('a.mkv')] })
+    expect(screen.queryByText(/^Failed/)).toBeNull()
+    expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
+  })
+
+  it('leaves a job failure that a later encode record follows (issue #801)', () => {
+    renderLibrary({
+      movies: [movie({ encode: encode({ encoded_at: '2026-11-27 12:00:00' }) })],
+      jobs: [{ ...failedJob('a.mkv'), finished_at: '2026-11-27 11:00:00' }],
+      moreFailures: true,
+    })
+    expect(screen.queryByText(/^Failed/)).toBeNull()
+  })
+
+  it('keeps a failure through a run that was stopped before the file (issue #801)', () => {
+    const stopped: Job = {
+      ...failedJob('a.mkv'),
+      id: 2,
+      result: { outcomes: [{ movie: 'a.mkv', path: '/m/a.mkv', state: 'cancelled' }] },
+    }
+    renderLibrary({ movies: [movie()], jobs: [stopped, failedJob('a.mkv')], moreFailures: true })
+    expect(screen.getByText(/^Failed/)).toBeTruthy()
   })
 
   it('reads an open failure before the run that found it has ended (issue #800)', () => {
@@ -240,6 +270,7 @@ describe('LibraryPage', () => {
         movie({ path: '/m/five.mkv', name: 'five', size: GIB }),
       ],
       jobs: [failedJob('five')],
+      moreFailures: true,
     })
     const totals = container.querySelector('.totals') as HTMLElement
     expect(totals.textContent).toContain('5')
@@ -352,6 +383,7 @@ describe('LibraryPage', () => {
           error: null,
         },
       ],
+      moreFailures: true,
     })
     expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
     expect(screen.queryByText(/^Failed/)).toBeNull()
