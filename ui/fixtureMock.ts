@@ -150,6 +150,17 @@ function movieDetail(
   }
 }
 
+/** The library rows as the server sends them: each with the part of the title's
+ * stored plan the list routes carry (issue #802). */
+function withPlans(library: Fixture['library'], plans: Fixture['plans']) {
+  return library.map((movie) => {
+    const plan = plans[movie.path]
+    if (!plan) return { ...movie, plan: null }
+    const { probe_encoder_preset: _preset, probes: _probes, estimate_note: _note, ...listed } = plan
+    return { ...movie, plan: listed }
+  })
+}
+
 /** Scenarios that answer a status code instead of fixture data (issue #628):
  * `offline` is the app still starting (503 on every route), `locked` the
  * missing or refused token (401). The status code IS the scenario; the app
@@ -378,7 +389,7 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
                 : jobsWindow(fixture.jobs, Number(url.searchParams.get('jobs_limit') ?? 100)),
               failures: sent.has(jobsTag) ? null : fixture.failures,
               jobs_etag: jobsTag,
-              library: sent.has(libraryTag) ? null : library,
+              library: sent.has(libraryTag) ? null : withPlans(library, fixture.plans),
               library_etag: libraryTag,
             }),
           )
@@ -435,7 +446,11 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
           res.end(JSON.stringify(jobsWindow(fixture.jobs, Number(url.searchParams.get('limit') ?? 50))))
           return
         }
-        res.end(JSON.stringify(url.pathname === '/api/library' ? library : fixture[key]))
+        res.end(
+          JSON.stringify(
+            url.pathname === '/api/library' ? withPlans(library, fixture.plans) : fixture[key],
+          ),
+        )
       })
     },
   }

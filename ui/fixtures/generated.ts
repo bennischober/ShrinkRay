@@ -1,4 +1,7 @@
 import type { FileFailure, Job, JobKind, JobState, Movie, MoviePlan } from '../src/lib/api.js'
+
+/** A library row without its plan: the mock puts the stored plan into it. */
+type Row = Omit<Movie, 'plan'>
 import type { Fixture } from '../src/lib/fixtures.js'
 import crfSearches from './crf-searches.json' with { type: 'json' }
 import serverShape from './server-shape.json' with { type: 'json' }
@@ -189,7 +192,7 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
   }
 }
 
-function movie(index: number, finished: number, nasty: boolean): Movie {
+function movie(index: number, finished: number, nasty: boolean): Row {
   const genre = GENRES[index % GENRES.length]
   const name = nasty
     ? `Titel ${index} — 東京 · فيلم · 🎬 · ${'x'.repeat(index % 120)}`
@@ -217,7 +220,7 @@ function movie(index: number, finished: number, nasty: boolean): Movie {
 const fileName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 
 /** The result a plan job leaves for its one title. */
-function planResult(index: number, file: Movie, hdr: boolean): Record<string, unknown> {
+function planResult(index: number, file: Row, hdr: boolean): Record<string, unknown> {
   const { input_size, output_size } = sizes(index)
   const entry = hdr
     ? { state: 'skip', crf: null, vmaf: null, estimated_size: 0, saved_percent: 0, reason: 'hdr not supported' }
@@ -232,7 +235,7 @@ function planResult(index: number, file: Movie, hdr: boolean): Record<string, un
 }
 
 /** The result an encode job leaves for its one title. */
-function encodeResult(index: number, finished: number, file: Movie): Record<string, unknown> {
+function encodeResult(index: number, finished: number, file: Row): Record<string, unknown> {
   const { input_size, output_size } = sizes(index)
   const measured = { input_size, crf: file.encode?.crf ?? SEARCH.crf, vmaf: file.encode?.vmaf ?? SEARCH.vmaf }
   const entries: Partial<Record<TitleState, Record<string, unknown>>> = {
@@ -279,7 +282,7 @@ function job(id: number, kind: JobKind, state: JobState, payload: Job['payload']
 /** The job that brought a finished title to its state: the watcher's, or a plan
  * someone asked for (the watcher submits encodes only). The job ids grow with
  * time, like the server's. */
-function finishedJob(index: number, finished: number, file: Movie): Job {
+function finishedJob(index: number, finished: number, file: Row): Job {
   const state = stateOf(index, finished)
   const planned = state === 'planned' || state === 'planned-hdr'
   const ended = endedMinutesAgo(index, finished)
@@ -306,7 +309,7 @@ function finishedJob(index: number, finished: number, file: Movie): Job {
 /** The stage rows a finished job wrote for its title, one per stage it reached:
  * a gate ends the work after the decision, a plan or a search without a gain
  * before the encode. The last one ends with the job. */
-function finishedStages(firstId: number, index: number, finished: number, file: Movie): Job[] {
+function finishedStages(firstId: number, index: number, finished: number, file: Row): Job[] {
   const state = stateOf(index, finished)
   // recognized before the first stage
   if (state === 'encoded' && encodedEarlier(index)) return []
@@ -405,7 +408,7 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
 
 /** The live jobs in the order the server made them: the folder job, the queue
  * behind it, and the stage rows of the file it has in work (#602). */
-function liveJobs(firstId: number, files: readonly Movie[]): Job[] {
+function liveJobs(firstId: number, files: readonly Row[]): Job[] {
   const stagePayload = { paths: [files[0].path], pipeline: 'encode' }
   const ends = [RUN_MINUTES - 1, SEARCHED_MINUTES]
   return [
@@ -459,7 +462,7 @@ function encodeProgress(percent: number, length: string): Record<string, number>
 
 /** The running file's progress events so far, as the server sends them (merged):
  * of a probe each piece at work and its result, of the encode only the newest. */
-function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePlan): unknown[] {
+function progressEvents(jobId: number, file: Row, total: number, plan: MoviePlan): unknown[] {
   const steps = ['decision', 'bars', 'samples', 'crf-search', 'encode']
   const stageRows: Record<string, number> = { decision: 1, encode: 3 }
   const event = (stage: string, detail: Record<string, unknown> = {}, row = stageRows[stage] ?? 2) => ({

@@ -8,7 +8,7 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
+import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type LibraryPlan, type Movie } from './api'
 import { absolute, bytes, crf, parseStored, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -73,8 +73,10 @@ export interface LibraryStatusContext {
  *    names, also a failure that the job trail recorded for this title and
  *    that nothing newer in it has settled (a failed-then-encoded title reads
  *    its real state, issue #752 round 1);
- * 6. a stored plan that is not stale — a stale plan's prediction no longer
- *    holds (the file's mtime moved), so it reads as undecided;
+ * 6. a stored plan that is not stale, unless the encode record says more
+ *    about the file (`recordStands`) — a stale plan's prediction no longer
+ *    holds (the file's mtime or size moved, or a conversion replaced it
+ *    since the last scan);
  * 7. the encode record itself (a skip, or an applied encode);
  * 8. nothing — "Not yet decided".
  */
@@ -109,15 +111,18 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     return { key: 'failed', text: `Failed — ${reasonText(ctx.failedReason)}` }
   }
   const plan = movie.plan
-  if (plan && !plan.stale) {
+  if (plan && !plan.stale && !recordStands(movie, plan)) {
     if (plan.skipped_reason) {
       return { key: 'skipped', text: `Planned — skipped: ${reasonText(plan.skipped_reason)}` }
     }
+    // the plan's estimated size is the output's, not the saving
+    const saving =
+      plan.estimated_size != null && movie.size != null ? movie.size - plan.estimated_size : null
     return {
       key: 'planned',
       text:
-        plan.estimated_size != null
-          ? `Planned — ≈${bytes(plan.estimated_size)} saving at CRF ${crf(plan.crf)}`
+        saving != null && saving > 0
+          ? `Planned — ≈${bytes(saving)} saving at CRF ${crf(plan.crf)}`
           : `Planned — at CRF ${crf(plan.crf)}`,
       detail: plan.achieved_vmaf != null ? `measured VMAF ${vmaf(plan.achieved_vmaf)}` : undefined,
     }
@@ -142,6 +147,22 @@ export function libraryStatus(movie: Movie, ctx: LibraryStatusContext = {}): Lib
     }
   }
   return { key: 'untouched', text: 'Not yet decided' }
+}
+
+/** Whether the last encode record says more about the file than its stored
+ * plan. A plan stays stored after what was done with it, and a later run can
+ * store it again without adding a record (issue #780). */
+function recordStands(movie: Movie, plan: LibraryPlan): boolean {
+  const encode = movie.encode
+  if (!encode) return false
+  if (encode.outcome === 'skipped' || (encode.preset ?? '').startsWith('skipped')) {
+    if (!(storedMs(plan.created_at) > storedMs(encode.encoded_at))) return true
+    // a skip older than the reasons has none, as a plan to convert has none
+    if (plan.skipped_reason != null && plan.skipped_reason === encode.outcome_reason) return true
+    return encode.outcome_reason === 'output not smaller' && plan.crf === encode.crf
+  }
+  // a finished encode stands while the file is what it read or wrote
+  return encode.input_size === movie.size || encode.output_size === movie.size
 }
 
 /** The glossary word for a status key: the title page's header badge and

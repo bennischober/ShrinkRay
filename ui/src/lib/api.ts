@@ -300,7 +300,7 @@ export interface EncodeRecord extends EncodeInfo {
 }
 
 export interface MovieDetail {
-  file: Omit<Movie, 'encode' | 'reclaimed_bytes'> & {
+  file: Omit<Movie, 'encode' | 'reclaimed_bytes' | 'plan'> & {
     generation?: number
     /** the file row's scan timestamp (the title page's Scanned entry;
      * first seen / last scanned as separate fields do not exist yet) */
@@ -313,8 +313,9 @@ export interface MovieDetail {
   plan?: MoviePlan | null
 }
 
-/** One stored plan decision (GET /api/movie `plan` key). */
-export interface MoviePlan {
+/** One stored plan decision, as a library row carries it (GET /api/snapshot
+ * and /api/library). */
+export interface LibraryPlan {
   crf: number | null
   achieved_vmaf: number | null
   skipped_reason: string | null
@@ -322,10 +323,16 @@ export interface MoviePlan {
   created_at: string | null
   encoder: string | null
   encoder_preset: string | null
+  target_vmaf: number | null
+  /** the scanned file is not the one the plan was probed on */
+  stale: boolean
+}
+
+/** The plan of one title (GET /api/movie `plan` key): `stale` there is read
+ * from the file on disk. */
+export interface MoviePlan extends LibraryPlan {
   /** the plan was probed at this preset (a measurement setting, issue #22) */
   probe_encoder_preset?: string | null
-  target_vmaf: number | null
-  stale: boolean
   /** the persisted CRF -> VMAF trail (issue #631): one entry per probe the
    * search measured, in stored order. The search does not compute a predicted
    * size per probe, so the pairs carry only crf/vmaf (the plan's estimated_size
@@ -363,11 +370,9 @@ export interface Movie {
    * timeline Scanned entry reads it. */
   scanned_at?: string | null
   encode: EncodeInfo | null
-  /** The stored plan per title (issue #634): the Library's Status column
-   * reads it ("Planned — ~x GB saving at CRF y"); `stale` = the file's
-   * mtime moved since the plan was probed. Null when the title has no
-   * plan. Absent from payloads older than the field. */
-  plan?: MoviePlan | null
+  /** The stored plan per title (issue #634), which the status of a title
+   * reads. Null when the title has no plan. */
+  plan: LibraryPlan | null
 }
 
 export interface RetainedFile {
