@@ -2143,9 +2143,10 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "achieved_vmaf": row["achieved_vmaf"],
         "skipped_reason": None,
         "estimated_size": None,
-        # when the reused plan was measured; a search inside the encode's own
-        # run left no time of its own
-        "created_at": row["plan_created_at"],
+        # when the reused plan was measured. An encode call that had no stored
+        # plan to reuse kept no time for its search: the record's own time then
+        # places it at the conversion (no time would sort it as the oldest)
+        "created_at": row["plan_created_at"] or row["encoded_at"],
         "encoder": row["encoder"],
         "encoder_preset": row["probe_encoder_preset"],
         "probe_encoder_preset": row["probe_encoder_preset"],

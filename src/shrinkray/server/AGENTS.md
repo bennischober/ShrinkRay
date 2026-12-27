@@ -110,7 +110,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   encode's record, not from what the path holds now (#804): `file.generation`
   counts the encodes of the content (0 for any other file), `plan` is the search
   that led to it (`_plan_of_encode`: no estimate, stale when the file on disk
-  is no longer the output's size) instead of the
+  is no longer the output's size, `created_at` falls back to the record's
+  `encoded_at` where the search kept no time of its own) instead of the
   output's "already AV1" verdict, and every skip row recorded after that encode
   (a gate's verdict on the output, whichever gate) is left out of `history`. History rows carry `source_codec`, `source_resolution`,
   `target_vmaf` and `black_bars` (`[top, bottom, left, right]`, zeros for none);

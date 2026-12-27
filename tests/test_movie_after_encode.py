@@ -178,6 +178,13 @@ class TestTheMovieAfterItsConversion(unittest.TestCase):
         self.assertIsNone(plan["estimated_size"])
         self.assertFalse(plan["stale"])
 
+    def test_a_search_without_a_time_of_its_own_stands_with_the_conversion(self) -> None:
+        # the stubbed encode reused no stored plan, so no plan time is recorded
+        self._convert()
+        movie = self._movie()
+        self.assertIsNotNone(movie["history"][0]["encoded_at"])
+        self.assertEqual(movie["plan"]["created_at"], movie["history"][0]["encoded_at"])
+
     def test_an_unscanned_change_of_the_file_makes_the_search_stale(self) -> None:
         self._convert()
         self.movie.write_bytes(b"z" * 32)

@@ -321,8 +321,9 @@ export interface MovieDetail {
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's
    * mtime/size changed since the plan was probed. For a file ShrinkRay made,
-   * the search that led to it (issue #804): no estimate, and `stale` = the
-   * file on disk is no longer that conversion's output. */
+   * the search that led to it (issue #804): no estimate, `stale` = the
+   * file on disk is no longer that conversion's output, and `created_at` is
+   * the conversion record's time where the search kept none of its own. */
   plan?: MoviePlan | null
 }
 
