@@ -797,6 +797,13 @@ def _record_encodes(
                 quality_progress = _quality_progress_callback(progress, progress_task)
                 for i, movie in enumerate(movies, 1):
                     with file_scope(i, len(movies)):
+                        if not db.is_storable_path(movie):
+                            log_error(f"Encoding {db.unstorable_message(movie)}")
+                            failed_count += 1
+                            size = counted_size(movie)
+                            bytes_before += size
+                            bytes_after += size
+                            continue
                         if layout is not None:
                             clear_interrupted(connection, output_dir, layout, movie)
                         if str(movie) in encoded_paths:
@@ -1348,6 +1355,18 @@ def plan(
             # plan) is honoured here: plan_quality's crop pass would not see it
             if cancel.is_set():
                 raise _EncodeCancelled("cancelled by user")
+            if not db.is_storable_path(movie):
+                table.add_row(
+                    Text(db.escaped_text(movie.name)),
+                    "[red]error[/red]",
+                    "",
+                    "",
+                    "",
+                    "",
+                    Text(db.UNSTORABLE_REASON),
+                )
+                errors += 1
+                continue
             # the stability witness, the same one encode asks (issues #437,
             # #479, #587): a prediction made from a torn file is not a
             # prediction, and a stored plan row under a stalled download's

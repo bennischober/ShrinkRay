@@ -882,11 +882,15 @@ def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row 
         path (Path): The movie file path.
 
     Returns:
-        sqlite3.Row | None: The row, or None if not stored.
+        sqlite3.Row | None: The row, or None if not stored (including a name
+            sqlite cannot hold).
     """
+    stored = _storable(str(path))
+    if stored is None:
+        return None
     return cast(
         "sqlite3.Row | None",
-        connection.execute("SELECT * FROM files WHERE path = ?", (str(path),)).fetchone(),
+        connection.execute("SELECT * FROM files WHERE path = ?", (stored,)).fetchone(),
     )
 
 
@@ -1124,13 +1128,16 @@ def get_valid_plan(
     """
     if not path.is_file():
         return None
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return None
     row = connection.execute(
         """
         SELECT p.*, f.mtime AS files_mtime, f.size AS files_size
         FROM plans p JOIN files f ON f.id = p.file_id
         WHERE f.path = ?
         """,
-        (str(path.resolve()),),
+        (stored,),
     ).fetchone()
     if row is None:
         return None
@@ -1178,7 +1185,10 @@ def save_crop_summary(
         limit (int): The cropdetect threshold the summary was measured with
             (issue #637: part of the row's identity).
     """
-    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(movie),)).fetchone()
+    stored = _storable(str(movie))
+    if stored is None:
+        return
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (stored,)).fetchone()
     if row is None:
         # never scanned: the summary has no file to hang on (the scan owns
         # the file rows); compute-uncached callers lose the cache this run
@@ -1229,6 +1239,9 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
     """
     if not movie.is_file():
         return None
+    stored = _storable(str(movie))
+    if stored is None:
+        return None
     stat = movie.stat()
     row = connection.execute(
         """
@@ -1237,7 +1250,7 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
         FROM crops c JOIN files f ON f.id = c.file_id
         WHERE f.path = ? AND c.detect_limit = ?
         """,
-        (str(movie), limit),
+        (stored, limit),
     ).fetchone()
     if row is None:
         return None
@@ -1284,6 +1297,61 @@ def _storable(path: str) -> str | None:
     except UnicodeEncodeError:
         return None
     return path
+
+
+# what a run reports for a file whose path sqlite cannot hold; the console
+# cannot write the odd bytes either, so such a file is left alone everywhere
+UNSTORABLE_REASON = "the path is not valid UTF-8, so it cannot be handled"
+
+
+def escaped_text(value: str) -> str:
+    """Text with characters outside UTF-8 written as backslash escapes.
+
+    Args:
+        value (str): The text, which may carry lone surrogates.
+
+    Returns:
+        str: ASCII-safe text for a message or a table cell.
+    """
+    return value.encode("utf-8", "backslashreplace").decode()
+
+
+def _bad_path(path: Path) -> Path | None:
+    """The path the database cannot hold: the file itself or what it resolves to.
+
+    A link is stored under its target (the scan resolves links), so a valid link
+    name can still name a target that sqlite cannot hold.
+    """
+    if _storable(str(path)) is None:
+        return path
+    real = Path(os.path.realpath(path))
+    return real if _storable(str(real)) is None else None
+
+
+def is_storable_path(path: Path | str) -> bool:
+    """Whether the database can hold this path: sqlite text is valid UTF-8.
+
+    Args:
+        path (Path | str): A file or folder path.
+
+    Returns:
+        bool: True when the path, and the file it resolves to, encodes as
+            UTF-8 text.
+    """
+    return _bad_path(Path(path)) is None
+
+
+def unstorable_message(path: Path) -> str:
+    """What a run reports for a file whose path sqlite cannot hold.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str: The message, naming the path with its odd bytes escaped.
+    """
+    bad = _bad_path(path) or path
+    return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"
 
 
 # what a failure is, as the dashboard words it (issue #923): too little disk
@@ -1851,13 +1919,16 @@ def latest_ancestry(
     Returns:
         sqlite3.Row | None: The latest ancestry row, or None.
     """
+    stored = _storable(output_file)
+    if stored is None:
+        return None
     row = connection.execute(
         """
         SELECT * FROM encodes
         WHERE output_file = ? AND output_size = ? AND outcome = 'applied'
         ORDER BY id DESC LIMIT 1
         """,
-        (output_file, size),
+        (stored, size),
     ).fetchone()
     return cast("sqlite3.Row | None", row)
 

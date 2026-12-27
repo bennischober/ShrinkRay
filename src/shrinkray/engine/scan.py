@@ -821,6 +821,18 @@ def scan_movies(
     error_messages: list[str | None] = [None] * len(movies)
     results: list[dict | None] = [None] * len(movies)
 
+    def scan_one(filename: Path) -> tuple[dict | None, str | None]:
+        """Probes one file, or reports the name sqlite and the console cannot hold."""
+        if not db.is_storable_path(filename):
+            return None, db.unstorable_message(filename)
+        return process_movie(
+            filename,
+            root,
+            config,
+            compute_hash=compute_hash,
+            db_file=db_file,
+        )
+
     # cache lookup => which files can be taken from the database?
     cached: dict[str, object] = {}
     if connection is not None and not rescan:
@@ -860,13 +872,7 @@ def scan_movies(
             for index, filename in enumerate(movies):
                 if results[index] is not None:
                     continue
-                results[index], error_messages[index] = process_movie(
-                    filename,
-                    root,
-                    config,
-                    compute_hash=compute_hash,
-                    db_file=db_file,
-                )
+                results[index], error_messages[index] = scan_one(filename)
                 if on_movie is not None:
                     on_movie(index, results[index], error_messages[index])
                 progress.advance(task)
@@ -875,14 +881,7 @@ def scan_movies(
                 workers = min(8, resources.cpu_count())
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
-                    executor.submit(
-                        process_movie,
-                        filename,
-                        root,
-                        config,
-                        compute_hash=compute_hash,
-                        db_file=db_file,
-                    ): index
+                    executor.submit(scan_one, filename): index
                     for index, filename in enumerate(movies)
                     if results[index] is None
                 }
