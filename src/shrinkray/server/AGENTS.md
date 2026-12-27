@@ -103,6 +103,15 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
   title page renders that trail.
+- For a file ShrinkRay made (`db.latest_ancestry`), `/api/movie` answers from the
+  encode's record, not from what the path holds now (#804): `file.generation`
+  counts the encodes of the content (0 for any other file), `plan` is the search
+  that led to it (`_plan_of_encode`: no estimate, never stale) instead of the
+  output's "already AV1" verdict, and that verdict's skip rows are left out of
+  `history`. History rows carry `source_codec`, `source_resolution`,
+  `target_vmaf` and `black_bars` (`[top, bottom, left, right]`, zeros for none;
+  `null`: recorded before schema 26). The record keeps them because the output's
+  plan replaces the source's.
 - `/api/status` and `/api/snapshot` take why nothing is converted from one read
   (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
   (`engine.pause.current_pause`), `space_wait_free_bytes`

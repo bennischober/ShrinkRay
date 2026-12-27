@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { busy, busyCached, busyHistory, FIXTURE_NOW, huge, stamp } from './fixtures/generated.js'
+import crfSearches from './fixtures/crf-searches.json' with { type: 'json' }
 import serverShape from './fixtures/server-shape.json' with { type: 'json' }
 import { FIXTURES, type Fixture } from './src/lib/fixtures.js'
 import { isStageRow } from './src/lib/format.js'
@@ -115,6 +116,35 @@ function scannedAt(encode: Fixture['library'][number]['encode'], loadedAt: numbe
   return afterEncode > hourAgo ? afterEncode : hourAgo
 }
 
+/** The plan of a file ShrinkRay made, as the server builds it from the encode's
+ * record (issue #804): the search that led to it, without an estimate. */
+function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>) {
+  const searches = crfSearches as unknown as Record<string, [number, number][]>
+  const searchedAt =
+    encode.encoded_at && encode.encode_seconds != null
+      ? stamp(Date.parse(`${encode.encoded_at.replace(' ', 'T')}Z`) - encode.encode_seconds * 1000)
+      : null
+  return {
+    crf: encode.crf,
+    achieved_vmaf: encode.vmaf,
+    skipped_reason: null,
+    estimated_size: null,
+    created_at: searchedAt,
+    encoder: 'svt_av1',
+    encoder_preset: encode.encoder_preset ?? null,
+    probe_encoder_preset: encode.encoder_preset ?? null,
+    target_vmaf: 96,
+    stale: false,
+    estimate_note: null,
+    probes: (searches[String(encode.crf)] ?? []).map(([crf, vmaf]) => ({
+      crf,
+      vmaf,
+      measured_at: null,
+      cached: false,
+    })),
+  }
+}
+
 /** One title as `/api/movie` answers it, or null for a path the library does
  * not hold. Built from the library row, so the title page cannot tell another
  * story than the library (issue #767). */
@@ -129,8 +159,10 @@ function movieDetail(
   const { encode: listed, reclaimed_bytes: _reclaimed, ...file } = library[index]
   const attempted = listed != null && listed.outcome !== 'skipped'
   const applied = listed?.outcome === 'applied'
+  // the file at the path is the encode's output, not a source
+  const made = applied && !listed.output_elsewhere
   return {
-    file: { ...file, scanned_at: scannedAt(listed, loadedAt), generation: applied ? 2 : 1 },
+    file: { ...file, scanned_at: scannedAt(listed, loadedAt), generation: made ? 1 : 0 },
     history: listed
       ? [
           {
@@ -143,10 +175,14 @@ function movieDetail(
             output_file: applied ? file.path : null,
             output_elsewhere: listed.output_elsewhere ?? null,
             output_state: null,
+            source_codec: attempted ? 'h264' : null,
+            source_resolution: attempted ? (file.resolution ?? [1920, 1080]) : null,
+            target_vmaf: attempted ? 96 : null,
+            black_bars: attempted ? [0, 0, 0, 0] : null,
           },
         ]
       : [],
-    plan: plans[file.path] ?? null,
+    plan: made ? planOfEncode(listed) : (plans[file.path] ?? null),
   }
 }
 

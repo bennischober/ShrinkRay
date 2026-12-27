@@ -1853,6 +1853,8 @@ def encode_with_quality(
         chosen_crf=crf,
         achieved_vmaf=achieved,
         probes=probes,
+        # what the encode cut off, for its record (issue #804)
+        crop=crop,
         # the encode succeeded against the bytes the run-start recheck
         # verified (issue #436): the input facts are the capture's, one
         # identity, not a post-encode size beside a run-start mtime

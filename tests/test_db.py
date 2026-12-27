@@ -1712,7 +1712,7 @@ class TestDb(unittest.TestCase):
     def test_movie_route_generation_follows_the_identity_rule(self):
         """The detail page's GENERATION chip is a current-state surface
         (issue #647, round 3): a restored original's /api/movie says
-        generation 1 - the stale in-place row's path claim is history, not
+        generation 0 - the stale in-place row's path claim is history, not
         ancestry."""
 
         from fastapi.testclient import TestClient
@@ -1748,13 +1748,13 @@ class TestDb(unittest.TestCase):
             try:
                 client = TestClient(fast_app)
                 body = client.get("/api/movie", params={"path": movie_path}).json()
-                self.assertEqual(body["file"]["generation"], 1)
-                # the encoded state: the file IS the row's output - generation 2
+                self.assertEqual(body["file"]["generation"], 0)
+                # the encoded state: the file IS the row's output - one encode
                 self.connection.execute("UPDATE files SET size = 500 WHERE id = ?", (file_id,))
                 self.connection.commit()
                 Path(movie_path).write_bytes(b"x" * 500)
                 body = client.get("/api/movie", params={"path": movie_path}).json()
-                self.assertEqual(body["file"]["generation"], 2)
+                self.assertEqual(body["file"]["generation"], 1)
             finally:
                 app_module.state.shutdown()
                 app_module.state = None
@@ -2059,7 +2059,7 @@ class TestDb(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 body = response.json()
                 self.assertEqual(body["file"]["name"], "detail-movie")
-                self.assertEqual(body["file"]["generation"], 1)  # no ancestry
+                self.assertEqual(body["file"]["generation"], 0)  # no ancestry
                 self.assertEqual(len(body["history"]), 2)  # both encodes, oldest first
                 # the timeline's Scanned entry reads the last scan (issue #635):
                 # scanned_at rides the file payload — missing_since was already there
@@ -2119,7 +2119,7 @@ class TestDb(unittest.TestCase):
                 child = client.get("/api/movie", params={"path": output_path})
                 self.assertEqual(child.status_code, 200)
                 child_body = child.json()
-                self.assertEqual(child_body["file"]["generation"], 2)
+                self.assertEqual(child_body["file"]["generation"], 1)
                 # the parent's gen-1 row rides in via output_file linkage
                 self.assertEqual(len(child_body["history"]), 2)
                 self.assertEqual(child_body["history"][0]["file_path"], movie_path)

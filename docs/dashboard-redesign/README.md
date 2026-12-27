@@ -456,12 +456,12 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 
 | Shown | Example | Source | State |
 |---|---|---|---|
-| Saving, day | 63% smaller, replaced yesterday | `movie.history[]`, the newest `applied`: `input_size`, `output_size`, `encoded_at` | partly: after the swap the route describes the new file as if it were a source ([#804](https://github.com/bennischober/ShrinkRay/issues/804)) |
+| Saving, day | 63% smaller, replaced yesterday | `movie.history[]`, the newest `applied`: `input_size`, `output_size`, `encoded_at` | sent |
 | Bars of a film made smaller | Original 27 GB, Now 10 GB | as above | sent |
 | Bars while running | Now 27 GB; After conversion about 10 GB, estimated | `movie.file.size`; `event.chosen.predicted_bytes` or `movie.plan.estimated_size` | sent |
 | Bars of a film left alone after a test | Smallest size that still looked the same: about 3.7 GB, estimated; "about 8% smaller" | nothing | **missing**: a plan that ends in "leave alone" stores no size (`record_plan`, [#946](https://github.com/bennischober/ShrinkRay/issues/946)) |
 | Quality and its bar | Quality: 96.1 out of 100 | `movie.history[].vmaf` | sent; only for a film made smaller |
-| Quality text | ShrinkRay converted short pieces of this film as a test and compared them with the original. 100 is the highest score. It aims for at least 96, which is meant to look the same to you. | `movie.plan.target_vmaf` or `config.quality.target_vmaf` | partly: the target in force then is not in the history (it stands in `preset` as text) |
+| Quality text | ShrinkRay converted short pieces of this film as a test and compared them with the original. 100 is the highest score. It aims for at least 96, which is meant to look the same to you. | `movie.history[].target_vmaf` of the newest `applied` row, else `config.quality.target_vmaf` | sent; empty for a conversion recorded before the server kept it, where the configured target stands in |
 | Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | sent; empty when the path cannot be read |
 | Its text, not known (not drawn) | ShrinkRay could not check whether your original is still there. | `present` empty | sent |
 | Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay may convert the film again within a few minutes, at the latest after its next restart. | `size_before` | sent; the last sentence holds until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
@@ -503,10 +503,10 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 
 **Which test and which check count.** A film can have two `crf-search` and two `decision` jobs: the run that tests the library writes one of each, and the run that converts writes them again, although it only takes over the test's result.
 
-- The test is the newest finished `crf-search` job whose `result.source` is `measured`. With `plan` or `cache` nothing was tested in that job, and its duration says nothing. If only such a job is left, the line has no duration, and its time is `result.measured_at` (left out when empty). If no job is left, the line has no duration either, and its time is `movie.plan.created_at`; it is left out when `movie.plan.probes` is empty.
+- The test is the newest finished `crf-search` job whose `result.source` is `measured`. With `plan` or `cache` nothing was tested in that job, and its duration says nothing. If only such a job is left, the line has no duration, and its time is `result.measured_at` (left out when empty). If no job is left, the line has no duration either, and its time is `movie.plan.created_at`; it is left out when `movie.plan.probes` is empty or that time is. For a film ShrinkRay made, `movie.plan` is the test that led to it; its time is empty when the test ran inside the conversion's own run.
 - The check is the newest `decision` job that finished before that test started. If the line of the test comes from a job or plan that measured nothing, a check that finished after the time of that line is a repetition and is left out. Without a line for a test, the newest `decision` job counts.
 
-**Technical details**: File (`movie.file.path`); for a film made smaller New format AV1 (`movie.file.codec`), VMAF with its target, CRF (`movie.history[].crf`), Probes (`probe_count`); Skip reason in the server's words; the full error text of a failure. [#804](https://github.com/bennischober/ShrinkRay/issues/804) also asks for the black-bar result ("Black bars: none" or "removed"); it is not drawn, and it is **missing** in the API ([#946](https://github.com/bennischober/ShrinkRay/issues/946)).
+**Technical details**: File (`movie.file.path`); for a film made smaller New format AV1 (`movie.file.codec`), VMAF with its target, CRF (`movie.history[].crf`), Probes (`probe_count`); Skip reason in the server's words; the full error text of a failure. For a film made smaller also "Black bars: none" or "removed" (not drawn), from `movie.history[].black_bars` of the newest `applied` row (all zeros is "none"); left out when it is empty, which is a conversion recorded before the server kept it.
 
 ### Originals
 
