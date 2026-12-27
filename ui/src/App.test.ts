@@ -173,6 +173,29 @@ describe('the shell data states (issue #629)', () => {
     }
   })
 
+  it('shows a failure of a run that is still going on the three surfaces (issue #800)', async () => {
+    mode = 'live'
+    const path = '/media/Legend (2015)/Legend.mkv'
+    jobsPayload = [
+      { id: 1, kind: 'encode', payload: { paths: ['/media'] }, state: 'running', result: null, error: null },
+    ]
+    failuresPayload = { ids: [1], newest: [{ id: 1, path, error: 'HandBrakeCLI exited with 3' }] }
+    try {
+      const { container } = render(App)
+      await vi.waitFor(() => expect(container.textContent).toContain('1 need you'))
+      expect(container.querySelector('.rail-badge.bad')?.textContent).toBe('1')
+      expect(container.querySelector('.fail-row .bad')?.textContent).toBe('Legend.mkv')
+      window.location.hash = TITLE_HASH
+      await vi.waitFor(() => expect(screen.getByText('WHAT HAPPENED — NEWEST FIRST')).toBeTruthy())
+      const page = screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      await vi.waitFor(() => expect(page.textContent).toContain('HandBrakeCLI exited with 3'))
+      expect(container.textContent).not.toContain('Not yet decided')
+    } finally {
+      jobsPayload = []
+      failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
   it('keeps reporting a run whose stage rows outnumber the window (issue #799)', async () => {
     // what the server answers after about 100 stage rows: the stage rows are
     // newer than the running folder job and fill the list above it

@@ -8,7 +8,7 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
+import { jobPaths, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
 import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -45,9 +45,9 @@ export interface LibraryStatusContext {
   /** This title's 1-based position in the queue, when queuedHere — the
    * issue's "Queued (#2 in line)". Null when the trail carries no id. */
   queuedPosition?: number | null
-  /** This title's newest job-trail outcome's raw error or reason, when
-   * that outcome failed (the page resolves it with `isFailedOutcome`,
-   * issue #665) — a newer success or skip supersedes an older failure. */
+  /** Why this title failed (`failedReason`): its open failure's error, or
+   * its newest job-trail outcome's raw error or reason when that outcome
+   * failed. */
   failedReason?: string | null
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
@@ -65,10 +65,11 @@ export interface LibraryStatusContext {
  *    lost work (issue #625), not as a failure or a measurement, and this
  *    check runs before the job trail's failed outcome so the one event
  *    never reads twice;
- * 5. the job trail's newest outcome for this title, when it failed —
- *    the trail is newest-first, so a newer success or skip supersedes
- *    an older failure (a failed-then-encoded title reads its real
- *    state, issue #752 round 1);
+ * 5. the file's open failure, which the server lists from the moment it
+ *    happens (issue #800), or else the job trail's newest outcome for
+ *    this title, when it failed — the trail is newest-first, so a newer
+ *    success or skip supersedes an older failure (a failed-then-encoded
+ *    title reads its real state, issue #752 round 1);
  * 6. a stored plan that is not stale — a stale plan's prediction no longer
  *    holds (the file's mtime moved), so it reads as undecided;
  * 7. the encode record itself (a skip, or an applied encode);
@@ -158,17 +159,30 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
  * a whole job list (the library page builds it per poll; the title page
  * reads the single entry it needs from the same maps — one derivation,
  * so the Status column and the title page's badge can never disagree).
- * Keys: normalized paths (queue) and movie names (failures). */
+ * Keys: normalized paths (queue, open failures) and movie names (the job
+ * trail's failures). */
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
   /** movie name → the newest FAILED outcome's raw reason (a newer
    * success or skip supersedes an older failure, issue #665) */
   failedReasons: Map<string, string>
+  /** normalized path → the error of the file's open failure */
+  openFailures: Map<string, string>
 }
 
-export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
-  const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
+const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
+
+/** Why a title failed, or null. The open failure comes first: a run that is
+ * still going has no outcome list yet. */
+export function failedReason(ctx: JobStatusContexts, movie: Movie): string | null {
+  return ctx.openFailures.get(norm(movie.path)) ?? ctx.failedReasons.get(movie.name) ?? null
+}
+
+export function jobStatusContexts(
+  jobs: readonly Job[],
+  failures: readonly FileFailure[] = [],
+): JobStatusContexts {
   // the queue's line order is creation order (the job id): a queued job's
   // position is 1 + the queued jobs created before it — the trail's
   // newest-first order cannot carry it
@@ -202,7 +216,8 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
   }
   const failedReasons = new Map<string, string>()
   for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
-  return { queuedPositions, failedReasons }
+  const openFailures = new Map(failures.map((f) => [norm(f.path), f.error]))
+  return { queuedPositions, failedReasons, openFailures }
 }
 
 /** The density chip class (tokens.css) each status renders as. `discarded`

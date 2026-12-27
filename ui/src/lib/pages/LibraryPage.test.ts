@@ -86,6 +86,16 @@ function renderLibrary(
 describe('LibraryPage', () => {
   afterEach(() => cleanup())
 
+  it('reads an open failure before the run that found it has ended (issue #800)', () => {
+    render(LibraryPage, {
+      movies: [movie()],
+      failures: [{ path: '/m/a.mkv', error: 'HandBrakeCLI exited with 3' }] as never,
+      targetVmaf: 96,
+      onopenmovie: () => {},
+    })
+    expect(screen.getByText(/^Failed — /).textContent).toContain('HandBrakeCLI exited with 3')
+  })
+
   // issue #698: the roles live on divs, so the accessibility tree does not
   // depend on the display mode that turns rows into phone cards
   it('pins the table, rowgroup, row, columnheader and cell roles', () => {

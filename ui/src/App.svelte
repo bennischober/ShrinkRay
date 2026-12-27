@@ -660,6 +660,7 @@
         movie={detailMovie}
         {targetVmaf}
         allJobs={history}
+        failures={fileFailures.newest}
         {runningProgress}
         stale={connectionState === 'stale'}
         revealAvailable={status?.reveal_available ?? false}
@@ -694,6 +695,7 @@
         <LibraryPage
           movies={page === 'library' ? movies : NO_MOVIES}
           jobs={page === 'library' ? history : NO_JOBS}
+          failures={fileFailures.newest}
           {targetVmaf}
           runningProgress={page === 'library' ? runningProgress : null}
           {libraryHash}

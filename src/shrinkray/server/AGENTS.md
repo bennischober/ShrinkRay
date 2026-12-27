@@ -65,6 +65,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `stage_job_id` is the per-file stage row (#602) when one exists. A stage row's
   own event KEEPS its own `job_id` (#639); the folder job's event carries the
   row's id in `stage_job_id`, so the browser can follow one file.
+  A stage row ends `failed` whenever the file's failure is recorded with it, a
+  declined swap included (#800); a routine skip (a busy slot, a taken output
+  name) ends `done`.
 - `probe`/`chosen` belong to `crf-search`; `probe.count` is `null` while the
   search can still early-stop (any live total would be invented), and the final
   probe event carries the search's actual step count (`len(probes)`). The final event's
