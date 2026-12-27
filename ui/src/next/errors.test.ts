@@ -95,6 +95,25 @@ describe('errors', () => {
     const result = list([failure()], { library: [movie({ missing: true })] })
     expect(result.count).toBe(1)
     expect(result.entries.map((e) => e.title)).toEqual(['File missing: A'])
+    // the server's text stays on the page (issue #903)
+    expect(result.entries[0].details).toBe('raw text')
+  })
+
+  it('sends a missing film with an original to the Originals page', () => {
+    const entry = (new_version: RetainedFile['new_version']) =>
+      list([], {
+        library: [movie({ missing: true })],
+        originals: [{ source_path: path, present: true, new_version } as RetainedFile],
+      }).entries[0]
+    // the film's page is not built yet (issue #903)
+    expect(said(entry('gone'))).toContain(
+      'Its original is still there and may be the only copy. Do not delete it. The Originals page lists it and shows how to bring it back. | originals',
+    )
+    // no way back is shown there with another file, or the new version, in the place
+    for (const state of ['other', 'there'] as const) {
+      expect(said(entry(state))).toContain('Do not delete it. The Originals page lists it. | originals')
+      expect(said(entry(state))).not.toContain('bring it back')
+    }
   })
 
   it('counts the older failures it cannot name', () => {

@@ -270,11 +270,19 @@ function missingEntry(movie: Movie, input: ErrorInput): ErrorEntry {
   const root = roots.find((r) => movie.path.startsWith(`${r.replace(/[\\/]$/, '')}/`)) ?? (listed(roots) || 'your folder')
   const since = serverTime(movie.missing_since)
   const extras: Extra[] = []
-  if (input.originals?.some((o) => o.source_path === movie.path && o.present === true))
-    extras.push({
-      type: 'text',
-      text: 'Its original is still there and may be the only copy. Do not delete it. The film’s page shows how to bring it back.',
-    })
+  const original = input.originals?.find((o) => o.source_path === movie.path && o.present === true)
+  if (original) {
+    // the film's page cannot show a way back yet (issue #903); the Originals
+    // page does, unless another file or the new version is in the film's place
+    const back = original.new_version !== 'other' && original.new_version !== 'there'
+    extras.push(
+      {
+        type: 'text',
+        text: `Its original is still there and may be the only copy. Do not delete it. The Originals page lists it${back ? ' and shows how to bring it back' : ''}.`,
+      },
+      { type: 'originals' },
+    )
+  }
   return {
     key: movie.path,
     path: movie.path,
@@ -302,7 +310,10 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     const movie = films.get(failure.path)
     // one entry per film; an empty place was emptied by ShrinkRay, so it comes
     // before "File missing"
-    const entry = movie?.missing && !failure.path_empty ? missingEntry(movie, input) : filmEntry(failure, input)
+    const entry =
+      movie?.missing && !failure.path_empty
+        ? { ...missingEntry(movie, input), details: failure.error }
+        : filmEntry(failure, input)
     // the text stays here until the film's page can show it (issue #903);
     // without a row there is no film page at all
     entries.push(movie ? entry : { ...entry, path: null })
