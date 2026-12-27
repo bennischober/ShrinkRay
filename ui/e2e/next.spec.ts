@@ -312,7 +312,7 @@ for (const list of ['there', 'still on its way'] as const) {
     }
     await page.reload()
     const all = page.getByRole('link', { name: 'All films' })
-    if (list === 'there') await expect(page.getByText('not built yet')).toBeVisible()
+    if (list === 'there') await expect(page.locator('h1')).not.toHaveText('Films')
     await all.click()
     if (list === 'still on its way') {
       await expect(page.getByText('Waiting for the server.')).toBeVisible()
@@ -340,9 +340,9 @@ test('after browser Forward and a reload, going back restores the newer place', 
   await row.focus()
   const before = await page.evaluate(() => scrollY)
   await page.goForward()
-  await expect(page.getByText('not built yet')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
   await page.reload()
-  await expect(page.getByText('not built yet')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
   await page.getByRole('link', { name: 'All films' }).click()
   await expect(rows).toHaveCount(60)
   await expect(row).toBeFocused()
@@ -440,6 +440,143 @@ test('the live stream is opened again after a 502 (issue #811)', async ({ page }
   await expect.poll(() => requests).toBeGreaterThan(1)
   await expect(page.locator('.freshness')).toHaveText('Live')
   await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
+})
+
+/** A decomposed accent stays on its letter, and a right-to-left name keeps its
+ * year and extension behind its title (issue #817). */
+test('a name is shown as written: decomposed accents and right-to-left', async ({ page }) => {
+  const accented = 'La vie de Jose\u0301 (2001).mkv'
+  const hebrew = '\u05e9\u05dc\u05d5\u05dd \u05d7\u05d1\u05e8\u05d9\u05dd (2001) 1080p.mkv'
+  const long = `${'\u05d0\u05d1\u05d2\u05d3 '.repeat(14)}\u05ea (2001).mkv`
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    ;[accented, hebrew, long].forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+
+  const parts = await page.locator(`main li a[title="${accented}"] .head > span span`).count()
+  expect(parts).toBe(0)
+  const halves = await page.locator(`main li a[title="${accented}"] .head[aria-hidden] > span`).allTextContents()
+  expect(halves.join('')).toBe(accented)
+  for (const half of halves) expect(half).not.toMatch(/^\p{M}/u)
+
+  // a title wider than the row loses its logical end, never its beginning
+  const cutTitle = await page.locator(`main li a[title="${long}"] .head bdi`).first().evaluate((bdi) => {
+    const text = document.createTreeWalker(bdi, NodeFilter.SHOW_TEXT).nextNode() as Text
+    const range = document.createRange()
+    range.setStart(text, 0)
+    range.setEnd(text, 1)
+    return { first: range.getBoundingClientRect(), box: bdi.getBoundingClientRect() }
+  })
+  expect(cutTitle.first.right).toBeLessThanOrEqual(cutTitle.box.right + 1)
+  expect(cutTitle.first.left).toBeGreaterThanOrEqual(cutTitle.box.left - 1)
+
+  /** where the first character of each word is painted */
+  const places = (selector: string) =>
+    page.locator(selector).evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return ['\u05e9', '2001', '1080p', '.mkv'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        const { top, left } = range.getBoundingClientRect()
+        return { top, left }
+      })
+    })
+  const inOrder = async (selector: string) => {
+    const found = await places(selector)
+    // each word on a later line than the one before it, or to its right
+    for (const [i, at] of found.slice(1).entries()) {
+      const before = found[i]
+      expect(at.top > before.top + 8 || (Math.abs(at.top - before.top) <= 8 && at.left > before.left)).toBe(true)
+    }
+  }
+  const link = `main li a[title="${hebrew}"]`
+  await inOrder(`${link} .head[aria-hidden], ${link} .head:not([aria-hidden])`)
+  await page.locator(link).click()
+  await inOrder('main h1')
+})
+
+/** A number or a bracket inside a right-to-left title stays inside it: the
+ * words are read from the right (issue #817). */
+test('a right-to-left title with a number or a bracket reads in its own order', async ({ page }) => {
+  const titles = [
+    { name: '\u05de\u05dc\u05d7\u05de\u05d4 1948 \u05d5\u05e9\u05dc\u05d5\u05dd (2001).mkv', words: ['\u05de', '1948', '\u05d5\u05e9'] },
+    { name: '\u05d4\u05dc\u05d1 (\u05d7\u05dc\u05e7 \u05d1) (2001).mkv', words: ['\u05d4', '\u05d7', '\u05d1)'] },
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    titles.forEach(({ name }, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+  for (const { name, words } of titles) {
+    const lefts = await page.locator(`main li a[title="${name}"] .top > span:not(.spoken, .size)`).evaluate((head, words) => {
+      const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return [...words, '2001'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        return range.getBoundingClientRect().left
+      })
+    }, words)
+    const [first, second, third, year] = lefts
+    expect(first, name).toBeGreaterThan(second)
+    expect(second, name).toBeGreaterThan(third)
+    expect(year, name).toBeGreaterThan(first)
+  }
+})
+
+/** Names that differ only at their end, and names of wide characters, must
+ * show that end and stay inside the row at every width (issues #814, #817). */
+test('a list shows the end of a name that does not fit, inside its row', async ({ page }) => {
+  const names = [
+    'The Extraordinary Adventures Part 1.mkv',
+    'The Extraordinary Adventures Part 2.mkv',
+    `${'長い映画の題名'.repeat(7)}後編.mkv`,
+    'WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM.mkv',
+    `${'漢'.repeat(17)}.mkv`,
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 1.mkv',
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 2.mkv',
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    names.forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('.mkv')
+  for (const name of names) {
+    await page.getByLabel('Part of the file name').fill(name)
+    const link = page.locator(`main li a[title="${name}"]`)
+    await expect(link).toHaveAccessibleName(new RegExp(name.replace(/[.()]/g, '\\$&')))
+    const boxes = await link.evaluate((a) => {
+      const head = a.querySelector('.head')!
+      const end = head.querySelector('.end') ?? head.querySelector('.start')!
+      // where the last character of the name is painted
+      const text = document.createTreeWalker(end, NodeFilter.SHOW_TEXT).nextNode() as Text
+      const range = document.createRange()
+      range.setStart(text, text.length - 1)
+      range.setEnd(text, text.length)
+      return {
+        last: range.getBoundingClientRect(),
+        head: head.getBoundingClientRect(),
+        sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }
+    })
+    expect(boxes.sideways, name).toBeLessThanOrEqual(0)
+    expect(boxes.last.right, name).toBeLessThanOrEqual(boxes.head.right + 1)
+    expect(boxes.last.left, name).toBeGreaterThanOrEqual(boxes.head.left - 1)
+  }
 })
 
 /** The originals of the busy fixture, with each way the server can answer for
@@ -658,3 +795,62 @@ test('pictures of the Settings, key, lost and empty pages', async ({ page }, tes
     await shot(`key-${theme}`)
   }
 })
+
+/** The Films list and the page of one film (issue #903) in each of the states
+ * it asks for, found through the filters as an operator finds them. The
+ * pictures are compared with docs/dashboard-redesign/screens by eye. */
+for (const theme of ['light', 'dark'] as const) {
+  test(`Films and one film of each kind · ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(180_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const shot = (name: string) =>
+      page.screenshot({
+        path: `test-results/screenshots/903-${name}-${theme}-${testInfo.project.name}.png`,
+        fullPage: true,
+      })
+    const sound = async (name: string) => {
+      await page.evaluate(() => document.fonts.ready)
+      await expectSoundLayout(page)
+      await expectAccessible(page)
+      await shot(name)
+    }
+    await page.goto('/?fixture=busy#/next/films')
+    const rows = page.locator('main li a')
+    await expect(rows).toHaveCount(30)
+    await sound('films')
+    const kinds: [string, RegExp, RegExp][] = [
+      ['smaller', /^Made smaller /, /% smaller, replaced/],
+      ['left', /^Left alone /, /Left alone\./],
+      ['errors', /^Errors /, /Conversion failed|New version not used/],
+      ['waiting', /^Waiting /, /Waiting to be tested|Being |Left alone|New version/],
+    ]
+    for (const [kind, filter, heading] of kinds) {
+      await page.getByRole('button', { name: filter }).click()
+      // the film at work leads "Waiting"; the next one waits
+      await rows.nth(kind === 'waiting' ? 1 : 0).click()
+      await expect(page.locator('main h2').first()).toHaveText(heading)
+      await sound(`film-${kind}`)
+      await page.getByRole('link', { name: 'All films' }).click()
+      await expect(page.getByRole('button', { name: filter })).toHaveAttribute('aria-pressed', 'true')
+    }
+    await page.getByRole('button', { name: /^All / }).click()
+    await page.getByLabel('Part of the file name').fill('titel 1')
+    await expect(page.getByText(/films? of 2,000\./)).toBeVisible()
+    await sound('search')
+    await page.goto(
+      `/?fixture=nasty-names${filmHash('/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv')}`,
+    )
+    await expect(page.locator('main h2').first()).toBeVisible()
+    await sound('film-long-name')
+    // in the list a long name keeps its end in sight and reads as one name
+    // (issues #814 and #817)
+    await page.getByRole('link', { name: 'All films' }).click()
+    const long = page.locator('main li a[title*="10bit HDR DTS-HD MA 7.1-GRP"]')
+    await long.scrollIntoViewIfNeeded()
+    await expect(long.locator('.end').last()).toBeInViewport({ ratio: 1 })
+    await expect(long).toHaveAccessibleName(/10bit HDR DTS-HD MA 7\.1-GRP\.mkv/)
+    await expect(long).toHaveAccessibleName(/^Ein sehr langer Filmtitel mit Untertitel und Jahreszahl \(2019\) \[EN\+FR\+DE\+ES\+IT\+JA\+KO\+ZH\] 2160p UHD BluRay x265 10bit/)
+    expect(errors).toEqual([])
+  })
+}

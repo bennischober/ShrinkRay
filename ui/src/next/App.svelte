@@ -54,9 +54,7 @@
   /** the navigation entry the page belongs to */
   const current = $derived(route.page === 'film' ? 'films' : route.page)
   const filmFound = $derived(
-    route.page !== 'film' || data.library === null
-      ? null
-      : data.library.some((m) => m.path === route.path),
+    route.page !== 'film' || data.library === null ? null : data.films.has(route.path),
   )
   // the first page, the key's page and "Film not found" bring a new heading
   // without a navigation
@@ -128,9 +126,11 @@
       {#if route.page === 'overview'}
         <Overview {data} {originals} />
       {:else if route.page === 'films'}
-        <Films library={data.library} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
+        <Films {data} {nav} />
       {:else if route.page === 'film'}
-        <Film name={fileName(route.path)} found={filmFound} onback={() => nav.allFilms()} />
+        {#key route.path}
+          <Film {data} {originals} path={route.path} onback={() => nav.allFilms()} />
+        {/key}
       {:else if route.page === 'originals'}
         <Originals {data} {originals} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
       {:else if route.page === 'settings'}

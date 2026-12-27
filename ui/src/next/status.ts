@@ -3,7 +3,8 @@
  * tell two stories about one film. */
 import type { Config, FileFailure, Movie } from '../lib/api'
 import { recordStands } from '../lib/format'
-import { dayAndTime, fileSize, serverTime } from './words'
+import type { Work } from './state'
+import { fileSize, onDay, serverTime } from './words'
 
 export interface Verdict {
   result: 'smaller' | 'left' | 'waiting'
@@ -33,54 +34,138 @@ export function finished(movie: Movie): boolean {
   return verdict(movie).result !== 'waiting'
 }
 
-/** The line of the reason a film was left alone. An unknown reason says no
- * more than "Left alone."; the film's page has the server's text. */
-export function leftAlone(reason: string | null | undefined, config: Config | null): string {
+/** Why a film was left alone: the line of the lists and the sentence its page
+ * adds (the specification's "Films"). Null for a reason this page does not
+ * know: the server's text then stands under Technical details. */
+export function reasonWords(
+  reason: string | null | undefined,
+  config: Config | null,
+  target?: number | null,
+): { line: string; sentence: string } | null {
   const eligibility = config?.eligibility
   const usualLimit =
     (eligibility?.min_source_width ?? 1920) === 1920 &&
     (eligibility?.min_source_height ?? 1080) === 1080
-  const lines: Record<string, string> = {
-    'saving below minimum': 'It would not get enough smaller',
-    'no size gain': 'It would not get smaller',
-    'output not smaller': 'It would not get smaller',
-    'target unreachable': 'It can’t get smaller without visibly losing quality',
-    'hdr not supported': 'It is an HDR film, which ShrinkRay can’t handle yet',
+  const saving = config?.quality?.min_saving_percent ?? 15
+  const quality = target ?? config?.quality?.target_vmaf ?? 96
+  const smaller: [string, string] = [
+    'It would not get smaller',
+    'A new version would be at least as big as this one.',
+  ]
+  const words: Record<string, [string, string]> = {
+    'saving below minimum': [
+      'It would not get enough smaller',
+      `ShrinkRay replaces a film only when that saves at least ${saving}%.`,
+    ],
+    'no size gain': smaller,
+    'output not smaller': smaller,
+    'target unreachable': [
+      'It can’t get smaller without visibly losing quality',
+      `No setting reached the required quality of ${quality}.`,
+    ],
+    'hdr not supported': [
+      'It is an HDR film, which ShrinkRay can’t handle yet',
+      'ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone.',
+    ],
     'resolution too low': usualLimit
-      ? 'Its resolution is below Full HD, so there is too little to gain'
-      : 'Its resolution is below the limit in your settings',
-    'source codec not a candidate': 'It uses a video format that ShrinkRay doesn’t convert',
-    'already AV1 (the output format)': 'It is already in the modern format that ShrinkRay produces',
-    'too short': 'It is too short',
-    'below min size': 'It is smaller than the limit in your settings',
+      ? [
+          'Its resolution is below Full HD, so there is too little to gain',
+          'Films like this have few pixels to save on.',
+        ]
+      : [
+          'Its resolution is below the limit in your settings',
+          'ShrinkRay leaves films below that resolution alone.',
+        ],
+    'source codec not a candidate': [
+      'It uses a video format that ShrinkRay doesn’t convert',
+      'It stays exactly as it is.',
+    ],
+    'already AV1 (the output format)': [
+      'It is already in the modern format that ShrinkRay produces',
+      'Converting it again would gain nothing.',
+    ],
+    'too short': ['It is too short', 'It is shorter than a minute and a half.'],
+    'below min size': [
+      'It is smaller than the limit in your settings',
+      'ShrinkRay leaves films below that size alone.',
+    ],
   }
-  const line = lines[reason ?? '']
-  return line ? `Left alone. ${line}.` : 'Left alone.'
+  const found = words[reason ?? '']
+  return found ? { line: found[0], sentence: found[1] } : null
+}
+
+/** The line of the reason a film was left alone. */
+export function leftAlone(reason: string | null | undefined, config: Config | null): string {
+  const words = reasonWords(reason, config)
+  return words ? `Left alone. ${words.line}.` : 'Left alone.'
+}
+
+/** A smaller version went to another folder, and the file under the film's name
+ * is not the one it was made from. */
+export function replacedSince(movie: Movie): boolean {
+  const { encode, size } = movie
+  return (
+    encode?.outcome === 'applied' &&
+    !!encode.output_elsewhere &&
+    !!encode.input_size &&
+    !!size &&
+    size !== encode.input_size
+  )
 }
 
 /** "Made smaller yesterday, from 27 GB to 10 GB" or "Left alone. Reason." */
-export function resultLine(movie: Movie, config: Config | null, now: number): string {
+function resultLine(movie: Movie, config: Config | null, now: number): string {
+  if (replacedSince(movie)) return 'Another file is here now'
   const { result, reason } = verdict(movie)
   if (result === 'left') return leftAlone(reason, config)
-  if (result === 'waiting') return 'Waiting to be tested'
+  if (result === 'waiting')
+    return movie.encode?.outcome === 'discarded'
+      ? 'Conversion finished, new version not used'
+      : 'Waiting to be tested'
   const encode = movie.encode!
   const at = serverTime(encode.encoded_at)
-  let when = ''
-  if (at !== null) {
-    const { day } = dayAndTime(at, now)
-    when = day === 'today' || day === 'yesterday' ? ` ${day}` : ` on ${day}`
-  }
   const sizes =
     encode.input_size && encode.output_size
       ? `, from ${fileSize(encode.input_size)} to ${fileSize(encode.output_size)}`
       : ''
-  return `Made smaller${when}${sizes}`
+  return `Made smaller${at === null ? '' : ` ${onDay(at, now)}`}${sizes}`
 }
 
-/** The status of a film that waits for its turn: what is wrong with it comes
- * first. */
-export function waitingLine(movie: Movie, failure: FileFailure | undefined): string {
+/** A failure that emptied the film's place. */
+function emptyPlaceLine(failure: FileFailure): string {
+  if (failure.empty_now === false) return 'Replacing did not finish'
+  if (failure.empty_now === null) return 'Film may not be in its place'
+  return failure.error.includes('only a staging copy remains')
+    ? 'Film not in its place, one copy kept'
+    : 'Film not in its place, original kept'
+}
+
+const FAILURE_LINES: Partial<Record<string, string>> = {
+  after_replace: 'Error after converting',
+  not_used: 'Conversion finished, new version not used',
+  no_space: 'Not converted: not enough disk space',
+  folder_unusable: 'Not converted: folder not usable',
+}
+
+export interface StatusContext {
+  /** the film's open failure */
+  failure?: FileFailure
+  /** the film at work, when it is this one */
+  work?: Work | null
+  config: Config | null
+  now: number
+}
+
+/** The one status line of a film, in the lists and behind its page's box: the
+ * first that fits, in the specification's order. */
+export function statusLine(movie: Movie, { failure, work, config, now }: StatusContext): string {
+  if (work && work.path === movie.path) {
+    if (work.phase === 'testing') return 'Being tested'
+    const percent = work.phase === 'converting' ? work.view?.encode?.percent : null
+    return percent == null ? 'Being converted' : `Being converted, ${Math.floor(percent)}% done`
+  }
+  if (failure?.path_empty) return emptyPlaceLine(failure)
   if (movie.missing) return 'File missing'
-  if (failure) return 'Conversion failed'
-  return 'Waiting to be tested'
+  if (failure) return FAILURE_LINES[failure.kind ?? ''] ?? 'Conversion failed'
+  return resultLine(movie, config, now)
 }

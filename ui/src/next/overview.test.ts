@@ -120,8 +120,8 @@ describe('the Overview', () => {
     // the server's text stands under Technical details only
     expect(unfolded()).not.toContain('HandBrake has exited')
     expect(unfolded()).not.toContain('database is locked')
-    // the film's page cannot show it before issue #903
-    expect(first.querySelector('details p')!.textContent).not.toBe('')
+    // the film's page has the server's text
+    expect(first.querySelector('details')).toBeNull()
     expect(first.querySelector('a.button')!.textContent).toBe('Show details')
   })
 

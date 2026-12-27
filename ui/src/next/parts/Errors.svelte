@@ -33,7 +33,7 @@
   <h2>Errors ({count.toLocaleString('en-US')})</h2>
   <div>
     {#each entries.slice(0, shown) as entry (entry.key)}
-      <ErrorBlock title={entry.title} answers={entry.answers}>
+      <ErrorBlock title={entry.name ? entry.heading : entry.title} name={entry.name} answers={entry.answers}>
         {#each entry.extras as extra, i (i)}
           {#if extra.type === 'text'}
             <p>{extra.text}</p>
@@ -50,7 +50,8 @@
             </a>
           {/if}
         {/each}
-        {#if entry.details !== null}
+        <!-- with a film page, the server's text stands there -->
+        {#if entry.details !== null && entry.path === null}
           <details>
             <summary>Technical details</summary>
             <p>{entry.details}</p>

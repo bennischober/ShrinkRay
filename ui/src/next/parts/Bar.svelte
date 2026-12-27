@@ -19,7 +19,7 @@
   role="img"
   aria-label={label}
 >
-  <div class="fill" style:width="{width}%"></div>
+  <div class="fill" style:width="{width}%" style:border-right-width={width ? null : '0'}></div>
 </div>
 
 <style>

@@ -15,6 +15,7 @@ import {
 } from '../lib/api'
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
 import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from '../lib/progress.svelte'
+import { filmIndex } from './films'
 import { waitingFilms } from './library'
 import { stateOf } from './state'
 
@@ -126,6 +127,19 @@ export class DashboardData {
       ...(this.library ?? []).filter((m) => m.missing).map((m) => m.path),
     ]),
   )
+
+  /** The newest open failure of each file that has one. */
+  failureOf = $derived(new Map(this.failures.newest.map((f) => [f.path, f])))
+
+  /** The films by path. */
+  films = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
+
+  /** The Films list's index, made again only when the library or the failures
+   * change. */
+  filmIndex = $derived(filmIndex(this.library ?? [], this.failureOf))
+
+  /** The path of the film at work; a path, so that a tick changes nothing. */
+  atWork = $derived.by((): string | null => this.state.work?.path ?? null)
 
   /** The state in one sentence, on every page. */
   state = $derived.by(() =>

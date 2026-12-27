@@ -6,6 +6,7 @@
   import { fileName, folderName, splitName } from '../names'
   import { PAGE_SIZE } from '../navigation.svelte'
   import type { Order, Originals } from '../originals.svelte'
+  import Bidi from '../parts/Bidi.svelte'
   import Command from '../parts/Command.svelte'
   import CopyPath from '../parts/CopyPath.svelte'
   import { dayAndTime, fileSize, quoted } from '../words'
@@ -202,9 +203,9 @@
           {@const command = onlyCopy(row) && row.present && row.new_version !== 'other' ? restore(row) : null}
           <li>
             <div class="text" title={name}>
-              <span class="head" dir="auto">{parts.head}</span>
-              {#if parts.tail}<span class="tail" dir="auto">{parts.tail}</span>{/if}
-              <span class="folder" dir="auto">In {folder}</span>
+              <span class="head"><Bidi text={parts.head} /></span>
+              {#if parts.tail}<span class="tail"><Bidi text={parts.tail} /></span>{/if}
+              <span class="folder">In <Bidi text={folder} /></span>
               <span class="info">{row.present && !onlyCopy(row) ? newVersion(row) : warning(row)}</span>
             </div>
             <span class="size">{fileSize(row.size_before)}</span>

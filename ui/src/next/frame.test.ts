@@ -2,6 +2,8 @@ import { flushSync, mount, unmount } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileName, splitName } from './names'
 import { filmHref, isNextHash, parseRoute } from './route'
+import { DashboardData } from './data.svelte'
+import { Originals } from './originals.svelte'
 import Film from './pages/Film.svelte'
 import Bar from './parts/Bar.svelte'
 import Command from './parts/Command.svelte'
@@ -64,7 +66,11 @@ describe('the shared parts', () => {
     '"All films" leaves a click with %o to the browser',
     (init) => {
       const onback = vi.fn()
-      app = mount(Film, { target: target(), props: { name: 'a.mkv', found: true, onback } })
+      const data = new DashboardData()
+      app = mount(Film, {
+        target: target(),
+        props: { data, originals: new Originals(), path: '/media/a.mkv', onback },
+      })
       flushSync()
       const click = new MouseEvent('click', { bubbles: true, cancelable: true, ...init })
       // whether the component took the click, read before jsdom would follow it

@@ -8,6 +8,7 @@
   import { filmHref } from '../route'
   import type { Work } from '../state'
   import { counted, dayAndTime, fileSize, length, timeLeft } from '../words'
+  import Bidi from './Bidi.svelte'
   import Bar from './Bar.svelte'
 
   let {
@@ -78,8 +79,8 @@
 <section>
   {#if labelled}<p class="label">{label}</p>{/if}
   <a href={filmHref(work.path)} data-key={work.path} title={name}>
-    <span class="head" dir="auto">{parts.head}</span>
-    {#if parts.tail}<span class="tail" dir="auto">{parts.tail}</span>{/if}
+    <span class="head"><Bidi text={parts.head} /></span>
+    {#if parts.tail}<span class="tail"><Bidi text={parts.tail} /></span>{/if}
   </a>
   {#if interrupted}
     <p class="note">Live progress is interrupted. It comes back by itself.</p>
