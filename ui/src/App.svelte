@@ -657,7 +657,7 @@
 
     {#if detailMovie}
       <TitlePage
-        movie={detailMovie}
+        movie={movies.find((m) => m.path === detailMovie?.path) ?? detailMovie}
         {targetVmaf}
         allJobs={history}
         failures={fileFailures.newest}

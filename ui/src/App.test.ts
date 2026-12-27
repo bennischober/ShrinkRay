@@ -21,6 +21,8 @@ const LIBRARY = [
 let jobsPayload: unknown[] = []
 /** The library the live-mode snapshot serves. */
 let libraryPayload: unknown[] = LIBRARY
+/** The encode history a title page's fetch answers with. */
+let historyPayload: unknown[] = []
 /** The live-mode snapshot's call count: the silence phase's proof that a
  * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
 let snapshotCalls = 0
@@ -58,7 +60,7 @@ vi.mock('./lib/api', async (importOriginal) => ({
     },
     retained: () => Promise.resolve([]),
     config: () => Promise.resolve({}),
-    movie: () => Promise.resolve({ file: LIBRARY[0], history: [], plan: null }),
+    movie: () => Promise.resolve({ file: LIBRARY[0], history: historyPayload, plan: null }),
   },
   isAuthFailure: (e: unknown) => (e as { status?: number })?.status === 401,
   isFailedOutcome: () => false,
@@ -192,6 +194,45 @@ describe('the shell data states (issue #629)', () => {
       expect(container.textContent).not.toContain('Not yet decided')
     } finally {
       jobsPayload = []
+      failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it('keeps an open title page current when a version is not used again (issue #800)', async () => {
+    mode = 'live'
+    const path = '/media/Legend (2015)/Legend.mkv'
+    const record = (id: number, reason: string) => ({
+      id,
+      outcome: 'discarded',
+      outcome_reason: reason,
+      encoded_at: `2026-11-27 1${id}:00:00`,
+    })
+    const first = record(1, 'output not smaller')
+    const second = record(2, 'a subtitle track was lost')
+    libraryPayload = [{ ...LIBRARY[0], encode: first }]
+    historyPayload = [first]
+    vi.useFakeTimers()
+    try {
+      const { container } = render(App)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      window.location.hash = TITLE_HASH
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      const header = () => container.querySelector('.status-line')!.textContent
+      expect(header()).toContain('not smaller')
+
+      libraryPayload = [{ ...LIBRARY[0], encode: second }]
+      historyPayload = [first, second]
+      const error = 'the swap was declined: a subtitle track was lost (the encode is discarded)'
+      failuresPayload = { ids: [2], newest: [{ id: 2, path, error, kind: 'not_used' } as never] }
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(header()).toContain('subtitle track')
+      const page = screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      expect(page.textContent).toContain('subtitle track')
+    } finally {
+      vi.useRealTimers()
+      libraryPayload = LIBRARY
+      historyPayload = []
       failuresPayload = { ids: [], newest: [] }
     }
   })

@@ -107,6 +107,19 @@ describe('LibraryPage', () => {
     expect(screen.queryByText(/^Discarded — /)).toBeNull()
   })
 
+  it('reads a later discarded record over an older open failure (issue #800)', () => {
+    const encode = { outcome: 'discarded', outcome_reason: 'output not smaller', encoded_at: '2026-11-27 11:00:00' }
+    const failure = { path: '/m/a.mkv', error: 'HandBrakeCLI exited with 3', kind: 'failed', failed_at: '2026-11-27 10:00:00' }
+    render(LibraryPage, {
+      movies: [movie({ encode: encode as never })],
+      failures: [failure] as never,
+      targetVmaf: 96,
+      onopenmovie: () => {},
+    })
+    expect(screen.getByText(/^Discarded — /)).toBeTruthy()
+    expect(screen.queryByText(/^Failed — /)).toBeNull()
+  })
+
   // issue #698: the roles live on divs, so the accessibility tree does not
   // depend on the display mode that turns rows into phone cards
   it('pins the table, rowgroup, row, columnheader and cell roles', () => {

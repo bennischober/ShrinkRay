@@ -30,6 +30,7 @@
     failureOf,
     jobStatusContexts,
     libraryStatus,
+    tellsFailure,
     type LibraryStatusKey,
   } from '../libraryStatus'
   import { workSummary, type FileProgressView } from '../progress.svelte'
@@ -143,20 +144,33 @@
     return text.slice(word.length).replace(/^\s*[—·-]\s*/, '').trim()
   }
 
+  const path = $derived(movie.path)
+  /** A new failure of the file gets a new id (`FileFailure`). */
+  const openId = $derived(failures.find((f) => normPath(f.path) === normPath(path))?.id ?? null)
+
   $effect(() => {
+    // again when the file's open failure changes: that attempt may have
+    // written a record since the last fetch (issue #800)
+    void openId
+    let current = true
     // the one fetch the title page truly needs: the COMPLETE encode
     // history (the library list carries only the latest encode per title)
     // plus the stored plan (the decision and CRF-search record)
     api
-      .movie(movie.path)
+      .movie(path)
       .then((d) => {
+        if (!current) return
         encodes = d.history ?? []
         plan = d.plan ?? null
         if (d.file?.generation != null) fileGeneration = d.file.generation
       })
-      .catch(() => (encodes = []))
-    pageEl?.focus()
+      .catch(() => {
+        if (current) encodes ??= []
+      })
+    return () => (current = false)
   })
+
+  $effect(() => pageEl?.focus())
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') onback()
@@ -312,8 +326,7 @@
     }
     // a run that is still going has no outcomes yet (issue #800); a version
     // that was not used is already told by its discarded record
-    const discarded = open?.kind === 'not_used' && encodesDesc[0]?.outcome === 'discarded'
-    if (open && !openListed && !discarded) {
+    if (open && !openListed && !tellsFailure(encodesDesc[0], open)) {
       entries.push({
         type: 'failed',
         id: `open-failure-${open.id}`,

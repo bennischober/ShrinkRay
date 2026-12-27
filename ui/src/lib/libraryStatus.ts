@@ -9,7 +9,7 @@
  */
 
 import { jobPaths, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
-import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
+import { absolute, bytes, crf, isFailedOutcome, parseStored, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
 /** The one status a library row can carry. The keys are the Status
@@ -49,8 +49,8 @@ export interface LibraryStatusContext {
    * its newest job-trail outcome's raw error or reason when that outcome
    * failed. */
   failedReason?: string | null
-  /** The failure is an open one that is not about a version that was not
-   * used, so a discarded record does not tell it (`failureOf`). */
+  /** The failure is an open one that a discarded record neither tells nor
+   * follows (`failureOf`). */
   failedSinceDiscard?: boolean
   /** The clock for "Missing since" — injectable, so tests never wait. */
   now?: Date
@@ -67,8 +67,8 @@ export interface LibraryStatusContext {
  * 4. the encode record was discarded — a declined swap is reported as
  *    lost work (issue #625), not as a failure or a measurement, and this
  *    check runs before the failure so the one event never reads twice. An
- *    open failure of another kind is a later attempt's, which writes no
- *    record, and wins over the old discard (issue #800);
+ *    open failure that the record neither tells nor follows is a later
+ *    attempt's, and wins over the old discard (issue #800);
  * 5. the file's open failure, which the server lists from the moment it
  *    happens (issue #800), or else the job trail's newest outcome for
  *    this title, when it failed — the trail is newest-first, so a newer
@@ -177,6 +177,19 @@ export interface JobStatusContexts {
 
 const norm = (p: string): string => p.replace(/[\\/]+/g, '/').toLowerCase()
 
+/** The open failure is the event a discarded record tells: a version that
+ * was not used, for the reason the record names. */
+export function tellsFailure(
+  record: { outcome?: string; outcome_reason?: string | null } | null | undefined,
+  open: FileFailure,
+): boolean {
+  if (record?.outcome !== 'discarded' || open.kind !== 'not_used') return false
+  return record.outcome_reason != null && open.error.includes(record.outcome_reason)
+}
+
+const storedMs = (at: string | null | undefined): number =>
+  (at ? parseStored(at)?.getTime() : undefined) ?? Number.NaN
+
 /** The failure part of a title's status context. The open failure comes
  * first: a run that is still going has no outcome list yet. */
 export function failureOf(
@@ -187,8 +200,12 @@ export function failureOf(
   return {
     failedReason: open?.error ?? ctx.failedReasons.get(movie.name) ?? null,
     // a failure without a kind is older than the server's kinds: it may be
-    // the discard itself
-    failedSinceDiscard: open?.kind != null && open.kind !== 'not_used',
+    // the discard itself. A record written after the failure is a later
+    // attempt's (`shrinkray encode` leaves the older failure open)
+    failedSinceDiscard:
+      open?.kind != null &&
+      !tellsFailure(movie.encode, open) &&
+      !(storedMs(movie.encode?.encoded_at) > storedMs(open.failed_at)),
   }
 }
 

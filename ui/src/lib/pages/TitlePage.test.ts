@@ -153,9 +153,18 @@ describe('TitlePage timeline (issue #635)', () => {
   it('leaves a version that was not used to its discarded record (issue #800)', async () => {
     const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
     vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [rec], plan: null })
-    const { container } = renderPage({ failures: [open('not_used')] })
+    const declined = 'the swap was declined: output not smaller (the encode is discarded)'
+    const { container } = renderPage({ failures: [{ ...open('not_used'), error: declined }] })
     await waitFor(() => expect(timelineSection(container).textContent).toContain('Discarded'))
-    expect(failedEntries(container)).toBe(0)
+    expect(timelineSection(container).textContent).not.toContain('Failed')
+  })
+
+  it('shows a version not used that no loaded record tells (issue #800)', async () => {
+    const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [rec], plan: null })
+    const error = 'the swap was declined: a subtitle track was lost (the encode is discarded)'
+    const { container } = renderPage({ failures: [{ ...open('not_used'), error }] })
+    await waitFor(() => expect(timelineSection(container).textContent).toContain('subtitle track'))
   })
 
   it('heads the page with a later failure, not an older discarded record (issue #800)', async () => {
