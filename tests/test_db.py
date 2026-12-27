@@ -2355,7 +2355,7 @@ class TestDb(unittest.TestCase):
             body = first.json()
             # status shape (same contract as /api/status)
             self.assertIn("watcher", body["status"])
-            self.assertIn("queue", body["status"])
+            self.assertIn("run", body["status"])
             self.assertIn("database", body["status"])
             # self-monitoring: the app reports its own memory
             self.assertIn("rss_mib", body["status"])
@@ -2408,7 +2408,7 @@ class TestDb(unittest.TestCase):
             self.assertEqual(body2["jobs_etag"], body["jobs_etag"])
             self.assertIn("status", body2)
             # only the status rides every tick
-            self.assertIn("queue", body2["status"])
+            self.assertIn("watcher", body2["status"])
 
             # a state transition invalidates the jobs tag (a FINISHED job
             # row never mutates — (id, state) is the change signal).
@@ -2452,7 +2452,8 @@ class TestDb(unittest.TestCase):
             self.assertIsNone(body5["jobs"])  # unchanged: progress did not count
             self.assertEqual(body5["jobs_etag"], body6["jobs_etag"])
             # the running row itself carries no live state on the wire
-            self.assertTrue(all(j["result"] is None for j in body5["status"]["queue"]))
+            (row,) = (j for j in body6["jobs"] if j["state"] == "running")
+            self.assertIsNone(row["result"])
             # ...but the progress IS live on the bus (seed for SSE subs)
             self.assertEqual(
                 app_module.state.bus.latest().get(job.id), {"stage": "scan", "percent": 42}
@@ -2471,10 +2472,9 @@ class TestDb(unittest.TestCase):
 
     def test_snapshot_and_status_report_running_work_beyond_stage_rows(self):
         """Issue #799: 300 terminated stage rows crowd every history window,
-        but the running folder job at a low id must still be reported —
-        /api/snapshot's running list and /api/status's queue derive from the
-        queue's live rows, not from the newest-N slice, and the snapshot's
-        jobs window carries the live rows alongside the history."""
+        but the running folder job at a low id must still be listed: the jobs
+        window of /api/snapshot and /api/jobs carries the live rows alongside
+        the history."""
         from fastapi.testclient import TestClient
 
         import shrinkray.server.app as app_module
@@ -2498,14 +2498,45 @@ class TestDb(unittest.TestCase):
 
             client = TestClient(fast_app)
             body = client.get("/api/snapshot").json()
-            # the snapshot's running list is its status.queue (read() derives
-            # it from the queue's live rows); the jobs window is top-level
-            running_ids = [j["id"] for j in body["status"]["queue"]]
-            self.assertIn(folder.id, running_ids)
-            # the snapshot's jobs window itself keeps the live rows visible
             self.assertIn(folder.id, [j["id"] for j in body["jobs"]])
-            status = client.get("/api/status").json()
-            self.assertIn(folder.id, [j["id"] for j in status["queue"]])
+            listed = client.get("/api/jobs").json()
+            self.assertIn(folder.id, [j["id"] for j in listed])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
+    def test_a_poll_without_a_change_does_not_send_the_queued_jobs_again(self):
+        """Issue #870: the watcher queues one job per file, so a first start on
+        a large library keeps thousands queued. The job list carries them and
+        is left out while unchanged; nothing else in a poll may repeat them."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            queued = [
+                app_module.state.queue.enqueue(
+                    jobs.Job(jobs.JobKind.ENCODE, {"paths": [f"/media/waiting-{i}.mkv"]})
+                ).id
+                for i in range(200)
+            ]
+            client = TestClient(fast_app)
+            body = client.get("/api/snapshot").json()
+            # the first poll names every waiting file, once
+            self.assertEqual(sorted(j["id"] for j in body["jobs"]), queued)
+            self.assertNotIn("waiting-", json.dumps(body["status"]))
+
+            again = client.get(
+                "/api/snapshot",
+                headers={"If-None-Match": f"{body['library_etag']}, {body['jobs_etag']}"},
+            )
+            self.assertIsNone(again.json()["jobs"])
+            self.assertNotIn("waiting-", again.text)
+            # /api/status has no ETag, and the healthcheck asks it every 30 s
+            self.assertNotIn("waiting-", client.get("/api/status").text)
         finally:
             app_module.state.shutdown()
             app_module.state = None

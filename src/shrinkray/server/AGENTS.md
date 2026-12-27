@@ -23,7 +23,9 @@ product-rule violation, not a feature.
   `null` so the client keeps its copy (`app.py`). The open failures (`failures`, #799)
   travel with the jobs and under their ETag; so does the look at each path a failure
   left empty (`_empty_places`, #923), asked on every poll because nothing is written
-  when the file is back.
+  when the file is back. The queued and running jobs are listed in `jobs` only:
+  neither status repeats them, so a poll that brings no news stays small however
+  long the queue is (#870).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
   seeding the latest progress per job on every connect, one `data:` frame per engine
   tick, a `: ping` every 15 s (`app.py`). Mailboxes are bounded

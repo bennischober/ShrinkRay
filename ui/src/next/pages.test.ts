@@ -8,7 +8,6 @@ import App from './App.svelte'
 vi.mock('../lib/progress.svelte', () => ({ connectEvents: vi.fn(), resetEvents: vi.fn() }))
 
 const status = (more: object = {}) => ({
-  queue: [],
   first_scan_done: true,
   watcher: 'running',
   worker: 'running',
@@ -224,9 +223,16 @@ describe('the pages of the new dashboard', () => {
     { paused_by: 'operator' },
     { space_wait_free_bytes: 5 },
     { first_scan_done: false },
-    { queue: [{ id: 1, kind: 'scan', state: 'running', payload: {} }] },
   ])('does not claim an empty list while %o', async (more) => {
     poll.mockResolvedValue(snapshot(more))
+    await open()
+    expect(heading()).toBe('Overview')
+  })
+
+  it('does not claim an empty list while a job runs', async () => {
+    poll.mockResolvedValue(
+      snapshot({}, { jobs: [{ id: 1, kind: 'scan', state: 'running', payload: {} }] }),
+    )
     await open()
     expect(heading()).toBe('Overview')
   })

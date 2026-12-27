@@ -1706,7 +1706,6 @@ class TestTheSnapshot(FailuresCase):
         queue = app_module.state.queue
         run = queue.enqueue(jobs.Job(jobs.JobKind.PLAN, {"paths": [f"/m/{name}"]}))
         routes = {
-            "/api/status": lambda body: body["queue"],
             "/api/snapshot": lambda body: body["jobs"],
             "/api/jobs": lambda body: body,
             f"/api/jobs/{run.id}": lambda body: [body],
@@ -1718,8 +1717,6 @@ class TestTheSnapshot(FailuresCase):
                 with self.subTest(route, finished=finished):
                     answer = self.client.get(route)
                     self.assertEqual(answer.status_code, 200)
-                    if finished and route == "/api/status":
-                        continue
                     (job,) = listed(answer.json())
                     self.assertEqual(job["payload"], {"paths": ["/m/caf\\udce9.mkv"]})
                     if finished:
