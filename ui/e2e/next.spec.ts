@@ -502,6 +502,40 @@ test('a name is shown as written: decomposed accents and right-to-left', async (
   await inOrder('main h1')
 })
 
+/** A number or a bracket inside a right-to-left title stays inside it: the
+ * words are read from the right (issue #817). */
+test('a right-to-left title with a number or a bracket reads in its own order', async ({ page }) => {
+  const titles = [
+    { name: '\u05de\u05dc\u05d7\u05de\u05d4 1948 \u05d5\u05e9\u05dc\u05d5\u05dd (2001).mkv', words: ['\u05de', '1948', '\u05d5\u05e9'] },
+    { name: '\u05d4\u05dc\u05d1 (\u05d7\u05dc\u05e7 \u05d1) (2001).mkv', words: ['\u05d4', '\u05d7', '\u05d1)'] },
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    titles.forEach(({ name }, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+  for (const { name, words } of titles) {
+    const lefts = await page.locator(`main li a[title="${name}"] .top > span:not(.spoken, .size)`).evaluate((head, words) => {
+      const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return [...words, '2001'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        return range.getBoundingClientRect().left
+      })
+    }, words)
+    const [first, second, third, year] = lefts
+    expect(first, name).toBeGreaterThan(second)
+    expect(second, name).toBeGreaterThan(third)
+    expect(year, name).toBeGreaterThan(first)
+  }
+})
+
 /** Names that differ only at their end, and names of wide characters, must
  * show that end and stay inside the row at every width (issues #814, #817). */
 test('a list shows the end of a name that does not fit, inside its row', async ({ page }) => {
@@ -511,6 +545,8 @@ test('a list shows the end of a name that does not fit, inside its row', async (
     `${'長い映画の題名'.repeat(7)}後編.mkv`,
     'WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM.mkv',
     `${'漢'.repeat(17)}.mkv`,
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 1.mkv',
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 2.mkv',
   ]
   await page.route('**/api/snapshot', async (route) => {
     const snapshot = await (await route.fetch()).json()
@@ -522,7 +558,7 @@ test('a list shows the end of a name that does not fit, inside its row', async (
   for (const name of names) {
     await page.getByLabel('Part of the file name').fill(name)
     const link = page.locator(`main li a[title="${name}"]`)
-    await expect(link).toHaveAccessibleName(new RegExp(name.replaceAll('.', '\\.')))
+    await expect(link).toHaveAccessibleName(new RegExp(name.replace(/[.()]/g, '\\$&')))
     const boxes = await link.evaluate((a) => {
       const head = a.querySelector('.head')!
       const end = head.querySelector('.end') ?? head.querySelector('.start')!

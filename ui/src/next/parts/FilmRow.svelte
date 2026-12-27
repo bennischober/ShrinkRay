@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { cuttable } from '../bidi'
   import { fileName, splitName } from '../names'
   import Bidi from './Bidi.svelte'
   import { filmHref } from '../route'
@@ -16,15 +17,15 @@
    * very short one is split; the two parts join where it fits. */
   const END = 12
   const SHORT = 8
-  /** a right-to-left name keeps one run, or its order would break */
-  const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/
   /** cuts fall between what reads as one character: an accent stays on its letter */
   const graphemes = new Intl.Segmenter()
   function cut(text: string): [string, string] {
     const characters = Array.from(graphemes.segment(text), (part) => part.segment)
-    if (characters.length <= SHORT || RTL.test(text)) return [text, '']
+    if (characters.length <= SHORT) return [text, '']
     const kept = Math.min(END, Math.floor(characters.length / 2))
-    return [characters.slice(0, -kept).join(''), characters.slice(-kept).join('')]
+    const start = characters.slice(0, -kept).join('')
+    // right-to-left text keeps one run, or its order would break
+    return cuttable(text, start.length) ? [start, characters.slice(-kept).join('')] : [text, '']
   }
 </script>
 

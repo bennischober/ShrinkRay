@@ -223,6 +223,19 @@ describe('the page of one film', () => {
       expect(technical).not.toContain(label)
   })
 
+  it.each([
+    ['gone', 'It is no longer there.'],
+    ['other', 'Another file is at that path now.'],
+  ] as const)('says nothing more about a smaller version that is %s', async (state, line) => {
+    const made = record({ output_file: '/out/a.mkv', output_elsewhere: '/out/a.mkv', output_state: state })
+    film = row({ encode: made, size: 27e9, codec: 'h264' })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [made] }
+    retained = []
+    await open()
+    expect(main()).toContain(line)
+    expect(main()).not.toContain('Your film is unchanged')
+  })
+
   it('does not say on the smaller version’s own page that it was put elsewhere', async () => {
     const made = record({ source_file: '/in/a.mkv', output_file: path, output_elsewhere: path })
     film = row({ encode: null })

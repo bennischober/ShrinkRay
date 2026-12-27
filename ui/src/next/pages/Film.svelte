@@ -181,7 +181,8 @@
     const comparable = !!movie!.size && !!encode.input_size
     return {
       heading: `${percentOf(encode.input_size, encode.output_size)}, finished${dayOf(encode.encoded_at)}`,
-      text: comparable
+      // nothing more is said once it is gone from there (the line under its path)
+      text: comparable && smaller.state !== 'gone' && smaller.state !== 'other'
         ? ['ShrinkRay put the smaller version in another folder. Your film is unchanged and in its place.']
         : [],
       smaller,
