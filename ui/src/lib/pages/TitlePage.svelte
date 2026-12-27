@@ -4,6 +4,7 @@
     humanizeError,
     jobPaths,
     movieOutcome,
+    pathKey,
     type Job,
     type Movie,
     type EncodeRecord,
@@ -103,7 +104,7 @@
       runningStage: runningProgress?.stage ?? null,
       queuedHere: jobCtx.queuedPositions.has(normPath(movie.path)),
       queuedPosition: jobCtx.queuedPositions.get(normPath(movie.path)) ?? null,
-      failedReason: jobCtx.failedReasons.get(movie.name) ?? null,
+      failedReason: jobCtx.failedReasons.get(pathKey(movie.path)) ?? null,
     }),
   )
   const statusWord = $derived(STATUS_WORDS[status.key])
@@ -289,7 +290,7 @@
     // row already tells that story, and the one event must never read
     // twice (the same order libraryStatus' derivation applies).
     for (const job of allJobs) {
-      const o = job.id != null ? movieOutcome(job, movie.name) : null
+      const o = job.id != null ? movieOutcome(job, movie.path) : null
       if (!o || (o.state !== 'failed' && o.state !== 'error')) continue
       entries.push({
         type: 'failed',

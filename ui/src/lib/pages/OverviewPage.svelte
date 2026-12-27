@@ -178,6 +178,7 @@
   // plan results of the latest finished plan job
   interface PlanEntry {
     movie: string
+    path?: string
     state: string
     crf?: number | null
     vmaf?: number | null
@@ -207,8 +208,8 @@
   const fileKey = (path: string): string => path.split(/[\\/]/).at(-1)!.toLowerCase()
   /** One pass over the library, not one for every failure. */
   const byPath = $derived(new Map(movies.map((m) => [pathKey(m.path), m])))
-  /** The library by file name, all a plan entry stores: titles that share one
-   * count as one here. Built once per library, because a search per entry
+  /** The library by file name, all a plan entry stored before it carried its
+   * path (issue #801): titles that share one count as one here. Built once per library, because a search per entry
    * blocks the tab for seconds on thousands of titles (issue #799). */
   const byFile = $derived.by(() => {
     const files = new Map<string, { first: Movie; encoded?: Movie }>()
@@ -223,13 +224,17 @@
     }
     return files
   })
+  /** The library title of a plan entry. */
+  const titleOf = (entry: PlanEntry) =>
+    entry.path != null ? byPath.get(pathKey(entry.path)) : byFile.get(fileKey(entry.movie))?.first
   /** The encoded title of a plan entry. The entry is history then, not a
    * queue: the prediction was overtaken by a measurement (the console must not
    * present "1 to encode" for titles that already encoded). A planned skip is
    * overtaken only by an encode that came after the plan: an earlier one in
    * place is the reason for the skip. */
   const encodedFor = (entry: PlanEntry) => {
-    const title = byFile.get(fileKey(entry.movie))?.encoded
+    const own = entry.path != null ? titleOf(entry) : byFile.get(fileKey(entry.movie))?.encoded
+    const title = own && isEncoded(own) ? own : undefined
     const planned = lastPlan?.finished_at ?? ''
     if (entry.state === 'skip' && (title?.encode?.encoded_at ?? planned) < planned) return undefined
     return title
@@ -278,7 +283,7 @@
         unmeasured += 1
         return sum
       }
-      const m = byFile.get(fileKey(p.movie))?.first
+      const m = titleOf(p)
       const sizeGb = m?.size != null && m.size > 0 ? m.size / 1024 ** 3 : p.estimated_size != null && pct < 100 ? p.estimated_size / (1 - pct / 100) / 1024 ** 3 : 0
       if (sizeGb === 0) {
         unmeasured += 1

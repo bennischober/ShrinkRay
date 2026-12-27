@@ -56,7 +56,7 @@ function failedJob(name: string): Job {
     kind: 'encode',
     payload: { path: '/m/x' },
     state: 'done',
-    result: { outcomes: [{ movie: name, state: 'failed', error: 'HandBrake exited with code 1' }] },
+    result: { outcomes: [{ movie: name, path: `/m/${name}`, state: 'failed', error: 'HandBrake exited with code 1' }] },
     error: null,
   }
 }
@@ -85,6 +85,30 @@ function renderLibrary(
 
 describe('LibraryPage', () => {
   afterEach(() => cleanup())
+
+  // the server's shapes: a row's name has no extension, an outcome's `movie` has
+  // one, and two folders can hold the same file name (issue #801)
+  it('reads "Failed" on the title whose path the job outcome names', () => {
+    const titles = ['A', 'B'].map((folder) =>
+      movie({ path: `/media/${folder}/Title (2000)/Title (2000).mkv`, name: 'Title (2000)' }),
+    )
+    renderLibrary({
+      movies: titles,
+      jobs: [
+        {
+          ...failedJob('Title (2000).mkv'),
+          result: {
+            outcomes: [
+              { movie: 'Title (2000).mkv', path: titles[1].path, state: 'failed', error: 'HandBrake exited with code 1' },
+            ],
+          },
+        },
+      ],
+    })
+    const [, first, second] = screen.getAllByRole('row')
+    expect(within(first).queryByText(/^Failed/)).toBeNull()
+    expect(within(second).getByText(/^Failed/)).toBeTruthy()
+  })
 
   // issue #698: the roles live on divs, so the accessibility tree does not
   // depend on the display mode that turns rows into phone cards
@@ -278,7 +302,7 @@ describe('LibraryPage', () => {
           state: 'done',
           result: {
             outcomes: [
-              { movie: 'a.mkv', state: 'encoded', input_size: 3 * GIB, output_size: GIB },
+              { movie: 'a.mkv', path: '/m/a.mkv', state: 'encoded', input_size: 3 * GIB, output_size: GIB },
             ],
           },
           error: null,
@@ -289,7 +313,7 @@ describe('LibraryPage', () => {
           payload: { path: '/m/a.mkv' },
           state: 'done',
           result: {
-            outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'HandBrake exited with code 1' }],
+            outcomes: [{ movie: 'a.mkv', path: '/m/a.mkv', state: 'failed', error: 'HandBrake exited with code 1' }],
           },
           error: null,
         },

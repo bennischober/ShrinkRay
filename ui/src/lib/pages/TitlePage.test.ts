@@ -179,13 +179,23 @@ describe('TitlePage timeline (issue #635)', () => {
     const failedJob = job({
       id: 9,
       state: 'done',
-      result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'HandBrake exited with code 2' }] },
+      result: { outcomes: [{ movie: 'a.mkv', path: '/m/a.mkv', state: 'failed', error: 'HandBrake exited with code 2' }] },
     })
     const { container } = renderPage({ allJobs: [failedJob] })
     await waitFor(() => expect(timelineSection(container).querySelectorAll('.entry').length).toBeGreaterThan(0))
     const tl = timelineSection(container).textContent ?? ''
     expect(tl).toContain('Failed')
     expect(tl).toContain('#9')
+  })
+
+  it('attaches a failure by path to a title named after its folder (issue #801)', async () => {
+    const title = movie({ path: '/media/Title (2000)/Title (2000).mkv', name: 'Title (2000)' })
+    vi.mocked(api.movie).mockResolvedValue({ file: title, history: [], plan: null })
+    const outcome = { movie: 'Title (2000).mkv', path: title.path, state: 'failed', error: 'HandBrake exited with code 2' }
+    const { container } = renderPage({ movie: title, allJobs: [job({ id: 9, result: { outcomes: [outcome] } })] })
+    await waitFor(() => expect(timelineSection(container).querySelectorAll('.entry').length).toBeGreaterThan(0))
+    expect(timelineSection(container).textContent).toContain('#9')
+    expect(container.querySelector('.status-line')!.textContent).toContain('Failed')
   })
 
   it('renders the live work surface while the file is in progress', async () => {

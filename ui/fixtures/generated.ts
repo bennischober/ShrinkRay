@@ -228,7 +228,7 @@ function planResult(index: number, file: Movie, hdr: boolean): Record<string, un
         estimated_size: output_size,
         saved_percent: (1 - output_size / input_size) * 100,
       }
-  return { plans: [{ movie: fileName(file.path), ...entry }], cancelled: false }
+  return { plans: [{ movie: fileName(file.path), path: file.path, ...entry }], cancelled: false }
 }
 
 /** The result an encode job leaves for its one title. */
@@ -254,7 +254,7 @@ function encodeResult(index: number, finished: number, file: Movie): Record<stri
     failed: { state: 'failed', ...measured, output_size: 0, error: HANDBRAKE_FAILED },
   }
   return {
-    outcomes: [{ movie: fileName(file.path), ...entries[stateOf(index, finished)] }],
+    outcomes: [{ movie: fileName(file.path), path: file.path, ...entries[stateOf(index, finished)] }],
     cancelled: false,
   }
 }

@@ -8,7 +8,7 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, type Job, type JobOutcome, type Movie } from './api'
+import { jobPaths, pathKey, type Job, type JobOutcome, type Movie } from './api'
 import { absolute, bytes, crf, isFailedOutcome, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -158,11 +158,11 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
  * a whole job list (the library page builds it per poll; the title page
  * reads the single entry it needs from the same maps — one derivation,
  * so the Status column and the title page's badge can never disagree).
- * Keys: normalized paths (queue) and movie names (failures). */
+ * Keys: normalized paths (queue) and `pathKey`s (failures). */
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** movie name → the newest FAILED outcome's raw reason (a newer
+  /** `pathKey` of the file → the newest FAILED outcome's raw reason (a newer
    * success or skip supersedes an older failure, issue #665) */
   failedReasons: Map<string, string>
 }
@@ -182,9 +182,10 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
         if (!queuedPositions.has(key)) queuedPositions.set(key, i + 1)
       }
     })
-  // the newest outcome per title name decides whether a failure still
-  // reads: the trail is newest-first, so the first hit per name is the
-  // newest (issue #665) — a title that failed once and was later encoded
+  // the newest outcome per title decides whether a failure still reads: the
+  // trail is newest-first, so the first hit per path is the newest (issue
+  // #665). By path, not by name: a row's name is never the outcome's `movie`
+  // (issue #801) — a title that failed once and was later encoded
   // or skipped shows its real state, not the superseded failure
   const newest = new Map<string, { failed: boolean; reason: string }>()
   for (const job of jobs) {
@@ -193,15 +194,17 @@ export function jobStatusContexts(jobs: readonly Job[]): JobStatusContexts {
     const list = job.kind === 'encode' ? r?.outcomes : r?.plans
     if (!list) continue
     for (const o of list) {
-      if (newest.has(o.movie)) continue
-      newest.set(o.movie, {
+      if (o.path == null) continue
+      const key = pathKey(o.path)
+      if (newest.has(key)) continue
+      newest.set(key, {
         failed: isFailedOutcome(o),
         reason: o.error ?? o.reason ?? 'the encode failed',
       })
     }
   }
   const failedReasons = new Map<string, string>()
-  for (const [name, o] of newest) if (o.failed) failedReasons.set(name, o.reason)
+  for (const [key, o] of newest) if (o.failed) failedReasons.set(key, o.reason)
   return { queuedPositions, failedReasons }
 }
 

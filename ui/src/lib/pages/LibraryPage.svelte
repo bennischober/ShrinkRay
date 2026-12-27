@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { jobPaths, type Job, type Movie } from '../api'
+  import { jobPaths, pathKey, type Job, type Movie } from '../api'
   import { bytes, crf, savedPercent, vmaf } from '../format'
   import {
     LIBRARY_CHIPS,
@@ -116,7 +116,7 @@
           runningStage: running?.stage ?? null,
           queuedHere: queuedPositions.has(normPath(m.path)),
           queuedPosition: queuedPositions.get(normPath(m.path)) ?? null,
-          failedReason: failedReasons.get(m.name) ?? null,
+          failedReason: failedReasons.get(pathKey(m.path)) ?? null,
         }),
       )
     }

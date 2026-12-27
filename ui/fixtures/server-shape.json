@@ -15,15 +15,15 @@
   "scan_result": ["cancelled", "categories", "errors", "movies"],
   "plan_result": ["cancelled", "plans"],
   "plan_entries": [
-    ["crf", "estimated_size", "movie", "reason", "saved_percent", "state", "vmaf"],
-    ["crf", "estimated_size", "movie", "saved_percent", "state", "vmaf"],
-    ["error", "movie", "state"]
+    ["crf", "estimated_size", "movie", "path", "reason", "saved_percent", "state", "vmaf"],
+    ["crf", "estimated_size", "movie", "path", "saved_percent", "state", "vmaf"],
+    ["error", "movie", "path", "state"]
   ],
   "encode_result": ["cancelled", "outcomes"],
   "encode_entries": [
-    ["crf", "error", "input_size", "movie", "output_size", "state", "vmaf"],
-    ["error", "movie", "state"],
-    ["movie", "state"]
+    ["crf", "error", "input_size", "movie", "output_size", "path", "state", "vmaf"],
+    ["error", "movie", "path", "state"],
+    ["movie", "path", "state"]
   ],
   "stage_results": {
     "decision": ["duration", "eligible", "reason"],

@@ -188,6 +188,41 @@ class TestTheFixturesShape(unittest.TestCase):
         with patch("shrinkray.engine.plan.plan_quality", side_effect=plan):
             return jobs.execute_plan(job, self.connection, threading.Event())
 
+    def test_a_job_result_names_a_file_by_the_path_of_its_library_row(self) -> None:
+        """Issue #801: a library row's name is the file's stem or its folder's
+        name, a result's `movie` the file name. Only the path is on both sides."""
+        folder = self.media / "Title (2000)"
+        folder.mkdir()
+        movie = self._movie("Title (2000)/Title (2000).mkv")
+        decision = SimpleNamespace(eligible=True, skipped_reason=None, duration=600.0)
+        failed = self._result(movie, error="HandBrake exited with code 1")
+        job = self.state.queue.enqueue(
+            jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": [str(folder)], "quality": True})
+        )
+        with (
+            patch("shrinkray.engine.plan.decide_quality", return_value=decision),
+            patch("shrinkray.engine.plan.stored_plan_row", return_value=None),
+            patch("shrinkray.engine.plan.search_quality", return_value=self._result(movie)),
+            patch("shrinkray.service.record_plan"),
+            patch("shrinkray.engine.pipeline.encode_with_quality", return_value=failed),
+        ):
+            encoded = jobs.execute_encode(
+                job, self.connection, threading.Event(), queue=self.state.queue
+            )
+        with patch("shrinkray.engine.plan.plan_quality", side_effect=RuntimeError("no probe")):
+            planned = jobs.execute_plan(
+                jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": [str(folder)]}),
+                self.connection,
+                threading.Event(),
+            )
+
+        (row,) = TestClient(fast_app).get("/api/snapshot").json()["library"]
+        (outcome,) = encoded["outcomes"]
+        (entry,) = planned["plans"]
+        self.assertEqual(outcome["state"], "failed")
+        self.assertNotEqual(outcome["movie"], row["name"])
+        self.assertEqual((outcome.get("path"), entry.get("path")), (row["path"], row["path"]))
+
     def test_the_shape_file_lists_what_the_server_sends(self) -> None:
         encoded, stages = self._run_encode()
         planned = self._run_plan()

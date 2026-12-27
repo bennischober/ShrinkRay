@@ -48,7 +48,12 @@ export function jobPaths(job: Job): string[] {
  * plan `plans`). The detail trail reads these to show THIS movie's
  * outcome inside a batch job — the job-level state alone hides it. */
 export interface JobOutcome {
+  /** the file name, for display */
   movie: string
+  /** the file's path, spelled as its library row's (issue #801). A result
+   * stored before the server sent it has none; neither has the entry of a run
+   * that names no file */
+  path?: string
   state: string
   error?: string
   crf?: number | null
@@ -94,13 +99,14 @@ export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[
 
 /** The movie's own entry in a job's per-movie result list (null when the
  * job didn't touch this movie individually — scans, legacy rows). */
-export function movieOutcome(job: Job, movieName: string): JobOutcome | null {
+export function movieOutcome(job: Job, moviePath: string): JobOutcome | null {
   if (job.kind !== 'encode' && job.kind !== 'plan') return null
   const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
   if (!r) return null
   const list = job.kind === 'encode' ? r.outcomes : r.plans
   if (!Array.isArray(list)) return null
-  return list.find((o) => o.movie === movieName) ?? null
+  const key = pathKey(moviePath)
+  return list.find((o) => o.path != null && pathKey(o.path) === key) ?? null
 }
 
 import { isFailedOutcome, isStageRow } from './format'

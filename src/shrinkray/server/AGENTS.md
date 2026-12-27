@@ -92,6 +92,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
   title page renders that trail.
+- Every per-file entry of a plan job's `plans` and an encode job's `outcomes` names its file twice (#801): `movie` is the file name, for display, and `path` is spelled as the library row's, which is what a page joins on (`jobs._file_of`). A row's `name` is the stem or the folder's name, so it never matches `movie`. Entries stored before this have no `path`, and the `*` entry of a job that names no file has none either.
 - `/api/status` and `/api/snapshot` take why nothing is converted from one read
   (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
   (`engine.pause.current_pause`), `space_wait_free_bytes`
