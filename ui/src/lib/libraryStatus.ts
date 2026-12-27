@@ -158,7 +158,8 @@ function recordStands(movie: Movie, plan: LibraryPlan): boolean {
   if (!encode) return false
   if (encode.outcome === 'skipped' || (encode.preset ?? '').startsWith('skipped')) {
     if (!(storedMs(plan.created_at) > storedMs(encode.encoded_at))) return true
-    if (plan.skipped_reason === encode.outcome_reason) return true
+    // a skip older than the reasons has none, as a plan to convert has none
+    if (plan.skipped_reason != null && plan.skipped_reason === encode.outcome_reason) return true
     return encode.outcome_reason === 'output not smaller' && plan.crf === encode.crf
   }
   // a finished encode stands while the file is what it read or wrote

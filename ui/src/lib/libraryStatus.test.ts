@@ -94,6 +94,16 @@ describe('libraryStatus — a stored plan beside the last record', () => {
     )
   })
 
+  it('a skip from before reasons were recorded gives way to a newer plan', () => {
+    // neither side has a reason: that is not the same verdict
+    const unnamed = skip({ outcome_reason: null })
+    const newer = plan({ created_at: '2026-11-21 09:00:00' })
+    expect(statusOf({ encode: unnamed, plan: newer })).toMatch(/^Planned — ≈/)
+    expect(statusOf({ encode: unnamed, plan: plan({ created_at: '2026-11-20 09:00:00' }) })).toBe(
+      'Skipped',
+    )
+  })
+
   it('a plan that repeats the skip does not turn it into a planned one', () => {
     const again = plan({
       created_at: '2026-11-20 10:00:01',
