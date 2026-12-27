@@ -325,6 +325,31 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertNotIn("review #12 r5 correctness", labels_of(calls))
         self.assertIn("Recommendation: smaller", result["note"])
 
+    def test_a_blocker_of_a_short_check_stops_even_if_its_report_does_not_count(self) -> None:
+        unusable = {"findings": [finding("blocker"), finding(kind="rare")], "failure": "setup"}
+        agents = {**blocked(1, 2, 3), **fixes((3, SHA2)), "review #12 r4 correctness": unusable}
+        result, calls = run(**agents)
+        self.assert_parked(result, calls)
+        self.assertNotIn("review #12 r5 correctness", labels_of(calls))
+        self.assertIn("create an issue", prompt_of(calls, "record #12 r4"))
+
+    def test_the_other_findings_of_an_unusable_short_check_are_answered(self) -> None:
+        unusable = {"findings": [finding("nit")], "failure": "setup"}
+        agents = {**blocked(1, 2, 3), **fixes((3, SHA2)), "review #12 r4 correctness": unusable}
+        result, calls = run(**agents)
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 5))
+        self.assertIn("answer #12 r4", labels_of(calls))
+
+    def test_a_passed_pull_request_stays_passed_over_a_clean_merge_of_main(self) -> None:
+        _, calls = run()
+        step = prompt_of(calls, "implement #12").split("\n7. ")[1].split("\n8. ")[0]
+        self.assertIn("only merges of main without conflicts", step)
+
+    def test_a_pull_request_at_the_limit_still_gets_its_worktree(self) -> None:
+        _, calls = run()
+        step = prompt_of(calls, "implement #12").split("\n1. ")[1].split("\n2. ")[0]
+        self.assertIn("the worktree of step 3", step)
+
     def test_three_rounds_with_open_findings_stop_with_one_recommendation(self) -> None:
         result, calls = run(**blocked(1, 2, 3))
         park = self.assert_parked(result, calls)
