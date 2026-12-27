@@ -113,7 +113,7 @@ On a phone the Overview's header scrolls away; the header of the other pages sta
 
 - The state sentence is the page's `h1` on the Overview; every other page has its own `h1`. The selected navigation entry has `aria-current="page"`.
 - A list row is one control and one tab stop; its accessible name is its text. Its `title` is the full file name.
-- A long name is cut with an ellipsis in lists and wraps on the film's page, anywhere if needed. In a list the cut keeps the last 20 characters in sight, so that names which differ only at their end read differently; a right-to-left name is cut at its end. Nothing scrolls sideways.
+- A long name is cut with an ellipsis in lists and wraps on the film's page, anywhere if needed. In a list the cut is in the middle: the name's last 12 characters (half of a name shorter than 24) stay in sight, so that names which differ only there read differently. Where wide characters make even that end wider than three quarters of the room for the name, the end is cut at its beginning too. A right-to-left name is cut at its end. Nothing scrolls sideways.
 - A name is split at its first " - ": the part before it is the heading, the rest the second line. A name without " - " is all heading. The split is only for reading; nothing depends on it (invariant 2).
 - "Copy" puts the text on the clipboard and then reads "Copied". It says so only when the browser did copy; otherwise the text is selected for the operator. Browsers offer the clipboard only on `https` and on `localhost`, and the usual address of a NAS is neither.
 - Lists show 30 rows; "Show 30 more" adds 30.

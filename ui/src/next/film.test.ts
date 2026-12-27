@@ -234,6 +234,22 @@ describe('the page of one film', () => {
     expect(main()).not.toContain('original of this film')
   })
 
+  it('claims no saving in the history of a film left alone for coming out bigger', async () => {
+    const skipped = record({ outcome: 'skipped', outcome_reason: 'output not smaller' })
+    film = row({ encode: skipped, size: 10e9 })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [skipped],
+      plan: { estimated_size: 6e9, skipped_reason: null, stale: false, created_at: '2026-12-25 02:00:00', probes: [{}] },
+    } as unknown as MovieDetail
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get smaller.')
+    expect(events().join(' ')).toContain('Tested short pieces')
+    expect(events().join(' ')).not.toContain('best size saved')
+  })
+
   it('shows a failure with what it means for the file and what to do', async () => {
     film = row({ encode: null, size: 27e9 })
     detail = { ...detail, history: [] }

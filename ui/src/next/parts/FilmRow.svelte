@@ -9,15 +9,19 @@
   const name = $derived(fileName(path))
   const parts = $derived(splitName(name))
 
-  /** How much of a long name's end stays in sight: names that differ only
-   * there must read differently (issue #814). */
-  const END = 20
+  /** How much of a name's end stays in sight when the row has no room for all
+   * of it: names that differ only there must read differently (issue #814).
+   * Whether a name fits is the row's width, not a count, so every name but a
+   * very short one is split; the two parts join where it fits. */
+  const END = 12
+  const SHORT = 8
   /** a right-to-left name keeps one run, or its order would break */
   const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/
   function cut(text: string): [string, string] {
     const characters = [...text]
-    if (characters.length <= 2 * END || RTL.test(text)) return [text, '']
-    return [characters.slice(0, -END).join(''), characters.slice(-END).join('')]
+    if (characters.length <= SHORT || RTL.test(text)) return [text, '']
+    const kept = Math.min(END, Math.floor(characters.length / 2))
+    return [characters.slice(0, -kept).join(''), characters.slice(-kept).join('')]
   }
 </script>
 
@@ -26,7 +30,7 @@
   {#if end}
     <!-- a screen reader would hear a space where the two parts meet -->
     <span class="spoken">{text}</span>
-    <span class={kind} dir="auto" aria-hidden="true"><span class="start">{start}</span><span class="end">{end}</span></span>
+    <span class={kind} dir="auto" aria-hidden="true"><span class="start">{start}</span><span class="end"><bdi dir="ltr">{end}</bdi></span></span>
   {:else}
     <span class={kind} dir="auto"><span class="start">{text}</span></span>
   {/if}
@@ -62,12 +66,22 @@
     min-width: 0;
     white-space: pre;
   }
+  .head { flex: 1; }
   .start {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .end { flex: none; }
+  /* wide characters can make the end wider than the row: it then loses its own
+   * beginning to an ellipsis (hence right to left around the isolated text)
+   * and leaves the start a quarter of the row */
+  .end {
+    flex: none;
+    max-width: 75%;
+    overflow: hidden;
+    direction: rtl;
+    text-overflow: ellipsis;
+  }
   .spoken {
     position: absolute;
     width: 1px;

@@ -12,6 +12,7 @@ import {
   type RetainedFile,
 } from '../lib/api'
 import { bitrate, isStageRow } from '../lib/format'
+import { verdict } from './status'
 import { clockTime, fileSize, serverTime, spoken } from './words'
 
 /** The newest record of a conversion that was applied. */
@@ -116,7 +117,8 @@ function checkAndTest(stages: Job[], input: HistoryInput): { at: number; text: s
   }
 
   const replaced = appliedRecord(detail) !== undefined && !appliedRecord(detail)!.output_elsewhere
-  if (test && plan && !plan.stale && !plan.skipped_reason && !replaced) {
+  const left = verdict(movie).result === 'left'
+  if (test && plan && !plan.stale && !plan.skipped_reason && !replaced && !left) {
     const saved = savedPercent(movie.size, plan.estimated_size)
     if (saved !== null) test.text += ` The best size saved about ${saved}%.`
   }

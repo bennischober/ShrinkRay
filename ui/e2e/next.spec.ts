@@ -442,6 +442,47 @@ test('the live stream is opened again after a 502 (issue #811)', async ({ page }
   await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
 })
 
+/** Names that differ only at their end, and names of wide characters, must
+ * show that end and stay inside the row at every width (issues #814, #817). */
+test('a list shows the end of a name that does not fit, inside its row', async ({ page }) => {
+  const names = [
+    'The Extraordinary Adventures Part 1.mkv',
+    'The Extraordinary Adventures Part 2.mkv',
+    `${'長い映画の題名'.repeat(7)}後編.mkv`,
+    'WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM.mkv',
+    `${'漢'.repeat(17)}.mkv`,
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    names.forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('.mkv')
+  for (const name of names) {
+    await page.getByLabel('Part of the file name').fill(name)
+    const link = page.locator(`main li a[title="${name}"]`)
+    await expect(link).toHaveAccessibleName(new RegExp(name.replaceAll('.', '\\.')))
+    const boxes = await link.evaluate((a) => {
+      const head = a.querySelector('.head')!
+      const end = head.querySelector('.end') ?? head.querySelector('.start')!
+      // where the last character of the name is painted
+      const text = document.createTreeWalker(end, NodeFilter.SHOW_TEXT).nextNode() as Text
+      const range = document.createRange()
+      range.setStart(text, text.length - 1)
+      range.setEnd(text, text.length)
+      return {
+        last: range.getBoundingClientRect(),
+        head: head.getBoundingClientRect(),
+        sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }
+    })
+    expect(boxes.sideways, name).toBeLessThanOrEqual(0)
+    expect(boxes.last.right, name).toBeLessThanOrEqual(boxes.head.right + 1)
+    expect(boxes.last.left, name).toBeGreaterThanOrEqual(boxes.head.left - 1)
+  }
+})
+
 /** The originals of the busy fixture, with each way the server can answer for
  * one of them mixed in, and a name too long for a line. */
 async function mixedOriginals(page: Page): Promise<void> {
