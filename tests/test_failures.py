@@ -7,6 +7,7 @@ it, whoever made it, and a scan drops it with the file.
 """
 
 import contextlib
+import errno
 import os
 import shutil
 import sqlite3
@@ -15,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import typer
 from fastapi.testclient import TestClient
@@ -25,6 +26,7 @@ from shrinkray.__main__ import _record_encodes
 from shrinkray.config import load_config
 from shrinkray.engine import watch
 from shrinkray.engine.lock import EncodeBusyError, EncodeSlotUnavailableError
+from shrinkray.engine.pipeline import DiskFull
 from shrinkray.engine.plan import QualityResult
 from shrinkray.replace import STAGING_DIR_PREFIX, retained_path_for, staging_path_for
 from shrinkray.server import app as app_module
@@ -848,6 +850,55 @@ class TestTheJobs(FailuresCase):
         self.assertEqual((state, self._open()), ("failed", []))
         self.assertTrue((out / "A" / "S01E01.mkv").exists())
 
+    def test_an_error_after_the_swap_does_not_call_the_watchers_film_unchanged(self) -> None:
+        """The failure stays (#799), with the kind that says the film is replaced."""
+        locked = sqlite3.OperationalError("database is locked")
+
+        def report_raises(queue, job, data):
+            if str(data.get("detail", "")).endswith(": encoded"):
+                raise locked
+
+        for name, fault in (
+            ("in the swap", patch("shrinkray.db.add_retained", side_effect=locked)),
+            ("after the film", patch.object(jobs.JobQueue, "report_progress", report_raises)),
+        ):
+            with self.subTest(name):
+                self._file("A/S01E01.mkv")
+                retained_path_for(self.movie).unlink(missing_ok=True)
+                self.connection.execute("DELETE FROM jobs")
+                self.connection.execute("DELETE FROM encodes")
+                with fault:
+                    state = self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+                self.assertEqual(state, "failed")
+                self.assertTrue(retained_path_for(self.movie).exists())
+                (row,) = db.open_failures(self.connection, 2)[1]
+                self.assertEqual(row["kind"], "after_replace")
+
+    def test_a_later_film_of_a_folder_run_is_not_after_replace(self) -> None:
+        """The swap of an earlier film says nothing about the one that ends the run."""
+        for error, kind in (
+            (DiskFull("cancelled: disk space exhausted"), "no_space"),
+            (OSError("cannot be read"), "failed"),
+        ):
+
+            def second_raises(movie, output, *args, error=error, **kwargs):
+                if movie == self.twin:
+                    raise error
+                return _encoded(movie, output)
+
+            with self.subTest(kind):
+                for movie in (self.movie, self.twin):
+                    self._file(str(movie.relative_to(self.root)))
+                    retained_path_for(movie).unlink(missing_ok=True)
+                self.connection.execute("DELETE FROM jobs")
+                self.connection.execute("DELETE FROM encodes")
+                self.connection.execute("DELETE FROM failures")
+                self._run(jobs.JobKind.ENCODE, [self.root], encode_with_quality=second_raises)
+                self.assertTrue(retained_path_for(self.movie).exists())
+                self.assertFalse(retained_path_for(self.twin).exists())
+                (row,) = db.open_failures(self.connection, 2)[1]
+                self.assertEqual((Path(row["path"]).parent.name, row["kind"]), ("B", kind))
+
     def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
         def raises(*args, **kwargs):
             raise sqlite3.OperationalError("database is locked")
@@ -1002,6 +1053,19 @@ class TestTheJobs(FailuresCase):
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), [])
 
+    def test_a_staging_folder_that_cannot_be_made_has_its_kind(self) -> None:
+        """A watcher job makes it in the film's own folder, before the lock."""
+        for error, kind in (
+            (PermissionError(errno.EACCES, "Permission denied"), "folder_unusable"),
+            (OSError(errno.ENOSPC, "No space left on device"), "no_space"),
+        ):
+            with self.subTest(kind):
+                self.connection.execute("DELETE FROM failures")
+                with patch("tempfile.TemporaryDirectory", side_effect=error):
+                    self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+                (row,) = db.open_failures(self.connection, 1)[1]
+                self.assertEqual(row["kind"], kind)
+
     def test_a_swap_that_the_start_cannot_recover_is_a_failure(self) -> None:
         """A folder run cannot see the file: its path stands empty."""
         original = retained_path_for(self.movie)
@@ -1025,6 +1089,7 @@ class TestTheJobs(FailuresCase):
                 self.assertIn("interrupted swap not recovered", error)
                 (row,) = db.open_failures(self.connection, 1)[1]
                 self.assertTrue(row["path_empty"])
+                self.assertEqual(row["kind"], "swap_interrupted")
         # a job for the file fails earlier than its own look at the swap
         with patch("tempfile.TemporaryDirectory", side_effect=refused):
             self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
@@ -1355,6 +1420,93 @@ class TestTheJobs(FailuresCase):
         self._run(jobs.JobKind.PLAN, [self.movie])
         self.assertEqual(self._open(), disk_full)
 
+    # what kind of failure each cause is, where the server knows it (issue #923)
+
+    def _facts(self) -> tuple[str | None, int | None, int | None, bool]:
+        (row,) = db.open_failures(self.connection, 9)[1]
+        self.assertIsNotNone(row["failed_at"])
+        return row["kind"], row["free_bytes"], row["needed_bytes"], bool(row["path_empty"])
+
+    def _run_one(self, **seams) -> tuple[str | None, int | None, int | None, bool]:
+        self.connection.execute("DELETE FROM failures")
+        self.connection.execute("DELETE FROM encodes")
+        self.connection.execute("DELETE FROM plans")
+        self.connection.commit()
+        self._run(jobs.JobKind.ENCODE, [self.movie], **seams)
+        return self._facts()
+
+    def test_each_cause_has_its_kind(self) -> None:
+        def raising(error: BaseException):
+            def stage(*args, **kwargs):
+                raise error
+
+            return stage
+
+        def caused(error: Exception, cause: OSError):
+            error.__cause__ = cause
+            return error
+
+        def short(movie, output, *args, **kwargs):
+            return QualityResult(
+                input=movie,
+                output=output,
+                success=False,
+                error="not enough disk space",
+                disk_free_bytes=38,
+                disk_needed_bytes=42,
+            )
+
+        full = OSError(errno.ENOSPC, "No space left on device")
+        denied = PermissionError(13, "Permission denied")
+        for name, stage, facts in (
+            ("preflight", short, ("no_space", 38, 42, False)),
+            ("watchdog", raising(DiskFull("disk")), ("no_space", None, None, False)),
+            (
+                "slot",
+                raising(caused(EncodeSlotUnavailableError("no slot"), denied)),
+                ("folder_unusable", None, None, False),
+            ),
+            (
+                "slot on a full disk",
+                raising(caused(EncodeSlotUnavailableError("no slot"), full)),
+                ("no_space", None, None, False),
+            ),
+            ("full disk", raising(full), ("no_space", None, None, False)),
+            ("anything else", raising(RuntimeError("bad")), ("failed", None, None, False)),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._run_one(encode_with_quality=stage), facts)
+
+    def test_an_output_subfolder_that_cannot_be_made_has_its_kind(self) -> None:
+        out = Path(self.tmp.name) / "out"
+        for error, kind in (
+            (PermissionError(errno.EACCES, "Permission denied"), "folder_unusable"),
+            (OSError(errno.ENOSPC, "No space left on device"), "no_space"),
+        ):
+            with self.subTest(kind), patch.object(Path, "mkdir", side_effect=error):
+                self._run(jobs.JobKind.ENCODE, [self.movie], output_dir=out)
+                self.assertEqual(self._facts(), (kind, None, None, False))
+
+    def test_a_declined_swap_is_a_version_that_was_not_used(self) -> None:
+        declined = SimpleNamespace(replaced=False, reason="the source changed during the encode")
+        facts = self._run_one(
+            **{"shrinkray.service.swap_encode_into_place": lambda *a, **k: declined}
+        )
+        self.assertEqual(facts, ("not_used", None, None, False))
+
+    def test_a_swap_that_failed_halfway_left_the_place_empty(self) -> None:
+        def halfway(connection, movie, *args, **kwargs):
+            movie.rename(retained_path_for(movie))
+            return SimpleNamespace(replaced=False, reason="the move failed")
+
+        facts = self._run_one(**{"shrinkray.service.swap_encode_into_place": halfway})
+        self.assertEqual(facts, ("not_used", None, None, True))
+
+    def test_a_swap_that_cannot_be_recovered(self) -> None:
+        refused = {"shrinkray.engine.lock.restore_interrupted_source": lambda *a: "locked"}
+        self.movie.rename(retained_path_for(self.movie))
+        self.assertEqual(self._run_one(**refused), ("swap_interrupted", None, None, True))
+
 
 class TestAnEndThatCannotBeWritten(FailuresCase):
     """The run's row stays running, which the dashboard shows as live work."""
@@ -1593,7 +1745,19 @@ class TestTheSnapshot(FailuresCase):
                     body["failures"],
                     {
                         "ids": [[1], [2, 1], [3, 1]][number - 1],
-                        "newest": [{"id": number, "path": str(movie), "error": f"bad {number}"}],
+                        "newest": [
+                            {
+                                "id": number,
+                                "path": str(movie),
+                                "error": f"bad {number}",
+                                "failed_at": ANY,
+                                "kind": "failed",
+                                "free_bytes": None,
+                                "needed_bytes": None,
+                                "path_empty": False,
+                                "empty_now": None,
+                            }
+                        ],
                     },
                 )
             db.clear_failure(self.connection, self.twin)
@@ -1601,3 +1765,34 @@ class TestTheSnapshot(FailuresCase):
             self.assertEqual(body["failures"]["ids"], [3])
         body = poll(body["jobs_etag"])
         self.assertEqual((body["jobs"], body["failures"]), (None, None))
+
+    def test_an_empty_place_is_looked_at_on_every_poll(self) -> None:
+        """Nothing is written when somebody puts the file back, and the client
+        must still learn it. A place that cannot be judged is unknown."""
+
+        def poll(etag: str = "") -> dict:
+            return self.client.get("/api/snapshot", headers={"If-None-Match": etag}).json()
+
+        original = retained_path_for(self.movie)
+        self.movie.rename(original)
+        db.record_failure(self.connection, self.movie, "bad", path_empty=True)
+        body = poll()
+        (row,) = body["failures"]["newest"]
+        self.assertEqual((row["path_empty"], row["empty_now"]), (True, True))
+        self.assertIsNone(poll(body["jobs_etag"])["failures"])
+        original.rename(self.movie)
+        body = poll(body["jobs_etag"])
+        self.assertIs(body["failures"]["newest"][0]["empty_now"], False)
+        # nothing there and nothing beside it: an unmounted folder looks the same
+        self.movie.unlink()
+        body = poll(body["jobs_etag"])
+        self.assertIsNone(body["failures"]["newest"][0]["empty_now"])
+
+    def test_a_failure_from_before_the_update_has_no_time_and_no_kind(self) -> None:
+        self.connection.execute(
+            "INSERT INTO failures (path, error, encode_failed, path_empty) VALUES (?, 'old', 0, 0)",
+            (str(self.movie),),
+        )
+        self.connection.commit()
+        (row,) = self.client.get("/api/snapshot").json()["failures"]["newest"]
+        self.assertEqual((row["failed_at"], row["kind"]), (None, None))

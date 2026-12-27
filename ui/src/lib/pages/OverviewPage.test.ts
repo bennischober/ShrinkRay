@@ -55,9 +55,15 @@ const status: Status = {
   reveal_available: false,
 }
 
+/** The server's row for an open failure, of one recorded without time or kind. */
+function openFile(id: number, path: string, error = 'boom') {
+  const unknown = { failed_at: null, kind: null, free_bytes: null, needed_bytes: null }
+  return { id, path, error, ...unknown, path_empty: false, empty_now: null }
+}
+
 /** An open failure of a file; all have the same name, each in its folder. */
 function failedFile(id: number, error = 'boom'): OpenFailure {
-  return { key: `file ${id}`, file: { id, path: `/m/${id}/S01E01.mkv`, error }, error }
+  return { key: `file ${id}`, file: openFile(id, `/m/${id}/S01E01.mkv`, error), error }
 }
 
 const dismissed = vi.fn()
@@ -492,7 +498,7 @@ describe('OverviewPage VMAF display (issue #599)', () => {
     const run = job({ id: 7, kind: 'scan', state: 'failed', payload: { paths: ['/m/Show/x.mkv'] } })
     const failures = [
       { key: 'run 7', run, error: 'the mount went away' },
-      ...paths.map((path, id) => ({ key: `file ${id}`, file: { id, path, error: 'boom' }, error: 'boom' })),
+      ...paths.map((path, id) => ({ key: `file ${id}`, file: openFile(id, path), error: 'boom' })),
     ]
     const { container } = renderOverview([], titles, [], 0, failures)
     const names = [...container.querySelectorAll('.fail-row .bad')]

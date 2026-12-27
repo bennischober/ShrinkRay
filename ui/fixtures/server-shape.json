@@ -3,7 +3,7 @@
   "status": ["config_error", "data_folder", "database", "encode_window", "first_scan_done", "in_container", "output_folder", "paused", "paused_by", "paused_since", "queue", "recent_encodes", "reveal_available", "roots", "rss_mib", "run", "space_wait_free_bytes", "starting", "version", "watcher", "watcher_error", "worker", "worker_error"],
   "job": ["created_at", "error", "finished_at", "id", "kind", "payload", "result", "result_omitted", "started_at", "state"],
   "failures": ["ids", "newest"],
-  "failure": ["error", "id", "path"],
+  "failure": ["empty_now", "error", "failed_at", "free_bytes", "id", "kind", "needed_bytes", "path", "path_empty"],
   "library": ["category", "codec", "duration", "encode", "hdr", "missing", "missing_since", "name", "path", "reclaimed_bytes", "resolution", "size"],
   "encode": ["crf", "encode_seconds", "encoded_at", "encoder_preset", "generation", "input_bitrate", "input_size", "outcome", "outcome_reason", "output_bitrate", "output_size", "preset", "probe_count", "probe_seconds", "saved_percent", "tool_versions", "vmaf"],
   "encode_texts": {"preset": "VMAF>96.0", "tool_versions": "hb=1.11.2;libvmaf=v3"},
