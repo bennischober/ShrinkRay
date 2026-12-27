@@ -9,7 +9,8 @@ import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status 
  * (issue #628): what the GET routes answer, plus the events the SSE stream
  * would have sent. `config` holds only what differs from an unconfigured
  * installation, and `plans` the stored plans by path; the mock builds
- * `/api/config` and `/api/movie` from them and the library.
+ * `/api/config` and `/api/movie` from them and the library, and puts each
+ * plan into its library row.
  *
  * Times are UTC in the server's format and written as if the page loaded at
  * `FIXTURE_NOW` (`fixtures/generated.ts`); the mock moves them to the page's
@@ -27,7 +28,7 @@ export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failure
     watcher: string
     worker?: string
   }
-  library: (Omit<Movie, 'resolution'> & { resolution: number[] | null })[]
+  library: (Omit<Movie, 'resolution' | 'plan'> & { resolution: number[] | null })[]
   jobs: (Omit<Job, 'kind' | 'state'> & { kind: string; state: string })[]
   failures: Omit<FileFailures, 'newest'> & {
     newest: (Omit<FileFailures['newest'][number], 'kind'> & { kind: string | null })[]

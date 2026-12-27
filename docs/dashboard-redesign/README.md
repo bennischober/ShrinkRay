@@ -186,7 +186,7 @@ In this order: the state with the running film, a command if one helps, errors, 
 | Converting | "Converting" (elsewhere "Converting, 7% done") | ok | running film | `event.stage` `encode` | sent |
 | Converting with errors | "Converting, 2 errors" / "Other films in the queue are not affected." (the second line is left out when one of the errors is a failed run) | ok | running film under the word "Converting", then errors | as above and the error count | partly ([#952](https://github.com/bennischober/ShrinkRay/issues/952)) |
 | First day | "Testing film 1 of 412" | ok | running film, "No results yet" | no film made smaller or left alone yet; `status.run`: film `done` + 1 of `total` | sent. The watcher’s jobs, one per film, count as one run, which grows while it finds films. A run that a restart resumes counts from 1 again |
-| All done | "Idle, 412 of 412 done" / "Queue is empty. Last film finished 3 days ago." | ok | no running film, no "Up next" | no running or queued job, no film waiting; newest `library[].encode.encoded_at` | computed; counts need [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| All done | "Idle, 412 of 412 done" / "Queue is empty. Last film finished 3 days ago." | ok | no running film, no "Up next" | no running or queued job, no film waiting; newest `library[].encode.encoded_at` | computed |
 | Paused | "Paused since 25 Dec, 21:30" / "No films are converted until you resume." | mut | command | `status.paused_by` is `operator`; since when: `status.paused_since` | sent. Since when the flag file in the data folder was written; when that cannot be read the field is empty and the sentence is "Paused" |
 | No contact | "No connection to server" / "Current status unknown. Last contact today at 09:46." | err | command, "What to check"; on a phone "Last contact 09:46" beside the brand; no numbers, no lists | no answered poll for longer than `STALE_AFTER_MS` (22 s, `connection.ts`), or none at all when "First load" ends, and the last attempt got no answer. A poll is answered when it brought a snapshot. Without any answered poll the line is only "Current status unknown." and "Last contact" is left out. Not `deriveConnection`'s `stale`: that is also true while only the live events are interrupted | computed |
 | No films | "No films listed" / "ShrinkRay is running. It looked through /media and has no film in its list." While `status.first_scan_done` is false (only with a stopped watcher) the second sentence is "ShrinkRay has not finished looking through /media." After a failed run of the kind `scan` it is "ShrinkRay could not finish looking through /media." | err | errors, command, "What to check" | `library` is empty, and `status.first_scan_done` or `status.watcher` `stopped`; `status.roots`; `failedRuns` | sent. An empty list after the first scan does not mean an empty folder: a film the watcher skips (shorter than 90 s, or HandBrakeCLI not found) is not in the list, and no value says so ([#936](https://github.com/bennischober/ShrinkRay/issues/936)). A file that is still being copied is not in the list either ([#925](https://github.com/bennischober/ShrinkRay/issues/925)). A folder that cannot be read keeps `status.first_scan_done` false, so the page stays at "Scanning"; no value names the folder yet ([#935](https://github.com/bennischober/ShrinkRay/issues/935)) |
@@ -355,7 +355,7 @@ While the list of originals is not loaded, or one of these films’ originals co
 
 | Shown | Example | Source | State |
 |---|---|---|---|
-| Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library`: done is every film that is not under Waiting (see Films) | partly: a film left alone during a test run reaches the list only with [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library`: done is every film that is not under Waiting (see Films) | computed |
 | Split | 214 films were made smaller and 341 were left alone. | `library[].encode.outcome` | sent |
 | Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted. | as above | sent |
 
@@ -388,7 +388,7 @@ Apart from All, every film belongs to exactly one filter, the first that fits:
 
 1. **Errors**: an open failure (also "Conversion not used" and "Film’s place is empty") or `missing`, even while the film is being tried again. This is the number on the badge; the error count in the state sentence adds the failed runs.
 2. **Waiting**: the film is running.
-3. **Made smaller**, **Left alone**: `encode.outcome` `applied`, `skipped`.
+3. **Made smaller**, **Left alone**: `encode.outcome` `applied`, `skipped`; **Left alone** also a `plan.skipped_reason` that is not `stale`. Where a film has a record and a plan, see below which counts.
 4. **Waiting**: everything else. That includes `discarded` without an open failure (a conversion started by hand records none), because ShrinkRay takes such a film again.
 
 "Done", here and on the Overview, is every film that is not under Waiting.
@@ -399,8 +399,8 @@ The order without a search is: running, errors, then newest result first, then w
 |---|---|---|---|
 | Being converted, 7% done | running, `encode` | `event` | sent |
 | Being tested | running, before that | `event` | sent |
-| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: right after a swap `encode` is empty and `size` is still the old one until the watcher has seen the new file, which during a pause or outside the time window takes until that ends. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
-| Left alone. *Reason.* | `encode.outcome` `skipped` | `library[].encode.outcome_reason` | partly: a verdict that is only planned needs [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
+| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: a swap reads the new file at once; until then, or if that read fails, `encode` is empty and `size` is still the old one, after a failed read until the watcher has seen the new file. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
+| Left alone. *Reason.* | `encode.outcome` `skipped`; a test run without a conversion leaves only a plan | `library[].encode.outcome_reason`; `library[].plan.skipped_reason`, not when `stale` | sent |
 | Waiting to be tested | none of the others | | computed |
 | Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** ([#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
 | Conversion failed | an open failure | `failures.newest[].path` | partly: the newest 100 only; [#952](https://github.com/bennischober/ShrinkRay/issues/952), [#801](https://github.com/bennischober/ShrinkRay/issues/801) |
@@ -412,7 +412,9 @@ The order without a search is: running, errors, then newest result first, then w
 | Replacing did not finish (not drawn) | an open failure with `path_empty` and `empty_now` `false` | `failures.newest[]`: `path_empty`, `empty_now` | partly: as "Conversion failed" |
 | File missing | `missing` | `library[].missing` | sent |
 
-When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure with `path_empty`, whatever its `empty_now`; file missing; still being copied; any other open failure, worded by its `kind` (`after_replace`, `not_used`, `no_space`, `folder_unusable`; every other one, also an empty `kind`, as failed); the newest `encode.outcome`; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure with `path_empty`, whatever its `empty_now`; file missing; still being copied; any other open failure, worded by its `kind` (`after_replace`, `not_used`, `no_space`, `folder_unusable`; every other one, also an empty `kind`, as failed); the newest `encode.outcome` or the plan; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+
+Between `encode` and a `plan` that is not `stale`, as `recordStands` in `ui/src/lib/libraryStatus.ts` decides it: a `discarded` record counts. An `applied` record counts while `size` is its `input_size` or `output_size`. A `skipped` record counts when it is as new as the plan (`encoded_at` against `created_at`), names the plan's `skipped_reason`, or is `output not smaller` at the plan's `crf`. Otherwise the plan counts: with a `skipped_reason` the film is Left alone, without one it is waiting to be tested. Without a record the plan counts in the same way.
 
 The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do."
 

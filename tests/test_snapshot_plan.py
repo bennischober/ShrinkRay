@@ -1,0 +1,194 @@
+"""The stored plan on the dashboard's state channel (issue #802).
+
+The dashboard reads `/api/snapshot` alone, so a plan that only `/api/library`
+serves never reaches it. These tests store a plan through the server's own plan
+job and read it back through both routes.
+"""
+
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import shrinkray.server.app as app_module
+from shrinkray import db, service
+from shrinkray.engine.plan import QualityResult
+from shrinkray.server import jobs
+from shrinkray.server.app import AppState
+from shrinkray.server.app import app as fast_app
+
+
+class TestTheSnapshotsPlan(unittest.TestCase):
+    """Issue #802: the snapshot's library rows carry the stored plan."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.media = Path(self.tmp.name).resolve() / "media"
+        self.media.mkdir()
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        self.addCleanup(self._drop_state)
+        roots = patch.object(app_module, "_allowed_roots", [self.media])
+        roots.start()
+        self.addCleanup(roots.stop)
+        self.connection = app_module.state.connection
+        self.client = TestClient(fast_app)
+
+    def _drop_state(self) -> None:
+        app_module.state.shutdown()
+        app_module.state = None
+
+    def _catalog(self, movie: Path, *, size: int = 16, codec: str = "h264") -> None:
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=size,
+                name=movie.stem,
+                category="media",
+                codec=codec,
+            ),
+        )
+
+    def _movie(self, name: str, *, mtime: int = 1_000, codec: str = "h264") -> Path:
+        movie = self.media / name
+        movie.write_bytes(b"x" * 16)
+        os.utime(movie, (mtime, mtime))
+        self._catalog(movie, codec=codec)
+        return movie
+
+    def _plan(self, movie: Path, *, crf: int = 29, **fields: Any) -> None:
+        """Runs the server's plan job over one file, the measurement faked."""
+
+        def measured(source: Path, **_: Any) -> QualityResult:
+            return QualityResult(
+                input=source,
+                output=source,
+                success=True,
+                input_size=16,
+                output_size=4,
+                chosen_crf=crf,
+                achieved_vmaf=96.4,
+                input_mtime=source.stat().st_mtime,
+                **fields,
+            )
+
+        job = jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": [str(movie)], "quality": True})
+        with patch("shrinkray.engine.plan.plan_quality", side_effect=measured):
+            result = jobs.execute_plan(job, self.connection, threading.Event())
+        self.assertNotIn("error", {entry["state"] for entry in result["plans"]})
+
+    def _snapshot(self, etag: str | None = None) -> dict:
+        headers = {"If-None-Match": etag} if etag else {}
+        return self.client.get("/api/snapshot", headers=headers).json()
+
+    def _rows(self) -> dict[str, dict]:
+        return {row["name"]: row for row in self._snapshot()["library"]}
+
+    def test_the_row_carries_the_stored_plan_as_the_library_route_does(self) -> None:
+        planned = self._movie("planned.mkv")
+        self._movie("untouched.mkv")
+        self._plan(planned)
+
+        rows = self._rows()
+
+        plan = rows["planned"]["plan"]
+        self.assertEqual(
+            (plan["crf"], plan["achieved_vmaf"], plan["estimated_size"], plan["stale"]),
+            (29, 96.4, 4, False),
+        )
+        self.assertIsNone(rows["untouched"]["plan"])
+        library = {row["name"]: row for row in self.client.get("/api/library").json()}
+        self.assertEqual(library["planned"]["plan"], plan)
+
+    def test_a_stored_plan_is_news_to_a_poll_that_has_the_library(self) -> None:
+        movie = self._movie("a.mkv")
+        first = self._snapshot()
+
+        self._plan(movie)
+        second = self._snapshot(first["library_etag"])
+        self.assertEqual(second["library"][0]["plan"]["crf"], 29)
+
+        # a new plan replaces the row of the newest one
+        self._plan(movie, crf=23)
+        third = self._snapshot(second["library_etag"])
+        self.assertEqual(third["library"][0]["plan"]["crf"], 23)
+        self.assertIsNone(self._snapshot(third["library_etag"])["library"])
+
+    def test_the_plan_needs_no_job_row(self) -> None:
+        self._plan(self._movie("a.mkv"))
+        self.connection.execute("DELETE FROM jobs")
+        self.connection.commit()
+
+        self.assertEqual(self._rows()["a"]["plan"]["crf"], 29)
+
+    def test_a_file_that_changed_since_its_plan_is_stale_on_both_routes(self) -> None:
+        # a newer file holds the library's maximum mtime, and the size the
+        # changed file carries afterwards is the one thing that differs
+        changed = self._movie("a.mkv")
+        self._movie("newer.mkv", mtime=5_000)
+        self._plan(changed)
+        for mtime, size in ((2_000, 16), (1_000, 20)):
+            with self.subTest(mtime=mtime, size=size):
+                os.utime(changed, (1_000, 1_000))
+                self._catalog(changed)
+                etag = self._snapshot()["library_etag"]
+                library_etag = self.client.get("/api/library").headers["etag"]
+
+                os.utime(changed, (mtime, mtime))
+                self._catalog(changed, size=size)
+
+                rows = self._snapshot(etag)["library"]
+                self.assertTrue(rows[0]["plan"]["stale"])
+                again = self.client.get("/api/library", headers={"If-None-Match": library_etag})
+                self.assertEqual(again.status_code, 200)
+                self.assertTrue(again.json()[0]["plan"]["stale"])
+
+    def test_a_swap_whose_new_file_could_not_be_read_outruns_the_plan(self) -> None:
+        movie = self._movie("a.mkv")
+        self._plan(movie)
+        output = Path(self.tmp.name) / "out.mkv"
+        output.write_bytes(b"y" * 4)
+        encode_id = service.save_encode(
+            self.connection, movie, "VMAF>96", "svt_av1", 16, 4, output_file=str(movie)
+        )
+        etag = self._snapshot()["library_etag"]
+
+        with patch.object(service, "process_movie", return_value=(None, "unreadable")):
+            swap = service.swap_encode_into_place(self.connection, movie, output, encode_id)
+
+        self.assertTrue(swap.replaced, swap.reason)
+        # the row still describes the original, so neither the record nor the
+        # plan's prediction may be read as the file's state
+        row = self._snapshot()["library"][0]
+        self.assertEqual((row["size"], row["encode"]), (16, None))
+        self.assertTrue(row["plan"]["stale"])
+        self.assertTrue(self.client.get("/api/library").json()[0]["plan"]["stale"])
+
+        # the original is back and was scanned after that conversion
+        self.connection.execute("UPDATE encodes SET encoded_at = '2000-01-01 00:00:00'")
+        self.connection.commit()
+        rows = self._snapshot(etag)["library"]
+        self.assertFalse(rows[0]["plan"]["stale"])
+
+    def test_an_av1_file_never_has_a_predicted_saving(self) -> None:
+        movie = self._movie("a.mkv")
+        self._plan(movie)
+        # the plan was stored before AV1 stopped being a source (issue #650)
+        self._catalog(movie, codec="av1")
+
+        plan = self._rows()["a"]["plan"]
+
+        self.assertEqual(plan["skipped_reason"], "already AV1 (the output format)")
+        self.assertIsNone(plan["estimated_size"])
+        self.assertIsNone(plan["crf"])
+
+
+if __name__ == "__main__":
+    unittest.main()

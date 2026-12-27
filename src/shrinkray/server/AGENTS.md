@@ -25,7 +25,13 @@ product-rule violation, not a feature.
   left empty (`_empty_places`, #923), asked on every poll because nothing is written
   when the file is back. The queued and running jobs are listed in `jobs` only:
   neither status repeats them, so a poll that brings no news stays small however
-  long the queue is (#870).
+  long the queue is (#870). Each library row carries the title's stored `plan`
+  as `/api/library` does (`_library_plan`, #802): `stale` is judged from the
+  database alone (`_PLAN_STALE`: the scanned mtime and size, and a conversion in
+  place recorded since the last scan), and a prediction for an AV1 file is answered as the
+  codec rule's skip, as `/api/movie` does. A plan stays stored after an encode
+  in place, so an AV1 row has a plan beside its applied record: a reader lets
+  the record win (`recordStands` in `ui/src/lib/libraryStatus.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
   seeding the latest progress per job on every connect, one `data:` frame per engine
   tick, a `: ping` every 15 s (`app.py`). Mailboxes are bounded
