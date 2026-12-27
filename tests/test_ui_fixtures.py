@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 import shrinkray.server.app as app_module
 from shrinkray import db
 from shrinkray.config import ConfigModel
+from shrinkray.engine.lock import EncodeBusyError
 from shrinkray.engine.plan import QualityResult
 from shrinkray.engine.search import DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF, bisect_crf
 from shrinkray.server import jobs
@@ -99,6 +100,7 @@ class TestTheFixturesShape(unittest.TestCase):
     def _run_encode(self) -> tuple[dict, dict[str, list[str]]]:
         """One folder job over files that end in each form of an outcome."""
         done = self._movie("done.mkv")
+        self._movie("broken.mkv")
         self._movie("copying.mkv", settled=False)
         self._movie("fresh.mkv")
         self._movie("hdr.mkv")
@@ -134,6 +136,8 @@ class TestTheFixturesShape(unittest.TestCase):
             tool_versions = tools_vmaf._tool_versions("HandBrakeCLI")
 
         def encode(movie: Path, output: Path, *, target_vmaf: float, **_: Any) -> QualityResult:
+            if movie.name == "broken.mkv":
+                return self._result(movie, error="HandBrake exited with code 3")
             output.write_bytes(b"y" * 8)
             return self._result(
                 movie, output=output, target_vmaf=target_vmaf, tool_versions=tool_versions
@@ -167,7 +171,7 @@ class TestTheFixturesShape(unittest.TestCase):
         self.state.queue.finish(job, result)
         stages = {
             row["kind"]: sorted(json.loads(row["result"]))
-            for row in self.connection.execute("SELECT kind, result FROM jobs WHERE stage = 1")
+            for row in self.connection.execute("SELECT kind, result FROM jobs WHERE stage = 1 AND result IS NOT NULL")
         }
         return result, stages
 
@@ -222,6 +226,41 @@ class TestTheFixturesShape(unittest.TestCase):
         self.assertEqual(outcome["state"], "failed")
         self.assertNotEqual(outcome["movie"], row["name"])
         self.assertEqual((outcome.get("path"), entry.get("path")), (row["path"], row["path"]))
+
+    def test_a_job_result_marks_what_it_means_for_a_files_failure(self) -> None:
+        """Issue #801: `state` alone reads "skipped" for a failed search and for
+        a busy slot."""
+        movie = self._movie("one.mkv")
+        decision = SimpleNamespace(eligible=True, skipped_reason=None, duration=600.0)
+
+        def run(**patched: Any) -> dict:
+            job = self.state.queue.enqueue(
+                jobs.Job(kind=jobs.JobKind.ENCODE, payload={"paths": [str(movie)], "quality": True})
+            )
+            with (
+                patch("shrinkray.engine.plan.decide_quality", return_value=decision),
+                patch("shrinkray.engine.plan.stored_plan_row", return_value=None),
+                patch("shrinkray.engine.plan.search_quality", **patched),
+                patch("shrinkray.service.record_plan"),
+                patch(
+                    "shrinkray.engine.pipeline.encode_with_quality",
+                    side_effect=EncodeBusyError("busy"),
+                ),
+            ):
+                result = jobs.execute_encode(
+                    job, self.connection, threading.Event(), queue=self.state.queue
+                )
+            (outcome,) = result["outcomes"]
+            return outcome
+
+        failed = run(side_effect=RuntimeError("CRF search failed"))
+        busy = run(return_value=self._result(movie))
+
+        self.assertEqual((failed["state"], failed.get("failure")), ("skipped", "decision"))
+        self.assertEqual((busy["state"], busy.get("undecided")), ("skipped", True))
+        self.assertNotIn("failure", busy)
+        ids, _ = db.open_failures(self.connection, -1)
+        self.assertEqual(len(ids), 1)
 
     def test_the_shape_file_lists_what_the_server_sends(self) -> None:
         encoded, stages = self._run_encode()

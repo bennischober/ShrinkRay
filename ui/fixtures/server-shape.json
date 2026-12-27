@@ -17,12 +17,14 @@
   "plan_entries": [
     ["crf", "estimated_size", "movie", "path", "reason", "saved_percent", "state", "vmaf"],
     ["crf", "estimated_size", "movie", "path", "saved_percent", "state", "vmaf"],
-    ["error", "movie", "path", "state"]
+    ["error", "failure", "movie", "path", "state"]
   ],
   "encode_result": ["cancelled", "outcomes"],
   "encode_entries": [
+    ["crf", "error", "failure", "input_size", "movie", "output_size", "path", "state", "vmaf"],
     ["crf", "error", "input_size", "movie", "output_size", "path", "state", "vmaf"],
     ["error", "movie", "path", "state"],
+    ["error", "movie", "path", "state", "undecided"],
     ["movie", "path", "state"]
   ],
   "stage_results": {

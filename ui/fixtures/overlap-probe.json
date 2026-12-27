@@ -313,7 +313,8 @@
             "output_size": 0,
             "crf": 27,
             "vmaf": 96.2,
-            "error": "Encode failed (error 3).\nHandBrake has exited."
+            "error": "Encode failed (error 3).\nHandBrake has exited.",
+            "failure": "encode"
           }
         ],
         "cancelled": false

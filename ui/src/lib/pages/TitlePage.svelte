@@ -320,7 +320,9 @@
     let openListed = false
     for (const job of allJobs) {
       const o = job.id != null ? movieOutcome(job, movie.path) : null
-      if (!o || (o.state !== 'failed' && o.state !== 'error')) continue
+      // `not_used` is told by the discarded record, see above
+      const recorded = o?.failure === 'decision' || o?.failure === 'encode'
+      if (!o || (o.state !== 'failed' && o.state !== 'error' && !recorded)) continue
       entries.push({
         type: 'failed',
         id: `failed-${job.id}`,

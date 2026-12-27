@@ -9,7 +9,7 @@
  */
 
 import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
-import { absolute, bytes, crf, isFailedOutcome, parseStored, reasonText, vmaf } from './format'
+import { absolute, bytes, crf, parseStored, reasonText, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
 /** The one status a library row can carry. The keys are the Status
@@ -46,8 +46,7 @@ export interface LibraryStatusContext {
    * issue's "Queued (#2 in line)". Null when the trail carries no id. */
   queuedPosition?: number | null
   /** Why this title failed (`failureOf`): its open failure's error, or
-   * its newest job-trail outcome's raw error or reason when that outcome
-   * failed. */
+   * the raw error or reason of its unsettled job-trail failure. */
   failedReason?: string | null
   /** The failure is an open one that a discarded record neither tells nor
    * follows (`failureOf`). */
@@ -71,10 +70,9 @@ export interface LibraryStatusContext {
  *    attempt's, and wins over the old discard (issue #800);
  * 5. the file's open failure, which the server lists from the moment it
  *    happens (issue #800). Where the server has more open failures than it
- *    names, also the job trail's newest outcome for this title, when it
- *    failed — the trail is newest-first, so a newer success or skip
- *    supersedes an older failure (a failed-then-encoded title reads its
- *    real state, issue #752 round 1);
+ *    names, also a failure that the job trail recorded for this title and
+ *    that nothing newer in it has settled (a failed-then-encoded title reads
+ *    its real state, issue #752 round 1);
  * 6. a stored plan that is not stale — a stale plan's prediction no longer
  *    holds (the file's mtime moved), so it reads as undecided;
  * 7. the encode record itself (a skip, or an applied encode);
@@ -169,9 +167,9 @@ export const STATUS_WORDS: Record<LibraryStatusKey, string> = {
 export interface JobStatusContexts {
   /** normalized path → the title's 1-based position in the queue */
   queuedPositions: Map<string, number>
-  /** `pathKey` of the file → the newest FAILED outcome's raw reason and when
-   * its job ended (a newer success or skip supersedes an older failure, issue
-   * #665). Empty while the server names every open failure. */
+  /** `pathKey` of the file → the raw reason of its newest failure that
+   * nothing newer has settled, and when its job ended (issue #665). Empty
+   * while the server names every open failure. */
   failedReasons: Map<string, { reason: string; at: string | null }>
   /** normalized path → the file's open failure */
   openFailures: Map<string, FileFailure>
@@ -232,35 +230,42 @@ export function jobStatusContexts(
         if (!queuedPositions.has(key)) queuedPositions.set(key, i + 1)
       }
     })
-  // the newest outcome per title decides whether a failure still reads: the
-  // trail is newest-first, so the first hit per path is the newest (issue
-  // #665). By path, not by name: a row's name is never the outcome's `movie`
-  // (issue #801) — a title that failed once and was later encoded
-  // or skipped shows its real state, not the superseded failure
+  // the newest outcome that settled something decides whether an older failure
+  // still reads: the trail is newest-first, so the first such hit per path wins
+  // (issue #665). By path, not by name: a row's name is never the outcome's
+  // `movie` (issue #801). What counts as a failure, and what decided nothing,
+  // is the server's mark: a `skipped` entry can be either
   //
   // Only a failure older than the named ones is read from here: the server
   // settles failures without writing a job (`shrinkray encode`), so a list
   // that names all of them is the whole truth.
-  const newest = new Map<string, { failed: boolean; reason: string; at: string | null }>()
+  const newest = new Map<string, { reason: string; at: string | null } | null>()
+  const planned = new Set<string>()
   for (const job of moreFailures ? jobs : []) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
     const list = job.kind === 'encode' ? r?.outcomes : r?.plans
     if (!list) continue
     for (const o of list) {
-      // a stopped run decided nothing about the file
-      if (o.path == null || o.state === 'cancelled') continue
+      if (o.path == null || o.undecided) continue
       const key = pathKey(o.path)
       if (newest.has(key)) continue
-      newest.set(key, {
-        failed: isFailedOutcome(o),
-        reason: o.error ?? o.reason ?? 'the encode failed',
-        at: job.finished_at ?? null,
-      })
+      if (o.failure != null) {
+        // a later plan settled a failed decision, not a failed encode
+        if (o.failure === 'decision' && planned.has(key)) continue
+        newest.set(key, {
+          reason: o.error ?? o.reason ?? 'the encode failed',
+          at: job.finished_at ?? null,
+        })
+      } else if (job.kind === 'plan') {
+        planned.add(key)
+      } else {
+        newest.set(key, null)
+      }
     }
   }
   const failedReasons = new Map<string, { reason: string; at: string | null }>()
-  for (const [key, o] of newest) if (o.failed) failedReasons.set(key, o)
+  for (const [key, o] of newest) if (o) failedReasons.set(key, o)
   const openFailures = new Map(failures.map((f) => [norm(f.path), f]))
   return { queuedPositions, failedReasons, openFailures }
 }

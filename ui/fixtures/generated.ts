@@ -250,8 +250,9 @@ function encodeResult(index: number, finished: number, file: Movie): Record<stri
       ...measured,
       output_size: null,
       error: `the swap was declined: ${TRACK_LOST} (the encode is discarded)`,
+      failure: 'not_used',
     },
-    failed: { state: 'failed', ...measured, output_size: 0, error: HANDBRAKE_FAILED },
+    failed: { state: 'failed', ...measured, output_size: 0, error: HANDBRAKE_FAILED, failure: 'encode' },
   }
   return {
     outcomes: [{ movie: fileName(file.path), path: file.path, ...entries[stateOf(index, finished)] }],
