@@ -127,8 +127,6 @@ function movieDetail(
   const index = library.findIndex((movie) => movie.path === path)
   if (index < 0) return null
   const { encode: listed, reclaimed_bytes: _reclaimed, ...file } = library[index]
-  // the library row's own field; a history row says it with `output_state`
-  const { output_elsewhere: _elsewhere, ...encode } = listed ?? ({} as NonNullable<typeof listed>)
   const attempted = listed != null && listed.outcome !== 'skipped'
   const applied = listed?.outcome === 'applied'
   return {
@@ -136,13 +134,14 @@ function movieDetail(
     history: listed
       ? [
           {
-            ...encode,
+            ...listed,
             id: index + 1,
-            probe_encoder_preset: encode.encoder_preset,
+            probe_encoder_preset: listed.encoder_preset,
             file_path: file.path,
             file_name: file.name,
             source_file: attempted ? file.path : null,
             output_file: applied ? file.path : null,
+            output_elsewhere: listed.output_elsewhere ?? null,
             output_state: null,
           },
         ]

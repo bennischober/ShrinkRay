@@ -123,7 +123,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   (`service.file_state` of the film's place against `size_after`: `there`,
   `other`, `gone`, `null`; a ledger row without a `file_id` never says `there`,
   because no version is known to be made from it); `/api/movie`'s history rows
-  carry `output_state`, the same for a version put into another folder. Library
+  carry `output_elsewhere` and `output_state`, the same for a version put into
+  another folder (an old in-place run's temporary `.shrinkray-` folder is not
+  one). Library
   rows carry only `encode.output_elsewhere`, the recorded path: no stat per film
   on a poll.
 

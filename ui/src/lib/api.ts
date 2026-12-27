@@ -257,7 +257,7 @@ export interface EncodeInfo {
   encoded_at?: string | null
   /** where the applied encode put the smaller version when that is not the
    * film's place (issue #925); null when it replaced the film, nothing was
-   * applied or the row is too old to say. A library row's field. */
+   * applied or the row is too old to say. */
   output_elsewhere?: string | null
 }
 

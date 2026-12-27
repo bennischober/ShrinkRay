@@ -435,7 +435,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | State | Box | Text |
 |---|---|---|
 | Made smaller | "63% smaller, replaced yesterday" | "The smaller version has taken the original’s place under the same name." |
-| Made smaller into another folder (not drawn) | "63% smaller, finished yesterday" | "ShrinkRay put the smaller version in another folder. Your film is unchanged and in its place." Under it "Smaller version:" with its path (`output_file`) and "Copy path". Only while the film still has the size it was converted from. |
+| Made smaller into another folder (not drawn) | "63% smaller, finished yesterday" | "ShrinkRay put the smaller version in another folder. Your film is unchanged and in its place." Under it "Smaller version:" with its path (`output_elsewhere`) and "Copy path". Only while the film still has the size it was converted from. |
 | Made into another folder, another file in the film’s place since (not drawn) | "Another file is here now" | "The file in the film’s place is not the one the smaller version was made from." Under it "Smaller version:" with its path and "Copy path". |
 | Left alone | "Left alone. *Reason.*" | from the table above; with a tested size: "It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%." |
 | Failed | warning sign, "Conversion failed" | "The file could not be converted." Then File status and Action, as on the Overview. |
@@ -469,7 +469,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | Bring it back | `docker exec shrinkray mv '<retained_path>' '<source_path>'`; when it may be the only copy, `mv -n`, which overwrites nothing if the smaller version is back | both paths | computed; not offered for a path that is not valid UTF-8, nor when another file is in the film’s place, because the command would overwrite that file |
 | Delete button | Delete original (27 GB), disabled, with the sentence from "Decided"; left out when it may be the only copy or another file is in the film’s place | `size_before` | sent |
 
-**Made smaller into another folder.** With `SHRINKRAY_WATCH_OUTPUT`, or after a conversion started by hand into another folder, ShrinkRay replaces nothing: the smaller version is in that folder, the film stays, and no original is kept aside. The page knows it from `movie.history[]` (sent): in the newest `applied` row `output_file` differs from `source_file`; after a replacement the two are equal. (Not compared with the film’s path, which can lead through a link.) Then:
+**Made smaller into another folder.** With `SHRINKRAY_WATCH_OUTPUT`, or after a conversion started by hand into another folder, ShrinkRay replaces nothing: the smaller version is in that folder, the film stays, and no original is kept aside. The page knows it from `movie.history[]` (sent): the newest `applied` row has an `output_elsewhere`. It is empty after a replacement, also after one that an old version recorded with its temporary `.shrinkray-` folder. Then:
 
 - the section about the original is left out: no "still there", no "no longer there", no command and no Delete button;
 - the bars read "Original 27 GB" and "Smaller version 10 GB" instead of "Now", because the film still has its old size;
@@ -479,7 +479,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 
 The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 GB", beside a size now of 27 GB. `library[].encode.output_elsewhere` says that the smaller version is in another folder, and where.
 
-**No `/api/retained` row for a film that was replaced.** No row never means "no longer there"; only a row whose `present` is false does. The section then says "ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has **.shrinkray-original** at the end of its name.", without a command and without a Delete button. If `output_file` is empty as well (a conversion recorded by an old version), the page cannot tell a replacement from another folder: the box is then "63% smaller, finished yesterday" without a second sentence, above the same section. While the list of originals is not loaded, the section is left out; if it could not be loaded, it says "The list of originals could not be loaded."
+**No `/api/retained` row for a film that was replaced.** No row never means "no longer there"; only a row whose `present` is false does. The section then says "ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has **.shrinkray-original** at the end of its name.", without a command and without a Delete button. If that row’s `output_file` is not its `source_file` either (it is empty, or it names a temporary folder: a conversion recorded by an old version), the page cannot tell a replacement from another folder: the box is then "63% smaller, finished yesterday" without a second sentence, above the same section. While the list of originals is not loaded, the section is left out; if it could not be loaded, it says "The list of originals could not be loaded."
 
 **History**, oldest first, one line per event, each event once:
 
@@ -493,7 +493,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 | Converted the whole film in 6 hours 10 minutes. | `movie.history[]`: `encoded_at`, `encode_seconds` | sent |
 | The new version was not used. *Reason.* (not drawn) | `movie.history[]`, `discarded`: `outcome_reason` | sent |
 | Took the original’s place. The original was kept. | the `/api/retained` row: `created_at`; left out without one | sent |
-| The smaller version was put in another folder. The film is unchanged. (not drawn) | `movie.history[]`, the `applied` row whose `output_file` differs from its `source_file`: `encoded_at` | sent |
+| The smaller version was put in another folder. The film is unchanged. (not drawn) | `movie.history[]`, the `applied` row with an `output_elsewhere`: `encoded_at` | sent |
 | Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed. | `movie.history[]`, `skipped`: `encoded_at` | sent |
 | Conversion failed. Original unchanged. / Conversion not started. Original unchanged. (not drawn; when "Started converting." is left out because it did not start). Only with an open failure, because a folder that is busy for a moment is none, and only for a failure whose `kind` is `failed`, `no_space` or `folder_unusable` and whose `path_empty` is `false`. With any other failure "Original unchanged" may not be true or is already said, and the line is left out. | `failures.newest[].failed_at` | sent for the failures in `failures.newest[]`, the newest 100, also for a film that failed before its conversion. A failure outside that list, or one recorded before the server sent `kind`, gets no line |
 | File not found. | `movie.file.missing_since` | sent |

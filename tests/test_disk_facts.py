@@ -156,9 +156,12 @@ class TestRetainedOriginals(_Served):
 class TestSmallerVersionElsewhere(_Served):
     """A conversion into another folder: where it is and whether it is there."""
 
-    def _state(self, film: Path) -> str | None:
+    def _history(self, film: Path) -> dict:
         body = self.client.get("/api/movie", params={"path": str(film)}).json()
-        return body["history"][-1]["output_state"]
+        return body["history"][-1]
+
+    def _state(self, film: Path) -> str | None:
+        return self._history(film)["output_state"]
 
     def _listed(self) -> list[str | None]:
         return [
@@ -185,6 +188,23 @@ class TestSmallerVersionElsewhere(_Served):
         self._encode(film, film)
         self.assertEqual(self._listed(), [None, None])
         self.assertIsNone(self._state(film))
+
+    def test_an_old_in_place_run_left_nothing_in_another_folder(self) -> None:
+        (self.media / "sub").mkdir()
+        film = self._film("sub/a.mkv")
+        # up to 0.4.0 an in-place run recorded its temporary folder (#232)
+        self._encode(film, self.media / ".shrinkray-ab12cd34" / "a.mkv")
+        self.assertEqual(self._listed(), [None, None])
+        self.assertIsNone(self._history(film)["output_elsewhere"])
+        self.assertIsNone(self._state(film))
+
+    def test_an_output_folder_may_be_named_like_a_temporary_one(self) -> None:
+        film = self._film("a.mkv", 16)
+        output = self.out / ".shrinkray-small" / "a.mkv"
+        self._encode(film, output)
+        self.assertEqual(self._listed(), [str(output)] * 2)
+        self.assertEqual(self._history(film)["output_elsewhere"], str(output))
+        self.assertEqual(self._state(film), "gone")
 
     def test_a_discarded_encode_has_no_smaller_version(self) -> None:
         film = self._film("a.mkv", 16)

@@ -50,7 +50,7 @@ from shrinkray.engine.pause import (
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error, log_warning
-from shrinkray.replace import RecoveryReport, place_is_empty
+from shrinkray.replace import STAGING_DIR_PREFIX, RecoveryReport, place_is_empty
 from shrinkray.server.jobs import (
     Job,
     JobKind,
@@ -1072,6 +1072,11 @@ def _output_elsewhere(row: "sqlite3.Row | dict[str, Any]") -> str | None:
     source, output = row["source_file"], row["output_file"]
     if row["outcome"] != "applied" or not source or not output or source == output:
         return None
+    # up to 0.4.0 an in-place run recorded its temporary folder, which it
+    # made in the folder it ran on and deleted afterwards (#232)
+    staging = Path(output).parent
+    if staging.name.startswith(STAGING_DIR_PREFIX) and Path(source).is_relative_to(staging.parent):
+        return None
     return str(output)
 
 
@@ -1989,6 +1994,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             }
     # outside the lock: a slow share must not hold up the other routes
     for entry in history:
+        entry["output_elsewhere"] = _output_elsewhere(entry)
         entry["output_state"] = _output_state(entry)
     return {
         "file": {

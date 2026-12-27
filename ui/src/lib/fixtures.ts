@@ -15,7 +15,7 @@ import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status 
  * clock. `fixtures.test.ts` checks what the mock serves against the server's
  * own field lists (issue #767).
  *
- * JSON cannot carry a tuple or a literal union, so exactly six fields are
+ * JSON cannot carry a tuple or a literal union, so some fields are
  * widened here (`resolution` arrives as `number[]`, `watcher`/`worker`/
  * `kind`/`state`, a failure's `kind` and an original's `new_version` as `string`, and `status.queue`'s entries share the jobs
  * widening — a hand-written fixture may carry a truthful queue). Everything else is the API's own type: a field added to
