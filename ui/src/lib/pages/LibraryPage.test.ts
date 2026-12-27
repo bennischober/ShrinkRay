@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
 import LibraryPage from './LibraryPage.svelte'
-import type { EncodeInfo, Job, Movie, MoviePlan } from '../api'
+import type { EncodeInfo, Job, JobOutcome, Movie, MoviePlan } from '../api'
 import type { FileProgressView } from '../progress.svelte'
 
 const GIB = 1024 ** 3
@@ -56,7 +56,7 @@ function failedJob(name: string): Job {
     kind: 'encode',
     payload: { path: '/m/x' },
     state: 'done',
-    result: { outcomes: [{ movie: name, state: 'failed', error: 'HandBrake exited with code 1' }] },
+    result: { outcomes: [{ movie: name, path: `/m/${name}`, state: 'failed', error: 'HandBrake exited with code 1', failure: 'encode' }] },
     error: null,
   }
 }
@@ -65,6 +65,8 @@ function renderLibrary(
   opts: {
     movies?: Movie[]
     jobs?: Job[]
+    /** the server has more open failures than it names */
+    moreFailures?: boolean
     libraryHash?: string
     runningProgress?: FileProgressView | null
     onopenmovie?: (m: Movie) => void
@@ -74,6 +76,7 @@ function renderLibrary(
   return render(LibraryPage, {
     movies: opts.movies ?? [movie(), movie({ path: '/m/b.mkv', name: 'b.mkv' })],
     jobs: opts.jobs ?? [],
+    moreFailures: opts.moreFailures ?? false,
     targetVmaf: 96,
     libraryHash: opts.libraryHash ?? '#/library',
     runningProgress: opts.runningProgress ?? null,
@@ -85,6 +88,99 @@ function renderLibrary(
 
 describe('LibraryPage', () => {
   afterEach(() => cleanup())
+
+  // the server's shapes: a row's name has no extension, an outcome's `movie` has
+  // one, and two folders can hold the same file name (issue #801)
+  it('reads "Failed" on the title whose path the job outcome names', () => {
+    const titles = ['A', 'B'].map((folder) =>
+      movie({ path: `/media/${folder}/Title (2000)/Title (2000).mkv`, name: 'Title (2000)' }),
+    )
+    renderLibrary({
+      movies: titles,
+      jobs: [
+        {
+          ...failedJob('Title (2000).mkv'),
+          result: {
+            outcomes: [
+              { movie: 'Title (2000).mkv', path: titles[1].path, state: 'failed', error: 'HandBrake exited with code 1', failure: 'encode' },
+            ],
+          },
+        },
+      ],
+      moreFailures: true,
+    })
+    const [, first, second] = screen.getAllByRole('row')
+    expect(within(first).queryByText(/^Failed/)).toBeNull()
+    expect(within(second).getByText(/^Failed/)).toBeTruthy()
+  })
+
+  it('leaves a job failure the server no longer lists as open (issue #801)', () => {
+    // `shrinkray encode` settled it: that writes no job row
+    renderLibrary({ movies: [movie({ encode: encode() })], jobs: [failedJob('a.mkv')] })
+    expect(screen.queryByText(/^Failed/)).toBeNull()
+    expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
+  })
+
+  it('leaves a job failure that a later encode record follows (issue #801)', () => {
+    renderLibrary({
+      movies: [movie({ encode: encode({ encoded_at: '2026-11-27 12:00:00' }) })],
+      jobs: [{ ...failedJob('a.mkv'), finished_at: '2026-11-27 11:00:00' }],
+      moreFailures: true,
+    })
+    expect(screen.queryByText(/^Failed/)).toBeNull()
+  })
+
+  it('keeps a failure through a run that was stopped before the file (issue #801)', () => {
+    const stopped: Job = {
+      ...failedJob('a.mkv'),
+      id: 2,
+      result: { outcomes: [{ movie: 'a.mkv', path: '/m/a.mkv', state: 'cancelled', undecided: true }] },
+    }
+    renderLibrary({ movies: [movie()], jobs: [stopped, failedJob('a.mkv')], moreFailures: true })
+    expect(screen.getByText(/^Failed/)).toBeTruthy()
+  })
+
+  // newest first, as the server sends the jobs
+  function trail(...runs: [Job['kind'], Partial<JobOutcome>][]): Job[] {
+    return runs.map(([kind, outcome], i) => {
+      const entry = { movie: 'a.mkv', path: '/m/a.mkv', state: 'skipped', ...outcome }
+      return {
+        ...failedJob('a.mkv'),
+        id: runs.length - i,
+        kind,
+        result: kind === 'plan' ? { plans: [entry] } : { outcomes: [entry] },
+      }
+    })
+  }
+
+  const searchFailed: Partial<JobOutcome> = { error: 'CRF search failed', failure: 'decision' }
+  const encodeFailed: Partial<JobOutcome> = { error: 'CRF search failed', failure: 'encode' }
+  const busy: Partial<JobOutcome> = { error: 'another encode holds the folder', undecided: true }
+
+  it.each<[string, [Job['kind'], Partial<JobOutcome>][], boolean]>([
+    ['a failure that the job reports as skipped', [['encode', searchFailed]], true],
+    ['an earlier failure behind a busy skip', [['encode', busy], ['encode', searchFailed]], true],
+    ['a failed encode behind a later plan', [['plan', { state: 'skip' }], ['encode', encodeFailed]], true],
+    ['a failed decision that a later plan settled', [['plan', { state: 'skip' }], ['plan', searchFailed]], false],
+    ['a failure that a later skip settled', [['encode', { error: 'hdr' }], ['encode', encodeFailed]], false],
+  ])('reads %s from the job trail (issue #801)', (_, runs, failed) => {
+    renderLibrary({ movies: [movie()], jobs: trail(...runs), moreFailures: true })
+    expect(screen.queryByText(/^Failed — /) != null).toBe(failed)
+  })
+
+  it.each<[NonNullable<JobOutcome['failure']>, string, RegExp]>([
+    ['decision', '2026-11-27 11:00:00', /^Failed — /],
+    ['encode', '2026-11-27 11:00:00', /^Failed — /],
+    // the discarded record tells it: one event
+    ['not_used', '2026-11-27 11:00:00', /^Discarded — /],
+    // the record is a later attempt's
+    ['encode', '2026-11-27 09:00:00', /^Discarded — /],
+  ])('reads a %s failure of the job trail, ended %s, beside a discarded record (issue #801)', (failure, at, status) => {
+    const record = encode({ outcome: 'discarded', outcome_reason: 'output not smaller', encoded_at: '2026-11-27 10:00:00' })
+    const [job] = trail(['encode', { error: 'CRF search failed', failure }])
+    renderLibrary({ movies: [movie({ encode: record })], jobs: [{ ...job, finished_at: at }], moreFailures: true })
+    expect(screen.getByText(status)).toBeTruthy()
+  })
 
   it('reads an open failure before the run that found it has ended (issue #800)', () => {
     render(LibraryPage, {
@@ -216,6 +312,7 @@ describe('LibraryPage', () => {
         movie({ path: '/m/five.mkv', name: 'five', size: GIB }),
       ],
       jobs: [failedJob('five')],
+      moreFailures: true,
     })
     const totals = container.querySelector('.totals') as HTMLElement
     expect(totals.textContent).toContain('5')
@@ -312,7 +409,7 @@ describe('LibraryPage', () => {
           state: 'done',
           result: {
             outcomes: [
-              { movie: 'a.mkv', state: 'encoded', input_size: 3 * GIB, output_size: GIB },
+              { movie: 'a.mkv', path: '/m/a.mkv', state: 'encoded', input_size: 3 * GIB, output_size: GIB },
             ],
           },
           error: null,
@@ -323,11 +420,12 @@ describe('LibraryPage', () => {
           payload: { path: '/m/a.mkv' },
           state: 'done',
           result: {
-            outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'HandBrake exited with code 1' }],
+            outcomes: [{ movie: 'a.mkv', path: '/m/a.mkv', state: 'failed', error: 'HandBrake exited with code 1', failure: 'encode' }],
           },
           error: null,
         },
       ],
+      moreFailures: true,
     })
     expect(screen.getByText(/^Encoded — saved/)).toBeTruthy()
     expect(screen.queryByText(/^Failed/)).toBeNull()

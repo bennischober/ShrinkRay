@@ -113,13 +113,13 @@ describe('movieOutcome', () => {
   it('finds the movie in an encode job outcomes list', () => {
     const j = job({
       kind: 'encode',
-      result: { outcomes: [{ movie: '/m/a/file.mkv', state: 'done', crf: 30 }] },
+      result: { outcomes: [{ movie: 'file.mkv', path: '/m/a/file.mkv', state: 'done', crf: 30 }] },
     })
     expect(movieOutcome(j, '/m/a/file.mkv')?.crf).toBe(30)
   })
 
   it('reads plans for plan jobs', () => {
-    const j = job({ kind: 'plan', result: { plans: [{ movie: '/m/a', state: 'skip', reason: 'efficient' }] } })
+    const j = job({ kind: 'plan', result: { plans: [{ movie: 'a', path: '/m/a', state: 'skip', reason: 'efficient' }] } })
     expect(movieOutcome(j, '/m/a')?.reason).toBe('efficient')
   })
 

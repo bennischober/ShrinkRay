@@ -366,12 +366,14 @@
         "outcomes": [
           {
             "movie": "Schrägstrich im Windows Laufwerk (2024) 1080p.mkv",
+            "path": "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv",
             "state": "failed",
             "input_size": 3700000000,
             "output_size": 0,
             "crf": 27,
             "vmaf": 96.2,
-            "error": "Encode failed (error 3).\nHandBrake has exited."
+            "error": "Encode failed (error 3).\nHandBrake has exited.",
+            "failure": "encode"
           }
         ],
         "cancelled": false
@@ -417,6 +419,7 @@
         "plans": [
           {
             "movie": "Netzwerkfreigabe mit Umlauten ÄÖÜ (1999) 1080p.mkv",
+            "path": "\\\\ZERBERUS\\Media\\Filme\\Netzwerkfreigabe mit Umlauten ÄÖÜ (1999) 1080p.mkv",
             "state": "skip",
             "crf": null,
             "vmaf": null,
@@ -533,6 +536,7 @@
         "outcomes": [
           {
             "movie": "Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv",
+            "path": "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv",
             "state": "encoded",
             "input_size": 3400000000,
             "output_size": 1200000000,
@@ -607,6 +611,7 @@
         "outcomes": [
           {
             "movie": "Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv",
+            "path": "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv",
             "state": "encoded",
             "input_size": 4200000000,
             "output_size": 1400000000,

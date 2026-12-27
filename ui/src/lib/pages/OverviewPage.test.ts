@@ -448,6 +448,14 @@ describe('OverviewPage VMAF display (issue #599)', () => {
       },
     })
 
+  it('joins a plan entry to the title at its path, not to one that shares the file name (issue #801)', () => {
+    const plan = planOver([])
+    plan.result = { plans: [{ movie: 'a.mkv', path: '/m/B/a.mkv', state: 'encode', crf: 30, vmaf: 96.1, saved_percent: 50 }] }
+    const other = movie({ path: '/m/A/a.mkv', encode: { preset: 'av1', outcome: 'applied' } as never })
+    renderOverview([], [other, movie({ path: '/m/B/a.mkv' })], [plan])
+    expect(screen.getByText('1 to encode')).toBeTruthy()
+  })
+
   it('says "encoded" of a plan entry only when the encode is what became of it', () => {
     // every start plans the library again: an in-place encode from before the
     // plan is why the plan skips the file, not something that came after it

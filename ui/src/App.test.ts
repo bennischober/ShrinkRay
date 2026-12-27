@@ -275,6 +275,26 @@ describe('the shell data states (issue #629)', () => {
     }
   })
 
+  it('reads a job\'s failure once the server names only some open ones (issue #801)', async () => {
+    mode = 'live'
+    const path = '/media/Legend (2015)/Legend.mkv'
+    const outcome = { movie: 'Legend.mkv', path, state: 'skipped', error: 'CRF search failed', failure: 'decision' }
+    jobsPayload = [
+      { id: 1, kind: 'encode', payload: { paths: ['/media'] }, state: 'done', result: { outcomes: [outcome] }, error: null },
+    ]
+    failuresPayload = { ids: [1], newest: [] }
+    try {
+      window.location.hash = '#/library'
+      const { container } = render(App)
+      await vi.waitFor(() => expect(container.querySelector('.lib-body .lib-row')?.textContent).toContain('Failed'))
+      window.location.hash = TITLE_HASH
+      await vi.waitFor(() => expect(container.querySelector('.status-line')?.textContent).toContain('Failed'))
+    } finally {
+      jobsPayload = []
+      failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
   it('keeps reporting a run whose stage rows outnumber the window (issue #799)', async () => {
     // what the server answers after about 100 stage rows: the stage rows are
     // newer than the running folder job and fill the list above it

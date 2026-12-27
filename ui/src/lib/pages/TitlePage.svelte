@@ -4,6 +4,7 @@
     humanizeError,
     jobPaths,
     movieOutcome,
+    pathKey,
     type FileFailure,
     type Job,
     type Movie,
@@ -52,6 +53,7 @@
     targetVmaf,
     allJobs,
     failures = [],
+    moreFailures = false,
     runningProgress = null,
     stale = false,
     revealAvailable = false,
@@ -66,6 +68,8 @@
     allJobs: Job[]
     /** the open failures the server names (`Snapshot.failures.newest`) */
     failures?: readonly FileFailure[]
+    /** the server has more open failures than it names */
+    moreFailures?: boolean
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
     stale?: boolean
@@ -102,7 +106,7 @@
   // the header's status: the SAME derivation the Library's Status column
   // reads (one source, so the two surfaces cannot disagree), with the
   // live WorkProgress summary taking over while the file is in work
-  const jobCtx = $derived(jobStatusContexts(allJobs, failures))
+  const jobCtx = $derived(jobStatusContexts(allJobs, failures, moreFailures))
   const status = $derived(
     libraryStatus(movie, {
       runningHere: isRunning,
@@ -315,8 +319,10 @@
     const open = failures.find((f) => normPath(f.path) === normPath(movie.path))
     let openListed = false
     for (const job of allJobs) {
-      const o = job.id != null ? movieOutcome(job, movie.name) : null
-      if (!o || (o.state !== 'failed' && o.state !== 'error')) continue
+      const o = job.id != null ? movieOutcome(job, movie.path) : null
+      // `not_used` is told by the discarded record, see above
+      const recorded = o?.failure === 'decision' || o?.failure === 'encode'
+      if (!o || (o.state !== 'failed' && o.state !== 'error' && !recorded)) continue
       entries.push({
         type: 'failed',
         id: `failed-${job.id}`,
