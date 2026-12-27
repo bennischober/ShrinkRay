@@ -11,6 +11,9 @@ type Handler = (e: { data: string }) => void
 class FakeEventSource {
   static instances: FakeEventSource[] = []
   url: string
+  /** 0 connecting, 2 closed for good */
+  readyState = 0
+  closed = false
   onopen: (() => void) | null = null
   onmessage: ((e: { data: string }) => void) | null = null
   onerror: (() => void) | null = null
@@ -23,6 +26,10 @@ class FakeEventSource {
 
   addEventListener(kind: string, fn: Handler) {
     ;(this.listeners[kind] ??= []).push(fn)
+  }
+
+  close() {
+    this.closed = true
   }
 
   emit(kind: string, data: unknown) {
@@ -615,5 +622,69 @@ describe('queue outlook', () => {
         recent(9999),
       ]),
     ).toBe(60)
+  })
+})
+
+describe('the event stream (issue #811)', () => {
+  let mod: typeof import('./progress.svelte')
+  const last = () => FakeEventSource.instances[FakeEventSource.instances.length - 1]
+  /** what a browser does after a status other than 200: closed, one error */
+  const refuse = () => {
+    last().readyState = 2
+    last().fail()
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    FakeEventSource.instances = []
+    vi.resetModules()
+    mod = await import('./progress.svelte')
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('is opened again after the server refused it, and reads as connected', () => {
+    mod.connectEvents()
+    refuse()
+    expect(mod.eventsConnected()).toBe(false)
+    vi.advanceTimersByTime(1000)
+    expect(FakeEventSource.instances).toHaveLength(2)
+    last().open()
+    expect(mod.eventsConnected()).toBe(true)
+  })
+
+  it('waits twice as long after each refusal, 30 s at most, and starts over once open', () => {
+    mod.connectEvents()
+    for (const wait of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+      const count = FakeEventSource.instances.length
+      refuse()
+      vi.advanceTimersByTime(wait - 1)
+      expect(FakeEventSource.instances).toHaveLength(count)
+      vi.advanceTimersByTime(1)
+      expect(FakeEventSource.instances).toHaveLength(count + 1)
+    }
+    last().open()
+    refuse()
+    vi.advanceTimersByTime(1000)
+    expect(FakeEventSource.instances).toHaveLength(9)
+  })
+
+  it('leaves a dropped connection to the browser', () => {
+    mod.connectEvents()
+    last().fail() // readyState: connecting
+    vi.advanceTimersByTime(60_000)
+    expect(FakeEventSource.instances).toHaveLength(1)
+  })
+
+  it('opens no second stream after a reset', () => {
+    mod.connectEvents()
+    refuse()
+    mod.resetEvents()
+    vi.advanceTimersByTime(60_000)
+    expect(FakeEventSource.instances).toHaveLength(1)
   })
 })

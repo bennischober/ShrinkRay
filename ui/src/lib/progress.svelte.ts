@@ -458,6 +458,8 @@ function sseTokenParam(): string {
 /** Closes the stream so the next `connectEvents` carries a new token (issue #629):
  * the stream is opened once, so an unlock after the first mount never reached it. */
 export function resetEvents(): void {
+  clearTimeout(reopenTimer)
+  reopenDelay = REOPEN_FIRST
   if (es !== null) {
     es.close()
     es = null
@@ -467,9 +469,19 @@ export function resetEvents(): void {
   fileByJob = {}
 }
 
-/** Opens the SSE stream once (idempotent); reconnects are automatic. */
+/** The wait before a stream the browser gave up on is opened again: doubled
+ * after each failure, reset by a stream that opens. */
+const REOPEN_FIRST = 1000
+const REOPEN_MAX = 30_000
+/** `EventSource.CLOSED` (the constant is not on every test double) */
+const CLOSED = 2
+let reopenDelay = REOPEN_FIRST
+let reopenTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Opens the SSE stream once (idempotent) and keeps it open. */
 export function connectEvents(): void {
   if (es !== null) return
+  clearTimeout(reopenTimer)
   es = new EventSource(`/api/events${sseTokenParam()}`)
   es.addEventListener('hello', (e) => {
     // the hello is authoritative: replace the whole map (it carries the
@@ -482,14 +494,21 @@ export function connectEvents(): void {
   })
   es.onopen = () => {
     connected = true
+    reopenDelay = REOPEN_FIRST
   }
   es.onmessage = (e) => {
     const frame = JSON.parse(e.data) as { job_id: number } & ProgressData
     applyEvent(frame.job_id, frame)
   }
   es.onerror = () => {
-    // EventSource retries on its own (server sent retry: 3000); the poll
-    // keeps the UI correct regardless
     connected = false
+    // EventSource retries a dropped connection by itself (server sent
+    // retry: 3000), but an answer other than 200 closes it for good: a
+    // proxy's 502 during a restart left the stream shut until a reload (#811)
+    if (es?.readyState === CLOSED) {
+      es = null
+      reopenTimer = setTimeout(connectEvents, reopenDelay)
+      reopenDelay = Math.min(reopenDelay * 2, REOPEN_MAX)
+    }
   }
 }

@@ -19,6 +19,8 @@ product-rule violation. `npm run build` writes `ui/dist`, served by
 ## STRUCTURE
 ```
 ui/
+├── src/next/                   # the new dashboard at #/next (#901), see NOTES; src/main.ts
+│                               # loads it or src/dashboard.ts by the address
 ├── src/App.svelte              # shell: rail + phone tab bar, hash routing, poll loop, all shared state
 ├── src/lib/api.ts              # the ONLY network client + hand-mirrored API types
 ├── src/lib/format.ts           # the shared formatter layer (issue #627; #655 lists the rest)
@@ -137,6 +139,15 @@ ui/
 - Refetching what the snapshot already delivered: the detail page filters `allJobs` in memory.
 
 ## NOTES
+- **The new dashboard** (`src/next/`, spec `docs/dashboard-redesign/README.md`): it
+  imports its own files, the fonts and the shared layer (`lib/api`,
+  `lib/progress.svelte`, `lib/connection`, `lib/format`) and nothing else of `src/`;
+  `next/imports.test.ts` fails otherwise. `navigation.svelte.ts` owns the history
+  (place, scroll, Back), so a page links with a plain `<a href="#/next…">` and a
+  list row carries `data-key` to get the focus back. `data.svelte.ts` is its poll
+  loop. The image holds only `dist`, so the licence of its typeface is in
+  `public/` (`next/licence.test.ts`). Styles: `next/tokens.css`, never the old `tokens.css` or `app.css`. Its
+  browser checks are `e2e/next.spec.ts`.
 - `api` declares `status`, `library`, `libraryChanged`, `jobs` with no caller; the live
   methods are `snapshot`, `retained`, `movie`, `job`, `config`, `reveal`. Adding a caller
   is fine; changing a shape without the server is not.

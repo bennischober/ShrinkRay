@@ -117,6 +117,9 @@ On a phone the Overview's header scrolls away; the header of the other pages sta
 - "Copy" puts the text on the clipboard and then reads "Copied". It says so only when the browser did copy; otherwise the text is selected for the operator. Browsers offer the clipboard only on `https` and on `localhost`, and the usual address of a NAS is neither.
 - Lists show 30 rows; "Show 30 more" adds 30.
 - Search matches when every typed word is part of the file name (as "On every page" defines it), in any order, without regard to case. The count is announced (`aria-live="polite"`).
+- A page opens at its top, and the focus is on its heading. Going back to a list, by the browser's Back, by "All films" or by Escape on a film's page, restores the scroll position and the number of rows shown, and focuses the row, also when the film’s page was reloaded in between. "All films" goes back in history when the list is the page before.
+- Every page has its own browser title: "Films · ShrinkRay", on a film's page "*file name* · ShrinkRay".
+- There are no keyboard shortcuts beyond Escape on a film's page.
 - Nothing moves except numbers and bar lengths; with `prefers-reduced-motion` they change without a transition.
 - Colour never carries a meaning alone: every state has words.
 
@@ -531,6 +534,10 @@ A list that could not be loaded says "The list of originals could not be loaded.
 | Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
 
 [#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Same form, not drawn: the time window and the start of work after a restart (`config.app`, sent), the smallest file size (`config.eligibility.min_source_size_gb`, sent), and the output folder, the version, the data folder and the log's place (**missing**).
+
+### A link that leads nowhere
+
+Not drawn. An address under the dashboard that names no page shows `h1` "Page not found", "This address leads to no page." and the link "Go to the Overview". The address of a film that is not in the list shows the link "All films", `h1` "Film not found" and "There is no film at this address. It may have been moved, renamed or removed."
 
 ### The access key
 
