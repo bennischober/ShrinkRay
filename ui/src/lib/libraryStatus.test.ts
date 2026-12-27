@@ -189,6 +189,15 @@ describe('libraryStatus — one test per status', () => {
     expect(status.text).toBe('Planned — skipped: HDR — not supported yet')
   })
 
+  it('a tested size on a skip plan is not a predicted saving', () => {
+    const tested = plan({ skipped_reason: 'saving below minimum', estimated_size: GIB })
+    const m = movie({ size: 3 * GIB, plan: tested })
+    const status = libraryStatus(m, ctx())
+    expect(status.key).toBe('skipped')
+    expect(savingBytes(m, status)).toBe(0)
+    expect(libraryTotals([m], (movie) => libraryStatus(movie, ctx())).predicted).toBe(0)
+  })
+
   it('a STALE plan reads as undecided — its prediction no longer holds', () => {
     const status = libraryStatus(movie({ plan: plan({ stale: true }) }), ctx())
     expect(status.key).toBe('untouched')

@@ -1692,7 +1692,7 @@ def execute_plan(
                     "state": "skip",
                     "crf": None,
                     "vmaf": None,
-                    "estimated_size": 0,
+                    "estimated_size": None,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
                     "undecided": True,
@@ -1772,7 +1772,7 @@ def execute_plan(
                         "state": "skip",
                         "crf": None,
                         "vmaf": None,
-                        "estimated_size": 0,
+                        "estimated_size": None,
                         "saved_percent": 0.0,
                         "reason": decision.skipped_reason,
                     }
@@ -1902,7 +1902,11 @@ def execute_plan(
             "state": "skip" if result.skipped_reason else "encode",
             "crf": result.chosen_crf,
             "vmaf": result.achieved_vmaf,
-            "estimated_size": result.output_size,
+            # a skip reports the source size as output_size; its estimate (if
+            # any) is the tested size its search measured (issue #946)
+            "estimated_size": (
+                result.output_size if result.success else getattr(result, "tested_size", None)
+            ),
             "saved_percent": result.saved_percent,
         }
         if result.skipped_reason:

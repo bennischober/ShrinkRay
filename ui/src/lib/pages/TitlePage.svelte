@@ -667,7 +667,7 @@
                   {#if e.plan.crf != null && e.plan.achieved_vmaf != null}
                     <p class="headline mono">
                       Found CRF {crf(e.plan.crf)} — VMAF {vmaf(e.plan.achieved_vmaf, e.plan.target_vmaf ?? targetVmaf)}
-                      (target {e.plan.target_vmaf ?? targetVmaf}){#if e.plan.estimated_size != null} · predicted {bytes(e.plan.estimated_size)}{/if}
+                      (target {e.plan.target_vmaf ?? targetVmaf}){#if e.plan.estimated_size != null && e.plan.skipped_reason == null} · predicted {bytes(e.plan.estimated_size)}{/if}
                     </p>
                   {:else if e.plan.skipped_reason === 'no size gain'}
                     <p class="headline mono">No CRF saves space at this quality</p>

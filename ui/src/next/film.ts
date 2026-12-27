@@ -9,6 +9,7 @@ import {
   type Job,
   type Movie,
   type MovieDetail,
+  type MoviePlan,
   type RetainedFile,
 } from '../lib/api'
 import { bitrate, isStageRow } from '../lib/format'
@@ -24,6 +25,26 @@ export function appliedRecord(detail: MovieDetail | null): EncodeRecord | undefi
 
 export function savedPercent(before: number | null | undefined, after: number | null | undefined): number | null {
   return before && after && after < before ? Math.round((1 - after / before) * 100) : null
+}
+
+export interface TestedSize {
+  /** bytes */
+  size: number
+  /** percent smaller, rounded as the box words it */
+  percent: number
+}
+
+/** The tested size of a film left alone after a test (issue #946): the plan
+ * that left it alone measured a smaller output size at a CRF that met the
+ * target. Null when the plan is stale, is not the plan that left the film
+ * alone for the saving threshold, or has no tested size (an older record). */
+export function testedSize(movie: Movie, plan: MoviePlan | null | undefined): TestedSize | null {
+  if (!plan || plan.stale || plan.skipped_reason !== 'saving below minimum') return null
+  const decision = verdict(movie)
+  if (decision.result !== 'left' || decision.reason !== plan.skipped_reason) return null
+  const size = plan.estimated_size
+  const percent = savedPercent(movie.size, size)
+  return size != null && percent !== null ? { size, percent } : null
 }
 
 export interface SizeBar {

@@ -176,6 +176,17 @@ describe('TitlePage timeline (issue #635)', () => {
     expect(container.querySelector('.status-line')!.textContent).not.toContain('Discarded')
   })
 
+  it('does not show the tested size of a skipped plan as a conversion prediction', async () => {
+    const skipPlan = plan({
+      skipped_reason: 'saving below minimum',
+      estimated_size: 2.75 * GIB,
+    })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [], plan: skipPlan })
+    const { container } = renderPage()
+    await waitFor(() => expect(timelineSection(container).textContent).toContain('Found CRF 22'))
+    expect(timelineSection(container).textContent).not.toContain('predicted 2.75')
+  })
+
   it('renders an eligible, encoded title from the history record and the plan', async () => {
     vi.mocked(api.movie).mockResolvedValue({
       file: movie({ encode: encodeRec() as never }),

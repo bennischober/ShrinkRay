@@ -425,8 +425,10 @@ def record_plan(
         result.probes,
         result.skipped_reason,
         # on a plan result, output_size IS the size estimate (a plan never
-        # writes a file); the estimate is the UI's prediction number
-        result.output_size if result.success else None,
+        # writes a file); the estimate is the UI's prediction number. A skip
+        # keeps the tested size its search measured at a quality-passing CRF
+        # (issue #946) - never the source size it reports as output_size.
+        result.output_size if result.success else getattr(result, "tested_size", None),
         # the fingerprint's identity is the RUN-START capture (issue #436):
         # the commit-time stat is only the change-gate comparison above, never
         # what the row claims the probes were taken from

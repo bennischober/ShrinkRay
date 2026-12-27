@@ -277,7 +277,14 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
       // the output of an applied encode has its real size, not an estimate
       const made = library.some((movie) => movie.path === path && movie.encode?.outcome === 'applied')
       if (plan && !made) {
-        expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+        // a skip can carry the tested size its search measured (issue #946);
+        // every other skip reason, and older records, stay unknown
+        const tested = ['saving below minimum', 'no size gain'].includes(plan.skipped_reason ?? '')
+        if (tested) {
+          if (plan.estimated_size !== null) expect(plan.estimated_size, path).toBeGreaterThan(0)
+        } else {
+          expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+        }
       }
     }
   })

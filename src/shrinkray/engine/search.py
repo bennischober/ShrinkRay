@@ -1244,6 +1244,9 @@ class SkipEncode(Exception):
         chosen_crf (int | None): The best CRF the search reached.
         achieved_vmaf (float | None): The VMAF measured there.
         probe_count (int): How many CRF probes were spent.
+        size_factor (float | None): The encoded/source size ratio at the
+            chosen CRF when it met the target quality (issue #946); None
+            when no quality-passing size was measured.
     """
 
     def __init__(
@@ -1252,8 +1255,10 @@ class SkipEncode(Exception):
         chosen_crf: int | None = None,
         achieved_vmaf: float | None = None,
         probe_count: int = 0,
+        size_factor: float | None = None,
     ) -> None:
         super().__init__(message)
         self.chosen_crf = chosen_crf
         self.achieved_vmaf = achieved_vmaf
         self.probe_count = probe_count
+        self.size_factor = size_factor

@@ -223,7 +223,7 @@ const fileName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 function planResult(index: number, file: Row, hdr: boolean): Record<string, unknown> {
   const { input_size, output_size } = sizes(index)
   const entry = hdr
-    ? { state: 'skip', crf: null, vmaf: null, estimated_size: 0, saved_percent: 0, reason: 'hdr not supported' }
+    ? { state: 'skip', crf: null, vmaf: null, estimated_size: null, saved_percent: 0, reason: 'hdr not supported' }
     : {
         state: 'encode',
         crf: SEARCH.crf,
@@ -392,7 +392,8 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
     crf: hdr ? null : crf,
     achieved_vmaf: hdr ? null : vmaf,
     skipped_reason,
-    // only a predicted encode has a size
+    // a skip may carry its tested size (issue #946); this state keeps the
+    // unknown form an older record or a bound growth probe sends
     estimated_size: skipped_reason ? null : sizes(index).output_size,
     created_at,
     encoder: 'svt_av1',

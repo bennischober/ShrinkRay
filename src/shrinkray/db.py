@@ -943,8 +943,10 @@ def save_plan(
         crop (tuple | None): The crop rect (None when no bars removed).
         probes (list): The sample probes ([SampleProbe], JSON-serialized).
         skipped_reason (str | None): Skip verdict, e.g. 'no size gain'.
-        estimated_size (int | None): The predicted output size (the plan
-            run's size estimate; None for skips without one).
+        estimated_size (int | None): The predicted output size for a plan
+            that encodes; the tested output size at the chosen CRF for a
+            search skip that measured one (issue #946); None when unknown
+            (a gate skip, an unreachable search, an older record).
         input_mtime (float): The file's mtime at plan time (fingerprint).
         input_size (int): The file's size at plan time (fingerprint).
         encoder (str): The encoder used (fingerprint).

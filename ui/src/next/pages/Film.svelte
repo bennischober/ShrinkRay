@@ -9,7 +9,7 @@
   import { encodeEta } from '../../lib/progress.svelte'
   import type { DashboardData } from '../data.svelte'
   import { filmError, notUsed, notUsedReason, type ErrorEntry } from '../errors'
-  import { appliedRecord, history, savedPercent, sizeBars, technical } from '../film'
+  import { appliedRecord, history, savedPercent, sizeBars, technical, testedSize } from '../film'
   import { fileName, splitName } from '../names'
   import { isPlainClick } from '../navigation.svelte'
   import type { Originals } from '../originals.svelte'
@@ -104,6 +104,7 @@
   const original = $derived(originals.list?.find((row) => row.source_path === path))
   const applied = $derived(appliedRecord(detail))
   const result = $derived(movie ? verdict(movie) : null)
+  const tested = $derived(movie ? testedSize(movie, detail?.plan) : null)
   const elsewhere = $derived(
     movie?.encode?.outcome === 'applied' && movie.encode.output_elsewhere ? movie.encode : null,
   )
@@ -217,9 +218,13 @@
     }
     if (result!.result === 'left') {
       const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
+      const minSaving = data.config?.quality?.min_saving_percent ?? 15
+      const text = tested
+        ? `It would only get about ${tested.percent}% smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
+        : `${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
-        text: [`${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`],
+        text: [text],
       }
     }
     return {
@@ -235,12 +240,21 @@
   const bars = $derived.by(() => {
     if (!movie) return []
     if (work?.phase === 'converting') {
-      const after = work.view?.chosen?.predicted_bytes ?? detail?.plan?.estimated_size
+      const plan = detail?.plan
+      const after =
+        work.view?.chosen?.predicted_bytes ??
+        (plan && !plan.stale && !plan.skipped_reason ? plan.estimated_size : null)
       return movie.size && after
         ? sizeBars(['Now', movie.size], ['After conversion', after], true)
         : []
     }
-    if (work || result?.result !== 'smaller' || movie.missing) return []
+    if (work || movie.missing) return []
+    if (result?.result === 'left') {
+      return tested && movie.size
+        ? sizeBars(['Now', movie.size], ['Smallest size that still looked the same', tested.size], true)
+        : []
+    }
+    if (result?.result !== 'smaller') return []
     if (!applied?.input_size || !applied.output_size) return []
     if (elsewhere) {
       return movie.size === applied.input_size
