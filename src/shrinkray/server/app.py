@@ -869,7 +869,7 @@ def get_config() -> dict:
     from shrinkray import config as config_module
 
     conf = config_module.refresh_config()
-    return {**_conf_to_dict(conf), "config_error": config_module.config_error}
+    return {**_conf_to_dict(conf), "config_error": servable(config_module.config_error)}
 
 
 def _conf_to_dict(conf: Conf) -> dict:
@@ -924,6 +924,7 @@ def _conf_to_dict(conf: Conf) -> dict:
         ),
         quality=QualitySection(
             target_vmaf=conf.target_vmaf,
+            min_saving_percent=conf.min_saving_percent,
             sample_every=conf.sample_every,
             sample_count=conf.sample_count,
             sample_seconds=conf.sample_seconds,
@@ -1120,6 +1121,28 @@ def _hold_fields(s: "AppState") -> dict:
     }
 
 
+def _setup_fields(s: "AppState") -> dict:
+    """What this server is and where it writes (issue #924).
+
+    One read for both /api/status and /api/snapshot. Fixed for the life of the
+    process: none of it comes from config.json.
+
+    Args:
+        s (AppState): The app state.
+
+    Returns:
+        dict: The `version`, the `data_folder` (the database's folder) and the
+            `output_folder` conversions are written to, None when they replace
+            the film in place.
+    """
+    output = s.queue.output_folder
+    return {
+        "version": __version__,
+        "data_folder": servable(str(s.db_file.resolve().parent)),
+        "output_folder": None if output is None else servable(str(output)),
+    }
+
+
 @app.get("/api/status")
 def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     """Returns the app status: queue depth, running job, watcher state.
@@ -1176,7 +1199,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # true while the boot's recovery walk holds the worker and the
         # watcher back; false once both have had their first start
         "starting": starting,
-        "database": str(s.db_file),
+        "database": servable(str(s.db_file)),
         "roots": servable([str(root) for root in _allowed_roots]),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
@@ -1185,7 +1208,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "recent_encodes": recent_encodes,
         # an edited config.json that was NOT applied (issue #247): the app
         # keeps running on the previous settings, and the operator must see why
-        "config_error": config_module.config_error,
+        "config_error": servable(config_module.config_error),
         **_hold_fields(s),
         # the daily encode window (issue #434): the dashboard must not be
         # unaware of why nothing starts (open/closed, or None unconfigured)
@@ -1194,6 +1217,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # no opener binary, so the button hides instead of promising a
         # folder window that would end in a 500
         "reveal_available": _reveal_available(),
+        **_setup_fields(s),
     }
 
 
@@ -1479,7 +1503,7 @@ def snapshot(
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
             "starting": starting,
-            "database": str(s.db_file),
+            "database": servable(str(s.db_file)),
             "roots": servable([str(root) for root in _allowed_roots]),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue
@@ -1490,10 +1514,11 @@ def snapshot(
             # does, or the built surfaces behind them can never render
             # (issue #323) - the config-error strip (#247), the pause notice
             # (#250) and the reveal button (#239)
-            "config_error": config_module.config_error,
+            "config_error": servable(config_module.config_error),
             **_hold_fields(s),
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
+            **_setup_fields(s),
         },
         "jobs": None if data["jobs"] is None else [j.to_dict() for j in data["jobs"]],
         "failures": data["failures"],

@@ -5,10 +5,12 @@ decision comment. Run against main they must fail for the reason the issue
 describes; after the fix they must pass.
 """
 
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, ClassVar
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -69,6 +71,68 @@ class TestTargetVmafPrecision(_ConfigCase):
                 config_module.load_config(config_file=self.path).target_vmaf,
                 float(value),
             )
+
+
+def _leaves(value: object, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], object]:
+    """Every setting of a config dump, by its key path."""
+    if isinstance(value, dict) and value:
+        return {k: v for key, item in value.items() for k, v in _leaves(item, (*path, key)).items()}
+    return {path: value}
+
+
+class TestEveryFieldIsTheOneInEffect(_ConfigCase):
+    """Issue #908: a field the dump does not name silently answers its default."""
+
+    # every field of the model, each with a value that is not its default
+    SET: ClassVar[dict[str, Any]] = {
+        "file": {"extensions": [".mp4"], "output": {"separator": "|"}},
+        "ffmpeg": {"black_bars": {"MIN_WIDTH": 80, "MIN_HEIGHT": 90}, "crop_sample_count": 12},
+        "handbrake": {
+            "preset": "Other 1080p30",
+            "encoder": "svt_av1_10bit",
+            "probe_encoder_preset": "6",
+            "encoder_preset": "4",
+            "max_threads": 2,
+            "stall_minutes": 5.0,
+            "audio_languages": ["deu"],
+            "subtitle_languages": ["eng"],
+        },
+        "quality": {
+            "target_vmaf": 95.0,
+            "min_saving_percent": 30,
+            "sample_every": 120.0,
+            "sample_count": 5,
+            "sample_seconds": 6.0,
+        },
+        "resources": {"idle_priority": False},
+        "codec": {},
+        "app": {
+            "auto_backlog": True,
+            "encode_window_start": "22:00",
+            "encode_window_end": "06:00",
+        },
+        "eligibility": {
+            "min_source_height": 2160,
+            "min_source_width": 3840,
+            "min_source_size_gb": 1.5,
+            "candidate_codecs": ["mpeg4"],
+        },
+        "language": "de",
+    }
+
+    def test_the_route_answers_every_value_in_effect(self) -> None:
+        defaults = _leaves(config_module.ConfigModel().model_dump())
+        chosen = _leaves(self.SET)
+        self.assertEqual(sorted(chosen), sorted(defaults), "a new field needs a value here")
+        for path, value in chosen.items():
+            # the codec section has no keys
+            if path != ("codec",):
+                self.assertNotEqual(value, defaults[path], path)
+
+        self._load(json.dumps(self.SET))
+
+        answer = TestClient(fast_app).get("/api/config").json()
+        self.assertEqual(answer, {**self.SET, "config_error": None})
 
 
 class TestTheRouteServesWhatTheLoaderApplied(_ConfigCase):

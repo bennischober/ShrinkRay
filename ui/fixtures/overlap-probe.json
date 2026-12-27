@@ -75,7 +75,10 @@
     "space_wait_free_bytes": null,
     "in_container": true,
     "encode_window": null,
-    "reveal_available": false
+    "reveal_available": false,
+    "version": "0.8.0",
+    "data_folder": "/data",
+    "output_folder": null
   },
   "library": [
     {
