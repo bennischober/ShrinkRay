@@ -368,8 +368,9 @@ export interface RetainedFile {
    * record of what was swapped, the file itself is their business. null
    * when the server cannot read the path. */
   present: boolean | null
-  /** the file in the film's place: "there" is still the version made from
-   * this original (issue #925) */
+  /** the file at source_path: "there" has the size of the version made from
+   * this original; "other" is another file, or one nothing ties to this
+   * original (issue #925) */
   new_version?: FileState
 }
 

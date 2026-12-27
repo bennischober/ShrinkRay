@@ -14,7 +14,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
-from shrinkray import db
+from shrinkray import db, service
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
 
@@ -139,6 +139,18 @@ class TestRetainedOriginals(_Served):
         self.assertEqual(
             (row["size_after"], row["present"], row["new_version"]), (7, True, "there")
         )
+
+    def test_a_file_set_aside_in_an_output_folder_has_no_version_made_from_it(self) -> None:
+        film = self._film("a.mkv", size=20)
+        target = self.out / "a.mkv"
+        target.write_bytes(b"e" * 20)  # a file the database does not know
+        partial = self.out / "a.partial.mkv"
+        partial.write_bytes(b"n" * 3)
+        service._replace_output(self.connection, film, partial, target)
+        (row,) = self._rows()
+        self.assertEqual((row["present"], row["new_version"]), (True, "other"))
+        target.unlink()
+        self.assertEqual(self._rows()[0]["new_version"], "gone")
 
 
 class TestSmallerVersionElsewhere(_Served):

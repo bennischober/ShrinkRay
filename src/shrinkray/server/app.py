@@ -1014,10 +1014,11 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
 
     Returns:
         list[dict]: One entry per retained path, newest first. `present` says
-        whether the original is there; `new_version` whether the file in the
-        film's place is still the version made from it ("there", "other",
-        "gone", see `service.file_state`). Either is None when the path cannot
-        be read.
+        whether the original is there; `new_version` what is at `source_path`
+        now ("there", "other", "gone", see `service.file_state`). "there" is a
+        file of the size the swap put there, for a film the catalog held then;
+        a row without that link never says it. Either is None when the path
+        cannot be read.
     """
     s = get_state()
     # a file encoded, restored and encoded again has one row per swap, and the
@@ -1033,10 +1034,29 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
             "size_after": state.row["size_after"],
             "created_at": state.row["created_at"],
             "present": None if state.status == "unchecked" else state.status == "held",
-            "new_version": file_state(state.row["source_path"], state.row["size_after"]),
+            "new_version": _new_version(state.row),
         }
         for state in newest.values()
     ]
+
+
+def _new_version(row: sqlite3.Row) -> str | None:
+    """Whether the version made from a ledger row's original is at its path.
+
+    A row without a catalog link says nothing about a version: an `--overwrite`
+    into an output folder sets aside a file ShrinkRay cannot account for, and
+    the encode that takes its name was made from another file. A link is also
+    lost when the catalog drops a film that was missing for long.
+
+    Args:
+        row (sqlite3.Row): A retained-ledger row.
+
+    Returns:
+        str | None: `service.file_state` of `source_path`, with "other" in
+        place of "there" for a row without a catalog link.
+    """
+    state = file_state(row["source_path"], row["size_after"])
+    return "other" if state == "there" and row["file_id"] is None else state
 
 
 def _output_elsewhere(row: "sqlite3.Row | dict[str, Any]") -> str | None:
