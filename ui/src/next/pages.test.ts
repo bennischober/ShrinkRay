@@ -1,0 +1,299 @@
+/** The pages of issue #905: Settings, the access key, and what replaces the
+ * Overview without contact or without films. */
+import { flushSync, mount, unmount } from 'svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, storedToken, storeToken } from '../lib/api'
+import App from './App.svelte'
+
+vi.mock('../lib/progress.svelte', () => ({ connectEvents: vi.fn(), resetEvents: vi.fn() }))
+
+const status = (more: object = {}) => ({
+  queue: [],
+  first_scan_done: true,
+  watcher: 'running',
+  worker: 'running',
+  roots: ['/media'],
+  in_container: true,
+  version: '0.8.0',
+  data_folder: '/data',
+  output_folder: null,
+  ...more,
+})
+
+const snapshot = (more: object = {}, rest: object = {}) => ({
+  status: status(more),
+  jobs: [],
+  library: [],
+  failures: { ids: [], newest: [] },
+  ...rest,
+})
+
+const config = {
+  quality: { target_vmaf: 96, min_saving_percent: 15 },
+  eligibility: { min_source_size_gb: 0 },
+  app: { auto_backlog: true, encode_window_start: '', encode_window_end: '' },
+}
+
+describe('the pages of the new dashboard', () => {
+  let app: Record<string, unknown> | null = null
+  const poll = vi.fn()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(api, 'snapshot').mockImplementation(poll)
+    vi.spyOn(api, 'config').mockResolvedValue(config)
+    poll.mockReset()
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    if (app) void unmount(app)
+    app = null
+    document.body.innerHTML = ''
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  async function settle(ms = 0) {
+    await vi.advanceTimersByTimeAsync(ms)
+    flushSync()
+  }
+
+  async function open(hash = '#/next') {
+    history.replaceState(null, '', hash)
+    app = mount(App, { target: document.body.appendChild(document.createElement('div')) })
+    flushSync()
+    await settle()
+  }
+
+  const text = () => document.querySelector('main')!.textContent!.replace(/\s+/g, ' ')
+  const heading = () => document.querySelector('h1')!.textContent!.trim()
+  /** the commands with a Copy button */
+  const commands = () => [...document.querySelectorAll('.command code')].map((c) => c.textContent)
+
+  it('shows the settings in effect, none empty, with where each is changed', async () => {
+    poll.mockResolvedValue(snapshot())
+    await open('#/next/settings')
+    for (const line of [
+      'Quality: at least 96 out of 100',
+      'Smallest saving worth it: 15%',
+      'Your films are in /media',
+      'Smallest file size: no limit',
+      'Time of day: any time',
+      'After a restart: every unfinished film',
+      'Films are replaced in place',
+      'ShrinkRay 0.8.0',
+      'Data folder: /data',
+      'A change you save there applies from the next film',
+    ])
+      expect(text()).toContain(line)
+    expect(commands()).toEqual([
+      'docker exec -it shrinkray shrinkray setup',
+      'docker exec shrinkray shrinkray retained list',
+      'docker logs shrinkray',
+    ])
+  })
+
+  it('shows the values that differ from an unconfigured installation', async () => {
+    vi.mocked(api.config).mockResolvedValue({
+      quality: { target_vmaf: 94.5, min_saving_percent: 0 },
+      eligibility: { min_source_size_gb: 2.5 },
+      app: { auto_backlog: false, encode_window_start: '22:00', encode_window_end: '06:00' },
+    })
+    poll.mockResolvedValue(snapshot({ output_folder: '/output', roots: ['/a', '/b'] }))
+    await open('#/next/settings')
+    for (const line of [
+      'Quality: at least 94.5 out of 100',
+      'Smallest saving worth it: any',
+      'Your films are in /a and /b',
+      'Smallest file size: 2.5 GB',
+      'Time of day: work starts from 22:00 to 06:00',
+      'After a restart: only new and changed films',
+      'Smaller versions go to /output',
+    ])
+      expect(text()).toContain(line)
+  })
+
+  it('names no docker command where nothing says it runs in a container', async () => {
+    poll.mockResolvedValue(snapshot({ in_container: null }))
+    await open('#/next/settings')
+    expect(commands()).toEqual([])
+    expect(document.querySelector('main code')!.textContent).toBe('shrinkray setup')
+    expect(text()).not.toContain('container has another name')
+  })
+
+  it('says that the settings could not be loaded instead of showing blanks', async () => {
+    vi.mocked(api.config).mockRejectedValue(new Error('API 500: config'))
+    poll.mockResolvedValue(snapshot())
+    await open('#/next/settings')
+    expect(text()).toContain('The settings could not be loaded.')
+    expect(text()).not.toContain('Quality:')
+  })
+
+  it('says that the settings file was not accepted', async () => {
+    poll.mockResolvedValue(snapshot({ config_error: 'bad json' }))
+    await open('#/next/settings')
+    expect(text()).toContain('Settings not applied')
+    expect(text()).toContain('bad json')
+  })
+
+  it('says why there is no contact on a failed first load, and recovers', async () => {
+    poll.mockRejectedValueOnce(new Error('API 502: snapshot')).mockResolvedValue(snapshot())
+    await open()
+    expect(heading()).toBe('The server answers with an error')
+    expect(text()).toContain('Error 502. Current status unknown.')
+    expect(text()).not.toContain('Last contact')
+    expect(text()).toContain('This page tries again by itself.')
+    // no status was ever read: nothing says it runs in a container
+    expect(commands()).toEqual([])
+    await settle(5_000)
+    expect(heading()).toBe('No films listed')
+  })
+
+  it('says that an answer could not be read', async () => {
+    poll.mockRejectedValue(new SyntaxError('Unexpected token <'))
+    await open()
+    expect(heading()).toBe('The server answers with an error')
+    expect(text()).toContain('The answer could not be read. Current status unknown.')
+  })
+
+  it('names the command and the last contact once the server is gone', async () => {
+    poll.mockResolvedValueOnce(snapshot()).mockRejectedValue(new TypeError('Failed to fetch'))
+    await open()
+    await settle(30_000)
+    expect(heading()).toBe('No connection to server')
+    expect(text()).toMatch(/Current status unknown\. Last contact today at \d\d:\d\d\./)
+    expect(commands()).toEqual(['docker start shrinkray'])
+    expect(text()).toContain('What to check')
+    expect(text()).toContain('An unfinished conversion never replaces a film.')
+    expect(document.querySelector('header')!.textContent).toMatch(/Last contact \d\d:\d\d/)
+  })
+
+  it('shows what to check where no film is listed', async () => {
+    poll.mockResolvedValue(snapshot({ roots: ["/me dia/it's"] }))
+    await open()
+    expect(heading()).toBe('No films listed')
+    expect(text()).toContain("It looked through /me dia/it's and has no film in its list.")
+    expect(commands()).toEqual([`docker exec shrinkray ls '/me dia/it'\\''s'`])
+    expect(text()).toContain('ShrinkRay looks again every few minutes.')
+  })
+
+  it.each([
+    { starting: true },
+    { worker: 'stopped' },
+    { paused_by: 'operator' },
+    { space_wait_free_bytes: 5 },
+    { first_scan_done: false },
+    { queue: [{ id: 1, kind: 'scan', state: 'running', payload: {} }] },
+  ])('does not claim an empty list while %o', async (more) => {
+    poll.mockResolvedValue(snapshot(more))
+    await open()
+    expect(heading()).toBe('Overview')
+  })
+
+  it('keeps a failed run in sight where no film is listed', async () => {
+    const run = {
+      id: 3,
+      kind: 'scan',
+      state: 'failed',
+      payload: { path: '/media' },
+      result: null,
+      error: 'Permission denied',
+    }
+    poll.mockResolvedValue(snapshot({ watcher: 'stopped' }, { jobs: [run] }))
+    await open()
+    expect(text()).toContain('ShrinkRay could not finish looking through /media.')
+    expect(text()).toContain('Looking through /media failed')
+    expect(text()).toContain('Permission denied')
+    expect(commands()).toContain('docker restart shrinkray')
+    expect(text()).not.toContain('looks again every few minutes')
+  })
+
+  async function enter(key: string) {
+    const field = document.querySelector('input')!
+    field.value = key
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await settle()
+  }
+
+  function behindKey() {
+    poll.mockImplementation(async () => {
+      if (localStorage.getItem('shrinkray.token') !== 'right') throw new Error('API 401: snapshot')
+      return snapshot()
+    })
+  }
+
+  it('refuses a wrong key, keeps the form and the text, then opens with the right one', async () => {
+    behindKey()
+    await open()
+    const field = document.querySelector('input')!
+    expect(field.type).toBe('password')
+    expect(document.activeElement).toBe(field)
+    field.blur()
+    await enter('wrong')
+    expect(document.querySelector('input')).toBe(field)
+    expect(field.value).toBe('wrong')
+    expect(document.activeElement).toBe(field)
+    const message = document.getElementById(field.getAttribute('aria-describedby')!)!
+    expect(message.textContent).toBe(
+      'This key was not accepted. Check that you copied all of it.',
+    )
+    expect(localStorage.getItem('shrinkray.token')).toBeNull()
+    await enter('  right\n')
+    expect(localStorage.getItem('shrinkray.token')).toBe('right')
+    expect(heading()).toBe('No films listed')
+  })
+
+  it('removes a stored key the server refuses, and says so', async () => {
+    localStorage.setItem('shrinkray.token', 'old')
+    behindKey()
+    await open()
+    expect(heading()).toBe('Enter your access key')
+    expect(localStorage.getItem('shrinkray.token')).toBeNull()
+    expect(text()).toContain('This key was not accepted.')
+  })
+
+  it('refuses a key no request can carry, rather than calling it no connection', async () => {
+    behindKey()
+    await open()
+    const calls = poll.mock.calls.length
+    await enter('schlüssel…')
+    expect(text()).toContain('This key was not accepted.')
+    expect(localStorage.getItem('shrinkray.token')).toBeNull()
+    expect(poll.mock.calls.length).toBe(calls)
+  })
+
+  it('opens with the key where the browser refuses to store it', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('denied')
+    })
+    poll.mockImplementation(async () => {
+      if (storedToken() !== 'right') throw new Error('API 401: snapshot')
+      return snapshot()
+    })
+    await open()
+    await enter('right')
+    expect(heading()).toBe('No films listed')
+    storeToken(null)
+  })
+
+  it('drops a stored key no request can carry', async () => {
+    localStorage.setItem('shrinkray.token', 'ключ')
+    behindKey()
+    await open()
+    expect(localStorage.getItem('shrinkray.token')).toBeNull()
+    expect(text()).toContain('This key was not accepted.')
+  })
+
+  it('says that the server did not answer a submitted key', async () => {
+    poll
+      .mockRejectedValueOnce(new Error('API 401: snapshot'))
+      .mockRejectedValue(new TypeError('Failed to fetch'))
+    await open()
+    await enter('right')
+    expect(text()).toContain('No connection to server. Try again.')
+    expect(localStorage.getItem('shrinkray.token')).toBe('right')
+  })
+})

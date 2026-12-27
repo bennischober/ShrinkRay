@@ -507,21 +507,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
  * With no token stored the header is omitted entirely, which is the
  * loopback development flow (the server does not ask for one). */
 const TOKEN_KEY = 'shrinkray.token'
+/** the token where the browser refused to store it */
+let unstored: string | null = null
 
 export function storedToken(): string | null {
   try {
-    return localStorage.getItem(TOKEN_KEY)
+    return localStorage.getItem(TOKEN_KEY) ?? unstored
   } catch {
-    return null // private mode / storage disabled: fall back to no auth
+    return unstored // private mode / storage disabled
   }
 }
 
 export function storeToken(token: string | null): void {
+  unstored = null
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token)
     else localStorage.removeItem(TOKEN_KEY)
   } catch {
     // storage unavailable: the token lives for this page view only
+    unstored = token
   }
 }
 
