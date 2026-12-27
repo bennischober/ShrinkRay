@@ -179,6 +179,50 @@ describe('the page of one film', () => {
     expect(commands()).toEqual([`${path}.shrinkray-original`])
   })
 
+  it('does not call an original lost that may have been brought back', async () => {
+    // the ledger row stays after `mv`: nothing is at the retained name any more
+    retained = [{ ...original, present: false, new_version: 'other' }]
+    film = row({ encode: null, size: 27e9, codec: 'h264' })
+    detail = { ...detail, file: { ...detail.file, ...film } }
+    await open()
+    expect(headings()).toContain('The original is no longer beside the film')
+    expect(main()).toContain('The film has the original’s size again, so the original was probably brought back.')
+    expect(main()).not.toContain('can’t be brought back')
+
+    // not scanned since: the size is still the smaller version's
+    void unmount(app!)
+    document.body.innerHTML = ''
+    film = row()
+    await open()
+    expect(main()).toContain('It may be the original, brought back.')
+    expect(main()).not.toContain('can’t be brought back')
+
+    // the smaller version is in its place, so the original really is gone
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained = [{ ...original, present: false }]
+    await open()
+    expect(headings()).toContain('The original is no longer there')
+    expect(main()).toContain('can’t be brought back')
+  })
+
+  it.each([
+    ['whose original was brought back', { encode: null, size: 27e9, codec: 'h264' }],
+    [
+      'replaced since the smaller version went to another folder',
+      { encode: record({ output_file: '/out/a.mkv', output_elsewhere: '/out/a.mkv' }), size: 30e9, codec: 'h264' },
+    ],
+  ])('keeps an old conversion out of the technical details of a film %s', async (_, more) => {
+    film = row(more)
+    detail = { ...detail, file: { ...detail.file, ...film } }
+    retained = []
+    await open()
+    const technical = clean(document.querySelector('details')!.textContent!)
+    expect(technical).toContain('Last looked at')
+    for (const label of ['New format', 'Original', 'VMAF', 'CRF', 'Probes', 'Black bars'])
+      expect(technical).not.toContain(label)
+  })
+
   it('shows no quality for a film that was not converted', async () => {
     const skipped = record({ outcome: 'skipped', outcome_reason: 'hdr not supported', vmaf: 97, encode_seconds: null })
     film = row({ encode: skipped, size: 27e9 })

@@ -248,10 +248,13 @@
     return sizeBars(['Original', applied.input_size], ['Now', applied.output_size])
   })
 
-  /** only for a film that was converted, and whose file is that conversion */
+  /** the conversion's record, only while the film's file is that conversion */
+  const converted = $derived(
+    movie && result?.result === 'smaller' && !replacedSince(movie) ? applied : undefined,
+  )
   const quality = $derived(
-    movie && result?.result === 'smaller' && !replacedSince(movie) && applied?.vmaf != null
-      ? { value: applied.vmaf, target: applied.target_vmaf ?? data.config?.quality?.target_vmaf }
+    converted?.vmaf != null
+      ? { value: converted.vmaf, target: converted.target_vmaf ?? data.config?.quality?.target_vmaf }
       : null,
   )
 
@@ -274,7 +277,7 @@
       ? technical(
           movie,
           detail,
-          applied,
+          converted,
           result?.result === 'left' ? result.reason : null,
           failure?.error ?? null,
           now,
@@ -377,6 +380,7 @@
     {#if !elsewhere && (original || replaced)}
       <Original
         {original}
+        size={movie.size}
         loaded={originals.list !== null}
         failed={originals.failed}
         {container}

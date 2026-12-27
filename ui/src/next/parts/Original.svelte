@@ -7,12 +7,15 @@
 
   let {
     original,
+    size,
     loaded,
     failed,
     container,
     hint,
   }: {
     original: RetainedFile | undefined
+    /** the film's size at the last scan */
+    size: number | null | undefined
     loaded: boolean
     failed: boolean
     container: boolean
@@ -39,16 +42,16 @@
         ? `It takes up ${fileSize(row.size_before)}. ShrinkRay does not know the file in the film’s place as the smaller version it made from it, so this may be the only copy of the earlier version. Do not delete it before you have compared the two.`
         : ''
     }
-    const size = fileSize(row.size_before)
+    const before = fileSize(row.size_before)
     if (!only) {
       return command
-        ? `It takes up ${size} beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. ${AGAIN}`
-        : `It takes up ${size} beside the new version. To bring it back, on the server, give the original its old name in place of the smaller version. ${AGAIN}`
+        ? `It takes up ${before} beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. ${AGAIN}`
+        : `It takes up ${before} beside the new version. To bring it back, on the server, give the original its old name in place of the smaller version. ${AGAIN}`
     }
     const warning =
       row.new_version === 'gone'
-        ? `It takes up ${size}. The smaller version was not found, so this may be the only copy of the film. Do not delete it.`
-        : `It takes up ${size}. ShrinkRay could not check the smaller version, so do not delete it before you have.`
+        ? `It takes up ${before}. The smaller version was not found, so this may be the only copy of the film. Do not delete it.`
+        : `It takes up ${before}. ShrinkRay could not check the smaller version, so do not delete it before you have.`
     return command
       ? `${warning} To bring it back, paste this in a terminal on your server.`
       : `${warning} To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name.`
@@ -62,6 +65,14 @@
     <p>ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has <strong>.shrinkray-original</strong> at the end of its name.</p>
   {:else if original.present === null}
     <p>ShrinkRay could not check whether your original is still there.</p>
+  {:else if !original.present && other}
+    <!-- `mv` back leaves the record behind: the file there may be the original -->
+    <h2>The original is no longer beside the film</h2>
+    <p>
+      {size === original.size_before
+        ? 'The film has the original’s size again, so the original was probably brought back.'
+        : 'ShrinkRay does not know the file in the film’s place as the smaller version it made. It may be the original, brought back.'}
+    </p>
   {:else if !original.present}
     <h2>The original is no longer there</h2>
     <p>It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back.</p>
