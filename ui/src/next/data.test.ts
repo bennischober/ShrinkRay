@@ -1,7 +1,11 @@
 import { flushSync } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../lib/progress.svelte', () => ({ connectEvents: vi.fn() }))
+vi.mock('../lib/progress.svelte', () => ({
+  connectEvents: vi.fn(),
+  eventsConnected: () => true,
+  fileProgressFor: () => null,
+}))
 
 describe('what the shell knows from the poll', () => {
   const snapshot = vi.fn()
@@ -22,6 +26,7 @@ describe('what the shell knows from the poll', () => {
   async function start() {
     const { api } = await import('../lib/api')
     vi.spyOn(api, 'snapshot').mockImplementation(snapshot)
+    vi.spyOn(api, 'config').mockResolvedValue({})
     const { DashboardData } = await import('./data.svelte')
     const data = new DashboardData()
     stop = data.start()

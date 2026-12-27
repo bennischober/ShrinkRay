@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type RetainedFile } from '../lib/api'
 import App from './App.svelte'
 
-vi.mock('../lib/progress.svelte', () => ({ connectEvents: vi.fn() }))
+vi.mock('../lib/progress.svelte', () => ({
+  connectEvents: vi.fn(),
+  eventsConnected: () => true,
+  fileProgressFor: () => null,
+}))
 
 const original = (name: string, more: Partial<RetainedFile> = {}): RetainedFile => ({
   source_path: `/media/${name}.mkv`,
@@ -48,6 +52,7 @@ describe('the Originals page', () => {
     retained.mockReset().mockResolvedValue([])
     vi.spyOn(api, 'snapshot').mockImplementation(poll)
     vi.spyOn(api, 'retained').mockImplementation(retained)
+    vi.spyOn(api, 'config').mockRejectedValue(new Error('API 500: config'))
   })
 
   afterEach(() => {

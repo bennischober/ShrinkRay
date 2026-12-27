@@ -561,13 +561,13 @@ function progressEvents(jobId: number, file: Row, total: number, plan: MoviePlan
   ]
 }
 
-interface Scale {
+export interface Scale {
   titles: number
   finished: number
   nasty?: (index: number) => boolean
 }
 
-function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
+export function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
   const files = Array.from({ length: titles }, (_, i) => movie(i, finished, nasty(i)))
   const done = files.slice(QUEUED + 1, QUEUED + 1 + finished)
   const history = done.map((file, i) => finishedJob(QUEUED + 1 + i, finished, file))

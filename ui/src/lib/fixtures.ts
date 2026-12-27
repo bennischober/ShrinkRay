@@ -78,6 +78,27 @@ export const FIXTURES = [
   // the synthetic overlap probe (issue #628, review round 5 B3): its page is
   // the ONLY one the dev mock defaces — see fixtureMock.ts's overlay script
   'overlap-probe',
+  // no answer at all, not even an error (the browser only)
+  'lost',
+  // the states of the new dashboard's Overview (`fixtures/overview.ts`)
+  'overview',
+  'overview-errors',
+  'overview-testing',
+  'overview-first-day',
+  'overview-finishing',
+  'overview-pausing',
+  'overview-paused',
+  'overview-manual',
+  'overview-window',
+  'overview-disk-full',
+  'overview-scanning',
+  'overview-preparing',
+  'overview-not-working',
+  'overview-waiting',
+  'overview-done',
+  'overview-idle-errors',
+  // polls are answered, the live events are not
+  'overview-interrupted',
 ] as const
 
 export type FixtureName = (typeof FIXTURES)[number]

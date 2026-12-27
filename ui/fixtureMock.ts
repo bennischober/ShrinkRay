@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { busy, busyCached, busyHistory, FIXTURE_NOW, huge, stamp } from './fixtures/generated.js'
 import serverShape from './fixtures/server-shape.json' with { type: 'json' }
+import { OVERVIEW } from './fixtures/overview.js'
 import { FIXTURES, type Fixture } from './src/lib/fixtures.js'
 import { isStageRow } from './src/lib/format.js'
 
@@ -280,7 +281,7 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
             ? busyCached
             : name === 'huge'
             ? huge
-            : null
+            : (OVERVIEW[name] ?? null)
     const fixture = generated
       ? generated()
       : (JSON.parse(readFileSync(resolve(dir, `${name}.json`), 'utf8')) as Fixture)
@@ -338,6 +339,16 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         const opened = requested ?? (isPage ? active : null)
         if (opened !== null) served.delete(opened)
         if (active == null || !isApi) return next()
+        // no answer at all: the connection is cut
+        if (active === 'lost') {
+          req.socket.destroy()
+          return
+        }
+        if (active === 'overview-interrupted' && url.pathname === '/api/events') {
+          res.statusCode = 502
+          res.end()
+          return
+        }
 
         const forced = STATUS_SCENARIOS[active]
         if (forced !== undefined) {
