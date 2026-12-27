@@ -41,7 +41,9 @@
 
   const route = $derived(nav.route)
   /** the Overview says the state in its heading, so the shell does not repeat it */
-  const shellState = $derived(route.page === 'overview' ? '' : data.stateLine)
+  const shellState = $derived(
+    route.page === 'overview' ? '' : data.trouble !== null ? data.stateLine : data.state.short,
+  )
   const lastContact = $derived(
     route.page === 'overview' &&
       (data.trouble === 'lost' || data.trouble === 'answer') &&
@@ -124,7 +126,7 @@
     </div>
     <main>
       {#if route.page === 'overview'}
-        <Overview {data} />
+        <Overview {data} {originals} />
       {:else if route.page === 'films'}
         <Films library={data.library} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
       {:else if route.page === 'film'}

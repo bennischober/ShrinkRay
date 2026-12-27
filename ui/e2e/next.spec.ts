@@ -9,7 +9,8 @@ const FILM = '/media/Filme/Titel 0 (2000).mkv'
 const filmHash = (path: string) => `#/next/film/${encodeURIComponent(path)}`
 
 const PAGES = [
-  { hash: '#/next', heading: 'Overview' },
+  // the state of the `busy` scenario, which most checks open
+  { hash: '#/next', heading: /^Converting, \d+ errors$/ },
   { hash: '#/next/films', heading: 'Films' },
   // says what the originals take up (issue #904)
   { hash: '#/next/originals', heading: /^(No originals|[\d,]+ originals? takes? up \d[\d,.]*\s[GT]B)$/ },
@@ -23,6 +24,7 @@ const SCENARIOS = [
   { name: 'empty', film: null, overview: 'No films listed' },
   {
     name: 'nasty-names',
+    overview: /^Idle, /,
     film: '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
   },
   { name: 'locked', film: null },
@@ -113,6 +115,52 @@ for (const scenario of SCENARIOS) {
         path: `test-results/screenshots/next-${scenario.name}-${theme}-${testInfo.project.name}.png`,
       })
       expect(errors).toEqual([])
+    })
+  }
+}
+
+/** Every state of the Overview (issue #902), each with its scenario: laid out
+ * soundly and accessible at every width in both themes. */
+const STATES = [
+  { name: 'overview', heading: 'Converting' },
+  { name: 'overview-errors', heading: /^Converting, \d+ errors$/ },
+  { name: 'overview-testing', heading: 'Testing' },
+  { name: 'overview-first-day', heading: /^Testing film 1 of \d+$/ },
+  { name: 'overview-finishing', heading: 'Finishing' },
+  { name: 'overview-pausing', heading: 'Pausing after this film' },
+  { name: 'overview-paused', heading: /^Paused since / },
+  { name: 'overview-manual', heading: 'Waiting for a conversion you started yourself' },
+  { name: 'overview-window', heading: 'Waiting until 22:00' },
+  { name: 'overview-disk-full', heading: 'Stopped: disk almost full' },
+  { name: 'overview-scanning', heading: 'Looking through your folder' },
+  { name: 'overview-preparing', heading: 'Preparing' },
+  { name: 'overview-not-working', heading: 'Stopped' },
+  { name: 'overview-waiting', heading: /^Idle, \d+ of \d+ done$/ },
+  { name: 'overview-done', heading: /^Idle, \d+ of \d+ done$/ },
+  { name: 'overview-idle-errors', heading: 'Idle, 1 error' },
+  { name: 'overview-interrupted', heading: 'Converting' },
+  { name: 'starting', heading: 'Starting' },
+  { name: 'failures', heading: /./ },
+  { name: 'offline', heading: 'The server answers with an error' },
+  { name: 'lost', heading: 'No connection to server' },
+]
+
+for (const state of STATES) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`Overview · ${state.name} · ${theme}`, async ({ page }, testInfo) => {
+      test.setTimeout(120_000)
+      await page.emulateMedia({ colorScheme: theme })
+      await page.goto(`/?fixture=${state.name}#/next`)
+      await expect(page.locator('h1')).toHaveText(state.heading, { timeout: 20_000 })
+      if (state.name === 'overview-interrupted')
+        await expect(page.getByText('Live progress is interrupted.')).toBeVisible({ timeout: 20_000 })
+      await page.evaluate(() => document.fonts.ready)
+      await expectSoundLayout(page)
+      await expectAccessible(page)
+      await page.screenshot({
+        fullPage: true,
+        path: `test-results/screenshots/state-${state.name}-${theme}-${testInfo.project.name}.png`,
+      })
     })
   }
 }
@@ -350,7 +398,7 @@ test('an unknown link and an unknown film say so, with a way back', async ({ pag
   await expect(page.locator('h1')).toHaveText('Page not found')
   await expect(page).toHaveTitle('Page not found · ShrinkRay')
   await page.getByRole('link', { name: 'Go to the Overview' }).click()
-  await expect(page.locator('h1')).toHaveText('Overview')
+  await expect(page.locator('h1')).toHaveText(PAGES[0].heading)
 
   await page.goto(`/?fixture=busy${filmHash('/media/not there.mkv')}`)
   await expect(page.locator('h1')).toHaveText('Film not found')
