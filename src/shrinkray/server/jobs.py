@@ -399,9 +399,11 @@ class JobQueue:
         # where the running run stands (issue #922): the job, its files
         # finished and its files in all; None while nothing has a file
         self._position: tuple[Job, int, int] | None = None
-        # the watcher's one-file jobs ended since none of them was waiting:
-        # together with those still queued they are one run to the operator
-        self._watched_done = 0
+        # the files of the watcher's one-file jobs ended since none of them was
+        # waiting: together with those still queued they are one run to the
+        # operator. Paths, not a number: after a restart the new watcher queues
+        # the restored jobs' files again
+        self._watched_done: set[str] = set()
         # set as a watcher job leaves the queue, so it is never seen in neither
         self._watched_at_work = False
         self._load_pending()
@@ -494,8 +496,8 @@ class JobQueue:
 
         The watcher queues one job per file (issue #231), so its jobs are
         counted together: the files of those that ended since none was
-        waiting, the one at work and those still queued. Cancelling the last
-        waiting one with none at work ends the run too.
+        waiting, the one at work and those still queued, each file once.
+        Cancelling the last waiting one with none at work ends the run too.
 
         Returns:
             dict[str, int] | None: ``job_id``, ``done`` and ``total``, or None
@@ -506,9 +508,11 @@ class JobQueue:
                 return None
             job, done, total = self._position
             if "watcher" in job.payload:
-                # its own file, queued again while it runs, is not one more
-                waiting = self._watched_waiting() - {str(p) for p in payload_paths(job.payload)}
-                done, total = self._watched_done, self._watched_done + 1 + len(waiting)
+                # a file queued again, while it runs or after, is not one more
+                at_work = {str(p) for p in payload_paths(job.payload)}
+                ended = self._watched_done - at_work
+                waiting = self._watched_waiting() - ended - at_work
+                done, total = len(ended), len(ended) + 1 + len(waiting)
         return {"job_id": job.id or 0, "done": done, "total": total}
 
     def end_run(self, job: Job) -> None:
@@ -521,7 +525,10 @@ class JobQueue:
             self._position = None
             if "watcher" in job.payload:
                 self._watched_at_work = False
-                self._watched_done = self._watched_done + 1 if self._watched_waiting() else 0
+                if self._watched_waiting():
+                    self._watched_done.update(map(str, payload_paths(job.payload)))
+                else:
+                    self._watched_done.clear()
 
     def _watched_waiting(self) -> set[str]:
         """The files the queued watcher jobs name (the caller holds _lock)."""
@@ -976,7 +983,7 @@ class JobQueue:
                     if not self._watched_at_work and not any(
                         "watcher" in job.payload for job in self._pending
                     ):
-                        self._watched_done = 0
+                        self._watched_done.clear()
         if cancelled is not None:
             return True
         if event is not None:

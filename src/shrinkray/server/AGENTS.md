@@ -98,9 +98,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `job_id`, `done` and `total` in files of the plan or encode job at work, or `null`
   (nothing runs, a scan, a job still listing its files). The watcher's one-file
   jobs count as one run: those ended since none was waiting, the one at work and
-  those queued; cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
+  those queued, each file once (by path: a restart queues files twice); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
   counter). `first_scan_done` (`engine.watch.FIRST_SCAN_DONE`) is true once a
-  watch pass got through every folder since the start. `probe.sample` and
+  watch pass got through every folder since the start; a folder that cannot be
+  read keeps it false and is logged (#935). `probe.sample` and
   `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads

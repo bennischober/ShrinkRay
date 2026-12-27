@@ -360,7 +360,7 @@ export interface RetainedFile {
 
 /** Where the running run stands, counted in files (issue #922). The watcher
  * queues one job per file, and its jobs count as one run, which grows as it
- * finds files. The files still waiting after the one at work are
+ * finds files and counts each file once. The files still waiting after the one at work are
  * `total - done - 1`. */
 export interface RunPosition {
   /** the job at work, a `running` row of `Status.queue` */
@@ -376,7 +376,8 @@ export interface Status {
    * folder is scanned, or the job is still listing its files */
   run?: RunPosition | null
   /** whether the watcher has looked through every watched folder once since
-   * the start; until then an empty library may only be one not yet listed */
+   * the start; until then an empty library may only be one not yet listed. A
+   * folder that cannot be read keeps it false */
   first_scan_done?: boolean
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null

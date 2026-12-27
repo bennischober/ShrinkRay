@@ -1,5 +1,6 @@
 """Where a run stands and whether the folder was looked through (issue #922)."""
 
+import os
 import tempfile
 import threading
 import unittest
@@ -105,14 +106,24 @@ class TestTheRunPosition(StatusCase):
                 jobs.append(self.watcher_job(path))
 
         seen = self.run_queue(arrives)
-        # a.mkv, b.mkv, c.mkv, a.mkv again
+        # a.mkv, b.mkv, c.mkv, a.mkv again: three files
         self.assertEqual(
-            [(run["done"], run["total"]) for run, _ in seen], [(0, 3), (1, 4), (2, 4), (3, 4)]
+            [(run["done"], run["total"]) for run, _ in seen], [(0, 3), (1, 3), (2, 3), (2, 3)]
         )
         self.assertEqual([run["job_id"] for run, _ in seen], [job.id for job in jobs])
         # the next arrival starts a new run
         self.watcher_job(self.movie("d.mkv"))
         self.assertEqual([(run["done"], run["total"]) for run, _ in self.run_queue()], [(0, 1)])
+
+    def test_films_queued_twice_after_a_restart_are_counted_once(self) -> None:
+        # the restored jobs, then the new watcher submits every file again
+        paths = [self.movie(name) for name in ("a.mkv", "b.mkv", "c.mkv")]
+        for path in paths + paths:
+            self.watcher_job(path)
+        self.assertEqual(
+            [(run["done"], run["total"]) for run, _ in self.run_queue()],
+            [(0, 3), (1, 3), (2, 3), (2, 3), (2, 3), (2, 3)],
+        )
 
     def test_a_cancel_of_every_waiting_film_ends_the_watchers_run(self) -> None:
         jobs = [self.watcher_job(self.movie(name)) for name in ("a.mkv", "b.mkv", "c.mkv")]
@@ -178,6 +189,28 @@ class TestTheFirstScan(StatusCase):
     def test_a_look_through_an_empty_folder_ends_the_first_scan(self) -> None:
         self.assertFalse(self.status()["first_scan_done"])
         self.watch_once()
+        self.assertTrue(self.status()["first_scan_done"])
+
+    def watch_with_unreadable(self, folder: Path) -> None:
+        folder.mkdir()
+        scandir = os.scandir
+
+        def refuse(path: Any = ".") -> Any:
+            if Path(path) == folder:
+                raise PermissionError(13, "Permission denied", str(path))
+            return scandir(path)
+
+        with mock.patch.object(os, "scandir", side_effect=refuse):
+            self.watch_once()
+
+    def test_a_folder_that_cannot_be_read_has_not_been_looked_through(self) -> None:
+        with mock.patch.object(watch_mod, "log_error") as logged:
+            self.watch_with_unreadable(self.media / "Movies")
+        self.assertFalse(self.status()["first_scan_done"])
+        self.assertIn(str(self.media / "Movies"), logged.call_args.args[0])
+
+    def test_an_unreadable_hidden_folder_is_not_part_of_the_library(self) -> None:
+        self.watch_with_unreadable(self.media / ".trash")
         self.assertTrue(self.status()["first_scan_done"])
 
     def test_a_paused_watcher_has_not_looked(self) -> None:
