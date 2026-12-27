@@ -157,6 +157,74 @@ _RECLAIMED_COLUMN = """
 """
 
 
+# the stored plan's columns of a library row, read through _LIBRARY_FROM's join
+_PLAN_COLUMNS = """
+                    p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
+                    p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
+                    p.created_at AS plan_created, p.target_vmaf AS plan_target,
+                    p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
+                    p.input_mtime AS plan_mtime, p.input_size AS plan_input_size
+"""
+
+# what moves a library ETag for the plans, beside the files' own facts: a new
+# row (ids are never reused), and a file that left or returned to the state its
+# plan was probed on (`_library_plan`'s staleness)
+_PLAN_FINGERPRINT_QUERY = """
+    SELECT COALESCE((SELECT MAX(id) FROM plans), 0),
+           COALESCE((SELECT GROUP_CONCAT(p.id) FROM plans p JOIN files f ON f.id = p.file_id
+                     WHERE ABS(p.input_mtime - f.mtime) > 1.0 OR p.input_size != f.size), '')
+"""
+
+# the output format is never a source (issue #650)
+_AV1_PLAN_REASON = "already AV1 (the output format)"
+
+
+def _library_plan(row: sqlite3.Row) -> dict | None:
+    """Shapes a library row's stored plan, the same for both library routes.
+
+    Reads the database only: no stat, unlike `/api/movie`.
+
+    Args:
+        row (sqlite3.Row): A row with `_PLAN_COLUMNS` and the file's codec,
+            mtime and size.
+
+    Returns:
+        dict | None: The plan, or None when the title has no plan row.
+    """
+    # input_mtime is NOT NULL on every plan row, so it is the existence test.
+    # A plan is stale once the scanned file is not the one it was probed on: the
+    # 1.0 s mtime tolerance and the size /api/movie applies to the file itself
+    if row["plan_mtime"] is None:
+        return None
+    if row["codec"] == "av1" and row["plan_reason"] is None:
+        # a prediction for an AV1 file predates the codec rule: that file is
+        # never re-encoded, so there is no saving to announce (/api/movie)
+        return {
+            "crf": None,
+            "achieved_vmaf": None,
+            "skipped_reason": _AV1_PLAN_REASON,
+            "estimated_size": None,
+            "created_at": row["plan_created"],
+            "encoder": None,
+            "encoder_preset": None,
+            "target_vmaf": None,
+            "stale": False,
+        }
+    return {
+        "crf": row["plan_crf"],
+        "achieved_vmaf": row["plan_vmaf"],
+        "skipped_reason": row["plan_reason"],
+        "estimated_size": row["plan_size"],
+        "created_at": row["plan_created"],
+        "encoder": row["plan_encoder"],
+        "encoder_preset": row["plan_preset"],
+        "target_vmaf": row["plan_target"],
+        "stale": (
+            abs(row["plan_mtime"] - row["mtime"]) > 1.0 or row["plan_input_size"] != row["size"]
+        ),
+    }
+
+
 def _configured_token() -> str | None:
     """Returns the operator's bearer token, or None when auth is off.
 
@@ -1464,7 +1532,8 @@ def snapshot(
             "jobs": jobs,
             "failures": None if jobs is None else _open_failures(c, empty_now),
             "jobs_etag": etag_jobs,
-            "fingerprint": tuple(fingerprint),
+            # a stored plan is library state too (issue #802)
+            "fingerprint": (*fingerprint, *c.execute(_PLAN_FINGERPRINT_QUERY).fetchone()),
             "rss_mib": rss_mib(),
             # the queue outlook's measured pace is the NEWEST encodes by
             # recency, not the library's category/name order (issue #631)
@@ -1528,11 +1597,12 @@ def snapshot(
                         or r["output_size"] == r["size"]
                     )
                     else None,
+                    "plan": _library_plan(r),
                 }
                 for r in c.execute(
                     f"""
                     SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                           f.size, f.hdr, f.missing_scans, f.missing_since,
+                           f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
                            e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                            e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                            e.encode_seconds,
@@ -1540,6 +1610,7 @@ def snapshot(
                            e.generation, e.input_bitrate, e.output_bitrate,
                            e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                            e.source_file,
+                           {_PLAN_COLUMNS},
                            {_RECLAIMED_COLUMN}
                     {_LIBRARY_FROM}
                     ORDER BY f.category, f.name
@@ -1706,8 +1777,9 @@ def library(
 
     s = get_state()
     fingerprint = s.with_lock(
-        lambda c: c.execute(
-            """
+        lambda c: (
+            *c.execute(
+                """
             SELECT COUNT(*), COALESCE(MAX(f.rowid), 0),
                    COALESCE((SELECT MAX(id) FROM encodes), 0),
                    COALESCE((SELECT MAX(mtime) FROM files), 0),
@@ -1715,19 +1787,19 @@ def library(
                    COALESCE((SELECT COUNT(*) FROM encodes WHERE outcome != 'applied'), 0),
                    -- a refused move changes only the reason of its row (issue #837)
                    (SELECT COUNT(*) FROM encodes WHERE outcome_reason = ?),
-                   -- a stored plan is library state too (issue #634): the Status
-                   -- column reads it, so a new plan must move the fingerprint
-                   COALESCE((SELECT MAX(id) FROM plans), 0),
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
                    COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
             FROM files f
             """,
-            (ENDED_BEFORE_OUTPUT,),
-        ).fetchone()
+                (ENDED_BEFORE_OUTPUT,),
+            ).fetchone(),
+            # a stored plan is library state too (issue #634)
+            *c.execute(_PLAN_FINGERPRINT_QUERY).fetchone(),
+        )
     )
-    etag = '"lib-' + hashlib.md5(str(tuple(fingerprint)).encode()).hexdigest()[:16] + '"'
+    etag = '"lib-' + hashlib.md5(str(fingerprint).encode()).hexdigest()[:16] + '"'
     if if_none_match == etag:
         return Response(status_code=304, headers={"ETag": etag})
     rows = s.with_lock(
@@ -1739,11 +1811,7 @@ def library(
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                    e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
                    e.probe_count, e.probe_seconds, e.tool_versions, e.source_file,
-                   p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
-                   p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
-                   p.created_at AS plan_created, p.target_vmaf AS plan_target,
-                   p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
-                   p.input_mtime AS plan_mtime,
+                   {_PLAN_COLUMNS},
                    {_RECLAIMED_COLUMN}
             {_LIBRARY_FROM}
             ORDER BY f.category, f.name
@@ -1795,30 +1863,7 @@ def library(
                 or r["output_size"] == r["size"]
             )
             else None,
-            # the stored plan per title (issue #634): the Status column's
-            # "Planned — ~x GB saving at CRF y" reads it; stale = the file's
-            # mtime moved since the plan was probed (the same flag /api/movie
-            # computes); None when the title has no plan row (input_mtime is
-            # NOT NULL on every plan row, so it is the existence test)
-            "plan": (
-                {
-                    "crf": r["plan_crf"],
-                    "achieved_vmaf": r["plan_vmaf"],
-                    "skipped_reason": r["plan_reason"],
-                    "estimated_size": r["plan_size"],
-                    "created_at": r["plan_created"],
-                    "encoder": r["plan_encoder"],
-                    "encoder_preset": r["plan_preset"],
-                    "target_vmaf": r["plan_target"],
-                    # the same 1.0 s mtime tolerance /api/movie applies to the
-                    # live file, applied to the stored values — not the same
-                    # check: this one reads the database only (no stat, no
-                    # size comparison); the title page re-probes the file
-                    "stale": abs(r["plan_mtime"] - r["mtime"]) > 1.0,
-                }
-                if r["plan_mtime"] is not None
-                else None
-            ),
+            "plan": _library_plan(r),
         }
         for r in rows
     ]
@@ -1941,7 +1986,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             plan = {
                 "crf": None,
                 "achieved_vmaf": None,
-                "skipped_reason": "already AV1 (the output format)",
+                "skipped_reason": _AV1_PLAN_REASON,
                 "estimated_size": None,
                 "created_at": plan_row["created_at"],
                 "encoder": None,

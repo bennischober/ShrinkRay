@@ -217,6 +217,9 @@ class TestTheFixturesShape(unittest.TestCase):
             "failures": sorted(snapshot["failures"]),
             "failure": sorted(snapshot["failures"]["newest"][0]),
             "library": sorted(snapshot["library"][0]),
+            "library_plan": sorted(
+                next(row["plan"] for row in snapshot["library"] if row["name"] == "good")
+            ),
             "encode": sorted(encodes[0]),
             # the form of two texts that the recorder writes
             "encode_texts": {key: recorded[key] for key in ("preset", "tool_versions")},

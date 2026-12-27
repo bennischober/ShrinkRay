@@ -9,7 +9,7 @@ import {
   savingBytes,
   type LibraryStatusContext,
 } from './libraryStatus'
-import type { EncodeInfo, Movie, MoviePlan } from './api'
+import type { EncodeInfo, LibraryPlan, Movie } from './api'
 
 const NOW = new Date('2026-11-28T12:00:00Z')
 const GIB = 1024 ** 3
@@ -28,7 +28,7 @@ function encode(overrides: Partial<EncodeInfo> = {}): EncodeInfo {
   }
 }
 
-function plan(overrides: Partial<MoviePlan> = {}): MoviePlan {
+function plan(overrides: Partial<LibraryPlan> = {}): LibraryPlan {
   return {
     crf: 22,
     achieved_vmaf: 96.4,
@@ -59,6 +59,66 @@ function movie(overrides: Partial<Movie> = {}): Movie {
 }
 
 const ctx = (over: LibraryStatusContext = {}): LibraryStatusContext => ({ now: NOW, ...over })
+
+// issue #802: the server sends a plan with every library row, so a plan and a
+// record meet on real data. The record stands when it tells a later or the
+// same thing
+describe('libraryStatus — a stored plan beside the last record', () => {
+  const skip = (overrides: Partial<EncodeInfo> = {}) =>
+    encode({
+      preset: 'skipped (quality target unreachable)',
+      crf: 27,
+      input_size: 0,
+      output_size: 0,
+      outcome: 'skipped',
+      outcome_reason: 'quality target unreachable',
+      encoded_at: '2026-11-20 10:00:00',
+      ...overrides,
+    })
+  const statusOf = (m: Partial<Movie>) => libraryStatus(movie(m), ctx()).text
+
+  it('names what the conversion would save, not the size it would end at', () => {
+    const m = movie({ size: 3 * GIB, plan: plan() })
+    expect(libraryStatus(m, ctx()).text).toBe('Planned — ≈2.00 GiB saving at CRF 22')
+  })
+
+  it('a plan made after a skip replaces it', () => {
+    expect(statusOf({ encode: skip(), plan: plan({ created_at: '2026-11-21 09:00:00' }) })).toMatch(
+      /^Planned — ≈/,
+    )
+  })
+
+  it('a skip recorded after the plan stands', () => {
+    expect(statusOf({ encode: skip(), plan: plan({ created_at: '2026-11-20 10:00:00' }) })).toBe(
+      'Skipped — quality target unreachable',
+    )
+  })
+
+  it('a plan that repeats the skip does not turn it into a planned one', () => {
+    const again = plan({
+      created_at: '2026-11-20 10:00:01',
+      skipped_reason: 'quality target unreachable',
+      estimated_size: null,
+    })
+    expect(statusOf({ encode: skip(), plan: again })).toBe('Skipped — quality target unreachable')
+  })
+
+  it('an encode that did not shrink the file stands against a plan for the same CRF', () => {
+    // the next run searches again, finds the same CRF and leaves the file
+    const same = skip({ outcome_reason: 'output not smaller', crf: 22 })
+    const newer = plan({ created_at: '2026-11-21 09:00:00' })
+    expect(statusOf({ encode: same, plan: newer })).toBe('Skipped — Output not smaller')
+    expect(statusOf({ encode: same, plan: { ...newer, crf: 25 } })).toMatch(/^Planned — ≈/)
+  })
+
+  it('a converted film stays converted beside the plan of its conversion', () => {
+    // what the server sends for an AV1 file that has a stored prediction
+    const av1 = plan({ skipped_reason: 'already AV1 (the output format)', estimated_size: null })
+    expect(statusOf({ size: GIB, encode: encode(), plan: av1 })).toBe('Encoded — saved 2.00 GiB')
+    // converted into an output folder: the source is as the plan saw it
+    expect(statusOf({ size: 3 * GIB, encode: encode(), plan: plan() })).toBe('Encoded — saved 2.00 GiB')
+  })
+})
 
 // issue #634's decision table: one test per status, the engine's reason
 // strings routed through reasonText, the clock frozen for "Missing since"

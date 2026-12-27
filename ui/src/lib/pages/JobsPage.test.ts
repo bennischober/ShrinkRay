@@ -32,6 +32,7 @@ function movie(path: string): Movie {
     reclaimed_bytes: 0,
     hdr: false,
     encode: null,
+    plan: null,
   }
 }
 
