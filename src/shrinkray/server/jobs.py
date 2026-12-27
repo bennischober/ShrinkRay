@@ -176,8 +176,7 @@ class Job:
         result (dict | None): The engine summary after completion.
         error (str | None): The failure message if the job failed.
         result_omitted (bool): True when `result` was left out of the list the
-            job comes from (`JobQueue.all_jobs`, `queued_jobs`);
-            `JobQueue.get` has it.
+            job comes from (`JobQueue.all_jobs`); `JobQueue.get` has it.
         version (int): Which content of its file a watcher job is for, counted
             up when the file was replaced after a job for it began (issue #922;
             in memory only).
@@ -1115,9 +1114,9 @@ class JobQueue:
         The boot backlog's dedupe reads it before the worker starts (issue
         #774 round 11), so at boot no row is running yet.
 
-        A resumed run holds the results from before the stop, an entry per
-        file. They are left out (`Job.result_omitted`): a caller that asks
-        what is pending needs none of them.
+        No result is loaded, so `result` is None on every returned job: a
+        resumed run holds an entry per file from before the stop, and a caller
+        that asks what is pending needs none of them. `get` has it.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.
@@ -1125,14 +1124,11 @@ class JobQueue:
         with self._conn_gate():
             rows = self._connection.execute(
                 "SELECT id, kind, payload, state, NULL AS result, error, created_at, "
-                "started_at, finished_at, result IS NOT NULL AS has_result "
+                "started_at, finished_at "
                 "FROM jobs WHERE state IN (?, ?) ORDER BY id",
                 (JobState.QUEUED.value, JobState.RUNNING.value),
             ).fetchall()
-        waiting = [_row_to_job(row) for row in rows]
-        for job, row in zip(waiting, rows, strict=True):
-            job.result_omitted = bool(row["has_result"])
-        return waiting
+        return [_row_to_job(row) for row in rows]
 
     def interrupted_jobs(self) -> list[Job]:
         """Returns the jobs an interruption left behind, oldest first.

@@ -1870,7 +1870,7 @@ class TestJobs(unittest.TestCase):
 
     def test_the_queue_carries_no_results(self):
         """A resumed run still holds an entry per file from before the stop.
-        The queue is sent with every poll, also when nothing has changed."""
+        The boot backlog's dedupe reads the queue and needs none of them."""
         fresh = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.SCAN, payload={"n": 1}))
         self.connection.execute(
             "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'running', ?)",
@@ -1878,8 +1878,8 @@ class TestJobs(unittest.TestCase):
         )
         self.connection.commit()
         waiting, resumed = self.queue.queued_jobs()
-        self.assertEqual((waiting.id, waiting.result_omitted), (fresh.id, False))
-        self.assertEqual((resumed.result, resumed.result_omitted), (None, True))
+        self.assertEqual(waiting.id, fresh.id)
+        self.assertIsNone(resumed.result)
         self.assertEqual(self.queue.get(resumed.id).result, {"outcomes": ["x" * 400]})
 
     def test_a_stage_row_past_the_age_window_is_not_served(self):
