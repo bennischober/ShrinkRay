@@ -31,7 +31,7 @@ export function durationFromClock(raw: string | null | undefined): number | null
   return parts[0] * 3600 + parts[1] * 60 + parts[2]
 }
 
-function parseStored(iso: string): Date | null {
+export function parseStored(iso: string): Date | null {
   const d = new Date(iso.endsWith('Z') || iso.includes('+') ? iso : iso + 'Z')
   return Number.isNaN(d.getTime()) ? null : d
 }

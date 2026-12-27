@@ -209,8 +209,9 @@
   /** One pass over the library, not one for every failure. */
   const byPath = $derived(new Map(movies.map((m) => [pathKey(m.path), m])))
   /** The library by file name, all a plan entry stored before it carried its
-   * path (issue #801): titles that share one count as one here. Built once per library, because a search per entry
-   * blocks the tab for seconds on thousands of titles (issue #799). */
+   * path (issue #801): titles that share one count as one here. Built once per
+   * library, because a search per entry blocks the tab for seconds on
+   * thousands of titles (issue #799). */
   const byFile = $derived.by(() => {
     const files = new Map<string, { first: Movie; encoded?: Movie }>()
     for (const m of movies) {

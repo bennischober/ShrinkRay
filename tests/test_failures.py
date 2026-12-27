@@ -899,6 +899,47 @@ class TestTheJobs(FailuresCase):
                 (row,) = db.open_failures(self.connection, 2)[1]
                 self.assertEqual((Path(row["path"]).parent.name, row["kind"]), ("B", kind))
 
+    def test_a_folder_run_shows_a_failure_while_it_still_runs(self) -> None:
+        """Issue #800: one file fails, one swap is declined, the third is still
+        being encoded."""
+        movies = [self.movie, self.twin, self._file("C/S01E01.mkv")]
+        retained_path_for(self.twin).write_bytes(b"older")  # declines its swap
+        app_module.state = app_module.AppState(Path(self.tmp.name) / "test.db")
+
+        def stop() -> None:
+            app_module.state.shutdown()
+            app_module.state = None
+
+        self.addCleanup(stop)
+        client = TestClient(app_module.app)
+        seen: dict = {}
+
+        def encode(movie, output, *args, **kwargs):
+            if movie == movies[2]:
+                seen.update(client.get("/api/snapshot").json())
+            result = _encoded(movie, output)
+            if movie == self.movie:
+                result.error = "HandBrakeCLI exited with 3"
+            return result
+
+        state = self._run(jobs.JobKind.ENCODE, [self.root], encode_with_quality=encode)
+        self.assertEqual(state, "done")
+        self.assertEqual(
+            {Path(f["path"]).parent.name: f["error"] for f in seen["failures"]["newest"]},
+            {"A": "HandBrakeCLI exited with 3", "B": ANY},
+        )
+        (run,) = [job for job in seen["jobs"] if not job["payload"].get("pipeline")]
+        self.assertEqual(run["state"], "running")
+        rows = {
+            Path(job["payload"]["paths"][0]).parent.name: (job["state"], job["error"])
+            for job in seen["jobs"]
+            if job["kind"] == "encode" and job["payload"].get("pipeline")
+        }
+        self.assertEqual(rows["A"], ("failed", "HandBrakeCLI exited with 3"))
+        self.assertEqual(rows["B"][0], "failed")
+        self.assertIn("the swap was declined", rows["B"][1])
+        self.assertEqual(rows["C"], ("running", None))
+
     def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
         def raises(*args, **kwargs):
             raise sqlite3.OperationalError("database is locked")

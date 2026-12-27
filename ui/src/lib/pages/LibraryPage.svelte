@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { jobPaths, pathKey, type Job, type Movie } from '../api'
+  import { jobPaths, type FileFailure, type Job, type Movie } from '../api'
   import { bytes, crf, savedPercent, vmaf } from '../format'
   import {
     LIBRARY_CHIPS,
@@ -7,6 +7,7 @@
     STATUS_CHIP_CLASS,
     STATUS_SORT_RANK,
     STATUS_TONE_CLASS,
+    failureOf,
     jobStatusContexts,
     libraryStatus,
     libraryTotals,
@@ -28,6 +29,7 @@
   let {
     movies,
     jobs = [],
+    failures = [],
     targetVmaf,
     runningProgress = null,
     libraryHash = '#/library',
@@ -39,6 +41,8 @@
     /** The job trail, for the failed per-movie outcomes (isFailedOutcome,
      * issue #665) and the queue (a queued job on this path reads "Queued"). */
     jobs?: Job[]
+    /** the open failures the server names (`Snapshot.failures.newest`) */
+    failures?: readonly FileFailure[]
     targetVmaf: number
     runningProgress?: FileProgressView | null
     /** The library's current hash: the seed the view restores from on
@@ -101,9 +105,8 @@
   // the queue positions and the per-title failure reasons come from the
   // one shared derivation (libraryStatus.ts) — the title page's header
   // badge reads the same maps, so the two surfaces cannot disagree
-  const jobCtx = $derived(jobStatusContexts(jobs))
+  const jobCtx = $derived(jobStatusContexts(jobs, failures))
   const queuedPositions = $derived(jobCtx.queuedPositions)
-  const failedReasons = $derived(jobCtx.failedReasons)
 
   const statuses = $derived.by(() => {
     const map = new Map<string, LibraryStatus>()
@@ -116,7 +119,7 @@
           runningStage: running?.stage ?? null,
           queuedHere: queuedPositions.has(normPath(m.path)),
           queuedPosition: queuedPositions.get(normPath(m.path)) ?? null,
-          failedReason: failedReasons.get(pathKey(m.path)) ?? null,
+          ...failureOf(jobCtx, m),
         }),
       )
     }
