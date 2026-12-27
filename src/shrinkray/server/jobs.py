@@ -3123,9 +3123,11 @@ class JobWorker:
             """Records the error that ends the run for the file it is about.
 
             A one-file job's error is that file's, also when it never got to
-            the file; once the film is replaced its kind says so, because a
-            "failed" one reads as unchanged (issue #923). Before the job's own end: the next start runs a job
-            again that has not ended.
+            the file; once its film is replaced the kind says so, because a
+            "failed" one reads as unchanged (issue #923). A folder run's error
+            after another file's swap keeps the kind of the file it ends at.
+            Before the job's own end: the next start runs a job again that has
+            not ended.
             """
             if at_work.placed is not None:
                 db.clear_failure(self.connection, at_work.placed)
@@ -3137,7 +3139,8 @@ class JobWorker:
                     error,
                     encode_failed=at_work.encoding,
                     path_empty=not os.path.exists(file) and swap_leftover(file),
-                    kind="after_replace" if at_work.replaced else kind,
+                    # no file at work: the one-file job's film, already swapped
+                    kind="after_replace" if at_work.replaced and at_work.file is None else kind,
                 )
 
         try:

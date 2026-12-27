@@ -874,6 +874,31 @@ class TestTheJobs(FailuresCase):
                 (row,) = db.open_failures(self.connection, 2)[1]
                 self.assertEqual(row["kind"], "after_replace")
 
+    def test_a_later_film_of_a_folder_run_is_not_after_replace(self) -> None:
+        """The swap of an earlier film says nothing about the one that ends the run."""
+        for error, kind in (
+            (DiskFull("cancelled: disk space exhausted"), "no_space"),
+            (OSError("cannot be read"), "failed"),
+        ):
+
+            def second_raises(movie, output, *args, error=error, **kwargs):
+                if movie == self.twin:
+                    raise error
+                return _encoded(movie, output)
+
+            with self.subTest(kind):
+                for movie in (self.movie, self.twin):
+                    self._file(str(movie.relative_to(self.root)))
+                    retained_path_for(movie).unlink(missing_ok=True)
+                self.connection.execute("DELETE FROM jobs")
+                self.connection.execute("DELETE FROM encodes")
+                self.connection.execute("DELETE FROM failures")
+                self._run(jobs.JobKind.ENCODE, [self.root], encode_with_quality=second_raises)
+                self.assertTrue(retained_path_for(self.movie).exists())
+                self.assertFalse(retained_path_for(self.twin).exists())
+                (row,) = db.open_failures(self.connection, 2)[1]
+                self.assertEqual((Path(row["path"]).parent.name, row["kind"]), ("B", kind))
+
     def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
         def raises(*args, **kwargs):
             raise sqlite3.OperationalError("database is locked")
