@@ -30,6 +30,7 @@
     movies,
     jobs = [],
     failures = [],
+    moreFailures = false,
     targetVmaf,
     runningProgress = null,
     libraryHash = '#/library',
@@ -43,6 +44,8 @@
     jobs?: Job[]
     /** the open failures the server names (`Snapshot.failures.newest`) */
     failures?: readonly FileFailure[]
+    /** the server has more open failures than it names */
+    moreFailures?: boolean
     targetVmaf: number
     runningProgress?: FileProgressView | null
     /** The library's current hash: the seed the view restores from on
@@ -105,7 +108,7 @@
   // the queue positions and the per-title failure reasons come from the
   // one shared derivation (libraryStatus.ts) — the title page's header
   // badge reads the same maps, so the two surfaces cannot disagree
-  const jobCtx = $derived(jobStatusContexts(jobs, failures))
+  const jobCtx = $derived(jobStatusContexts(jobs, failures, moreFailures))
   const queuedPositions = $derived(jobCtx.queuedPositions)
 
   const statuses = $derived.by(() => {

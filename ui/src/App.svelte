@@ -31,6 +31,7 @@
   let retainedFiles: RetainedFile[] = $state([])
   let history: Job[] = $state([])
   let fileFailures: FileFailures = $state.raw({ ids: [], newest: [] })
+  const moreFailures = $derived(fileFailures.ids.length > fileFailures.newest.length)
   // SC 4.1.3 (issue #636): job milestones announce through ONE polite live
   // region — a file finished, a job failed, a job cancelled; per-second
   // progress ticks never reach it (only a state transition writes text)
@@ -661,6 +662,7 @@
         {targetVmaf}
         allJobs={history}
         failures={fileFailures.newest}
+        {moreFailures}
         {runningProgress}
         stale={connectionState === 'stale'}
         revealAvailable={status?.reveal_available ?? false}
@@ -696,6 +698,7 @@
           movies={page === 'library' ? movies : NO_MOVIES}
           jobs={page === 'library' ? history : NO_JOBS}
           failures={fileFailures.newest}
+          {moreFailures}
           {targetVmaf}
           runningProgress={page === 'library' ? runningProgress : null}
           {libraryHash}

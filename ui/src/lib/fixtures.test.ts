@@ -112,6 +112,13 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     }
   })
 
+  it('names the path of a file in a job result beside its name (issue #801)', () => {
+    for (const job of jobs) {
+      const paths = entriesOf(job).map((entry) => entry.path)
+      if (paths.length > 0) expect(paths).toEqual(jobPaths(job))
+    }
+  })
+
   it('has no encode or plan without the quality flag: the server fails an encode without it', () => {
     const runs = jobs.filter((job) => !isStageRow(job) && ['encode', 'plan'].includes(job.kind))
     expect(runs.filter((job) => job.payload.quality !== true)).toEqual([])
