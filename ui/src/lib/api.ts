@@ -435,6 +435,13 @@ export interface Status {
   encode_window?: string | null
   /** the host can open a file-manager window (false in a container) */
   reveal_available?: boolean
+  /** the running ShrinkRay version (issue #924) */
+  version?: string
+  /** the folder holding the database, as the server sees it */
+  data_folder?: string
+  /** the folder conversions are written to ($SHRINKRAY_WATCH_OUTPUT); null:
+   * they replace the film in place */
+  output_folder?: string | null
 }
 
 export interface Config {
@@ -465,6 +472,7 @@ export interface Config {
   resources?: { idle_priority?: boolean }
   quality?: {
     target_vmaf?: number
+    min_saving_percent?: number
     sample_every?: number
     sample_count?: number | null
     sample_seconds?: number

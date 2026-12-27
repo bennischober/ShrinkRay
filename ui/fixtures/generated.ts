@@ -622,6 +622,9 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
       in_container: true,
       encode_window: null,
       reveal_available: false,
+      version: '0.8.0',
+      data_folder: '/data',
+      output_folder: null,
     },
     // the server's order: category, then name
     library: [...files].sort((a, b) =>

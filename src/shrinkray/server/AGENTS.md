@@ -104,6 +104,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   read keeps it false and is logged (#935). It says nothing about the library: a
   file the watcher skips has no row (#936). `probe.sample` and
   `probe.samples` on a running probe's events name the test piece at work.
+- `/api/status` and `/api/snapshot` say what this server is and where it writes
+  from one read (`_setup_fields`, #924): `version`, `data_folder` (the
+  database's folder) and `output_folder` (the folder this start validated,
+  `JobQueue.output_folder`; `null` when conversions replace the film in place).
+  No log path is sent: the running log goes to standard error only, and the
+  failure reports are in `logs/` inside `data_folder` (`telemetry.logs_dir`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
   this recency list; `/api/library` is category/name-ordered and must never be the
