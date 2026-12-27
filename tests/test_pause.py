@@ -311,7 +311,8 @@ class TestJobsHold(unittest.TestCase):
                 connection.close()
         plan_quality.assert_not_called()
         self.assertEqual(
-            result["plans"], [{"movie": "a.mkv", "path": str(movie), "state": "cancelled"}]
+            result["plans"],
+            [{"movie": "a.mkv", "path": str(movie), "state": "cancelled", "undecided": True}],
         )
         paused = [e for e in events if e.get("stage") == "paused"]
         self.assertEqual(len(paused), 1)
