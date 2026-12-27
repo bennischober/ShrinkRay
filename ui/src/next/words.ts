@@ -26,8 +26,9 @@ export function listed(names: readonly string[]): string {
 }
 
 /** A path as one shell argument, in single quotes, so that nothing in it runs.
- * Null for a name that is not valid UTF-8: a copied command would not name it. */
+ * Null for a name that is not valid UTF-8: a copied command would not name it.
+ * The server sends such a byte as the text `\udcXX` (`servable`). */
 export function quoted(path: string): string | null {
-  if (/\p{Surrogate}/u.test(path)) return null
+  if (/\\udc[89a-f][0-9a-f]/.test(path)) return null
   return `'${path.replaceAll("'", "'\\''")}'`
 }

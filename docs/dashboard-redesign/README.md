@@ -533,7 +533,7 @@ A list that could not be loaded says "The list of originals could not be loaded.
 | Your films are in /media | ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there. | `status.roots` (there can be several) | sent |
 | Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
 
-[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart."
+[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart. “Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start of ShrinkRay."
 
 Same form, not drawn:
 
@@ -548,8 +548,6 @@ Same form, not drawn:
 
 A smallest saving of 0 reads "Smallest saving worth it: any", "ShrinkRay leaves a film alone only if it would not get smaller." Without `status.in_container` the folder's text ends "This is the folder it was started with. To use another one, start it with that folder." With `status.config_error` the block "Settings not applied" stands above the settings. A value is shown only while the data is current: without contact the page says "The settings show once there is contact with the server.", and a failed load says "The settings could not be loaded."
 
- The running log has no file to show: ShrinkRay writes it to its standard error only, which in a container `docker logs shrinkray` prints. What it does write to disk are reports of failed jobs, conversions and quality measurements, in `logs/` inside the data folder (`status.data_folder`).
-
 ### A link that leads nowhere
 
 Not drawn. An address under the dashboard that names no page shows `h1` "Page not found", "This address leads to no page." and the link "Go to the Overview". The address of a film that is not in the list shows the link "All films", `h1` "Film not found" and "There is no film at this address. It may have been moved, renamed or removed."
@@ -558,7 +556,7 @@ Not drawn. An address under the dashboard that names no page shows `h1` "Page no
 
 Shown when the server answers 401, instead of the whole dashboard. Always dark, no navigation. `h1` "Enter your access key", "The key keeps other people on your network from seeing your films. This browser remembers it, so you only do this once.", the field "Access key", the button "Open the dashboard". Then "Don’t have the key?", "Type this in a terminal on your server. It prints the key. If you chose your own key when you set up ShrinkRay, use that one.", `docker exec shrinkray cat /data/token`.
 
-The field is a password field and has the focus when the page appears and after a refused key. A key that is not accepted (not drawn): "This key was not accepted. Check that you copied all of it." under the field, tied to it with `aria-describedby`; the typed text stays, and a refused key is removed from the browser's storage. When the server gives no verdict, the line there is "No connection to server. Try again." or "The server answers with an error. Try again."
+The field is a password field and has the focus when the page appears and after a refused key. A key that is not accepted (not drawn): "This key was not accepted. Check that you copied all of it." under the field, tied to it with `aria-describedby`; the typed text stays, and a refused key is removed from the browser's storage. When the server gives no verdict on a key that was sent, the line there is "No connection to server. Try again." or "The server answers with an error. Try again."
 
 The key is kept in `localStorage` (`shrinkray.token`); nothing on this page comes from the API.
 

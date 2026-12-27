@@ -80,8 +80,9 @@ export class DashboardData {
     this.failure?.status ? `Error ${this.failure.status}.` : 'The answer could not be read.',
   )
 
-  /** Why a key that was just sent got no verdict; empty otherwise. */
-  keyUnanswered = $derived(this.failure === null ? '' : TROUBLE_LINES[this.failure.trouble])
+  /** Why a key that was just sent got no verdict; empty otherwise. A failed
+   * background poll says nothing about a key, so only `unlock` sets it. */
+  keyUnanswered = $state('')
 
   /** True when the server says it has nothing to list, and nothing that comes
    * first in the specification's order of states says otherwise. */
@@ -129,6 +130,7 @@ export class DashboardData {
   async unlock(typed: string): Promise<void> {
     this.refused = false
     this.failure = null
+    this.keyUnanswered = ''
     const key = typed.trim()
     if (!key) return
     if (!SENDABLE.test(key)) {
@@ -137,7 +139,12 @@ export class DashboardData {
     }
     storeToken(key)
     await this.refresh()
-    if (this.locked) return
+    if (this.locked) {
+      // the cast undoes TypeScript's narrowing by the assignment above
+      const failure = this.failure as DashboardData['failure']
+      this.keyUnanswered = failure === null ? '' : TROUBLE_LINES[failure.trouble]
+      return
+    }
     // the stream was refused without the key: open it again now, not after
     // its backoff
     resetEvents()
@@ -167,6 +174,7 @@ export class DashboardData {
       this.locked = false
       this.refused = false
       this.failure = null
+      this.keyUnanswered = ''
       this.now = this.lastOkAt = Date.now()
     } catch (error) {
       if (isAuthFailure(error)) {
@@ -177,6 +185,7 @@ export class DashboardData {
           this.refused = true
         }
         this.failure = null
+        this.keyUnanswered = ''
         this.locked = true
         return
       }

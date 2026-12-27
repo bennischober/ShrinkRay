@@ -137,7 +137,7 @@
 {:else}
   <p class="intro">Settings are read-only here. To change one, open <code>shrinkray setup</code> in a terminal on your server.</p>
 {/if}
-<p class="intro">A change you save there applies from the next film, without a restart.</p>
+<p class="intro">A change you save there applies from the next film, without a restart. “Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start of ShrinkRay.</p>
 
 {#if data.trouble !== null || status === null}
   <p class="note">The settings show once there is contact with the server.</p>

@@ -54,11 +54,15 @@
   }
 </script>
 
-{#snippet command(lead: string, text: string)}
+{#snippet hint()}
+  <p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>
+{/snippet}
+
+{#snippet command(lead: string, text: string, first = true)}
   <section>
     <p class="lead">{lead}</p>
     <Command {text} />
-    <p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>
+    {#if first}{@render hint()}{/if}
   </section>
 {/snippet}
 
@@ -114,7 +118,7 @@
     <section>
       <h2>Errors ({runs.length})</h2>
       <div>
-        {#each runs as run (run.id)}
+        {#each runs as run, i (run.id)}
           <ErrorBlock
             title={RUNS[run.kind]?.title(listed(jobPaths(run)) || folders) ?? 'A run failed'}
             answers={answers(run)}
@@ -123,14 +127,17 @@
               <summary>Technical details</summary>
               <p>{run.error}</p>
             </details>
-            {#if container}<Command text="docker restart shrinkray" />{/if}
+            {#if container}
+              <Command text="docker restart shrinkray" />
+              {#if i === 0}{@render hint()}{/if}
+            {/if}
           </ErrorBlock>
         {/each}
       </div>
     </section>
   {/if}
   {#if container && firstFolder}
-    {@render command('To see what is in the folder, type this on your server:', `docker exec shrinkray ls ${firstFolder}`)}
+    {@render command('To see what is in the folder, type this on your server:', `docker exec shrinkray ls ${firstFolder}`, runs.length === 0)}
   {/if}
   <section>
     <h2>What to check</h2>

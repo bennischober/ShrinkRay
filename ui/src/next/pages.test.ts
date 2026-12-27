@@ -86,6 +86,7 @@ describe('the pages of the new dashboard', () => {
       'ShrinkRay 0.8.0',
       'Data folder: /data',
       'A change you save there applies from the next film',
+      '“Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start',
     ])
       expect(text()).toContain(line)
     expect(commands()).toEqual([
@@ -178,6 +179,44 @@ describe('the pages of the new dashboard', () => {
     expect(commands()).toEqual([`docker exec shrinkray ls '/me dia/it'\\''s'`])
     expect(text()).toContain('ShrinkRay looks again every few minutes.')
   })
+
+  it('offers no command for a folder whose name is not UTF-8', async () => {
+    // what the server sends for the byte 0xE9: the escape as plain text
+    poll.mockResolvedValue(snapshot({ roots: ['/media/Caf\\udce9'] }))
+    await open()
+    expect(heading()).toBe('No films listed')
+    expect(commands()).toEqual([])
+    expect(text()).toContain('Look at it in a terminal on the server. It should list your films.')
+  })
+
+  /** where the hint about another container name stands: after these commands */
+  const hinted = () =>
+    [...document.querySelectorAll('main p')]
+      .filter((p) => p.textContent!.includes('container has another name'))
+      .map((hint) =>
+        [...document.querySelectorAll('.command code')]
+          .filter((c) => c.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING)
+          .map((c) => c.textContent),
+      )
+
+  // with the second folder no `ls` command follows the failed runs
+  it.each(['/media', '/media/Caf\\udce9'])(
+    'puts the container name hint once, under the first command (root %s)',
+    async (root) => {
+      const run = (id: number) => ({
+        id,
+        kind: 'scan',
+        state: 'failed',
+        payload: { path: `${root}/${id}` },
+        result: null,
+        error: 'Permission denied',
+      })
+      poll.mockResolvedValue(snapshot({ roots: [root] }, { jobs: [run(1), run(2)] }))
+      await open()
+      expect(commands()[0]).toBe('docker restart shrinkray')
+      expect(hinted()).toEqual([['docker restart shrinkray']])
+    },
+  )
 
   it.each([
     { starting: true },
@@ -285,6 +324,16 @@ describe('the pages of the new dashboard', () => {
     await open()
     expect(localStorage.getItem('shrinkray.token')).toBeNull()
     expect(text()).toContain('This key was not accepted.')
+  })
+
+  it('says nothing about a key nobody sent when the server goes away', async () => {
+    poll
+      .mockRejectedValueOnce(new Error('API 401: snapshot'))
+      .mockRejectedValue(new TypeError('Failed to fetch'))
+    await open()
+    await settle(30_000)
+    expect(heading()).toBe('Enter your access key')
+    expect(document.getElementById('access-key-message')!.textContent).toBe('')
   })
 
   it('says that the server did not answer a submitted key', async () => {
