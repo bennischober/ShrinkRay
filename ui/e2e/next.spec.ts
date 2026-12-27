@@ -322,6 +322,10 @@ test('the access-key page is dark in both themes and says what a container name 
     const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
     expect(ground, theme).toBe('rgb(20, 26, 32)')
     await expect(page.locator('main .brand')).toHaveCSS('font-size', '22px')
+    await expect(page.getByRole('button', { name: 'Copy' })).toHaveCSS(
+      'border-top-color',
+      'rgb(102, 113, 123)',
+    )
   }
 })
 

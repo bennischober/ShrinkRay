@@ -39,6 +39,6 @@
     font-size: 15px;
   }
   .button {
-    border: 1px solid var(--mut);
+    border: 1px solid var(--copy-edge);
   }
 </style>

@@ -30,6 +30,7 @@
   --line: #D3D7DB;
   --ink: #141A20;
   --mut: #515A63;
+  --copy-edge: var(--mut);
   --fill: #FFB347;
   --ok: #2E7D4F;
   --err: #C62828;
@@ -65,6 +66,7 @@
   --line: #66717B;
   --ink: #F4F1EC;
   --mut: #C5CACF;
+  --copy-edge: var(--line);
   color-scheme: dark;
 }
 
