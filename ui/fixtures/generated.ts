@@ -591,7 +591,17 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
     const result = history[i].result as { outcomes?: { error?: string }[] } | null
     const error = history[i].error ?? result?.outcomes?.[0].error
     if (error && (state === 'crashed' || state === 'failed' || state === 'declined')) {
-      failed.unshift({ id: failed.length + 1, path: file.path, error })
+      failed.unshift({
+        id: failed.length + 1,
+        path: file.path,
+        error,
+        failed_at: history[i].finished_at ?? null,
+        kind: state === 'declined' ? 'not_used' : 'failed',
+        free_bytes: null,
+        needed_bytes: null,
+        path_empty: false,
+        empty_now: null,
+      })
     }
   }
 

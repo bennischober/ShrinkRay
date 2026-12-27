@@ -686,6 +686,7 @@ class TestEncode(unittest.TestCase):
             self.assertFalse(result.success)
             self.assertTrue(result.cancelled)
             self.assertIn("disk space", result.error or "")
+            self.assertTrue(result.disk_full)
             # the partial output was removed by the engine itself
             self.assertFalse(out.exists())
 
@@ -2144,7 +2145,7 @@ class TestEncodeLock(unittest.TestCase):
         from shrinkray.engine.pipeline import check_disk_space
 
         with tempfile.TemporaryDirectory() as tmp:
-            ok, message = check_disk_space(Path(tmp), 10**15)  # 1 PB: never free
+            ok, message, _free = check_disk_space(Path(tmp), 10**15)  # 1 PB: never free
             self.assertFalse(ok)
             self.assertIn("not enough disk space", message)
             self.assertIn("worst case", message)
@@ -2156,7 +2157,7 @@ class TestEncodeLock(unittest.TestCase):
         from shrinkray.engine.pipeline import check_disk_space
 
         with tempfile.TemporaryDirectory() as tmp:
-            ok, message = check_disk_space(Path(tmp), 1)  # 1 byte
+            ok, message, _free = check_disk_space(Path(tmp), 1)  # 1 byte
             self.assertTrue(ok)
             self.assertEqual(message, "")
 
@@ -2170,7 +2171,7 @@ class TestEncodeLock(unittest.TestCase):
             # a path that cannot exist as a directory (file in the way)
             blocker = Path(tmp) / "blocker"
             blocker.write_bytes(b"x")
-            ok, _message = check_disk_space(blocker / "sub", 10)
+            ok, _message, _free = check_disk_space(blocker / "sub", 10)
             self.assertTrue(ok)  # degraded, not failed
             self.assertIn("could not be checked", _message)
 

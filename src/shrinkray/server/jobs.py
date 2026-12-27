@@ -12,6 +12,7 @@ and the worker talk to it through JobQueue's methods only.
 """
 
 import contextlib
+import errno
 import json
 import os
 import queue
@@ -1553,12 +1554,18 @@ class _AtWork:
         placed (Path | None): The file whose encode stands where it belongs.
             Its open failure is over, also when an error ends the run before
             the run has said so.
+        replaced (bool): Some file's encode was put where it belongs. It stays
+            set between files: a one-file job's later error is about a film
+            that has been converted.
     """
 
     file: Path | None = None
     encoding: bool = False
     stage: Job | None = None
     placed: Path | None = None
+    replaced: bool = False
+    # the kind of the run's error, where the error itself does not say it
+    end_kind: db.FailureKind | None = None
 
     def move_to(self, file: Path | None) -> None:
         """Goes to the next file, or to none."""
@@ -1567,6 +1574,28 @@ class _AtWork:
     def place(self) -> None:
         """The encode is where it belongs: an error is no longer its file's."""
         self.placed, self.file, self.encoding = self.file, None, False
+        self.replaced = True
+
+
+def _failure_kind(error: BaseException) -> db.FailureKind:
+    """Returns the kind of failure an exception stands for (issue #923).
+
+    Args:
+        error (BaseException): What ended the file's work.
+
+    Returns:
+        db.FailureKind: The kind; "failed" for everything without one of its own.
+    """
+    from shrinkray.engine.lock import EncodeSlotUnavailableError
+    from shrinkray.engine.pipeline import DiskFull
+
+    # a slot's error wraps what the system said about the folder
+    cause = error.__cause__ if isinstance(error, EncodeSlotUnavailableError) else error
+    if isinstance(error, DiskFull) or (isinstance(cause, OSError) and cause.errno == errno.ENOSPC):
+        return "no_space"
+    if isinstance(error, EncodeSlotUnavailableError):
+        return "folder_unusable"
+    return "failed"
 
 
 def execute_plan(
@@ -1994,11 +2023,17 @@ def execute_encode(
         # parent form, so its staging stays on the file's own filesystem.
         if first[0].is_dir():
             root = first[0]
-    staging: contextlib.AbstractContextManager[str] = (
-        contextlib.nullcontext(str(output_dir))
-        if output_dir is not None
-        else tempfile.TemporaryDirectory(prefix=STAGING_DIR_PREFIX, dir=root)
-    )
+    staging: contextlib.AbstractContextManager[str]
+    if output_dir is not None:
+        staging = contextlib.nullcontext(str(output_dir))
+    else:
+        try:
+            staging = tempfile.TemporaryDirectory(prefix=STAGING_DIR_PREFIX, dir=root)
+        except OSError as e:
+            # the folder the encode has to write to; a full disk says so itself
+            if at_work is not None and e.errno != errno.ENOSPC:
+                at_work.end_kind = "folder_unusable"
+            raise
     with staging as staging_str:
         write_dir = Path(staging_str)
         # one payload scan per encode job (issue #374): _encode_measured
@@ -2220,7 +2255,7 @@ def _encode_measured(
         refused = restore_interrupted_source(path, "encode-job")
         if refused is not None:
             refused = f"interrupted swap not recovered: {refused}"
-            db.record_failure(connection, path, refused, path_empty=True)
+            db.record_failure(connection, path, refused, path_empty=True, kind="swap_interrupted")
             outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
@@ -2511,7 +2546,14 @@ def _encode_measured(
             except OSError as e:
                 if queue is not None and encode_row is not None:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
-                db.record_failure(connection, movie, str(e), encode_failed=True)
+                # the folder the encode has to write to, or a full disk
+                db.record_failure(
+                    connection,
+                    movie,
+                    str(e),
+                    encode_failed=True,
+                    kind="no_space" if e.errno == errno.ENOSPC else "folder_unusable",
+                )
                 outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
                 continue
         at_work.encoding = True
@@ -2667,7 +2709,9 @@ def _encode_measured(
             # the row reads done with the skip, like the folder outcome. A
             # folder without a slot to take (no permission, a full disk) is one
             if isinstance(e, EncodeSlotUnavailableError):
-                db.record_failure(connection, source, str(e), encode_failed=True)
+                db.record_failure(
+                    connection, source, str(e), encode_failed=True, kind=_failure_kind(e)
+                )
             if queue is not None and encode_row is not None:
                 queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
@@ -2715,7 +2759,22 @@ def _encode_measured(
         lost = declined and (in_place or move_failed or not os.path.lexists(target))
         if entry["state"] == "failed" or lost:
             reason = declined_error or result.error or "the encode failed"
-            db.record_failure(connection, source, reason, encode_failed=True)
+            kind: db.FailureKind = "failed"
+            if declined:
+                kind = "not_used"
+            elif getattr(result, "disk_free_bytes", None) is not None:
+                kind = "no_space"
+            db.record_failure(
+                connection,
+                source,
+                reason,
+                encode_failed=True,
+                # a swap that failed halfway, too
+                path_empty=not os.path.exists(source) and swap_leftover(source),
+                kind=kind,
+                free_bytes=getattr(result, "disk_free_bytes", None),
+                needed_bytes=getattr(result, "disk_needed_bytes", None),
+            )
         at_work.move_to(None)
         if progress:
             done, of = _run_counts(queue, index, total)
@@ -3060,12 +3119,15 @@ class JobWorker:
         one_file: Path | None = None
         at_work = _AtWork()
 
-        def record_end(error: str) -> None:
+        def record_end(error: str, kind: db.FailureKind) -> None:
             """Records the error that ends the run for the file it is about.
 
             A one-file job's error is that file's, also when it never got to
-            the file. Before the job's own end: the next start runs a job
-            again that has not ended.
+            the file; once its film is replaced the kind says so, because a
+            "failed" one reads as unchanged (issue #923). A folder run's error
+            after another file's swap keeps the kind of the file it ends at.
+            Before the job's own end: the next start runs a job again that has
+            not ended.
             """
             if at_work.placed is not None:
                 db.clear_failure(self.connection, at_work.placed)
@@ -3077,6 +3139,8 @@ class JobWorker:
                     error,
                     encode_failed=at_work.encoding,
                     path_empty=not os.path.exists(file) and swap_leftover(file),
+                    # no file at work: the one-file job's film, already swapped
+                    kind="after_replace" if at_work.replaced and at_work.file is None else kind,
                 )
 
         try:
@@ -3109,13 +3173,14 @@ class JobWorker:
             # partial probe/output artifacts are cleaned by the engine.
             # Without a request it is the disk that is full
             unasked = None if cancel.is_set() else str(e)
+            unasked_kind = _failure_kind(e)
             interrupted = shutdown_caused_it()
             cancelled = not interrupted
             mark = self.queue.mark_interrupted if interrupted else self.queue.mark_cancelled
 
             def end_cancelled() -> None:
                 if unasked is not None:
-                    record_end(unasked)
+                    record_end(unasked, unasked_kind)
                 if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
                     self.queue.mark_cancelled(at_work.stage)
                 mark(job, None)
@@ -3130,9 +3195,10 @@ class JobWorker:
                 context={"job_id": job.id, "payload": job.payload},
             )
             failure = reason = f"{type(e).__name__}: {e}"
+            kind = at_work.end_kind or _failure_kind(e)
 
             def end_failed() -> None:
-                record_end(reason)
+                record_end(reason, kind)
                 if at_work.stage is not None and at_work.stage.state is JobState.RUNNING:
                     # a stage closes its row only for the errors it expects, and
                     # a row left running would count as live work

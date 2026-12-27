@@ -502,7 +502,7 @@ class TestPlanReuse(unittest.TestCase):
         record_plan = overrides.pop("record_plan", service.record_plan)
         record_plan(self.connection, movie, result, config)
 
-    def _encode(self, movie: Path, **kwargs):
+    def _encode(self, movie: Path, encode_command=None, **kwargs):
         """Runs encode_with_quality with every external seam mocked."""
         from shrinkray.engine.pipeline import EncodeResult
 
@@ -520,7 +520,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -535,13 +535,37 @@ class TestPlanReuse(unittest.TestCase):
             ),
             patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
             patch.object(
-                engine_pipeline, "_encode_with_command", side_effect=fake_encode_command
+                engine_pipeline,
+                "_encode_with_command",
+                side_effect=encode_command or fake_encode_command,
             ) as fake_encode,
         ):
             result = engine_pipeline.encode_with_quality(
                 movie, output, db_file=self.db_file, **kwargs
             )
         return result, fake_encode
+
+    def test_a_disk_that_fills_during_the_encode_is_not_a_plain_cancel(self) -> None:
+        """The record's kind `no_space` hangs on this exception (issue #923)."""
+        movie = self._movie()
+        self._store_plan(movie)
+        for disk_full, stopped in (
+            (True, engine_pipeline.DiskFull),
+            (False, engine_pipeline.Cancelled),
+        ):
+
+            def cancelled_encode(input_file, output_file, command, disk_full=disk_full, **kwargs):
+                return engine_pipeline.EncodeResult(
+                    input=input_file,
+                    output=output_file,
+                    success=False,
+                    cancelled=True,
+                    disk_full=disk_full,
+                )
+
+            with self.subTest(disk_full=disk_full), self.assertRaises(stopped) as raised:
+                self._encode(movie, encode_command=cancelled_encode)
+            self.assertIs(type(raised.exception), stopped)
 
     def test_a_threshold_change_invalidates_a_measured_plan(self) -> None:
         """The threshold is part of the fingerprint (issue #316): a plan
@@ -619,7 +643,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -777,7 +801,7 @@ class TestPlanReuse(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
-            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "")),
+            patch("shrinkray.engine.pipeline.check_disk_space", return_value=(True, "", None)),
             patch.object(
                 engine_pipeline,
                 "_source_snapshot",
@@ -2355,7 +2379,7 @@ class TestMinSavingThreshold(unittest.TestCase):
                     "_probe_movie",
                     side_effect=SkipEncode("predicted saving 6.2% < required 15%"),
                 ),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
             ):
                 ident.return_value.size = self.movie.stat().st_size
                 ident.return_value.mtime = self.movie.stat().st_mtime
@@ -3400,7 +3424,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                         patch.object(
                             engine_pipeline,
                             "check_disk_space",
-                            return_value=(False, "past the codec gate"),
+                            return_value=(False, "past the codec gate", 38),
                         ),
                     ):
                         encoded = engine_pipeline.encode_with_quality(
@@ -3408,6 +3432,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                         )
                 self.assertNotEqual(planned.skipped_reason, "source codec not a candidate")
                 self.assertEqual(encoded.error, "past the codec gate")
+                self.assertEqual((encoded.disk_free_bytes, encoded.disk_needed_bytes), (38, 8))
 
     def test_codec_gate_config_extends_the_whitelist(self):
         """A config codec joins the product whitelist; neither replaces the other.
@@ -3684,7 +3709,7 @@ class TestSubprocessTimeouts(unittest.TestCase):
                 patch.object(engine_plan, "is_hdr_file", return_value=False),
                 patch.object(tools_ffprobe, "probe_duration_seconds", return_value=240.0),
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
-                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "")),
+                patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
                 patch.object(
                     engine_pipeline,
                     "_encode_with_command",

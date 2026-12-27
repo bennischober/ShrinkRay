@@ -568,6 +568,42 @@ class TestDb(unittest.TestCase):
             self.assertEqual(db.open_failures(migrated, 1), ([], []))
             migrated.close()
 
+    def test_migration_to_v25_keeps_the_open_failures(self):
+        """Issue #923: an older failure has no time, kind or sizes to give."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            old = db.connect(db_path)
+            db.record_failure(old, Path(tmp) / "a.mkv", "bad", path_empty=True)
+            # version 24 did not record that a swap which failed halfway left
+            # the place empty; only the text it wrote says so
+            halfway = (
+                "the swap was declined: could not move the new file into place (x); the "
+                "original is at '/m/b.mkv.shrinkray-original' (the encode is discarded)"
+            )
+            published = "could not publish: the original is at '/out/c.mkv'"
+            db.record_failure(old, Path(tmp) / "b.mkv", halfway, encode_failed=True)
+            db.record_failure(old, Path(tmp) / "c.mkv", published, encode_failed=True)
+            for column in ("failed_at", "kind", "free_bytes", "needed_bytes"):
+                old.execute(f"ALTER TABLE failures DROP COLUMN {column}")
+            old.execute("UPDATE schema_version SET version = 24")
+            old.commit()
+            old.close()
+
+            migrated = db.connect(db_path)
+            rows = db.open_failures(migrated, 9)[1]
+            self.assertEqual(
+                [(row["error"], row["path_empty"]) for row in rows],
+                [(published, 0), (halfway, 1), ("bad", 1)],
+            )
+            for row in rows:
+                self.assertEqual(
+                    [row[k] for k in ("failed_at", "kind", "free_bytes", "needed_bytes")],
+                    [None] * 4,
+                )
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            self.assertEqual(version["version"], db.SCHEMA_VERSION)
+            migrated.close()
+
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""

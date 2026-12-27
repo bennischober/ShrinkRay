@@ -624,7 +624,22 @@ export interface FileFailure {
   id: number
   path: string
   error: string
+  /** UTC, "2026-12-27 09:20:00"; null for a failure recorded before the server kept it. */
+  failed_at: string | null
+  /** null as `failed_at`. */
+  kind: FailureKind | null
+  /** The two sizes of "no_space", when the check before the encode measured
+   * them; null for every other failure, also other "no_space" ones. */
+  free_bytes: number | null
+  needed_bytes: number | null
+  /** The failure left the film's place empty. */
+  path_empty: boolean
+  /** Whether that place is empty now; null when `path_empty` is false or the
+   * server cannot tell. */
+  empty_now: boolean | null
 }
+
+export type FailureKind = 'failed' | 'no_space' | 'folder_unusable' | 'not_used' | 'swap_interrupted' | 'after_replace'
 
 /** The files with an open failure: the ids of all of them, the newest first,
  * and the newest ones by name. */
