@@ -5,6 +5,11 @@ export function fileName(path: string): string {
   return parts[parts.length - 1]
 }
 
+/** What stands before the file name in a path. */
+export function folderName(path: string): string {
+  return path.slice(0, -fileName(path).length - 1) || path[0]
+}
+
 /** Splits a name at its first " - " into a heading and a second line. Only
  * for reading; nothing depends on it (invariant 2). */
 export function splitName(name: string): { head: string; tail: string } {

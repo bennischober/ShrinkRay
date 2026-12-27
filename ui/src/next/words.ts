@@ -32,3 +32,17 @@ export function quoted(path: string): string | null {
   if (/\\udc[89a-f][0-9a-f]/.test(path)) return null
   return `'${path.replaceAll("'", "'\\''")}'`
 }
+
+/** A size in decimal units: one decimal below 1 GB, whole below 1,000 GB, then
+ * TB with one decimal. A no-break space keeps number and unit together. */
+export function fileSize(bytes: number): string {
+  const gb = bytes / 1e9
+  const format = (value: number, digits: number) =>
+    value.toLocaleString('en-US', {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    })
+  if (gb < 0.95) return `${format(gb, 1)}\u00a0GB`
+  if (Math.round(gb) < 1000) return `${format(gb, 0)}\u00a0GB`
+  return `${format(gb / 1000, 1)}\u00a0TB`
+}
