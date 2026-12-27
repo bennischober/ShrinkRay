@@ -631,7 +631,7 @@ export interface FileFailure {
   empty_now: boolean | null
 }
 
-export type FailureKind = 'failed' | 'no_space' | 'folder_unusable' | 'not_used' | 'swap_interrupted'
+export type FailureKind = 'failed' | 'no_space' | 'folder_unusable' | 'not_used' | 'swap_interrupted' | 'after_replace'
 
 /** The files with an open failure: the ids of all of them, the newest first,
  * and the newest ones by name. */

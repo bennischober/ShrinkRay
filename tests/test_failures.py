@@ -850,6 +850,30 @@ class TestTheJobs(FailuresCase):
         self.assertEqual((state, self._open()), ("failed", []))
         self.assertTrue((out / "A" / "S01E01.mkv").exists())
 
+    def test_an_error_after_the_swap_does_not_call_the_watchers_film_unchanged(self) -> None:
+        """The failure stays (#799), with the kind that says the film is replaced."""
+        locked = sqlite3.OperationalError("database is locked")
+
+        def report_raises(queue, job, data):
+            if str(data.get("detail", "")).endswith(": encoded"):
+                raise locked
+
+        for name, fault in (
+            ("in the swap", patch("shrinkray.db.add_retained", side_effect=locked)),
+            ("after the film", patch.object(jobs.JobQueue, "report_progress", report_raises)),
+        ):
+            with self.subTest(name):
+                self._file("A/S01E01.mkv")
+                retained_path_for(self.movie).unlink(missing_ok=True)
+                self.connection.execute("DELETE FROM jobs")
+                self.connection.execute("DELETE FROM encodes")
+                with fault:
+                    state = self._run(jobs.JobKind.ENCODE, [self.movie], watcher=True)
+                self.assertEqual(state, "failed")
+                self.assertTrue(retained_path_for(self.movie).exists())
+                (row,) = db.open_failures(self.connection, 2)[1]
+                self.assertEqual(row["kind"], "after_replace")
+
     def test_an_error_after_a_stage_leaves_its_row_as_it_ended(self) -> None:
         def raises(*args, **kwargs):
             raise sqlite3.OperationalError("database is locked")

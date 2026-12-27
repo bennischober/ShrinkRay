@@ -1265,7 +1265,9 @@ def _storable(path: str) -> str | None:
 # what a failure is, as the dashboard words it (issue #923): too little disk
 # space, a folder that cannot be written to, a finished encode that was not
 # used, an interrupted swap that could not be undone, or anything else
-FailureKind = Literal["failed", "no_space", "folder_unusable", "not_used", "swap_interrupted"]
+FailureKind = Literal[
+    "failed", "no_space", "folder_unusable", "not_used", "swap_interrupted", "after_replace"
+]
 
 
 def record_failure(

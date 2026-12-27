@@ -1554,12 +1554,16 @@ class _AtWork:
         placed (Path | None): The file whose encode stands where it belongs.
             Its open failure is over, also when an error ends the run before
             the run has said so.
+        replaced (bool): Some file's encode was put where it belongs. It stays
+            set between files: a one-file job's later error is about a film
+            that has been converted.
     """
 
     file: Path | None = None
     encoding: bool = False
     stage: Job | None = None
     placed: Path | None = None
+    replaced: bool = False
     # the kind of the run's error, where the error itself does not say it
     end_kind: db.FailureKind | None = None
 
@@ -1570,6 +1574,7 @@ class _AtWork:
     def place(self) -> None:
         """The encode is where it belongs: an error is no longer its file's."""
         self.placed, self.file, self.encoding = self.file, None, False
+        self.replaced = True
 
 
 def _failure_kind(error: BaseException) -> db.FailureKind:
@@ -3118,7 +3123,8 @@ class JobWorker:
             """Records the error that ends the run for the file it is about.
 
             A one-file job's error is that file's, also when it never got to
-            the file. Before the job's own end: the next start runs a job
+            the file; once the film is replaced its kind says so, because a
+            "failed" one reads as unchanged (issue #923). Before the job's own end: the next start runs a job
             again that has not ended.
             """
             if at_work.placed is not None:
@@ -3131,7 +3137,7 @@ class JobWorker:
                     error,
                     encode_failed=at_work.encoding,
                     path_empty=not os.path.exists(file) and swap_leftover(file),
-                    kind=kind,
+                    kind="after_replace" if at_work.replaced else kind,
                 )
 
         try:
