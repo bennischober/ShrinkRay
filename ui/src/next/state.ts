@@ -171,7 +171,8 @@ export function stateOf(input: StateInput): State {
   if (folder || running.some((job) => job.kind === 'plan' || job.kind === 'encode') || view?.stage === 'paused')
     return make('preparing', withErrors('Preparing'), 'ShrinkRay is checking which films are next.')
   if (spaceWait) {
-    const free = (status.space_wait_free_bytes! / 1e9).toFixed(1)
+    // rounded down, so that it never reads as the floor the watcher waits for
+    const free = (Math.floor(status.space_wait_free_bytes! / 1e8) / 10).toFixed(1)
     return make(
       'disk',
       'Stopped: disk almost full',

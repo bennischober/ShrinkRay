@@ -54,6 +54,14 @@ describe('the state', () => {
     expect([state.sentence, state.work?.path, state.work?.view]).toEqual(['Testing', film.path, null])
   })
 
+  // the watcher waits below 1,073,741,824 bytes: the figure never rounds up to it
+  it.each([
+    [600_000_000, '0.6'],
+    [1_060_000_000, '1.0'],
+  ])('rounds %i free bytes down to %s GB', (free, shown) => {
+    expect(stateOf(input({ space_wait_free_bytes: free })).line).toMatch(`${shown}\u00a0GB left.`)
+  })
+
   it('says that the run which converts the waiting films failed', () => {
     const failed = { ...run, state: 'failed' } as Job
     expect(stateOf(input({}, { waiting: 2, failedRuns: [failed], errors: 1 })).line).toBe(
