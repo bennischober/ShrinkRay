@@ -185,11 +185,18 @@ class TestTheMovieAfterItsConversion(unittest.TestCase):
         self.movie.unlink()
         self.assertTrue(self._movie()["plan"]["stale"])
 
-    def test_the_codec_rules_own_skip_is_not_an_event_of_the_conversion(self) -> None:
+    def test_a_gates_verdict_on_the_output_is_not_an_event_of_the_conversion(self) -> None:
+        # a skip recorded for the source, before the conversion, stays
+        db.add_skip(self.connection, self._file_id(), "quality target unreachable")
         self._convert()
-        db.add_skip(self.connection, self._file_id(), AV1_REASON)
+        # the codec rule, and the gates that run before it
+        for reason in (AV1_REASON, "below min size", "resolution too low"):
+            db.add_skip(self.connection, self._file_id(), reason)
         history = self._movie()["history"]
-        self.assertEqual([entry["outcome"] for entry in history], ["applied"])
+        self.assertEqual(
+            [(entry["outcome"], entry["outcome_reason"]) for entry in history],
+            [("skipped", "quality target unreachable"), ("applied", None)],
+        )
 
     def test_a_record_from_before_the_search_was_kept_says_unknown(self) -> None:
         self._convert()

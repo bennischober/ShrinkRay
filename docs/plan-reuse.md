@@ -113,4 +113,7 @@ probe encodes.
 The stored plan is also the detail page's prediction display:
 GET /api/movie carries the plan (with a file-level staleness flag), so
 the page shows what a future encode would do — predictions labeled as
-predictions, measurements as measurements.
+predictions, measurements as measurements. The exception is a file ShrinkRay
+made: there `plan` is the search that led to the file, taken from the encode's
+record and without an estimate, while `/api/snapshot` and `/api/library` still
+answer the stored plan.

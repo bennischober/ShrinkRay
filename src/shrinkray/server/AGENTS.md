@@ -29,7 +29,8 @@ product-rule violation, not a feature.
   as `/api/library` does (`_library_plan`, #802): `stale` is judged from the
   database alone (`_PLAN_STALE`: the scanned mtime and size, and a conversion in
   place recorded since the last scan), and a prediction for an AV1 file is answered as the
-  codec rule's skip, as `/api/movie` does. A plan stays stored after an encode
+  codec rule's skip, as `/api/movie` does (except for a file ShrinkRay made, for
+  which `/api/movie` answers the search that led to it, see below). A plan stays stored after an encode
   in place, so an AV1 row has a plan beside its applied record: a reader lets
   the record win (`recordStands` in `ui/src/lib/libraryStatus.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
@@ -108,8 +109,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   counts the encodes of the content (0 for any other file), `plan` is the search
   that led to it (`_plan_of_encode`: no estimate, stale when the file on disk
   is no longer the output's size) instead of the
-  output's "already AV1" verdict, and that verdict's skip rows are left out of
-  `history`. History rows carry `source_codec`, `source_resolution`,
+  output's "already AV1" verdict, and every skip row recorded after that encode
+  (a gate's verdict on the output, whichever gate) is left out of `history`. History rows carry `source_codec`, `source_resolution`,
   `target_vmaf` and `black_bars` (`[top, bottom, left, right]`, zeros for none);
   they are `null` on a skip record and where an older record does not say. The
   record keeps them because the output's plan replaces the source's.

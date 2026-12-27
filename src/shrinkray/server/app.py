@@ -1974,14 +1974,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 """,
                 (row["id"], str(p), str(p)),
             ).fetchall()
-            # the codec rule leaving ShrinkRay's own output alone is not an
-            # event of the title (issue #804)
-            if not (
-                made_by is not None
-                and r["id"] > made_by["id"]
-                and r["outcome"] == "skipped"
-                and r["outcome_reason"] == _AV1_PLAN_REASON
-            )
+            # a gate leaving ShrinkRay's own output alone, whichever gate it
+            # is, is not an event of the title (issue #804)
+            if not (made_by is not None and r["id"] > made_by["id"] and r["outcome"] == "skipped")
         ]
         generation = 0 if made_by is None else int(made_by["generation"])
 
