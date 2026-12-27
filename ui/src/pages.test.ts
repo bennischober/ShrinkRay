@@ -91,9 +91,11 @@ describe('the pages of the dashboard', () => {
       'ShrinkRay 0.8.0',
       'Data folder: /data',
       'A change you save there applies from the next film',
-      '“Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start',
+      '“Work the backlog on start” waits for the next start of ShrinkRay.',
     ])
       expect(text()).toContain(line)
+    expect(text()).not.toContain('Below-normal priority')
+    expect(text()).not.toContain('File extensions')
     expect(commands()).toEqual([
       'docker exec -it shrinkray shrinkray setup',
       'docker exec shrinkray shrinkray retained list',

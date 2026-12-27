@@ -3,7 +3,7 @@
 A second toolchain and design system beside the Python core, so it earns its own file. Repo-wide rules (gate, commit, how to work) live in the root `AGENTS.md`, and the issue-to-`main` process is `.claude/workflows/issue.js` (root `AGENTS.md` Part I points there); the specification of the dashboard is the root `DESIGN.md` (there is no `ui/DESIGN.md`).
 
 ## OVERVIEW
-A read-only status window over the resident app: one `/api/snapshot` poll carries status + jobs + open failures + library, `/api/events` streams progress, `/api/movie` fetches one film's full history, `/api/jobs/{id}` the per-file results the snapshot leaves out of an older run, and `/api/config` the settings in effect. It starts nothing — configuration and control live in the terminal (`shrinkray setup`, issue #244), so a settings form or a pause button here is a product-rule violation. `npm run build` writes `ui/dist`, served by `src/shrinkray/server/app.py` (`_ui_dist()`; `/` no-cache, `/assets/*` immutable).
+A read-only status window over the resident app: one `/api/snapshot` poll carries status + jobs + open failures + library, `/api/events` streams progress, `/api/movie` fetches one film's full history, and `/api/config` the settings in effect. It starts nothing — configuration and control live in the terminal (`shrinkray setup`, issue #244), so a settings form or a pause button here is a product-rule violation. `npm run build` writes `ui/dist`, served by `src/shrinkray/server/app.py` (`_ui_dist()`; `/` no-cache, `/assets/*` immutable).
 
 ## STRUCTURE
 ```

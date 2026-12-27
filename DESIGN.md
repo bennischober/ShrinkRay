@@ -557,7 +557,7 @@ A list that could not be loaded says "The list of originals could not be loaded.
 | Your films are in /media | ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there. | `status.roots` (there can be several) | sent |
 | Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
 
-[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart. “Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start of ShrinkRay."
+[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart. “Work the backlog on start” waits for the next start of ShrinkRay."
 
 Same form, not drawn:
 

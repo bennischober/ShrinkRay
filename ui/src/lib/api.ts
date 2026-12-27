@@ -15,8 +15,8 @@ export interface Job {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
-  /** the job list left `result` out of an older run (issue #799): `api.job`
-   * has it. Until it is loaded, nothing says whether the run is clean */
+  /** the job list left `result` out of an older run (issue #799); the server
+   * still sends the flag, while no page loads the omitted result */
   result_omitted?: boolean
 }
 
