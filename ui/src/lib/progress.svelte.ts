@@ -90,6 +90,9 @@ export interface FileProgressView {
   encode: ProgressEncode | null
   sample: ProgressSample | null
   detail: string | null
+  /** when the browser got the last event of this file; null for a file known
+   * only from the seed on connect, whose event can be any age */
+  at?: number | null
   /** measured | cache | plan, the stage result's provenance (issue #631) */
   source: ProgressSource | null
   /** the original measurement time when the source is cache/plan */
@@ -277,7 +280,12 @@ function mergeProbes(previous: ProgressProbe[], probe: ProgressProbe): ProgressP
   return probes.sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
 }
 
-function applyFileEvent(jobId: number, data: ProgressData, at: number): void {
+function applyFileEvent(
+  jobId: number,
+  data: ProgressData,
+  at: number,
+  fromSeed = false,
+): void {
   const previous = fileByJob[jobId] ?? null
   const movie = data.file?.movie ?? previous?.movie ?? null
   const path = data.file?.path ?? previous?.path ?? null
@@ -361,6 +369,7 @@ function applyFileEvent(jobId: number, data: ProgressData, at: number): void {
     encode,
     sample: newFile ? data.sample ?? null : data.sample ?? previous?.sample ?? null,
     detail: newFile ? data.detail ?? null : data.detail ?? previous?.detail ?? null,
+    at: fromSeed ? null : at,
     source: newFile ? source : source ?? previous?.source ?? null,
     measuredAt: newFile ? measuredAt : measuredAt ?? previous?.measuredAt ?? null,
     etaSmoothed,
@@ -439,7 +448,7 @@ function seed(jobs: Record<string, ProgressData>): void {
       data.stage === 'scan' ||
       (data.file && (data.stage_job_id == null || data.stage_job_id !== jobId))
     ) {
-      applyFileEvent(jobId, data, Date.now())
+      applyFileEvent(jobId, data, Date.now(), true)
     }
   }
 }

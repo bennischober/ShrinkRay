@@ -1,0 +1,110 @@
+/** The wording of an error follows what the server said about it, and never
+ * says more (issues #764, #808). */
+import { describe, expect, it } from 'vitest'
+import type { FileFailure, Movie, RetainedFile, Status } from '../lib/api'
+import { errorList } from './errors'
+
+const path = '/media/A - 1080p.mkv'
+const failure = (more: Partial<FileFailure> = {}): FileFailure => ({
+  id: 1,
+  path,
+  error: 'raw text',
+  failed_at: null,
+  kind: 'failed',
+  free_bytes: null,
+  needed_bytes: null,
+  path_empty: false,
+  empty_now: null,
+  ...more,
+})
+const movie = (more: Partial<Movie> = {}) => ({ path, missing: false, ...more }) as Movie
+
+function list(
+  newest: FileFailure[],
+  { library = [movie()], originals = null as RetainedFile[] | null, container = true } = {},
+) {
+  const status = { roots: ['/media'], in_container: container ? true : null } as Status
+  return errorList({ status, library, originals, jobs: [], failures: { ids: newest.map((f) => f.id), newest } })
+}
+
+const said = (entry: ReturnType<typeof list>['entries'][number]) =>
+  [
+    entry.title,
+    ...entry.answers.map((a) => a.text),
+    ...entry.extras.map((x) => ('text' in x ? x.text : 'path' in x ? x.path : x.type)),
+  ].join(' | ')
+const only = (more: Partial<FileFailure>, options = {}) => said(list([failure(more)], options).entries[0])
+
+describe('errors', () => {
+  it('says that a declined conversion left the film alone, and why', () => {
+    expect(only({ kind: 'not_used', error: 'the swap was declined: the output is not smaller' })).toBe(
+      'New version not used: A | The conversion finished, but ShrinkRay did not use the new version. The new version was not smaller. | ShrinkRay did not touch the film and does not keep the new version. | ShrinkRay tries again when the file changes or after a restart.',
+    )
+  })
+
+  it('gives the sizes of a full disk only where they were measured', () => {
+    expect(only({ kind: 'no_space', free_bytes: 38e9, needed_bytes: 42e9 })).toContain('38\u00a0GB free, up to 42\u00a0GB needed.')
+    const unmeasured = only({ kind: 'no_space' })
+    expect(unmeasured).toContain('There is no free space left.')
+    expect(unmeasured).toContain('docker restart shrinkray')
+  })
+
+  it('counts only originals that are not the only copy as deletable', () => {
+    const original = (new_version: RetainedFile['new_version']) =>
+      ({ present: true, size_before: 1e9, new_version }) as RetainedFile
+    expect(only({ kind: 'no_space' }, { originals: [original('there'), original('gone')] })).toContain(
+      '1 original uses 1\u00a0GB.',
+    )
+  })
+
+  it('names the older original that stands in the way', () => {
+    const text = only({ kind: 'not_used', error: 'x.shrinkray-original already exists; move or delete the retained original' })
+    expect(text).toContain(`${path}.shrinkray-original`)
+    expect(text).not.toContain('tries again when the file changes')
+  })
+
+  it('never calls a film unchanged without the server saying so', () => {
+    expect(only({ kind: null })).not.toContain('Original unchanged.')
+    expect(only({ kind: 'swap_interrupted' })).not.toContain('Original unchanged.')
+    expect(only({ path_empty: true, empty_now: true })).not.toContain('Original unchanged.')
+  })
+
+  it('offers the way back for an empty place, also over "File missing"', () => {
+    const text = only(
+      { path_empty: true, empty_now: true, kind: 'swap_interrupted' },
+      { library: [movie({ missing: true })] },
+    )
+    expect(text).toContain('Film not in its place: A')
+    expect(text).toContain("docker exec shrinkray shrinkray retained recover --dir '/media'")
+    expect(only({ path_empty: true, empty_now: true }, { container: false })).toContain(
+      'take .shrinkray-original off the end of its name.',
+    )
+  })
+
+  it.each([
+    [true, 'only a staging copy remains', 'Do not delete that copy.'],
+    [null, 'x', 'It cannot see now whether'],
+    [false, 'x', 'A file is in the film’s place again.'],
+  ])('words an empty place that is %s now', (empty_now, error, expected) => {
+    const text = only({ path_empty: true, empty_now, error })
+    expect(text).toContain(expected)
+    expect(text).not.toContain('retained recover')
+  })
+
+  it('has one entry for a film that failed and is missing', () => {
+    const result = list([failure()], { library: [movie({ missing: true })] })
+    expect(result.count).toBe(1)
+    expect(result.entries.map((e) => e.title)).toEqual(['File missing: A'])
+  })
+
+  it('counts the older failures it cannot name', () => {
+    const status = { roots: ['/media'] } as Status
+    const result = errorList({ status, library: [movie()], originals: null, jobs: [], failures: { ids: [1, 2, 3], newest: [failure()] } })
+    expect([result.count, result.unlisted]).toEqual([3, 2])
+  })
+
+  it('keeps the text where there is no film page', () => {
+    expect(list([failure()], { library: [] }).entries[0]).toMatchObject({ path: null, details: 'raw text' })
+    expect(list([failure()]).entries[0]).toMatchObject({ path, details: null })
+  })
+})

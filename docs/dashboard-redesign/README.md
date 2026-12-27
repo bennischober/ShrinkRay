@@ -332,6 +332,8 @@ The file status is then "ShrinkRay did not touch the film. A copy of the new ver
 
 An error leaves the list when the server says it is settled. Nothing on the page dismisses it.
 
+Only the newest 100 failures come with a path ([#952](https://github.com/bennischober/ShrinkRay/issues/952)). The count includes the older ones, and the line "12 older errors are not listed here." stands under the list. A failure of `kind` `swap_interrupted` whose `path_empty` is `false` reads like one without a `kind`: nothing says that the film is as it was.
+
 #### The space story
 
 | Shown | Example | Source | State |
@@ -346,6 +348,8 @@ An error leaves the list when the server says it is settled. Nothing on the page
 | Button | See the 182 originals (without originals: Originals) | as above | computed |
 
 Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`, sent as `status.output_folder`) nothing is replaced and this story is wrong, and the section is left out then.
+
+While the list of originals is not loaded, or one of these films’ originals could not be checked (`present` empty), the bar "On your disk today" and its sentence are left out, and the page says why: "Loading the list of originals.", "The list of originals could not be loaded." or "ShrinkRay could not check every original, so what is on your disk today is not shown."
 
 #### How far the collection is
 

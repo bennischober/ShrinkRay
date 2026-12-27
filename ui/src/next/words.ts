@@ -46,3 +46,35 @@ export function fileSize(bytes: number): string {
   if (Math.round(gb) < 1000) return `${format(gb, 0)}\u00a0GB`
   return `${format(gb / 1000, 1)}\u00a0TB`
 }
+
+/** A count with a thousands comma, and its noun. */
+export function counted(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
+}
+
+/** A time of the server (UTC, "2026-12-27 09:20:00") in milliseconds, or null. */
+export function serverTime(text: string | null | undefined): number | null {
+  if (!text) return null
+  const at = Date.parse(/Z|\+/.test(text) ? text : `${text.replace(' ', 'T')}Z`)
+  return Number.isNaN(at) ? null : at
+}
+
+/** "today, 09:20" as "today at 09:20", a date as "25 Dec, 09:20". */
+export function clockTime(at: number, now = Date.now()): string {
+  const { day, time } = dayAndTime(at, now)
+  return `${day}, ${time}`
+}
+
+/** "8 min 16 s", "1 h 58 min". */
+export function length(seconds: number): string {
+  const whole = Math.round(seconds)
+  if (whole >= 3600) return `${Math.floor(whole / 3600)} h ${Math.floor((whole % 3600) / 60)} min`
+  return `${Math.floor(whole / 60)} min ${whole % 60} s`
+}
+
+/** How long is left, as roughly as it is known. */
+export function timeLeft(seconds: number): string {
+  if (seconds >= 3570) return `About ${counted(Math.round(seconds / 3600), 'hour')} left`
+  if (seconds >= 60) return `About ${counted(Math.round(seconds / 60), 'minute')} left`
+  return 'Less than a minute left'
+}

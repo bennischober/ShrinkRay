@@ -14,7 +14,7 @@ import { durationFromClock, isStageRow } from './format'
  * breaks that test first and these fixtures next. */
 
 /** The scenarios that answer a status code and no data. */
-const WITHOUT_DATA: readonly string[] = ['offline', 'locked']
+const WITHOUT_DATA: readonly string[] = ['offline', 'locked', 'lost']
 
 /** A page that opened the scenario: every request answers from it. */
 function open(name: string, request = client(name)): <T>(route: string) => T {
@@ -207,7 +207,10 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
   const library = snapshot.library!
   const runs = jobs.filter((job) => !isStageRow(job))
   const stageRows = jobs.filter(isStageRow)
-  const events = (page('/api/events').body ?? '')
+  // the scenario without live events answers the stream with an error; its
+  // workload is `overview`'s
+  const stream = name === 'overview-interrupted' ? client('overview') : page
+  const events = (stream('/api/events').body ?? '')
     .split('\n\n')
     .flatMap((frame) => (frame ? [JSON.parse(frame.slice('data: '.length))] : []))
   const details = new Map<string, MovieDetail>()
@@ -365,6 +368,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
                   ? `sample ${probe.sample}/${probe.samples} (CRF ${probe.crf})`
                   : `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
         encode: undefined,
+        verify: 'checking the encoded artifact',
       }
       expect(Object.keys(expected)).toContain(stage)
       expect(detail, stage).toEqual(expected[stage])

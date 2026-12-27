@@ -1261,8 +1261,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # the worker's liveness and, when it gave up, why (issue #649). Both
         # also read stopped with a null error before they start: at every
         # start they wait for the interrupted-swap recovery walk (issue #774),
-        # the window "starting" names (issue #773; the new dashboard shows it
-        # with issue #902)
+        # the window "starting" names (issue #773)
         "worker": "running" if alive and not fatal else "stopped",
         "worker_error": fatal,
         # true while the boot's recovery walk holds the worker and the
