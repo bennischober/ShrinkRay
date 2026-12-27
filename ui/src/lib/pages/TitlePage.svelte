@@ -148,11 +148,9 @@
   /** A new failure of the file gets a new id (`FileFailure`). */
   const openId = $derived(failures.find((f) => normPath(f.path) === normPath(path))?.id ?? null)
 
-  /** The library entry's latest encode and plan: it changes when an attempt
-   * ends without a failure, a skip included. */
-  const latestRecord = $derived(
-    [movie.encode?.encoded_at, movie.encode?.outcome, movie.plan?.created_at, movie.plan?.skipped_reason].join('|'),
-  )
+  /** The library entry's latest encode: it changes when an attempt ends
+   * without a failure, a skipped encode included. */
+  const latestRecord = $derived([movie.encode?.encoded_at, movie.encode?.outcome].join('|'))
 
   $effect(() => {
     // again when the file's open failure or latest record changes: the
