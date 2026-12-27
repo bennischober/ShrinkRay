@@ -157,23 +157,36 @@ _RECLAIMED_COLUMN = """
 """
 
 
+# whether plan `p` no longer describes file `f`: the scanned mtime (by more than
+# /api/movie's 1.0 s) or size is not the one it was probed on, or a conversion in
+# place was recorded since the last scan and the row still has the original's size
+# (the read of the new file after a swap is pending or failed, issue #780). A
+# restored original is scanned after that record and keeps its plan
+_PLAN_STALE = """
+    (ABS(p.input_mtime - f.mtime) > 1.0 OR p.input_size != f.size OR EXISTS(
+        SELECT 1 FROM encodes w
+        WHERE w.id = (SELECT MAX(id) FROM encodes WHERE file_id = f.id)
+          AND w.outcome = 'applied' AND w.output_file = f.path
+          AND w.output_size != f.size AND w.encoded_at >= f.scanned_at))
+"""
+
 # the stored plan's columns of a library row, read through _LIBRARY_FROM's join
-_PLAN_COLUMNS = """
+_PLAN_COLUMNS = f"""
                     p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                     p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
                     p.created_at AS plan_created, p.target_vmaf AS plan_target,
                     p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
-                    p.input_mtime AS plan_mtime, p.input_size AS plan_input_size
+                    p.input_mtime AS plan_mtime, {_PLAN_STALE} AS plan_stale
 """
 
 # what moves a library ETag for the plans, beside the files' own facts: a new
-# row (ids are never reused), and a file that left or returned to the state its
-# plan was probed on (`_library_plan`'s staleness)
-_PLAN_FINGERPRINT_QUERY = """
+# row (ids are never reused), and a plan that became or stopped being stale
+# (S608: the one value interpolated is the constant above)
+_PLAN_FINGERPRINT_QUERY = f"""
     SELECT COALESCE((SELECT MAX(id) FROM plans), 0),
            COALESCE((SELECT GROUP_CONCAT(p.id) FROM plans p JOIN files f ON f.id = p.file_id
-                     WHERE ABS(p.input_mtime - f.mtime) > 1.0 OR p.input_size != f.size), '')
-"""
+                     WHERE {_PLAN_STALE}), '')
+"""  # noqa: S608
 
 # the output format is never a source (issue #650)
 _AV1_PLAN_REASON = "already AV1 (the output format)"
@@ -185,15 +198,12 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
     Reads the database only: no stat, unlike `/api/movie`.
 
     Args:
-        row (sqlite3.Row): A row with `_PLAN_COLUMNS` and the file's codec,
-            mtime and size.
+        row (sqlite3.Row): A row with `_PLAN_COLUMNS` and the file's codec.
 
     Returns:
         dict | None: The plan, or None when the title has no plan row.
     """
-    # input_mtime is NOT NULL on every plan row, so it is the existence test.
-    # A plan is stale once the scanned file is not the one it was probed on: the
-    # 1.0 s mtime tolerance and the size /api/movie applies to the file itself
+    # input_mtime is NOT NULL on every plan row, so it is the existence test
     if row["plan_mtime"] is None:
         return None
     if row["codec"] == "av1" and row["plan_reason"] is None:
@@ -219,9 +229,7 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
         "encoder": row["plan_encoder"],
         "encoder_preset": row["plan_preset"],
         "target_vmaf": row["plan_target"],
-        "stale": (
-            abs(row["plan_mtime"] - row["mtime"]) > 1.0 or row["plan_input_size"] != row["size"]
-        ),
+        "stale": bool(row["plan_stale"]),
     }
 
 
@@ -1602,7 +1610,7 @@ def snapshot(
                 for r in c.execute(
                     f"""
                     SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                           f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
+                           f.size, f.hdr, f.missing_scans, f.missing_since,
                            e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                            e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                            e.encode_seconds,

@@ -74,8 +74,10 @@ export interface LibraryStatusContext {
  *    this title, when it failed — the trail is newest-first, so a newer
  *    success or skip supersedes an older failure (a failed-then-encoded
  *    title reads its real state, issue #752 round 1);
- * 6. a stored plan that is not stale — a stale plan's prediction no longer
- *    holds (the file's mtime moved), so it reads as undecided;
+ * 6. a stored plan that is not stale, unless the encode record says more
+ *    about the file (`recordStands`) — a stale plan's prediction no longer
+ *    holds (the file's mtime or size moved, or a conversion replaced it
+ *    since the last scan);
  * 7. the encode record itself (a skip, or an applied encode);
  * 8. nothing — "Not yet decided".
  */

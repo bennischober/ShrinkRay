@@ -384,7 +384,7 @@ Apart from All, every film belongs to exactly one filter, the first that fits:
 
 1. **Errors**: an open failure (also "Conversion not used" and "Film’s place is empty") or `missing`, even while the film is being tried again. This is the number on the badge; the error count in the state sentence adds the failed runs.
 2. **Waiting**: the film is running.
-3. **Made smaller**, **Left alone**: `encode.outcome` `applied`, `skipped`.
+3. **Made smaller**, **Left alone**: `encode.outcome` `applied`, `skipped`; **Left alone** also a `plan.skipped_reason` that is not `stale`. Where a film has a record and a plan, see below which counts.
 4. **Waiting**: everything else. That includes `discarded` without an open failure (a conversion started by hand records none), because ShrinkRay takes such a film again.
 
 "Done", here and on the Overview, is every film that is not under Waiting.
@@ -395,7 +395,7 @@ The order without a search is: running, errors, then newest result first, then w
 |---|---|---|---|
 | Being converted, 7% done | running, `encode` | `event` | sent |
 | Being tested | running, before that | `event` | sent |
-| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: right after a swap `encode` is empty and `size` is still the old one until the watcher has seen the new file, which during a pause or outside the time window takes until that ends. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
+| Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: a swap reads the new file at once; until then, or if that read fails, `encode` is empty and `size` is still the old one, after a failed read until the watcher has seen the new file. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
 | Left alone. *Reason.* | `encode.outcome` `skipped`; a test run without a conversion leaves only a plan | `library[].encode.outcome_reason`; `library[].plan.skipped_reason`, not when `stale` | sent |
 | Waiting to be tested | none of the others | | computed |
 | Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** ([#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
@@ -408,7 +408,9 @@ The order without a search is: running, errors, then newest result first, then w
 | Replacing did not finish (not drawn) | an open failure with `path_empty` and `empty_now` `false` | `failures.newest[]`: `path_empty`, `empty_now` | partly: as "Conversion failed" |
 | File missing | `missing` | `library[].missing` | sent |
 
-When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure with `path_empty`, whatever its `empty_now`; file missing; still being copied; any other open failure, worded by its `kind` (`after_replace`, `not_used`, `no_space`, `folder_unusable`; every other one, also an empty `kind`, as failed); the newest `encode.outcome`; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+When several lines fit, the first of these wins, in the list and on the film's page: being converted or tested; the open failure with `path_empty`, whatever its `empty_now`; file missing; still being copied; any other open failure, worded by its `kind` (`after_replace`, `not_used`, `no_space`, `folder_unusable`; every other one, also an empty `kind`, as failed); the newest `encode.outcome` or the plan; waiting to be tested. An empty place comes before "File missing" because a scan sets `missing` for it as well, and "moved, renamed or deleted outside ShrinkRay" would then be untrue. An open failure comes before the outcome because it can be newer: a conversion that fails writes no outcome, so an old `discarded` or `skipped` stays in the list.
+
+Between `encode` and a `plan` that is not `stale`, as `recordStands` in `ui/src/lib/libraryStatus.ts` decides it: a `discarded` record counts. An `applied` record counts while `size` is its `input_size` or `output_size`. A `skipped` record counts when it is as new as the plan (`encoded_at` against `created_at`), names the plan's `skipped_reason`, or is `output not smaller` at the plan's `crf`. Otherwise the plan counts: with a `skipped_reason` the film is Left alone, without one it is waiting to be tested. Without a record the plan counts in the same way.
 
 The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do."
 

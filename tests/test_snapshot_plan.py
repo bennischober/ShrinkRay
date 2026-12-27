@@ -16,7 +16,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
-from shrinkray import db
+from shrinkray import db, service
 from shrinkray.engine.plan import QualityResult
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
@@ -149,6 +149,33 @@ class TestTheSnapshotsPlan(unittest.TestCase):
                 again = self.client.get("/api/library", headers={"If-None-Match": library_etag})
                 self.assertEqual(again.status_code, 200)
                 self.assertTrue(again.json()[0]["plan"]["stale"])
+
+    def test_a_swap_whose_new_file_could_not_be_read_outruns_the_plan(self) -> None:
+        movie = self._movie("a.mkv")
+        self._plan(movie)
+        output = Path(self.tmp.name) / "out.mkv"
+        output.write_bytes(b"y" * 4)
+        encode_id = service.save_encode(
+            self.connection, movie, "VMAF>96", "svt_av1", 16, 4, output_file=str(movie)
+        )
+        etag = self._snapshot()["library_etag"]
+
+        with patch.object(service, "process_movie", return_value=(None, "unreadable")):
+            swap = service.swap_encode_into_place(self.connection, movie, output, encode_id)
+
+        self.assertTrue(swap.replaced, swap.reason)
+        # the row still describes the original, so neither the record nor the
+        # plan's prediction may be read as the file's state
+        row = self._snapshot()["library"][0]
+        self.assertEqual((row["size"], row["encode"]), (16, None))
+        self.assertTrue(row["plan"]["stale"])
+        self.assertTrue(self.client.get("/api/library").json()[0]["plan"]["stale"])
+
+        # the original is back and was scanned after that conversion
+        self.connection.execute("UPDATE encodes SET encoded_at = '2000-01-01 00:00:00'")
+        self.connection.commit()
+        rows = self._snapshot(etag)["library"]
+        self.assertFalse(rows[0]["plan"]["stale"])
 
     def test_an_av1_file_never_has_a_predicted_saving(self) -> None:
         movie = self._movie("a.mkv")
