@@ -273,7 +273,7 @@ While `event.probe.sample` is empty (while the black bars are measured and the p
 
 #### Errors
 
-"Errors (2)", then per error the warning sign, a title, and three labelled answers; the button "Show details" opens the film. A failed run comes first. A film has one error entry, also when it has both a failure and `missing`; the order of the status lines under "Films" decides which.
+"Errors (2)", then per error the warning sign, a title, and three labelled answers; the button "Show details" opens the film. Until a film has its page ([#903](https://github.com/bennischober/ShrinkRay/issues/903)), every failure's block also holds the server's text under Technical details, because the actions below point to it. A failed run comes first. A film has one error entry, also when it has both a failure and `missing`; the order of the status lines under "Films" decides which.
 
 | Error | Title | Error | File status | Action | Source | State |
 |---|---|---|---|---|---|---|
@@ -349,7 +349,7 @@ Only the newest 100 failures come with a path ([#952](https://github.com/bennisc
 
 Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`, sent as `status.output_folder`) nothing is replaced and this story is wrong, and the section is left out then.
 
-While the list of originals is not loaded, or one of these films’ originals could not be checked (`present` empty), the bar "On your disk today" and its sentence are left out, and the page says why: "Loading the list of originals.", "The list of originals could not be loaded." or "ShrinkRay could not check every original, so what is on your disk today is not shown."
+While the list of originals is not loaded, or one of these films’ originals could not be checked (`present` empty), the bar "On your disk today" and its sentence are left out, and the page says why: "Loading the list of originals.", "The list of originals could not be loaded." or "ShrinkRay could not check every original, so what is on your disk today is not shown." The operator deletes originals outside the dashboard, so the Overview also loads the list again when the page is looked at again, every five minutes while it is open, and when `status.space_wait_free_bytes` changes.
 
 #### How far the collection is
 
@@ -365,7 +365,7 @@ While the list of originals is not loaded, or one of these films’ originals co
 
 | Shown | Source | State |
 |---|---|---|
-| Now: Testing the first film | the state | computed |
+| Now: Testing the first film; "a film" in place of "the first film" once one has failed | the state, `status.run.done`, the errors | computed |
 | 27 GB now, estimated 10 GB. How much the whole collection can shrink is still unknown. | `library[].size`, `event.chosen.predicted_bytes` | sent, but only once the film's test has ended; the block is left out before that |
 
 #### The three lists

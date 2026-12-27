@@ -59,7 +59,7 @@ export function serverTime(text: string | null | undefined): number | null {
   return Number.isNaN(at) ? null : at
 }
 
-/** "today, 09:20" as "today at 09:20", a date as "25 Dec, 09:20". */
+/** "today, 09:20", "25 Dec, 09:20". */
 export function clockTime(at: number, now = Date.now()): string {
   const { day, time } = dayAndTime(at, now)
   return `${day}, ${time}`

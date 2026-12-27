@@ -23,15 +23,32 @@
 
   const PHASES = { testing: 'Testing', converting: 'Converting', finishing: 'Finishing' }
 
-  const current = $derived(data.trouble === null)
+  /** how often the originals are asked for again while the page is open */
+  const ORIGINALS_MS = 300_000
 
-  // on opening, on contact, after a reconnect and after a new conversion
+  const current = $derived(data.trouble === null)
+  /** changes while a full disk is being freed; derived, so that only a new
+   * figure loads again and not every poll */
+  const spaceWait = $derived(data.status?.space_wait_free_bytes ?? null)
+
+  // on opening, on contact, after a reconnect, after a new conversion and
+  // when the free space of a full disk changes
   $effect(() => {
     if (!current) return
     void data.reconnects
     void data.conversions
+    void spaceWait
     untrack(() => void originals.load())
   })
+  // the operator deletes originals outside the page, which nothing reports
+  $effect(() => {
+    if (!current) return
+    const timer = setInterval(() => originals.retry(), ORIGINALS_MS)
+    return () => clearInterval(timer)
+  })
+  function lookedAtAgain() {
+    if (current && !document.hidden) void originals.load()
+  }
   $effect(() => {
     if (!current || !originals.failed) return
     const timer = setInterval(() => originals.retry(), POLL_IDLE)
@@ -124,6 +141,8 @@
   const reason = $derived(kind === 'not-working' ? status?.worker_error : null)
   const space = $derived(kind === 'disk' ? freeSpaceExtras(originals.list) : null)
 </script>
+
+<svelte:document onvisibilitychange={lookedAtAgain} />
 
 {#snippet hint()}
   <p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>
@@ -273,7 +292,8 @@
         {#if at.work}
           <dl class="steps">
             <dt>Now</dt>
-            <dd>{at.work.phase === 'testing' ? 'Testing' : 'Converting'} the first film</dd>
+            <!-- a film that failed had its turn without ending the first day -->
+            <dd>{at.work.phase === 'testing' ? 'Testing' : 'Converting'} {status!.run?.done || data.errorPaths.size ? 'a film' : 'the first film'}</dd>
           </dl>
         {/if}
       </section>

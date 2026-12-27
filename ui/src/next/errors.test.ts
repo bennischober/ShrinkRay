@@ -105,6 +105,6 @@ describe('errors', () => {
 
   it('keeps the text where there is no film page', () => {
     expect(list([failure()], { library: [] }).entries[0]).toMatchObject({ path: null, details: 'raw text' })
-    expect(list([failure()]).entries[0]).toMatchObject({ path, details: null })
+    expect(list([failure()]).entries[0]).toMatchObject({ path, details: 'raw text' })
   })
 })

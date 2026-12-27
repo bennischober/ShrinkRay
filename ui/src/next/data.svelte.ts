@@ -1,6 +1,7 @@
 /** The new dashboard's share of the data layer: it polls `api.snapshot` at the
  * cadences of `connection.ts` and holds the event stream of
- * `progress.svelte.ts` open. It adds no request of its own. */
+ * `progress.svelte.ts` open. Its one request beside them is `/api/config`: on
+ * start, after unlocking and every `CONFIG_MS`. */
 import {
   api,
   failedRuns,

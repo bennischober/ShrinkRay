@@ -76,6 +76,12 @@ describe('the Overview', () => {
   const heading = () => clean(document.querySelector('h1')!.textContent!)
   const sections = () => [...document.querySelectorAll('main h2')].map((h) => clean(h.textContent!))
   const commands = () => [...document.querySelectorAll('.command code')].map((c) => c.textContent)
+  /** the page without what is folded away under Technical details */
+  const unfolded = () => {
+    const copy = document.querySelector('main')!.cloneNode(true) as Element
+    for (const details of copy.querySelectorAll('details')) details.remove()
+    return clean(copy.textContent!)
+  }
 
   it('shows a conversion with what it has gained, what comes next and what finished', async () => {
     await open('overview')
@@ -111,9 +117,48 @@ describe('the Overview', () => {
     expect(sections()[0]).toMatch(/^Errors \(\d+\)$/)
     const first = document.querySelector('article')!
     expect([...first.querySelectorAll('dt')].map((dt) => dt.textContent)).toEqual(['Error', 'File status', 'Action'])
-    // the server's text stands under Technical details or on the film's page
-    expect(main()).not.toContain('HandBrake has exited')
-    expect(main()).not.toContain('database is locked')
+    // the server's text stands under Technical details only
+    expect(unfolded()).not.toContain('HandBrake has exited')
+    expect(unfolded()).not.toContain('database is locked')
+    // the film's page cannot show it before issue #903
+    expect(first.querySelector('details p')!.textContent).not.toBe('')
+    expect(first.querySelector('a.button')!.textContent).toBe('Show details')
+  })
+
+  it.each([
+    ['a test failed in this run', (s: Snapshot) => (s.status.run!.done = 1), 'Testing a film'],
+    ['nothing has ended yet', () => {}, 'Testing the first film'],
+  ])('names the film of the first day where %s', async (_, change, words) => {
+    await open('overview-first-day', change)
+    expect(document.querySelector('.steps dd')!.textContent).toBe(words)
+  })
+
+  it('loads the originals again when the page is looked at again', async () => {
+    await open('overview')
+    const calls = vi.mocked(api.retained).mock.calls.length
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(api.retained).toHaveBeenCalledTimes(calls + 1)
+  })
+
+  it('loads the originals again from time to time', async () => {
+    await open('overview')
+    const calls = vi.mocked(api.retained).mock.calls.length
+    await settle(300_000)
+    expect(vi.mocked(api.retained).mock.calls.length).toBeGreaterThan(calls)
+  })
+
+  it('loads the originals again when the free space of a full disk changes', async () => {
+    let free: number | null = null
+    await open('overview-disk-full', (s) => {
+      if (free !== null) s.status.space_wait_free_bytes = free
+    })
+    const calls = vi.mocked(api.retained).mock.calls.length
+    await settle(30_000)
+    expect(api.retained).toHaveBeenCalledTimes(calls)
+    free = 900_000_000
+    await settle(30_000)
+    expect(api.retained).toHaveBeenCalledTimes(calls + 1)
   })
 
   it('shows the test, its pieces and the limit', async () => {

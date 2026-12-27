@@ -19,7 +19,7 @@ export interface ErrorEntry {
   extras: Extra[]
   /** the film "Show details" opens; null where there is no film page */
   path: string | null
-  /** the server's text, shown here where no film page can */
+  /** the server's text, under Technical details */
   details: string | null
 }
 
@@ -303,8 +303,9 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     // one entry per film; an empty place was emptied by ShrinkRay, so it comes
     // before "File missing"
     const entry = movie?.missing && !failure.path_empty ? missingEntry(movie, input) : filmEntry(failure, input)
-    // without a row there is no film page: the text stays here
-    entries.push(movie ? { ...entry, details: null } : { ...entry, path: null })
+    // the text stays here until the film's page can show it (issue #903);
+    // without a row there is no film page at all
+    entries.push(movie ? entry : { ...entry, path: null })
   }
   const unlisted = input.failures.ids.length - input.failures.newest.length
   let gone = 0

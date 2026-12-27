@@ -56,7 +56,7 @@
             <p>{entry.details}</p>
           </details>
         {/if}
-        {#if entry.path !== null && entry.details === null}
+        {#if entry.path !== null}
           <a class="button" href={filmHref(entry.path)} data-key={entry.path} aria-label="Show details: {entry.title}">Show details</a>
         {/if}
       </ErrorBlock>
