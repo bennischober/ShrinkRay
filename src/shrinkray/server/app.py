@@ -1197,7 +1197,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # true while the boot's recovery walk holds the worker and the
         # watcher back; false once both have had their first start
         "starting": starting,
-        "database": str(s.db_file),
+        "database": servable(str(s.db_file)),
         "roots": servable([str(root) for root in _allowed_roots]),
         "rss_mib": round(rss, 1) if rss is not None else None,
         # the last real encodes by RECENCY, for the queue outlook's rough
@@ -1467,7 +1467,7 @@ def snapshot(
             "worker": "running" if alive and not fatal else "stopped",
             "worker_error": fatal,
             "starting": starting,
-            "database": str(s.db_file),
+            "database": servable(str(s.db_file)),
             "roots": servable([str(root) for root in _allowed_roots]),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
             # the last real encodes by recency, for the queue outlook (issue

@@ -70,6 +70,15 @@ class TestTheSetupFields(unittest.TestCase):
         for status in self.statuses(self.root / "metadata.db", output):
             self.assertEqual(status["output_folder"], f"{self.root}{os.sep}out\\udcff")
 
+    @unittest.skipIf(os.name == "nt", "a POSIX file name need not be UTF-8")
+    def test_a_data_folder_that_is_not_utf8_does_not_fail_the_status(self) -> None:
+        folder = self.root / os.fsdecode(b"data\xff")
+        folder.mkdir()
+        sent = f"{self.root}{os.sep}data\\udcff"
+        for status in self.statuses(folder / "metadata.db"):
+            self.assertEqual(status["data_folder"], sent)
+            self.assertEqual(status["database"], f"{sent}{os.sep}metadata.db")
+
 
 if __name__ == "__main__":
     unittest.main()
