@@ -1113,13 +1113,11 @@ class JobQueue:
         also returns a job the worker has already taken (`take_next` removed it
         from `_pending`) while the database still says `running` (issue #626).
         The boot backlog's dedupe reads it before the worker starts (issue
-        #774 round 11), so at boot no row is running yet; `/api/status` and
-        `/api/snapshot` read it while the worker runs (issue #799), so the
-        running rows count and the job in progress is never missed.
+        #774 round 11), so at boot no row is running yet.
 
         A resumed run holds the results from before the stop, an entry per
-        file. They are left out (`Job.result_omitted`): the dashboard gets
-        these rows with every poll, also when nothing has changed.
+        file. They are left out (`Job.result_omitted`): a caller that asks
+        what is pending needs none of them.
 
         Returns:
             list[Job]: The queued and running jobs in enqueue order.

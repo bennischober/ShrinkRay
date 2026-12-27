@@ -379,7 +379,7 @@ export interface RetainedFile {
  * finds files and counts each file once, and once more when it was replaced after its turn
  * began. The files still waiting after the one at work are `total - done - 1`. */
 export interface RunPosition {
-  /** the job at work, a `running` row of `Status.queue` */
+  /** the job at work, a `running` row of `Snapshot.jobs` */
   job_id: number
   /** files of the run finished before the one at work */
   done: number
@@ -387,7 +387,6 @@ export interface RunPosition {
 }
 
 export interface Status {
-  queue: Job[]
   /** null while no plan or encode job has a file at work: nothing runs, the
    * folder is scanned, or the job is still listing its files */
   run?: RunPosition | null
@@ -666,7 +665,9 @@ export interface FileFailures {
 
 export interface Snapshot {
   status: Status
-  /** null when unchanged since the last poll (client keeps its copy). */
+  /** every running and queued job, and the recent finished ones: the only
+   * place a poll lists the queue (issue #870). null when unchanged since the
+   * last poll (client keeps its copy). */
   jobs: Job[] | null
   /** null together with `jobs`. */
   failures: FileFailures | null

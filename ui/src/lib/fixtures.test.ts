@@ -65,7 +65,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     expect(fields(snapshot)).toEqual(serverShape.snapshot)
     expect(fields(snapshot.status)).toEqual(serverShape.status)
     expect(fields(snapshot.failures!)).toEqual(serverShape.failures)
-    expectFields([...jobs, ...snapshot.status.queue], [serverShape.job], 'job')
+    expectFields(jobs, [serverShape.job], 'job')
     expectFields(snapshot.failures!.newest, [serverShape.failure], 'failure')
     // no `plan` among them: the snapshot does not send it (issue #802)
     expectFields(library, [serverShape.library], 'library row')
@@ -147,11 +147,6 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
       expect(file.codec, path).not.toBe('av1')
       expect(file.encode?.outcome, path).not.toBe('applied')
     }
-  })
-
-  it('lists the same live jobs in the queue and in the history', () => {
-    const live = jobs.filter((job) => job.state === 'running' || job.state === 'queued')
-    expect(snapshot.status.queue.map((job) => job.id)).toEqual(live.map((job) => job.id).reverse())
   })
 
   it('has an applied encode only where the file is its output (issue #647)', () => {
@@ -575,8 +570,9 @@ describe('the fixture mock answers like the server (issue #767)', () => {
       const request = client('busy')
       const headers = { cookie: 'shrinkray-fixture=busy', accept: 'text/html,*/*;q=0.8' }
       const ranFor = () => {
-        const { status } = JSON.parse(request('/api/snapshot', headers).body!) as Snapshot
-        return Date.now() - time(status.queue[0].started_at!)
+        const { jobs } = JSON.parse(request('/api/snapshot', headers).body!) as Snapshot
+        const running = jobs!.find((job) => job.state === 'running')!
+        return Date.now() - time(running.started_at!)
       }
       const first = ranFor()
       vi.advanceTimersByTime(20 * 3600_000)

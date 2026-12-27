@@ -47,7 +47,6 @@ function job(overrides: Partial<Job> = {}): Job {
 }
 
 const status: Status = {
-  queue: [],
   watcher: 'running',
   database: '/data/metadata.db',
   roots: ['/m'],
@@ -111,6 +110,13 @@ describe('OverviewPage render (issue #239)', () => {
     // issue #134 and the button outlived them)
     expect(screen.queryByText('CANCEL')).toBeNull()
     expect(screen.queryByText('CANCELLING…')).toBeNull()
+  })
+
+  it('counts the waiting files from the job list (issue #870)', () => {
+    const waiting = [2, 3, 4].map((id) => job({ id, state: 'queued', payload: { paths: [`/m/${id}`] } }))
+    const { container } = renderOverview([job()], [movie()], [job(), ...waiting])
+    expect(container.querySelector('[data-queue-outlook]')!.textContent).toContain('3 files waiting')
+    expect(container.querySelector('.status-line')!.textContent).toContain('3 files waiting')
   })
 
   it('no encode-all ceremony affordance remains', () => {
