@@ -331,7 +331,12 @@ class TestIssueWorkflow(unittest.TestCase):
         result, calls = run(**agents)
         self.assert_parked(result, calls)
         self.assertNotIn("review #12 r5 correctness", labels_of(calls))
-        self.assertIn("create an issue", prompt_of(calls, "record #12 r4"))
+        record = prompt_of(calls, "record #12 r4")
+        self.assertIn("create an issue", record)
+        # A later run reads both lines: nothing is owed, and no commit is unseen.
+        self.assertNotIn("Repeated with a fresh subagent: Correctness", record)
+        self.assertIn("Does not count: Correctness", record)
+        self.assertIn(f"Reviewed commit: {SHA2}", record)
 
     def test_the_other_findings_of_an_unusable_short_check_are_answered(self) -> None:
         unusable = {"findings": [finding("nit")], "failure": "setup"}
@@ -441,9 +446,33 @@ class TestIssueWorkflow(unittest.TestCase):
         earlier = resumed(1, reviewed_head=SHA, owed=["security"])
         _, calls = run(**{"implement #12": earlier})
         self.assertIn("review #12 r2 security", labels_of(calls))
-        at_limit = resumed(3, reviewed_head=SHA2, owed=["security"])
-        result, calls = run(**{"implement #12": at_limit})
-        self.assertIn("security", self.assert_parked(result, calls).lower())
+
+    def test_a_second_run_at_the_limit_runs_the_short_check_with_the_owed_reviews(self) -> None:
+        earlier = resumed(3, reviewed_head=SHA2, owed=["data"])
+        result, calls = run(**{"implement #12": earlier})
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 4))
+        self.assertEqual(
+            [c for c in labels_of(calls) if c.startswith("review")],
+            reviews(4, ["correctness", "data"]),
+        )
+
+    def test_a_second_run_at_the_limit_with_nothing_unseen_parks_for_the_owed_review(
+        self,
+    ) -> None:
+        earlier = resumed(3, reviewed_head=SHA, owed=["security"])
+        result, calls = run(**{"implement #12": earlier})
+        self.assertIn("never counted: security", self.assert_parked(result, calls))
+        self.assertEqual(labels_of(calls), ["start #12", "implement #12", "park #12"])
+
+    def test_an_owed_user_review_of_a_second_run_still_has_to_try_the_app(self) -> None:
+        agents = {
+            "implement #12": resumed(3, reviewed_head=SHA2, owed=["user"]),
+            "select #12 r4": {"app_touched": True},
+            "review #12 r4 user": {"app_tried": False},
+        }
+        result, calls = run(**agents)
+        self.assert_parked(result, calls)
+        self.assertIn("AGENTS.md Part II (Trying a change)", prompt_of(calls, "review #12 r4 user"))
 
     def test_the_short_check_repeats_the_reviews_that_are_still_owed(self) -> None:
         untried = {f"review #12 r{n} user": {"app_tried": False} for n in (1, 2, 3)}

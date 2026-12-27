@@ -524,12 +524,12 @@ if (!alreadyPassed) {
   if (used < MAX_ROUNDS) {
     if (!await select(null)) return result(NO_SELECTION, NO_SELECTION, { pr })
     for (const key of owed) if (!due.has(key)) due.set(key, 'its report in an earlier run does not count and was not repeated')
-  } else if (owed.size) {
-    await parkPr(`The ${MAX_ROUNDS} rounds that count are used up and these reviews of an earlier run never counted: ${[...owed].join(', ')}.`, head, true)
-    return result(outcome, note, { pr })
   } else if (!shortDue()) {
-    await parkPr(`The pull request already has ${used} review rounds that count, the limit is ${MAX_ROUNDS}, and it has not passed. No new round is started.`, head, true)
+    await parkPr(`The pull request already has ${used} review rounds that count, the limit is ${MAX_ROUNDS}, and it has not passed. No new round is started.${owed.size ? ` These reviews of an earlier run never counted: ${[...owed].join(', ')}.` : ''}`, head, true)
     return result(outcome, note, { pr })
+  } else if (owed.has('user') && !await select(null)) {
+    // The short check takes the owed reviews along; only a selection says whether user has to try the app.
+    return result(NO_SELECTION, NO_SELECTION, { pr })
   }
 }
 
@@ -606,8 +606,15 @@ ${b.earlier && record.length ? `Earlier rounds of this run verbatim:\n${earlier}
     const reported = key => briefs.some(b => b.key === key) && !invalid.has(key)
     if (reported('user')) tryApp = false
     unchecked = unchecked.filter(f => !reported('correctness') && !reported(f.key))
-    if (invalid.size) entry.note = `Repeated with a fresh subagent: ${stillDue()}; findings on the right commit are answered all the same.`
     const serious = open.filter(blocks)
+    // A short check is the last look: what it finds that holds up the merge is not fixed any more.
+    // Also from a report that does not count: the clean repeat of a short check must not pass it.
+    const stop = short && serious.length > 0
+    // A later run reads both lines of the comment: a stopped round owes no repeat and leaves no commit unseen.
+    if (stop) reviewedHead = head
+    if (invalid.size) entry.note = stop
+      ? `Does not count: ${stillDue()}. The run stops, so nothing is repeated.`
+      : `Repeated with a fresh subagent: ${stillDue()}; findings on the right commit are answered all the same.`
     owed = invalid
 
     // What the round is, as its comment says and as a later run counts it. A round after which only
@@ -615,9 +622,6 @@ ${b.earlier && record.length ? `Earlier rounds of this run verbatim:\n${earlier}
     const repeatOnly = invalid.size > 0 && serious.every(f => invalid.has(f.key))
     const kind = resolvedFrom ? 'conflict check, not counted' : short ? 'short check, not counted' : repeatOnly ? 'not counted' : 'counted'
     const passes = !serious.length && !invalid.size
-    // A short check is the last look: what it finds that holds up the merge is not fixed any more.
-    // Also from a report that does not count: the clean repeat of a short check must not pass it.
-    const stop = short && serious.length > 0
     const recordOnly = !open.length || stop
     // Nobody answers a stopped round, so its deferred findings get their issue here.
     const unfiled = stop ? open.filter(f => DEFERRED.includes(f.class)) : []
