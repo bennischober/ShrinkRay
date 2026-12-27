@@ -177,6 +177,9 @@ class Job:
         result_omitted (bool): True when `result` was left out of the list the
             job comes from (`JobQueue.all_jobs`, `queued_jobs`);
             `JobQueue.get` has it.
+        version (int): Which content of its file a watcher job is for, counted
+            up when the file was replaced after a job for it began (issue #922;
+            in memory only).
     """
 
     kind: JobKind
@@ -189,6 +192,7 @@ class Job:
     started_at: str | None = None
     finished_at: str | None = None
     result_omitted: bool = False
+    version: int = 0
 
     def to_dict(self) -> dict:
         """Returns the job as a JSON-able dictionary (for the API/UI).
@@ -396,6 +400,19 @@ class JobQueue:
         # whose unwind is still running when a shutdown lands stays cancelled
         self._operator_cancelled: set[int] = set()
         self._wake = threading.Event()
+        # where the running run stands (issue #922): the job, its files
+        # finished and its files in all; None while nothing has a file
+        self._position: tuple[Job, int, int] | None = None
+        # the files of the watcher's one-file jobs ended since none of them was
+        # waiting: together with those still queued they are one run to the
+        # operator. (path, version), not a number: after a restart the new
+        # watcher queues the restored jobs' files again, while a replaced file
+        # is one more film
+        self._watched_done: set[tuple[str, int]] = set()
+        # per file of that run: the version and the (mtime, size) last queued
+        self._watched_files: dict[str, tuple[int, tuple[int, int] | None]] = {}
+        # set as a watcher job leaves the queue, so it is never seen in neither
+        self._watched_at_work: Job | None = None
         self._load_pending()
 
     def _conn_gate(self) -> "contextlib.AbstractContextManager[None]":
@@ -446,8 +463,7 @@ class JobQueue:
                     pending.append(job)
             if retired:
                 self._connection.commit()
-        with self._lock:
-            self._pending = pending
+        self._add_pending(pending, replace=True)
 
     def enqueue(self, job: Job) -> Job:
         """Adds a job to the queue and persists it.
@@ -465,10 +481,111 @@ class JobQueue:
             )
             self._connection.commit()
         job.id = int(cursor.lastrowid or 0)
-        with self._lock:
-            self._pending.append(job)
+        self._add_pending([job])
         self._wake.set()
         return job
+
+    def _add_pending(self, added: list[Job], *, replace: bool = False) -> None:
+        """Appends queued jobs; a watcher job gets its file's version.
+
+        Args:
+            added (list[Job]): The jobs, in queue order.
+            replace (bool): True when they are the whole queue, read anew.
+        """
+        found: list[tuple[Job, list[tuple[str, tuple[int, int] | None]]]] = []
+        for job in added:
+            contents: list[tuple[str, tuple[int, int] | None]] = []
+            for path in payload_paths(job.payload) if "watcher" in job.payload else []:
+                try:
+                    stat = path.stat()
+                    contents.append((str(path), (stat.st_mtime_ns, stat.st_size)))
+                except OSError:
+                    contents.append((str(path), None))
+            found.append((job, contents))
+        with self._lock:
+            if replace:
+                self._pending = []
+            for job, contents in found:
+                for name, content in contents:
+                    job.version, queued = self._watched_files.get(name, (0, content))
+                    # one only waiting takes the new content along: it is no more
+                    begun = set(self._watched_done)
+                    if self._watched_at_work is not None:
+                        begun |= self._watched_units(self._watched_at_work)
+                    if content != queued and (name, job.version) in begun:
+                        job.version += 1
+                        # the file's other queued jobs are for the new content too
+                        for other in self._pending:
+                            before = (name, job.version - 1)
+                            if "watcher" in other.payload and before in self._watched_units(other):
+                                other.version = job.version
+                    self._watched_files[name] = (job.version, content)
+                self._pending.append(job)
+
+    def at_file(self, job: Job, done: int, total: int) -> None:
+        """Notes which file of its list the running folder job has reached.
+
+        Args:
+            job (Job): The running job.
+            done (int): Files the job has finished.
+            total (int): Files in the job.
+        """
+        with self._lock:
+            self._position = (job, done, total)
+
+    def run_position(self) -> dict[str, int] | None:
+        """Returns where the running run stands, counted in files.
+
+        The watcher queues one job per file (issue #231), so its jobs are
+        counted together: the files of those that ended since none was
+        waiting, the one at work and those still queued, each file once, and
+        once more when it was replaced after a job for it began.
+        Cancelling the last waiting one with none at work ends the run too.
+
+        Returns:
+            dict[str, int] | None: ``job_id``, ``done`` and ``total``, or None
+                while no job has a file at work.
+        """
+        with self._lock:
+            if self._position is None:
+                return None
+            job, done, total = self._position
+            if "watcher" in job.payload:
+                # an unchanged file queued again, while it runs or after, is not one more
+                at_work = self._watched_units(job)
+                ended = self._watched_done - at_work
+                waiting = self._watched_waiting() - ended - at_work
+                done, total = len(ended), len(ended) + 1 + len(waiting)
+        return {"job_id": job.id or 0, "done": done, "total": total}
+
+    def end_run(self, job: Job) -> None:
+        """Forgets the ended job's position; a watcher job counts into its run.
+
+        Args:
+            job (Job): The job that ended.
+        """
+        with self._lock:
+            self._position = None
+            if "watcher" in job.payload:
+                self._watched_at_work = None
+                if self._watched_waiting():
+                    self._watched_done.update(self._watched_units(job))
+                else:
+                    self._watched_done.clear()
+                    self._watched_files.clear()
+
+    def _watched_units(self, job: Job) -> set[tuple[str, int]]:
+        """The (path, version) a watcher job counts as."""
+        return {(str(path), job.version) for path in payload_paths(job.payload)}
+
+    def _watched_waiting(self) -> set[tuple[str, int]]:
+        """What the queued watcher jobs count as (the caller holds _lock)."""
+        return {
+            unit
+            for job in self._pending
+            if job.state is JobState.QUEUED and "watcher" in job.payload
+            for unit in self._watched_units(job)
+        }
 
     def stage(self, kind: JobKind, payload: dict) -> Job:
         """Records one per-file stage row a running folder job executes.
@@ -568,6 +685,8 @@ class JobQueue:
                 raise
         with self._lock:
             self._pending.remove(job)
+            if "watcher" in job.payload:
+                self._watched_at_work = job
         return job
 
     def report_progress(self, job: Job, progress: dict) -> None:
@@ -908,6 +1027,12 @@ class JobQueue:
                 with self._lock:
                     if cancelled in self._pending:
                         self._pending.remove(cancelled)
+                    # the last watcher job gone without one at work ends the run
+                    if self._watched_at_work is None and not any(
+                        "watcher" in job.payload for job in self._pending
+                    ):
+                        self._watched_done.clear()
+                        self._watched_files.clear()
         if cancelled is not None:
             return True
         if event is not None:
@@ -1241,11 +1366,30 @@ def _db_file_of(connection: sqlite3.Connection) -> Path:
     return Path(row[2]) if row and row[2] else Path("metadata.db")
 
 
+def _run_counts(queue: "JobQueue | None", done: int, total: int) -> tuple[int, int]:
+    """The run's position for a progress event: the queue's, else the job's.
+
+    Args:
+        queue (JobQueue | None): The queue, or None for a direct executor call.
+        done (int): Files the job has finished.
+        total (int): Files in the job.
+
+    Returns:
+        tuple[int, int]: Files finished and files in the run.
+    """
+    position = queue.run_position() if queue is not None else None
+    if position is None:
+        return done, total
+    return position["done"], position["total"]
+
+
 def _hold_while_paused(
     connection: sqlite3.Connection,
     cancel: threading.Event,
     progress: ProgressCallback | None,
     movie: Path,
+    done: int,
+    total: int,
 ) -> None:
     """Holds a plan or encode job before its next movie while paused.
 
@@ -1258,6 +1402,8 @@ def _hold_while_paused(
         cancel (threading.Event): A cancel ends the wait.
         progress (ProgressCallback | None): Told why the job waits.
         movie (Path): The movie that waits.
+        done (int): Files of the run finished before it.
+        total (int): Files in the run.
     """
     from shrinkray.engine.pause import wait_while_paused
 
@@ -1267,6 +1413,7 @@ def _hold_while_paused(
                 progress_event(
                     "paused",
                     file=file_state(movie.name, str(movie), "paused"),
+                    run={"done": done, "total": total},
                     detail=reason,
                 )
             )
@@ -1471,7 +1618,9 @@ def execute_plan(
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
-        _hold_while_paused(connection, cancel, progress, movie)
+        if queue is not None:
+            queue.at_file(job, index, total)
+        _hold_while_paused(connection, cancel, progress, movie, index, total)
         if cancel.is_set():
             plans.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2088,7 +2237,13 @@ def _encode_measured(
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
-        _hold_while_paused(connection, cancel, progress, movie)
+        # before any way out of this file: a skipped file moves the run too.
+        # A watcher job counts its run over the queue, so it is read per event
+        done, of = index, total
+        if queue is not None:
+            queue.at_file(job, index, total)
+            done, of = _run_counts(queue, index, total)
+        _hold_while_paused(connection, cancel, progress, movie, done, of)
         if cancel.is_set():
             outcomes.append({"movie": movie.name, "state": "cancelled"})
             continue
@@ -2170,7 +2325,7 @@ def _encode_measured(
             done: int = index,
             total_files: int = total,
         ) -> None:
-            event = with_run(data, done, total_files)
+            event = with_run(data, *_run_counts(queue, done, total_files))
             row = row_ref[0]
             if row is not None and row.id is not None:
                 event["stage_job_id"] = row.id
@@ -2563,11 +2718,12 @@ def _encode_measured(
             db.record_failure(connection, source, reason, encode_failed=True)
         at_work.move_to(None)
         if progress:
+            done, of = _run_counts(queue, index, total)
             progress(
                 progress_event(
                     "encode",
                     file=file_state(movie.name, str(movie), "encode"),
-                    run={"done": index + 1, "total": total},
+                    run={"done": done + 1, "total": of},
                     detail=f"{movie.name}: {entry['state']}",
                 )
             )
@@ -3002,6 +3158,7 @@ class JobWorker:
                 self._end(partial(self.queue.finish, job, result))
         finally:
             self._running_cancel = None
+            self.queue.end_run(job)
             self.queue.unregister_cancel_event(job.id)
             # one end line per job, whatever the outcome (issue #471): the
             # duration is measured, never subtracted from console stamps; the

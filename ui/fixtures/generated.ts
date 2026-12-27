@@ -454,8 +454,8 @@ function encodeProgress(percent: number, length: string): Record<string, number>
   }
 }
 
-/** The running file's progress events so far: of a probe only its result, of the
- * encode only the newest. */
+/** The running file's progress events so far, as the server sends them (merged):
+ * of a probe each piece at work and its result, of the encode only the newest. */
 function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePlan): unknown[] {
   const steps = ['decision', 'bars', 'samples', 'crf-search', 'encode']
   const stageRows: Record<string, number> = { decision: 1, encode: 3 }
@@ -512,17 +512,25 @@ function progressEvents(jobId: number, file: Movie, total: number, plan: MoviePl
         detail: `extracting sample ${i + 1}/${sampleCount}`,
       }),
     ),
-    ...probes.map((probe) =>
+    ...probes.flatMap((probe) => [
+      ...Array.from({ length: sampleCount }, (_, i) =>
+        event('crf-search', {
+          target_vmaf: 96,
+          probe: { ...probe, vmaf: null, passed: null, sample: i + 1, samples: sampleCount },
+          detail: `sample ${i + 1}/${sampleCount} (CRF ${probe.crf})`,
+        }),
+      ),
+      // the result keeps the last piece: the server merges `probe` key by key
       event('crf-search', {
         target_vmaf: 96,
-        probe,
+        probe: { ...probe, sample: sampleCount, samples: sampleCount },
         detail: `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
       }),
-    ),
+    ]),
     // the last probe again, now with the count, beside the decision
     event('crf-search', {
       target_vmaf: 96,
-      probe: { ...probes.at(-1), count: probes.length },
+      probe: { ...probes.at(-1), count: probes.length, sample: sampleCount, samples: sampleCount },
       chosen,
       source: 'measured',
       measured_at: null,
@@ -590,6 +598,9 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
   return {
     status: {
       queue: live.filter((j) => j.state === 'queued' || j.state === 'running'),
+      // the folder job's first title is the one at work
+      run: { job_id: folderId, done: 0, total: files.filter((f) => f.category === 'Filme').length },
+      first_scan_done: true,
       watcher: 'running',
       watcher_error: null,
       worker: 'running',

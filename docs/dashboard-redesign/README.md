@@ -38,7 +38,10 @@ The mockup was drawn before the code was checked against it. These points were f
 | "Converting it now could spoil the picture" (HDR) | "ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone." | That is the reason in `docs/encode-decision.md`, gate 1. |
 | "It is too short. There is too little to gain from a few minutes of video", for a film of five minutes | "It is shorter than a minute and a half." | `MIN_ENCODE_SECONDS` is 90. |
 | "testing a film takes half an hour to two hours, converting it one hour to most of a day", "By tomorrow: probably the first smaller film" | Left out. | No measurement supports them (invariant 12). |
+| A time left for the test ("Less than an hour left") | Left out. | A test tries one setting after another until it finds the right one. How many it will need is not known before it ends. |
+| A time left for the whole library ("Roughly 10 months left", "About 7 weeks: Every film looked at") | Left out. | How many of the waiting films will be converted or left alone is not known, a film takes seconds or most of a day accordingly, and pauses and the time window count into any past pace. |
 | The restore command puts paths in double quotes | Single quotes, with `'` written as `'\''` | A name with `$`, a backtick or `"` would otherwise run or break in the operator's shell. |
+| "No films found" / "The folder /media is empty" (`NoFilmsPhone`) | "No films listed" / "It looked through /media and has no film in its list." | The server only knows its list. A film the watcher skips is not in it ([#936](https://github.com/bennischober/ShrinkRay/issues/936)), and a watcher that did not start has not looked. |
 | "Each one belongs to a film that already has a smaller version" (Originals) | "ShrinkRay kept each one when it put a smaller version in its place", and a group of its own for originals that may be the only copy | Somebody can delete or move the smaller version afterwards. The original is then the last copy, and the page must not advise deleting it. |
 | The hint about another container name stands only on Settings | On every page that shows a command, once, under the first one | `docs/docker.md` names the container `shrinkray`, the README `shrinkray-app`, and Compose makes its own name. |
 
@@ -181,11 +184,11 @@ In this order: the state with the running film, a command if one helps, errors, 
 |---|---|---|---|---|---|
 | Converting | "Converting" (elsewhere "Converting, 7% done") | ok | running film | `event.stage` `encode` | sent |
 | Converting with errors | "Converting, 2 errors" / "Other films in the queue are not affected." (the second line is left out when one of the errors is a failed run) | ok | running film under the word "Converting", then errors | as above and the error count | partly ([#800](https://github.com/bennischober/ShrinkRay/issues/800)) |
-| First day | "Testing film 1 of 412" | ok | running film, "No results yet" | no film made smaller or left alone yet; `event.run` | partly: `run` counts the files of one job, and the watcher queues one job per file |
+| First day | "Testing film 1 of 412" | ok | running film, "No results yet" | no film made smaller or left alone yet; `status.run`: film `done` + 1 of `total` | sent. The watcher’s jobs, one per film, count as one run, which grows while it finds films. A run that a restart resumes counts from 1 again |
 | All done | "Idle, 412 of 412 done" / "Queue is empty. Last film finished 3 days ago." | ok | no running film, no "Up next" | no running or queued job, no film waiting; newest `library[].encode.encoded_at` | computed; counts need [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
 | Paused | "Paused since 25 Dec, 21:30" / "No films are converted until you resume." | mut | command | `status.paused_by` is `operator`; since when: `status.paused_since` | sent. Since when the flag file in the data folder was written; when that cannot be read the field is empty and the sentence is "Paused" |
 | No contact | "No connection to server" / "Current status unknown. Last contact today at 09:46." | err | command, "What to check"; on a phone "Last contact 09:46" beside the brand; no numbers, no lists | no answered poll for longer than `STALE_AFTER_MS` (22 s, `connection.ts`), or none at all when "First load" ends, and the last attempt got no answer. A poll is answered when it brought a snapshot. Without any answered poll the line is only "Current status unknown." and "Last contact" is left out. Not `deriveConnection`'s `stale`: that is also true while only the live events are interrupted | computed |
-| No films | "No films found" / "ShrinkRay is running. The folder /media is empty." After a failed run of the kind `scan` the second sentence is "ShrinkRay could not finish looking through /media." | err | errors, command, "What to check" | `library` is empty; `status.roots`; `failedRuns` | partly: an empty list also means that the first scan has not ended |
+| No films | "No films listed" / "ShrinkRay is running. It looked through /media and has no film in its list." While `status.first_scan_done` is false (only with a stopped watcher) the second sentence is "ShrinkRay has not finished looking through /media." After a failed run of the kind `scan` it is "ShrinkRay could not finish looking through /media." | err | errors, command, "What to check" | `library` is empty, and `status.first_scan_done` or `status.watcher` `stopped`; `status.roots`; `failedRuns` | sent. An empty list after the first scan does not mean an empty folder: a film the watcher skips (shorter than 90 s, or HandBrakeCLI not found) is not in the list, and no value says so ([#936](https://github.com/bennischober/ShrinkRay/issues/936)). A file that is still being copied is not in the list either ([#925](https://github.com/bennischober/ShrinkRay/issues/925)). A folder that cannot be read keeps `status.first_scan_done` false, so the page stays at "Scanning"; no value names the folder yet ([#935](https://github.com/bennischober/ShrinkRay/issues/935)) |
 | Disk almost full | "Stopped: disk almost full" / "0.6 GB left. New films wait until at least 1.1 GB is free. ShrinkRay then goes on by itself." | err | errors, then the action and the button of "Too little space" (see Errors) without the restart, also when no film has that error | `status.space_wait_free_bytes` has a number (the watcher waits for space) and no film is at work. No failure is recorded for it | sent: the free bytes on the disk the watcher checks (the first watched folder’s, or the output folder’s), as of its last look, at most a few minutes old. "By itself" is true for new films; the rest of a run that a full disk ended waits for a restart ([#910](https://github.com/bennischober/ShrinkRay/issues/910)) |
 
 The commands:
@@ -203,7 +206,7 @@ Under the first command of a page: "If your container has another name, use that
 
 **What to check**, server answers with an error: 1. "Did ShrinkRay just start? Wait a minute. This page tries again by itself." 2. "Do you open this page through a reverse proxy? Then the error can come from the proxy because ShrinkRay is not running." 3. "If it stays, look at what ShrinkRay reports, with the command on this page." The last two sentences are the same as with no contact.
 
-**What to check**, no films: 1. "Are your films really in /media? A different folder on the server may be connected under that name." 2. "Is the disk with your films switched on and connected?" 3. "Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films." Then: "ShrinkRay looks again every few minutes. Once it sees a film, this message disappears." (The watcher looks every 1 to 4 minutes.)
+**What to check**, no films: 1. "Are your films really in /media? A different folder on the server may be connected under that name." 2. "Is the disk with your films switched on and connected?" 3. "Can ShrinkRay read the folder? Look at it in a terminal on the server with the command on this page. It should list your films." Then: "ShrinkRay looks again every few minutes. Once a film is in its list, this message disappears." (The watcher looks every 1 to 4 minutes.) With `status.watcher` `stopped` these two sentences are left out: nothing looks.
 
 #### States the mockup does not draw
 
@@ -215,7 +218,7 @@ The server has these too, and [#902](https://github.com/bennischober/ShrinkRay/i
 | Server answers with an error | "The server answers with an error" / "Error 502. Current status unknown. Last contact today at 09:46." The rest of the page is as with "No contact", with its own command and "What to check". | err | as "No contact", but the last attempt did get an answer: a status other than 200 and 401, or a 200 that is not a snapshot (then "The answer could not be read." in place of "Error 502."). "Last contact" is left out when there was none |
 | Live events interrupted | the sentence of the state that applies, without a percent. Under the running film, in place of percent, bar, position and time left: "Live progress is interrupted. It comes back by itself." | as the state | polls are answered, but `eventsConnected()` is false (`progress.svelte.ts`). The note appears after 10 seconds, so that a page being opened does not flash it. What is running then comes from the poll, see "Which state is shown". That it comes back is true only if the page opens the stream again itself: after a status other than 200 the browser does not ([#811](https://github.com/bennischober/ShrinkRay/issues/811)) |
 | Starting | "Starting" / "ShrinkRay is checking for interrupted work. This can take a few minutes." | mut | `status.starting` ([#840](https://github.com/bennischober/ShrinkRay/issues/840)) |
-| Scanning | "Looking through your folder" | ok | `event.stage` `scan`, `event.run` |
+| Scanning | "Looking through your folder" | ok | `event.stage` `scan`, `event.run`; or `library` is empty, `status.first_scan_done` is false and the watcher is running and not held back (no pause, no closed time window, no wait for space) |
 | Preparing | "Preparing" (with errors "Preparing, 2 errors") / "ShrinkRay is checking which films are next." | ok | a job of the kind `plan` or `encode` is running and has named no stage yet. It first walks the folder, and an `encode` job also checks every film that is already converted (`resolve_movies`, `finished_movies`); it sends no event during that time, which grows with the library. The stage `paused` without `status.paused_by` counts the same: the pause has ended and the next film has not begun. The rest of the page is as with "Nothing running, films waiting"; before the first result it is as on the first day, without the running film |
 | Testing, later than the first day | "Testing" | ok | `event.stage` `decision`, `bars`, `samples` or `crf-search` |
 | Last checks | "Finishing" | ok | `event.stage` `verify` or `swap` |
@@ -240,10 +243,10 @@ Several conditions can be true at once: a film goes on being converted after the
 6. **A film is at work**, that is, a job is running and its stage is `decision`, `bars`, `samples`, `crf-search`, `encode`, `verify` or `swap`. With `status.paused_by` the sentence is "Pausing after this film". Otherwise the stage decides: "Converting" (with errors "Converting, 2 errors"), "Finishing", or "Testing" (on the first day "Testing film 1 of 412"). A closed time window changes nothing here: it holds back new jobs and never stops the running one.
 7. Paused by the operator. It comes before the time window, because the window's opening does not end it.
 8. Started by hand.
-9. Scanning. It comes before "No films", because the list is empty until the first scan has ended.
+9. Scanning. It comes before "No films", because an empty list says nothing until the first scan has ended (`status.first_scan_done`). While the watcher is held back it has not looked, so that the step of what holds it applies.
 10. Preparing. It comes before the time window for the same reason as a film at work: the job is already running.
 11. Disk almost full. It comes before "No films", because a film that arrives now is not in the list yet. It never meets a pause or a closed window: the server sends `status.space_wait_free_bytes` as empty during both.
-12. No films.
+12. No films, only once `status.first_scan_done` is true or the watcher is stopped. A stopped watcher that has not finished a scan says nothing about what the folder holds, see the table.
 13. Outside the time window. It comes before "All done", because ShrinkRay does not look for new films while the window is closed.
 14. All done, with errors "Idle with errors".
 15. Nothing running, films waiting. No job is running here; a running one is in step 6, 9 or 10.
@@ -261,12 +264,11 @@ The stage is `event.stage`, and it counts only while `status.queue` holds that j
 | Time left, end | About 7 hours left, until around 17:00 | `event.encode.eta_seconds`, or the measured pace (`encodeEta`) | computed; left out while unknown |
 | Position in the film | 8 min 16 s of 1 h 58 min of film converted. | `event.encode.percent` × `library[].duration` | computed |
 | Size | File size: 42 GB now, about 6 GB after conversion (estimate) | `library[].size`, `event.chosen.predicted_bytes` | sent; the estimate leaves out audio and subtitles ([#778](https://github.com/bennischober/ShrinkRay/issues/778)) |
-| Testing: five fields, "Piece 4 of 5" | | nothing | **missing**: `event.sample` counts the pieces cut out of the film, not the ones tested; `event.probe.index` counts rounds, and how many there will be is not known |
-| Testing: time left | Less than an hour left | nothing | **missing** for the same reason |
+| Testing: one field per piece, "Test 3, piece 4 of 5" | | `event.probe.index`, `event.probe.sample`, `event.probe.samples` | sent while a test runs; how many tests there will be is not known |
 | Testing: sign of life | Last sign of progress a few seconds ago. | the browser's time of the last event | computed |
 | Testing: note | If the test saves less than 15%, the film is left alone. | `config.quality.min_saving_percent` | sent |
 
-Until the test has a countable progress, the page shows no fields and says "Test 3" from `event.probe.index`, with the sign of life.
+While `event.probe.sample` is empty (while the black bars are measured and the pieces are cut), the page shows no fields, with the sign of life.
 
 #### Errors
 
@@ -343,7 +345,6 @@ Legend: "Smaller versions", "Originals". The longest bar is the full width. With
 | Shown | Example | Source | State |
 |---|---|---|---|
 | Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library`: done is every film that is not under Waiting (see Films) | partly: a film left alone during a test run reaches the list only with [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
-| Time left for the library | Roughly 10 months left. This is a guess, based on the last 68 days, and it will change. | nothing | **missing**: `status.recent_encodes` is the pace of five conversions; how many films will be converted, how long tests take and since when it works are not sent |
 | Split | 214 films were made smaller and 341 were left alone. | `library[].encode.outcome` | sent |
 | Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted. | as above | sent |
 
@@ -354,7 +355,6 @@ Legend: "Smaller versions", "Originals". The longest bar is the full width. With
 | Shown | Source | State |
 |---|---|---|
 | Now: Testing the first film | the state | computed |
-| About 7 weeks: Every film looked at | nothing | **missing** |
 | 27 GB now, estimated 10 GB. How much the whole collection can shrink is still unknown. | `library[].size`, `event.chosen.predicted_bytes` | sent, but only once the film's test has ended; the block is left out before that |
 
 #### The three lists

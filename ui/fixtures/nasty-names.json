@@ -20,6 +20,8 @@
         "result_omitted": false
       }
     ],
+    "run": null,
+    "first_scan_done": true,
     "watcher": "running",
     "watcher_error": null,
     "worker": "running",
