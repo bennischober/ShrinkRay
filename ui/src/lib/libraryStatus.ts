@@ -257,9 +257,11 @@ export function jobStatusContexts(
   // `movie` (issue #801). What counts as a failure, and what decided nothing,
   // is the server's mark: a `skipped` entry can be either
   //
-  // Only a failure older than the named ones is read from here: the server
-  // settles failures without writing a job (`shrinkray encode`), so a list
-  // that names all of them is the whole truth.
+  // The job trail is read only while the server has more open failures than it
+  // names, for the older ones: it settles failures without writing a job
+  // (`shrinkray encode`), so a list that names all of them is the whole truth.
+  // A truncated list switches the trail on for every title, so a failure settled
+  // without a newer encode record can still read from an old result (#952).
   const newest = new Map<string, { reason: string; at: string | null } | null>()
   const planned = new Set<string>()
   for (const job of moreFailures ? jobs : []) {
