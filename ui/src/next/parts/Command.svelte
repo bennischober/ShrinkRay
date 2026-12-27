@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Bidi from './Bidi.svelte'
   /** A command to type on the server, with its Copy button. It reads "Copied"
    * only when the browser did copy: over plain http on a LAN address there is
    * no clipboard, and the text is selected for the operator instead. */
@@ -19,7 +20,7 @@
 </script>
 
 <div class="command">
-  <code bind:this={code}>{text}</code>
+  <code bind:this={code}><Bidi {text} /></code>
   <button type="button" class="button" onclick={copy}>{copied ? 'Copied' : label}</button>
 </div>
 

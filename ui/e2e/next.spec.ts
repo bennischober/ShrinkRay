@@ -442,6 +442,66 @@ test('the live stream is opened again after a 502 (issue #811)', async ({ page }
   await expect(page.getByText('Live progress disconnected')).toHaveCount(0)
 })
 
+/** A decomposed accent stays on its letter, and a right-to-left name keeps its
+ * year and extension behind its title (issue #817). */
+test('a name is shown as written: decomposed accents and right-to-left', async ({ page }) => {
+  const accented = 'La vie de Jose\u0301 (2001).mkv'
+  const hebrew = '\u05e9\u05dc\u05d5\u05dd \u05d7\u05d1\u05e8\u05d9\u05dd (2001) 1080p.mkv'
+  const long = `${'\u05d0\u05d1\u05d2\u05d3 '.repeat(14)}\u05ea (2001).mkv`
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    ;[accented, hebrew, long].forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/next/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+
+  const parts = await page.locator(`main li a[title="${accented}"] .head > span span`).count()
+  expect(parts).toBe(0)
+  const halves = await page.locator(`main li a[title="${accented}"] .head[aria-hidden] > span`).allTextContents()
+  expect(halves.join('')).toBe(accented)
+  for (const half of halves) expect(half).not.toMatch(/^\p{M}/u)
+
+  // a title wider than the row loses its logical end, never its beginning
+  const cutTitle = await page.locator(`main li a[title="${long}"] .head bdi`).first().evaluate((bdi) => {
+    const text = document.createTreeWalker(bdi, NodeFilter.SHOW_TEXT).nextNode() as Text
+    const range = document.createRange()
+    range.setStart(text, 0)
+    range.setEnd(text, 1)
+    return { first: range.getBoundingClientRect(), box: bdi.getBoundingClientRect() }
+  })
+  expect(cutTitle.first.right).toBeLessThanOrEqual(cutTitle.box.right + 1)
+  expect(cutTitle.first.left).toBeGreaterThanOrEqual(cutTitle.box.left - 1)
+
+  /** where the first character of each word is painted */
+  const places = (selector: string) =>
+    page.locator(selector).evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return ['\u05e9', '2001', '1080p', '.mkv'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        const { top, left } = range.getBoundingClientRect()
+        return { top, left }
+      })
+    })
+  const inOrder = async (selector: string) => {
+    const found = await places(selector)
+    // each word on a later line than the one before it, or to its right
+    for (const [i, at] of found.slice(1).entries()) {
+      const before = found[i]
+      expect(at.top > before.top + 8 || (Math.abs(at.top - before.top) <= 8 && at.left > before.left)).toBe(true)
+    }
+  }
+  const link = `main li a[title="${hebrew}"]`
+  await inOrder(`${link} .head[aria-hidden], ${link} .head:not([aria-hidden])`)
+  await page.locator(link).click()
+  await inOrder('main h1')
+})
+
 /** Names that differ only at their end, and names of wide characters, must
  * show that end and stay inside the row at every width (issues #814, #817). */
 test('a list shows the end of a name that does not fit, inside its row', async ({ page }) => {

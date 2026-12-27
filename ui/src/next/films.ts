@@ -10,11 +10,15 @@ export type Filter = 'all' | 'errors' | 'smaller' | 'left' | 'waiting'
 
 export interface Indexed {
   movie: Movie
-  /** the file name in lower case, what the search reads */
+  /** the file name as the search compares it */
   name: string
   /** the one filter beside "All" that holds the film while it is not at work */
   group: Exclude<Filter, 'all'>
 }
+
+/** A name or a typed word as the search compares it: without regard to case,
+ * and composed, so that a decomposed accent (names from macOS) is the typed one. */
+const comparable = (text: string) => text.normalize('NFC').toLowerCase()
 
 /** The films in the list's order: errors, then the newest result first, then
  * those that wait, which keep the server's order. */
@@ -23,7 +27,7 @@ export function filmIndex(library: readonly Movie[], failures: ReadonlyMap<strin
   const results: (Indexed & { at: number })[] = []
   const waiting: Indexed[] = []
   for (const movie of library) {
-    const name = fileName(movie.path).toLowerCase()
+    const name = comparable(fileName(movie.path))
     if (movie.missing || failures.has(movie.path)) {
       errors.push({ movie, name, group: 'errors' })
       continue
@@ -45,7 +49,7 @@ export interface Found {
 /** A film matches when every typed word is part of its file name. The film at
  * work comes first and counts as waiting, unless it has an error. */
 export function findFilms(index: readonly Indexed[], query: string, filter: Filter, atWork: string | null): Found {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const words = comparable(query).split(/\s+/).filter(Boolean)
   const counts = { all: 0, errors: 0, smaller: 0, left: 0, waiting: 0 }
   const rows: Movie[] = []
   let first: Movie | null = null

@@ -223,6 +223,16 @@ describe('the page of one film', () => {
       expect(technical).not.toContain(label)
   })
 
+  it('does not say on the smaller version’s own page that it was put elsewhere', async () => {
+    const made = record({ source_file: '/in/a.mkv', output_file: path, output_elsewhere: path })
+    film = row({ encode: null })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [made] }
+    retained = []
+    await open()
+    expect(main()).toContain('Converted the whole film')
+    expect(main()).not.toContain('put in another folder')
+  })
+
   it('shows no quality for a film that was not converted', async () => {
     const skipped = record({ outcome: 'skipped', outcome_reason: 'hdr not supported', vmaf: 97, encode_seconds: null })
     film = row({ encode: skipped, size: 27e9 })

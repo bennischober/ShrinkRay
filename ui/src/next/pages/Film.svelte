@@ -13,6 +13,7 @@
   import { fileName, splitName } from '../names'
   import { isPlainClick } from '../navigation.svelte'
   import type { Originals } from '../originals.svelte'
+  import Bidi from '../parts/Bidi.svelte'
   import Bar from '../parts/Bar.svelte'
   import Command from '../parts/Command.svelte'
   import Original from '../parts/Original.svelte'
@@ -298,8 +299,8 @@
   <p class="note">There is no film at this address. It may have been moved, renamed or removed.</p>
 {:else}
   <div>
-    <h1 tabindex="-1" dir="auto">{parts.head}</h1>
-    {#if parts.tail}<p class="tail" dir="auto">{parts.tail}</p>{/if}
+    <h1 tabindex="-1"><Bidi text={parts.head} /></h1>
+    {#if parts.tail}<p class="tail"><Bidi text={parts.tail} /></p>{/if}
   </div>
   {#if !movie}
     <p class="note">Waiting for the server.</p>
@@ -317,7 +318,7 @@
         {#each box.text as text (text)}<p>{text}</p>{/each}
         {#if box.smaller}
           <p>Smaller version:</p>
-          <p class="path" dir="auto">{box.smaller.path}</p>
+          <p class="path"><Bidi text={box.smaller.path} /></p>
           {#if box.smaller.state === 'gone'}
             <p>It is no longer there.</p>
           {:else if box.smaller.state === 'other'}
@@ -409,7 +410,7 @@
         <dl>
           {#each details as row (row.label)}
             <dt>{row.label}</dt>
-            <dd dir="auto">{row.value}</dd>
+            <dd><Bidi text={row.value} /></dd>
           {/each}
         </dl>
       </details>

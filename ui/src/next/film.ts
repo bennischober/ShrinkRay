@@ -161,7 +161,8 @@ export function history(input: HistoryInput): HistoryLine[] {
     const converted = `Converted the whole film${row.encode_seconds ? ` in ${spoken(row.encode_seconds)}` : ''}.`
     if (row.outcome === 'applied') {
       add(at, converted)
-      if (row.output_elsewhere)
+      // not on the page of that smaller version itself
+      if (row.output_elsewhere && pathKey(row.output_elsewhere) !== key)
         add(
           at,
           `The smaller version was put in another folder.${movie.size === row.input_size ? ' The film is unchanged.' : ''}`,

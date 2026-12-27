@@ -1,5 +1,6 @@
 <script lang="ts">
   import { fileName, splitName } from '../names'
+  import Bidi from './Bidi.svelte'
   import { filmHref } from '../route'
 
   /** A film in a list: one link, one tab stop, whose accessible name is its
@@ -17,8 +18,10 @@
   const SHORT = 8
   /** a right-to-left name keeps one run, or its order would break */
   const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/
+  /** cuts fall between what reads as one character: an accent stays on its letter */
+  const graphemes = new Intl.Segmenter()
   function cut(text: string): [string, string] {
-    const characters = [...text]
+    const characters = Array.from(graphemes.segment(text), (part) => part.segment)
     if (characters.length <= SHORT || RTL.test(text)) return [text, '']
     const kept = Math.min(END, Math.floor(characters.length / 2))
     return [characters.slice(0, -kept).join(''), characters.slice(-kept).join('')]
@@ -30,9 +33,9 @@
   {#if end}
     <!-- a screen reader would hear a space where the two parts meet -->
     <span class="spoken">{text}</span>
-    <span class={kind} dir="auto" aria-hidden="true"><span class="start">{start}</span><span class="end"><bdi dir="ltr">{end}</bdi></span></span>
+    <span class={kind} aria-hidden="true"><span class="start"><Bidi text={start} /></span><span class="end"><bdi dir="ltr">{end}</bdi></span></span>
   {:else}
-    <span class={kind} dir="auto"><span class="start">{text}</span></span>
+    <span class={kind}><span class="start"><Bidi {text} /></span></span>
   {/if}
 {/snippet}
 

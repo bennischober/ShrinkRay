@@ -2,6 +2,7 @@
   /** "Copy path". Over plain http on a LAN address there is no clipboard: the
    * path is then shown and selected for the operator. */
   import { tick } from 'svelte'
+  import Bidi from './Bidi.svelte'
 
   let { path, name }: { path: string; name: string } = $props()
 
@@ -26,7 +27,7 @@
   aria-label={outcome === 'copied' ? undefined : `Copy path of the original of ${name}`}
   onclick={copy}>{outcome === 'copied' ? 'Copied' : 'Copy path'}</button>
 {#if outcome === 'shown'}
-  <div class="command"><code bind:this={code}>{path}</code></div>
+  <div class="command"><code bind:this={code}><Bidi text={path} /></code></div>
 {/if}
 
 <style>

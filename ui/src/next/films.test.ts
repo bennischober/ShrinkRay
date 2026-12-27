@@ -44,6 +44,16 @@ const index = filmIndex(library, failures)
 const names = (rows: Movie[]) => rows.map((m) => m.name)
 
 describe('the Films list', () => {
+  // names copied from macOS are often decomposed; a keyboard types composed
+  it('finds a decomposed name by the letters typed, and the other way round', () => {
+    const composed = 'Am\u00e9lie'
+    const decomposed = 'Ame\u0301lie'
+    for (const [name, typed] of [[decomposed, composed], [composed, decomposed]]) {
+      const found = findFilms(filmIndex([movie(name)], new Map()), typed, 'all', null)
+      expect(found.rows.map((m) => m.path)).toEqual([`/media/${name}.mkv`])
+    }
+  })
+
   it('puts each film in exactly one filter and counts them', () => {
     const { counts } = findFilms(index, '', 'all', null)
     expect(counts).toEqual({ all: 5, errors: 2, smaller: 1, left: 1, waiting: 1 })

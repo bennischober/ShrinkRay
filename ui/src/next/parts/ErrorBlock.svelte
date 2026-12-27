@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
+  import Bidi from './Bidi.svelte'
 
   /** One error: the warning sign, a title and the labelled answers. Label and
    * text side by side on a computer, label above text on a phone. */
@@ -17,7 +18,7 @@
 <article>
   <h3>
     <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 20h20zM12 10v4M12 17v.01" /></svg>
-    <span>{title}</span>
+    <span><Bidi text={title} /></span>
   </h3>
   <dl>
     {#each answers as answer (answer.label)}
