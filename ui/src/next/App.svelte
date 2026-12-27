@@ -11,6 +11,7 @@
   import Overview from './pages/Overview.svelte'
   import Settings from './pages/Settings.svelte'
   import Unknown from './pages/Unknown.svelte'
+  import { dayAndTime } from './words'
 
   const data = new DashboardData()
   const nav = new Navigation()
@@ -29,6 +30,15 @@
   })
 
   const route = $derived(nav.route)
+  /** the Overview says the state in its heading, so the shell does not repeat it */
+  const shellState = $derived(route.page === 'overview' ? '' : data.stateLine)
+  const lastContact = $derived(
+    route.page === 'overview' &&
+      (data.trouble === 'lost' || data.trouble === 'answer') &&
+      data.lastOkAt !== null
+      ? dayAndTime(data.lastOkAt)
+      : null,
+  )
   /** the navigation entry the page belongs to */
   const current = $derived(route.page === 'film' ? 'films' : route.page)
   const filmFound = $derived(
@@ -65,13 +75,16 @@
 {#if data.locked}
   <main class="locked">
     {@render brand()}
-    <AccessKey />
+    <AccessKey refused={data.refused} unanswered={data.keyUnanswered} onkey={(key) => data.unlock(key)} />
   </main>
 {:else}
   <div class="shell" class:overview={route.page === 'overview'}>
     <header>
       {@render brand()}
-      {#if data.stateLine}<p class="state">{data.stateLine}</p>{/if}
+      {#if shellState}<p class="state">{shellState}</p>{/if}
+      {#if lastContact}
+        <p class="contact">Last contact {lastContact.day === 'today' ? '' : `${lastContact.day} `}{lastContact.time}</p>
+      {/if}
     </header>
     <div class="side">
       <div class="side-brand">{@render brand()}</div>
@@ -97,11 +110,11 @@
           </a>
         {/each}
       </nav>
-      {#if data.stateLine}<p class="state">{data.stateLine}</p>{/if}
+      {#if shellState}<p class="state">{shellState}</p>{/if}
     </div>
     <main>
       {#if route.page === 'overview'}
-        <Overview />
+        <Overview {data} />
       {:else if route.page === 'films'}
         <Films library={data.library} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
       {:else if route.page === 'film'}
@@ -109,7 +122,7 @@
       {:else if route.page === 'originals'}
         <Originals />
       {:else if route.page === 'settings'}
-        <Settings />
+        <Settings {data} />
       {:else}
         <Unknown />
       {/if}
@@ -136,10 +149,12 @@
     color: var(--mut);
   }
   .locked {
+    min-height: 100vh;
     max-width: 560px;
     margin: 0 auto;
     padding: 28px 24px;
   }
+  .locked > .brand { align-self: flex-start; }
   .brand {
     display: inline-flex;
     align-items: center;
@@ -225,8 +240,13 @@
     /* the Overview's header scrolls away; the other pages' stays */
     .overview header {
       position: static;
-      padding: 16px 24px 24px;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 24px 0;
+      border-bottom: 0;
     }
+    .contact { font-size: 15px; color: var(--mut); }
     header .brand { font-size: 19px; }
     header .state {
       font-size: 18px;
