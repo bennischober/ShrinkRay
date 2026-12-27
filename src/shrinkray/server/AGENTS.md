@@ -117,6 +117,18 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   this recency list; `/api/library` is category/name-ordered and must never be the
   pace source.
 
+- What can change on disk without a row changing is read when asked, outside the
+  database lock (#925): `/api/retained` sends one row per retained path (the
+  newest), with `present` (`null`: unreadable) and `new_version`
+  (`service.file_state` of the film's place against `size_after`: `there`,
+  `other`, `gone`, `null`; a ledger row without a `file_id` never says `there`,
+  because no version is known to be made from it); `/api/movie`'s history rows
+  carry `output_elsewhere` and `output_state`, the same for a version put into
+  another folder (an old in-place run's temporary `.shrinkray-` folder is not
+  one). Library
+  rows carry only `encode.output_elsewhere`, the recorded path: no stat per film
+  on a poll.
+
 ## SECURITY CONTRACT
 
 - The token comes from `$SHRINKRAY_TOKEN` (`app.py`) — never from `config.json`,

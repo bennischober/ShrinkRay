@@ -337,12 +337,12 @@ An error leaves the list when the server says it is settled. Nothing on the page
 |---|---|---|---|
 | Heading | 214 films now take 2.1 TB instead of 5.4 TB | the films made smaller and not `missing`: how many, the sum of `library[].size`, the sum of `size` + `reclaimed_bytes` | computed |
 | Before | 5.4 TB | as above | computed |
-| On your disk today: smaller versions and originals | 6.7 TB | as above plus the originals of these films that are still there (see Originals) | partly ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| On your disk today: smaller versions and originals | 6.7 TB | as above plus the originals of these films that are still there (see Originals) | computed |
 | Once you delete the originals | 2.1 TB | the sum of `library[].size` | computed |
 | Sentence, more than before | Right now these films take up 1.3 TB more than before, because ShrinkRay keeps the originals. The space becomes free only when you delete them. | as above | computed |
 | Sentence, not more than before | ShrinkRay keeps the originals, so not all of the space is free yet. The space becomes free only when you delete them. | as above | computed |
-| Sentence, no originals left | No originals are left, so the space saved is free. | no `/api/retained` row is `present`, also none that may be the only copy | computed |
-| Button | See the 182 originals (without originals: Originals) | as above | partly ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| Sentence, no originals left | No originals are left, so the space saved is free. | every `/api/retained` row has `present` `false`, also those that may be the only copy | computed |
+| Button | See the 182 originals (without originals: Originals) | as above | computed |
 
 Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`, sent as `status.output_folder`) nothing is replaced and this story is wrong, and the section is left out then.
 
@@ -369,7 +369,7 @@ Each row: name, size now, second half of the name (for both see "On every page")
 
 | List | Rows | Button | Source | State |
 |---|---|---|---|---|
-| New in your folder | the newest arrivals: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | nothing | **missing**: when a file was first seen (`scanned_at` is the last scan), and that it is still being copied |
+| New in your folder | the newest arrivals: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | nothing | **missing**: when a file was first seen (`scanned_at` is the last scan), and that it is still being copied ([#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
 | Up next | the next 3 | See all 2,444 waiting films (from 5 on) | queued `jobs`, oldest first | partly: a job for a folder names the folder, not the order of its films; size of the answer: [#870](https://github.com/bennischober/ShrinkRay/issues/870) |
 | Finished last | the last 3 made smaller or left alone | See all films | `library[].encode.encoded_at` | sent |
 
@@ -397,7 +397,7 @@ The order without a search is: running, errors, then newest result first, then w
 | Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: right after a swap `encode` is empty and `size` is still the old one until the watcher has seen the new file, which during a pause or outside the time window takes until that ends. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
 | Left alone. *Reason.* | `encode.outcome` `skipped` | `library[].encode.outcome_reason` | partly: a verdict that is only planned needs [#802](https://github.com/bennischober/ShrinkRay/issues/802) |
 | Waiting to be tested | none of the others | | computed |
-| Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** |
+| Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | | nothing | **missing** ([#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
 | Conversion failed | an open failure | `failures.newest[].path` | partly: the newest 100 only; [#800](https://github.com/bennischober/ShrinkRay/issues/800), [#801](https://github.com/bennischober/ShrinkRay/issues/801) |
 | Conversion finished, new version not used (not drawn) | an open failure of `kind` `not_used` with `path_empty` `false`; without an open failure, `encode.outcome` `discarded` | `failures.newest[]`, `library[].encode.outcome` | partly: as "Conversion failed" |
 | Error after converting (not drawn) | an open failure of `kind` `after_replace` | `failures.newest[].kind` | partly: as "Conversion failed" |
@@ -435,7 +435,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | State | Box | Text |
 |---|---|---|
 | Made smaller | "63% smaller, replaced yesterday" | "The smaller version has taken the original’s place under the same name." |
-| Made smaller into another folder (not drawn) | "63% smaller, finished yesterday" | "ShrinkRay put the smaller version in another folder. Your film is unchanged and in its place." Under it "Smaller version:" with its path (`output_file`) and "Copy path". Only while the film still has the size it was converted from. |
+| Made smaller into another folder (not drawn) | "63% smaller, finished yesterday" | "ShrinkRay put the smaller version in another folder. Your film is unchanged and in its place." Under it "Smaller version:" with its path (`output_elsewhere`) and "Copy path". Only while the film still has the size it was converted from. |
 | Made into another folder, another file in the film’s place since (not drawn) | "Another file is here now" | "The file in the film’s place is not the one the smaller version was made from." Under it "Smaller version:" with its path and "Copy path". |
 | Left alone | "Left alone. *Reason.*" | from the table above; with a tested size: "It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%." |
 | Failed | warning sign, "Conversion failed" | "The file could not be converted." Then File status and Action, as on the Overview. |
@@ -456,35 +456,36 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | Saving, day | 63% smaller, replaced yesterday | `movie.history[]`, the newest `applied`: `input_size`, `output_size`, `encoded_at` | partly: after the swap the route describes the new file as if it were a source ([#804](https://github.com/bennischober/ShrinkRay/issues/804)) |
 | Bars of a film made smaller | Original 27 GB, Now 10 GB | as above | sent |
 | Bars while running | Now 27 GB; After conversion about 10 GB, estimated | `movie.file.size`; `event.chosen.predicted_bytes` or `movie.plan.estimated_size` | sent |
-| Bars of a film left alone after a test | Smallest size that still looked the same: about 3.7 GB, estimated; "about 8% smaller" | nothing | **missing**: a plan that ends in "leave alone" stores no size (`record_plan`) |
+| Bars of a film left alone after a test | Smallest size that still looked the same: about 3.7 GB, estimated; "about 8% smaller" | nothing | **missing**: a plan that ends in "leave alone" stores no size (`record_plan`, [#946](https://github.com/bennischober/ShrinkRay/issues/946)) |
 | Quality and its bar | Quality: 96.1 out of 100 | `movie.history[].vmaf` | sent; only for a film made smaller |
 | Quality text | ShrinkRay converted short pieces of this film as a test and compared them with the original. 100 is the highest score. It aims for at least 96, which is meant to look the same to you. | `movie.plan.target_vmaf` or `config.quality.target_vmaf` | partly: the target in force then is not in the history (it stands in `preset` as text) |
-| Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | partly: an unreadable folder reads as "no longer there" ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
+| Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | sent; empty when the path cannot be read |
+| Its text, not known (not drawn) | ShrinkRay could not check whether your original is still there. | `present` empty | sent |
 | Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay converts the film again after its next restart. | `size_before` | sent; the last sentence is true until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
-| Its text, there, when it may be the only copy (see Originals; not drawn) | It takes up 27 GB. The smaller version was not found at the last look, so this may be the only copy of the film. Do not delete it. To bring it back, paste this in a terminal on your server. | as above, and `movie.file.missing` | partly: as old as the last scan |
-| Its text, there, when another file is in the film’s place (see Originals; not drawn) | It takes up 27 GB. The file in the film’s place is not the smaller version ShrinkRay made from it, so this may be the only copy of the earlier version. Do not delete it before you have compared the two. | as above, and `movie.file.size` | partly: as old as the last scan |
+| Its text, there, when it may be the only copy (see Originals; not drawn) | It takes up 27 GB. The smaller version was not found, so this may be the only copy of the film. Do not delete it. To bring it back, paste this in a terminal on your server. With `new_version` empty the first two sentences are "It takes up 27 GB. ShrinkRay could not check the smaller version, so do not delete it before you have." | the row's `new_version` `gone`, or empty | sent |
+| Its text, there, when another file is in the film’s place (see Originals; not drawn) | It takes up 27 GB. ShrinkRay does not know the file in the film’s place as the smaller version it made from it, so this may be the only copy of the earlier version. Do not delete it before you have compared the two. | the row's `new_version` `other` | sent; another file of exactly the same size is not noticed |
 | Its text, gone | It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back. | | sent |
 | Where it is | the path | `retained_path` | sent |
 | Bring it back | `docker exec shrinkray mv '<retained_path>' '<source_path>'`; when it may be the only copy, `mv -n`, which overwrites nothing if the smaller version is back | both paths | computed; not offered for a path that is not valid UTF-8, nor when another file is in the film’s place, because the command would overwrite that file |
 | Delete button | Delete original (27 GB), disabled, with the sentence from "Decided"; left out when it may be the only copy or another file is in the film’s place | `size_before` | sent |
 
-**Made smaller into another folder.** With `SHRINKRAY_WATCH_OUTPUT`, or after a conversion started by hand into another folder, ShrinkRay replaces nothing: the smaller version is in that folder, the film stays, and no original is kept aside. The page knows it from `movie.history[]` (sent): in the newest `applied` row `output_file` differs from `source_file`; after a replacement the two are equal. (Not compared with the film’s path, which can lead through a link.) Then:
+**Made smaller into another folder.** With `SHRINKRAY_WATCH_OUTPUT`, or after a conversion started by hand into another folder, ShrinkRay replaces nothing: the smaller version is in that folder, the film stays, and no original is kept aside. The page knows it from `movie.history[]` (sent): the newest `applied` row has an `output_elsewhere`. It is empty after a replacement, also after one that an old version recorded with its temporary `.shrinkray-` folder. Then:
 
 - the section about the original is left out: no "still there", no "no longer there", no command and no Delete button;
 - the bars read "Original 27 GB" and "Smaller version 10 GB" instead of "Now", because the film still has its old size;
 - "unchanged" and the bars are shown only while `movie.file.size` equals the `input_size` of that row. Otherwise another file has been put under the film’s name since (or the size cannot be compared): the box is "Another file is here now", without the bars. The operator may replace a film at any time, and no new result is recorded for it while the earlier smaller version is in the way, so the old row stays the newest;
-- whether the smaller version is still in the other folder is not known: `output_file` is the path as recorded, and no field says whether a file is there (**missing**);
+- `output_state` of that row says whether the smaller version is still in the other folder. With `gone` "It is no longer there." stands under the path, with `other` "Another file is at that path now.", and with either there is no "Copy path" and no second sentence under the box. With `there` or empty (the path cannot be read) nothing is added;
 - under Technical details "New format" is the fixed text AV1, because `movie.file.codec` is the format of the unchanged film.
 
-The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 GB", beside a size now of 27 GB: `library[].encode` does not say where the smaller version is (**missing**, [#810](https://github.com/bennischober/ShrinkRay/issues/810)).
+The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 GB", beside a size now of 27 GB. `library[].encode.output_elsewhere` says that the smaller version is in another folder, and where.
 
-**No `/api/retained` row for a film that was replaced.** No row never means "no longer there"; only a row whose `present` is false does. The section then says "ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has **.shrinkray-original** at the end of its name.", without a command and without a Delete button. If `output_file` is empty as well (a conversion recorded by an old version), the page cannot tell a replacement from another folder: the box is then "63% smaller, finished yesterday" without a second sentence, above the same section. While the list of originals is not loaded, the section is left out; if it could not be loaded, it says "The list of originals could not be loaded."
+**No `/api/retained` row for a film that was replaced.** No row never means "no longer there"; only a row whose `present` is false does. The section then says "ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has **.shrinkray-original** at the end of its name.", without a command and without a Delete button. If that row’s `output_file` is not its `source_file` either (it is empty, or it names a temporary folder: a conversion recorded by an old version), the page cannot tell a replacement from another folder: the box is then "63% smaller, finished yesterday" without a second sentence, above the same section. While the list of originals is not loaded, the section is left out; if it could not be loaded, it says "The list of originals could not be loaded."
 
 **History**, oldest first, one line per event, each event once:
 
 | Line | Source | State |
 |---|---|---|
-| Noticed in the folder. | nothing | **missing** (first seen) |
+| Noticed in the folder. | nothing | **missing** (first seen, [#945](https://github.com/bennischober/ShrinkRay/issues/945)) |
 | Checked. Worth trying. / Checked. (`result.eligible` true / false) | the film's `decision` job that counts, see below: `finished_at` | partly: those rows are kept for 24 hours |
 | Tested short pieces for 54 minutes. / Tested short pieces. (without a duration) | the film's `crf-search` job that counts, see below: `started_at`, `finished_at` | partly: 24 hours; after that the duration is **missing**. `movie.history[].probe_seconds` is 0 on a server, because the conversion reuses the test's result |
 | The best size saved about 63%. (second sentence of the line above) | `movie.plan.estimated_size` against `movie.file.size` | partly: left out when there is no estimate, that is for a film left alone and once the film has been replaced |
@@ -492,7 +493,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 | Converted the whole film in 6 hours 10 minutes. | `movie.history[]`: `encoded_at`, `encode_seconds` | sent |
 | The new version was not used. *Reason.* (not drawn) | `movie.history[]`, `discarded`: `outcome_reason` | sent |
 | Took the original’s place. The original was kept. | the `/api/retained` row: `created_at`; left out without one | sent |
-| The smaller version was put in another folder. The film is unchanged. (not drawn) | `movie.history[]`, the `applied` row whose `output_file` differs from its `source_file`: `encoded_at` | sent |
+| The smaller version was put in another folder. The film is unchanged. (not drawn) | `movie.history[]`, the `applied` row with an `output_elsewhere`: `encoded_at` | sent |
 | Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed. | `movie.history[]`, `skipped`: `encoded_at` | sent |
 | Conversion failed. Original unchanged. / Conversion not started. Original unchanged. (not drawn; when "Started converting." is left out because it did not start). Only with an open failure, because a folder that is busy for a moment is none, and only for a failure whose `kind` is `failed`, `no_space` or `folder_unusable` and whose `path_empty` is `false`. With any other failure "Original unchanged" may not be true or is already said, and the line is left out. | `failures.newest[].failed_at` | sent for the failures in `failures.newest[]`, the newest 100, also for a film that failed before its conversion. A failure outside that list, or one recorded before the server sent `kind`, gets no line |
 | File not found. | `movie.file.missing_since` | sent |
@@ -502,7 +503,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 - The test is the newest finished `crf-search` job whose `result.source` is `measured`. With `plan` or `cache` nothing was tested in that job, and its duration says nothing. If only such a job is left, the line has no duration, and its time is `result.measured_at` (left out when empty). If no job is left, the line has no duration either, and its time is `movie.plan.created_at`; it is left out when `movie.plan.probes` is empty.
 - The check is the newest `decision` job that finished before that test started. If the line of the test comes from a job or plan that measured nothing, a check that finished after the time of that line is a repetition and is left out. Without a line for a test, the newest `decision` job counts.
 
-**Technical details**: File (`movie.file.path`); for a film made smaller New format AV1 (`movie.file.codec`), VMAF with its target, CRF (`movie.history[].crf`), Probes (`probe_count`); Skip reason in the server's words; the full error text of a failure. [#804](https://github.com/bennischober/ShrinkRay/issues/804) also asks for the black-bar result ("Black bars: none" or "removed"); it is not drawn, and it is **missing** in the API.
+**Technical details**: File (`movie.file.path`); for a film made smaller New format AV1 (`movie.file.codec`), VMAF with its target, CRF (`movie.history[].crf`), Probes (`probe_count`); Skip reason in the server's words; the full error text of a failure. [#804](https://github.com/bennischober/ShrinkRay/issues/804) also asks for the black-bar result ("Black bars: none" or "removed"); it is not drawn, and it is **missing** in the API ([#946](https://github.com/bennischober/ShrinkRay/issues/946)).
 
 ### Originals
 
@@ -510,21 +511,21 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 
 The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay.
 
-**An original may be the only copy** when the `library` row with its `source_path` is `missing`, when there is no such row, or when **another file is in the film’s place**: the row’s `size` is neither `size_after` nor `size_before` of the newest `/api/retained` row with this `source_path`. (`size_before` is no sign of another file: right after a swap the `library` row still has the old size until the watcher’s next look.) The page then does not advise deleting it:
+**An original may be the only copy** unless the `new_version` of its `/api/retained` row is `there`: `gone` (nothing is in the film’s place), `other` (**another file is in the film’s place**, or nothing records that the file there was made from this original, as for a file that was set aside in an output folder) or empty (the path cannot be read). The server looks at the disk on each request and sends one row per original. The page then does not advise deleting it:
 
-- It stands in a group of its own above the others, "These may be the only copy", in both orders. Its line is "The smaller version was not found at the last look. Do not delete this original.", without a `library` row "ShrinkRay has no record of the smaller version. Do not delete this original before you have checked." There is no quality, no "New version" and no "Delete"; "Copy path" stays, and "To bring it back:" with the `mv -n` command from the film’s page. With another file in the film’s place the line is "The file in the film’s place is not the smaller version ShrinkRay made from this original. Do not delete the original before you have compared the two.", and there is no command, because that file would be in its way.
+- It stands in a group of its own above the others, "These may be the only copy", in both orders. Its line is "The smaller version was not found. Do not delete this original.", with `new_version` empty "ShrinkRay could not check the smaller version. Do not delete this original before you have." There is no quality, no "New version" and no "Delete"; "Copy path" stays, and "To bring it back:" with the `mv -n` command from the film’s page. With another file in the film’s place the line is "ShrinkRay does not know the file in the film’s place as the smaller version it made from this original. Do not delete the original before you have compared the two.", and there is no command, because that file would be in its way.
 - It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy." and, before the command, "The list also contains originals that may be the only copy."
 - It is left out of the Overview's advice under "Too little space" and out of the space story.
 
-Until `library` has been loaded, no row says anything about its new version and "Would free" is left out.
+A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals".
 
 Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why).
 
 | Shown | Source (`/api/retained`) | State |
 |---|---|---|
-| How many, how much | rows with `present`, the sum of `size_before` | partly: an original with two rows counts twice, an unreadable folder counts as gone ([#809](https://github.com/bennischober/ShrinkRay/issues/809)) |
-| Is the new version there | `library[].missing` and `library[].size`, by `source_path` | partly, and **missing** as a fact of now: only a scan sets `missing`, and the server scans at a start with `app.auto_backlog`, so a version deleted since then still counts as there. `/api/retained` should say for each row whether `source_path` exists and still is the version made from this original. Another file of exactly the same size is not noticed |
-| Would free | the sum of `size_before` over the rows with `present`, without those that may be the only copy | partly, as the two rows above |
+| How many, how much | rows with `present` `true`, the sum of `size_before` | sent |
+| Is the new version there | `new_version` | sent; another file of exactly the same size is not noticed |
+| Would free | the sum of `size_before` over the rows with `present`, without those that may be the only copy | computed |
 | Name | the last part of `source_path` | computed |
 | Size, new version, day | `size_before`, `size_after`, `created_at` | sent |
 | Quality | the film's `library[].encode.vmaf`, by `source_path` | computed; left out when the film has no conversion on record |

@@ -255,7 +255,15 @@ export interface EncodeInfo {
   /** when the record was written, in the clock and format of a job's
    * `finished_at` */
   encoded_at?: string | null
+  /** where the applied encode put the smaller version when that is not the
+   * film's place (issue #925); null when it replaced the film, nothing was
+   * applied or the row is too old to say. */
+  output_elsewhere?: string | null
 }
+
+/** What is at a recorded path: the recorded file ("there", judged by its
+ * size), another one, nothing, or null when the server cannot read it. */
+export type FileState = 'there' | 'other' | 'gone' | null
 
 /** One historical encode of a movie (GET /api/movie history entry).
  * The schema-v7 fields (generation, bitrates, chain links) make the row
@@ -270,6 +278,9 @@ export interface EncodeRecord extends EncodeInfo {
   generation?: number
   source_file?: string | null
   output_file?: string | null
+  /** `output_file` on the disk now, asked only where it is not the film's
+   * place (issue #925); null otherwise, or when it cannot be read */
+  output_state?: FileState
   /** the library file this row belongs to — chain rows may belong to the
    * parent encode's file, not the viewed one (schema v7 chain) */
   file_path?: string | null
@@ -354,8 +365,13 @@ export interface RetainedFile {
   size_after: number
   created_at: string
   /** false when the operator already deleted it: the row stays as the
-   * record of what was swapped, the file itself is their business. */
-  present: boolean
+   * record of what was swapped, the file itself is their business. null
+   * when the server cannot read the path. */
+  present: boolean | null
+  /** the file at source_path: "there" has the size of the version made from
+   * this original; "other" is another file, or one nothing ties to this
+   * original (issue #925) */
+  new_version?: FileState
 }
 
 /** Where the running run stands, counted in files (issue #922). The watcher
