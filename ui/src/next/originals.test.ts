@@ -24,6 +24,9 @@ const movie = (name: string, size: number, encodedAt: string) => ({
   encode: { outcome: 'applied', vmaf: 96.42, encoded_at: encodedAt },
 })
 
+const AGAIN =
+  'For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart.'
+
 describe('the Originals page', () => {
   let app: Record<string, unknown> | null = null
   const poll = vi.fn()
@@ -92,7 +95,7 @@ describe('the Originals page', () => {
     expect(commands()).toEqual(['docker exec shrinkray shrinkray retained list'])
     expect(text()).toContain('If your container has another name')
     expect(text()).toContain('To bring one back, on the server, give the original its old name')
-    expect(text()).toContain('converts the film again after its next restart')
+    expect(text()).toContain(AGAIN)
   })
 
   it('shows disabled delete buttons that say why and send nothing', async () => {
@@ -151,6 +154,17 @@ describe('the Originals page', () => {
       "docker exec shrinkray mv -n '/media/Gone.mkv.shrinkray-original' '/media/Gone.mkv'",
       "docker exec shrinkray mv -n '/media/It'\\''s unknown.mkv.shrinkray-original' '/media/It'\\''s unknown.mkv'",
     ])
+  })
+
+  it('says that a restored film may be converted again wherever it offers a way back', async () => {
+    retained.mockResolvedValue([original('Gone', { new_version: 'gone' })])
+    await open()
+    expect(text()).toContain(AGAIN)
+    expect(text()).not.toContain('in place of the smaller version')
+    void unmount(app!)
+    retained.mockResolvedValue([original('Other', { new_version: 'other' })])
+    await open()
+    expect(text()).not.toContain(AGAIN)
   })
 
   it('shows no docker command outside a container, or for a name it cannot write', async () => {
@@ -237,6 +251,30 @@ describe('the Originals page', () => {
     poll.mockImplementation(answer)
     await settle(3_000)
     expect(heading()).toBe('2 originals take up 84 GB')
+  })
+
+  it('finds the place again with Back after contact was lost', async () => {
+    const scrollTo = vi.fn()
+    vi.stubGlobal('scrollTo', scrollTo)
+    vi.stubGlobal('scrollY', 500)
+    retained.mockResolvedValue([original('A')])
+    await open()
+    document.querySelector<HTMLAnchorElement>('a[href="#/next/settings"]')!.click()
+    await settle()
+    const answer = poll.getMockImplementation()!
+    poll.mockRejectedValue(new TypeError('Failed to fetch'))
+    await settle(30_000)
+    poll.mockImplementation(answer)
+    await settle(3_000)
+    retained.mockImplementation(
+      () => new Promise((done) => setTimeout(() => done([original('A')]), 1_000)),
+    )
+    history.back()
+    await settle(100)
+    expect(text()).toContain('Loading the list.')
+    scrollTo.mockClear()
+    await settle(1_000)
+    expect(scrollTo).toHaveBeenCalledWith(0, 500)
   })
 
   it('orders the biggest first, or the oldest first', async () => {

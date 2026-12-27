@@ -32,6 +32,7 @@
   })
   $effect(() => {
     if (originals.list !== null) nav.listArrived('originals')
+    else nav.listGone('originals')
   })
   // what was listed before contact was lost may be gone since
   $effect(() => {

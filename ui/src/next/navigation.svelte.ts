@@ -68,6 +68,11 @@ export class Navigation {
     if (place) void this.restore(place)
   }
 
+  /** A list is not there any more, so a place on it has to wait for it again. */
+  listGone(page: 'originals'): void {
+    this.listsThere.delete(page)
+  }
+
   /** The film page's "All films": back in history when the list is there. */
   allFilms(): void {
     if (this.entry.from === 'films') history.back()

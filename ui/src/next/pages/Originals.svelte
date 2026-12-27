@@ -52,6 +52,8 @@
   const kept = $derived((list ?? []).filter((row) => row.present === true))
   const deletable = $derived(kept.filter((row) => !onlyCopy(row)))
   const risky = $derived(kept.length - deletable.length)
+  /** A way back is offered for every original but one with another file in its place. */
+  const restorable = $derived(kept.some((row) => row.new_version !== 'other'))
   const unchecked = $derived((list ?? []).some((row) => row.present === null))
   const total = (rows: RetainedFile[]) => fileSize(rows.reduce((sum, row) => sum + row.size_before, 0))
 
@@ -157,8 +159,11 @@
       <Command text="docker exec shrinkray shrinkray retained list" />
       <p>If your container has another name, use that in place of the first “shrinkray”.</p>
     {/if}
-    {#if deletable.length}
-      <p>To bring one back, on the server, give the original its old name in place of the smaller version. For now, ShrinkRay converts the film again after its next restart.</p>
+    {#if restorable}
+      <p>
+        {#if deletable.length}To bring one back, on the server, give the original its old name in place of the smaller version.{/if}
+        For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart.
+      </p>
     {/if}
   </div>
 {/if}
