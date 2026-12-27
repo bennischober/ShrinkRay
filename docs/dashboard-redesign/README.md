@@ -42,6 +42,7 @@ The mockup was drawn before the code was checked against it. These points were f
 | A time left for the whole library ("Roughly 10 months left", "About 7 weeks: Every film looked at") | Left out. | How many of the waiting films will be converted or left alone is not known, a film takes seconds or most of a day accordingly, and pauses and the time window count into any past pace. |
 | The restore command puts paths in double quotes | Single quotes, with `'` written as `'\''` | A name with `$`, a backtick or `"` would otherwise run or break in the operator's shell. |
 | "No films found" / "The folder /media is empty" (`NoFilmsPhone`) | "No films listed" / "It looked through /media and has no film in its list." | The server only knows its list. A film the watcher skips is not in it ([#936](https://github.com/bennischober/ShrinkRay/issues/936)), and a watcher that did not start has not looked. |
+| Rows with name and second half only (Originals) | each row also names the folder of its film | Films in different folders can have the same file name, and their originals would read the same ([#809](https://github.com/bennischober/ShrinkRay/issues/809) asks for the folder). |
 | "Each one belongs to a film that already has a smaller version" (Originals) | "ShrinkRay kept each one when it put a smaller version in its place", and a group of its own for originals that may be the only copy | Somebody can delete or move the smaller version afterwards. The original is then the last copy, and the page must not advise deleting it. |
 | The hint about another container name stands only on Settings | On every page that shows a command, once, under the first one | `docs/docker.md` names the container `shrinkray`, the README `shrinkray-app`, and Compose makes its own name. |
 
@@ -461,7 +462,7 @@ An unknown reason reads "Left alone." with the server's text under Technical det
 | Quality text | ShrinkRay converted short pieces of this film as a test and compared them with the original. 100 is the highest score. It aims for at least 96, which is meant to look the same to you. | `movie.plan.target_vmaf` or `config.quality.target_vmaf` | partly: the target in force then is not in the history (it stands in `preset` as text) |
 | Is the original there | Your original is still there / The original is no longer there | the `/api/retained` row with this `source_path`: `present` | sent; empty when the path cannot be read |
 | Its text, not known (not drawn) | ShrinkRay could not check whether your original is still there. | `present` empty | sent |
-| Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay converts the film again after its next restart. | `size_before` | sent; the last sentence is true until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
+| Its text, there | It takes up 27 GB beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. For now, ShrinkRay may convert the film again within a few minutes, at the latest after its next restart. | `size_before` | sent; the last sentence holds until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided |
 | Its text, there, when it may be the only copy (see Originals; not drawn) | It takes up 27 GB. The smaller version was not found, so this may be the only copy of the film. Do not delete it. To bring it back, paste this in a terminal on your server. With `new_version` empty the first two sentences are "It takes up 27 GB. ShrinkRay could not check the smaller version, so do not delete it before you have." | the row's `new_version` `gone`, or empty | sent |
 | Its text, there, when another file is in the film’s place (see Originals; not drawn) | It takes up 27 GB. ShrinkRay does not know the file in the film’s place as the smaller version it made from it, so this may be the only copy of the earlier version. Do not delete it before you have compared the two. | the row's `new_version` `other` | sent; another file of exactly the same size is not noticed |
 | Its text, gone | It was deleted or moved on the server. Unless you have a copy elsewhere, it can’t be brought back. | | sent |
@@ -509,7 +510,7 @@ The film’s line in the lists stays "Made smaller yesterday, from 27 GB to 10 G
 
 `h1` "182 originals take up 4.6 TB", without any "No originals". Then: "ShrinkRay kept each one when it put a smaller version in its place. Before you delete an original, open the new version and watch a few minutes: ShrinkRay may not have noticed if it is gone, and once you delete an original, you can’t go back to it."
 
-The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay.
+The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard isn’t available yet. Until then, delete originals in your file manager.", the disabled button "Delete all originals (4.6 TB)", then "Each original sits beside its film and has **.shrinkray-original** at the end of its name. This lists all of them in a terminal and deletes nothing:" and `docker exec shrinkray shrinkray retained list`. Without originals only the last sentence and the command stay. After the command, while the list holds an original that may be deleted: "To bring one back, on the server, give the original its old name in place of the smaller version." After it, or alone where the only originals with a way back are some that may be the only copy: "For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart." That sentence holds until [#776](https://github.com/bennischober/ShrinkRay/issues/776) is decided: a ShrinkRay that has been restarted since the conversion decides a restored original on its next pass, one that has not only after its next restart.
 
 **An original may be the only copy** unless the `new_version` of its `/api/retained` row is `there`: `gone` (nothing is in the film’s place), `other` (**another file is in the film’s place**, or nothing records that the file there was made from this original, as for a file that was set aside in an output folder) or empty (the path cannot be read). The server looks at the disk on each request and sends one row per original. The page then does not advise deleting it:
 
@@ -517,9 +518,12 @@ The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard
 - It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy." and, before the command, "The list also contains originals that may be the only copy."
 - It is left out of the Overview's advice under "Too little space" and out of the space story.
 
-A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals".
+A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals"; where no other original is counted, the `h1` is "Originals". Unless its `new_version` is `there`, it stands in the group of those that may be the only copy. A row whose `present` is false is not listed. Below that group the other rows stand under "The others". The 30 rows of a list count both together.
 
-Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why).
+While the list is loading the page says "Loading the list." under the `h1` "Originals". Without contact with the server it shows no list and says "The originals show once there is contact with the server."
+
+
+Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second half, the folder as "In /media/Little Bridge (1983)", "New version 15 GB, quality 96.4 of 100, replaced on 7 Dec", "Copy path", "Delete" (disabled; read out as "Delete the original of Little Bridge (1983)", with the sentence why). Where two listed originals have the same name, their "Delete" and "Copy path" are read out with the whole file name and the folder ("Delete the original of title_t00.mkv in /media/A"). The rows are not grouped by folder: they stand in the chosen order.
 
 | Shown | Source (`/api/retained`) | State |
 |---|---|---|
@@ -527,11 +531,12 @@ Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second 
 | Is the new version there | `new_version` | sent; another file of exactly the same size is not noticed |
 | Would free | the sum of `size_before` over the rows with `present`, without those that may be the only copy | computed |
 | Name | the last part of `source_path` | computed |
+| Folder | what stands before the last part of `source_path` | computed |
 | Size, new version, day | `size_before`, `size_after`, `created_at` | sent |
 | Quality | the film's `library[].encode.vmaf`, by `source_path` | computed; left out when the film has no conversion on record |
 | Path to copy | `retained_path` | sent |
 
-A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded again after a reconnect and after a new conversion.
+A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded when the page is opened, again after a reconnect and after a new conversion, and after a failed load every few seconds.
 
 ### Settings
 

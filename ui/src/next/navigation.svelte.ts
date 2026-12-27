@@ -33,7 +33,7 @@ export class Navigation {
   route = $state.raw<Route>(parseRoute(location.hash))
   shown = $state(PAGE_SIZE)
   private places = new Map<number, Place>()
-  private listThere = false
+  private listsThere = new Set<Route['page']>()
   /** a list's place that waits for the list: it has no rows to restore yet */
   private pending: Place | null = null
   /** starts at the clock, so a reload cannot reuse an older entry's key */
@@ -59,12 +59,18 @@ export class Navigation {
     }
   }
 
-  /** The films have arrived, so a place that waited for them can be restored. */
-  listArrived(): void {
-    this.listThere = true
+  /** A list has arrived, so a place that waited for it can be restored. */
+  listArrived(page: 'films' | 'originals'): void {
+    this.listsThere.add(page)
+    if (this.route.page !== page) return
     const place = this.pending
     this.pending = null
     if (place) void this.restore(place)
+  }
+
+  /** A list is not there any more, so a place on it has to wait for it again. */
+  listGone(page: 'originals'): void {
+    this.listsThere.delete(page)
   }
 
   /** The film page's "All films": back in history when the list is there. */
@@ -154,7 +160,9 @@ export class Navigation {
   private async show(place: Place | null): Promise<void> {
     this.route = parseRoute(location.hash)
     this.shown = place?.shown ?? PAGE_SIZE
-    this.pending = this.route.page === 'films' && !this.listThere ? place : null
+    const { page } = this.route
+    const waits = (page === 'films' || page === 'originals') && !this.listsThere.has(page)
+    this.pending = waits ? place : null
     await this.restore(place)
   }
 

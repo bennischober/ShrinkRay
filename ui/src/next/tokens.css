@@ -108,7 +108,7 @@ code { font-family: monospace; }
   font-weight: 600;
   cursor: pointer;
 }
-.button:disabled {
+.button:disabled, .button[aria-disabled='true'] {
   border: 1.5px dashed var(--mut);
   color: var(--mut);
   cursor: default;

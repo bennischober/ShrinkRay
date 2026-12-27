@@ -36,6 +36,7 @@
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
+    white-space: pre-wrap; /* a selection keeps a name's every space */
     font-size: 15px;
   }
   .button {

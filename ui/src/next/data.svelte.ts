@@ -37,6 +37,8 @@ export class DashboardData {
   library = $state.raw<Movie[] | null>(null)
   /** the last status that arrived, kept while there is no contact */
   status = $state.raw<Status | null>(null)
+  /** grows with each poll answered after contact was lost */
+  reconnects = $state(0)
   jobs = $state.raw<Job[]>([])
   failures = $state.raw<FileFailures>({ ids: [], newest: [] })
   locked = $state(false)
@@ -106,6 +108,16 @@ export class DashboardData {
     return this.failures.ids.length + gone.length
   })
 
+  /** Changes with every conversion that is applied: its record, and then the
+   * film's new size, which the server writes after the original was set
+   * aside. */
+  conversions = $derived(
+    (this.library ?? [])
+      .filter((m) => m.encode?.outcome === 'applied')
+      .map((m) => `${m.encode!.encoded_at} ${m.size} ${m.path}`)
+      .join('\n'),
+  )
+
   /** Starts polling; returns the stop. */
   start(): () => void {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -164,6 +176,8 @@ export class DashboardData {
       // a 200 from something else, such as a proxy's page
       if (!snap?.status) throw new SyntaxError('not a snapshot')
       this.status = snap.status
+      // a poll that hung for long failed nothing, but contact was lost too
+      if (this.failure !== null || this.connection === 'stale') this.reconnects += 1
       // null means unchanged since the last poll: keep the copy
       if (snap.library !== null) this.library = snap.library
       if (snap.failures !== null) this.failures = snap.failures

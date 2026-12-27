@@ -3,6 +3,7 @@
   import { DashboardData } from './data.svelte'
   import { fileName } from './names'
   import { Navigation, PAGE_SIZE } from './navigation.svelte'
+  import { Originals as OriginalsList } from './originals.svelte'
   import { PAGES } from './route'
   import AccessKey from './pages/AccessKey.svelte'
   import Film from './pages/Film.svelte'
@@ -15,6 +16,7 @@
 
   const data = new DashboardData()
   const nav = new Navigation()
+  const originals = new OriginalsList()
 
   onMount(() => {
     const stopNav = nav.start()
@@ -26,7 +28,15 @@
   })
 
   $effect(() => {
-    if (data.library !== null) nav.listArrived()
+    if (data.library !== null) nav.listArrived('films')
+  })
+  $effect(() => {
+    if (originals.list !== null) nav.listArrived('originals')
+    else nav.listGone('originals')
+  })
+  // what was listed before contact was lost may be gone since
+  $effect(() => {
+    if (data.stateLine !== '') originals.forget()
   })
 
   const route = $derived(nav.route)
@@ -120,7 +130,7 @@
       {:else if route.page === 'film'}
         <Film name={fileName(route.path)} found={filmFound} onback={() => nav.allFilms()} />
       {:else if route.page === 'originals'}
-        <Originals />
+        <Originals {data} {originals} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
       {:else if route.page === 'settings'}
         <Settings {data} />
       {:else}
