@@ -19,6 +19,12 @@ export function dayAndTime(at: number, now = Date.now()): { day: string; time: s
   return { day, time }
 }
 
+/** "/a", "/a and /b", "/a, /b and /c". */
+export function listed(names: readonly string[]): string {
+  if (names.length < 2) return names[0] ?? ''
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
 /** A path as one shell argument, in single quotes, so that nothing in it runs.
  * Null for a name that is not valid UTF-8: a copied command would not name it.
  * The server sends such a byte as the text `\udcXX` (`servable`). */

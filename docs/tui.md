@@ -39,7 +39,7 @@ window.
   in `config.json` stays a hand edit (the field list is `tui.fields_for`, one source
   of truth). It names the cost of a change before saving it (a setting in
   the plan fingerprint re-measures the library). A saved change applies at the next
-  file. On a native install it edits that install's config.
+  file; priority, backlog-on-start and the file extensions at the next start. On a native install it edits that install's config.
 - **`shrinkray encode <path>`** — the existing Mode A command, unchanged, as the
   single-file path. By path for now; a file picker inside the TUI may come later. It
   warns at start that closing the terminal cancels the encode, and the resident
