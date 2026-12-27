@@ -70,7 +70,7 @@
         text:
           saving > 0
             ? 'If a film would save less than this, ShrinkRay leaves it alone.'
-            : 'ShrinkRay leaves a film alone only if it would not get smaller.',
+            : 'No film is left alone because the saving is too small, as long as it gets smaller.',
       })
     out.push(
       {

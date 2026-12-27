@@ -48,7 +48,7 @@
       { label: 'File status', text: 'Films it did not reach are unchanged.' },
       {
         label: 'Action',
-        text: 'Look at the cause under Technical details, for example a folder that ShrinkRay may not write to. Once it is fixed, restart ShrinkRay. It then starts the run again; a film being converted starts over.',
+        text: 'Look at the cause under Technical details, for example a folder that ShrinkRay may not write to. Once it is fixed, restart ShrinkRay; a film being converted starts over. If Settings says “After a restart: every unfinished film”, ShrinkRay then takes these films up again. If not, the run does not start again by itself.',
       },
     ]
   }

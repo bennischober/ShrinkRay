@@ -28,9 +28,10 @@ export const TROUBLE_LINES: Record<Trouble, string> = {
   answer: 'The server answers with an error',
 }
 
-/** What an HTTP header can carry. `fetch` refuses anything else before it
- * sends, which would read as a server that is not there. */
-const SENDABLE = /^[\x20-\x7e\xa0-\xff]+$/
+/** Printable ASCII, the only keys the server can accept. Outside it `fetch`
+ * either refuses to send, which would read as a server that is not there, or
+ * the server answers 500 instead of 401. */
+const SENDABLE = /^[\x20-\x7e]+$/
 
 export class DashboardData {
   /** null until the first answered poll */

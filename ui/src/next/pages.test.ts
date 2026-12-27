@@ -249,6 +249,37 @@ describe('the pages of the new dashboard', () => {
     expect(text()).not.toContain('looks again every few minutes')
   })
 
+  it.each(['/media', '/a'])(
+    'promises no new run after a restart without looking at the setting (root %s)',
+    async (root) => {
+      const run = {
+        id: 3,
+        kind: 'encode',
+        state: 'failed',
+        payload: { paths: [root] },
+        result: null,
+        error: 'Permission denied',
+      }
+      poll.mockResolvedValue(snapshot({ roots: [root] }, { jobs: [run] }))
+      await open()
+      expect(text()).toContain(
+        'If Settings says “After a restart: every unfinished film”, ShrinkRay then takes these films up again. If not, the run does not start again by itself.',
+      )
+    },
+  )
+
+  it('claims no other reason is missing where any saving is enough', async () => {
+    vi.mocked(api.config).mockResolvedValue({
+      ...config,
+      quality: { target_vmaf: 96, min_saving_percent: 0 },
+    })
+    poll.mockResolvedValue(snapshot())
+    await open('#/next/settings')
+    expect(text()).toContain(
+      'No film is left alone because the saving is too small, as long as it gets smaller.',
+    )
+  })
+
   async function enter(key: string) {
     const field = document.querySelector('input')!
     field.value = key
@@ -294,15 +325,19 @@ describe('the pages of the new dashboard', () => {
     expect(text()).toContain('This key was not accepted.')
   })
 
-  it('refuses a key no request can carry, rather than calling it no connection', async () => {
-    behindKey()
-    await open()
-    const calls = poll.mock.calls.length
-    await enter('schlüssel…')
-    expect(text()).toContain('This key was not accepted.')
-    expect(localStorage.getItem('shrinkray.token')).toBeNull()
-    expect(poll.mock.calls.length).toBe(calls)
-  })
+  // no header carries the first; the server compares no other than ASCII
+  it.each(['ключ', 'schlüssel', 'a\tb'])(
+    'refuses the key %j without asking the server',
+    async (key) => {
+      behindKey()
+      await open()
+      const calls = poll.mock.calls.length
+      await enter(key)
+      expect(text()).toContain('This key was not accepted.')
+      expect(localStorage.getItem('shrinkray.token')).toBeNull()
+      expect(poll.mock.calls.length).toBe(calls)
+    },
+  )
 
   it('opens with the key where the browser refuses to store it', async () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
@@ -318,8 +353,8 @@ describe('the pages of the new dashboard', () => {
     storeToken(null)
   })
 
-  it('drops a stored key no request can carry', async () => {
-    localStorage.setItem('shrinkray.token', 'ключ')
+  it.each(['ключ', 'schlüssel'])('drops the stored key %s', async (key) => {
+    localStorage.setItem('shrinkray.token', key)
     behindKey()
     await open()
     expect(localStorage.getItem('shrinkray.token')).toBeNull()
