@@ -502,7 +502,7 @@ class TestPlanReuse(unittest.TestCase):
         record_plan = overrides.pop("record_plan", service.record_plan)
         record_plan(self.connection, movie, result, config)
 
-    def _encode(self, movie: Path, **kwargs):
+    def _encode(self, movie: Path, encode_command=None, **kwargs):
         """Runs encode_with_quality with every external seam mocked."""
         from shrinkray.engine.pipeline import EncodeResult
 
@@ -535,13 +535,37 @@ class TestPlanReuse(unittest.TestCase):
             ),
             patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
             patch.object(
-                engine_pipeline, "_encode_with_command", side_effect=fake_encode_command
+                engine_pipeline,
+                "_encode_with_command",
+                side_effect=encode_command or fake_encode_command,
             ) as fake_encode,
         ):
             result = engine_pipeline.encode_with_quality(
                 movie, output, db_file=self.db_file, **kwargs
             )
         return result, fake_encode
+
+    def test_a_disk_that_fills_during_the_encode_is_not_a_plain_cancel(self) -> None:
+        """The record's kind `no_space` hangs on this exception (issue #923)."""
+        movie = self._movie()
+        self._store_plan(movie)
+        for disk_full, stopped in (
+            (True, engine_pipeline.DiskFull),
+            (False, engine_pipeline.Cancelled),
+        ):
+
+            def cancelled_encode(input_file, output_file, command, disk_full=disk_full, **kwargs):
+                return engine_pipeline.EncodeResult(
+                    input=input_file,
+                    output=output_file,
+                    success=False,
+                    cancelled=True,
+                    disk_full=disk_full,
+                )
+
+            with self.subTest(disk_full=disk_full), self.assertRaises(stopped) as raised:
+                self._encode(movie, encode_command=cancelled_encode)
+            self.assertIs(type(raised.exception), stopped)
 
     def test_a_threshold_change_invalidates_a_measured_plan(self) -> None:
         """The threshold is part of the fingerprint (issue #316): a plan
