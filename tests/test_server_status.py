@@ -320,6 +320,81 @@ class TestTheStatusCarriesTheWorkerFields(unittest.TestCase):
         )
 
 
+class TestTheStatusAcrossTheBootWalk(unittest.TestCase):
+    """Issue #840: a boot that walks a large library keeps the worker and the
+    watcher back for minutes, and the status must tell that from two dead
+    threads - during the walk and after it."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for patch in (
+            mock.patch.object(app_module, "state", None),
+            mock.patch.object(app_module, "_allowed_roots", []),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_both_routes_say_starting_until_the_worker_and_watcher_run(self) -> None:
+        walking = threading.Event()
+        release = threading.Event()
+        seen: list[tuple[str, str, str | None, str | None, bool]] = []
+
+        def walk(_roots: list[Path]) -> list[Path]:
+            walking.set()
+            release.wait(10.0)
+            return []
+
+        def start_watch(state: AppState, *_args: Any) -> None:
+            state.watch_thread = mock.Mock(is_alive=lambda: True)
+
+        def read_status() -> None:
+            client = TestClient(fast_app)
+            for body in (
+                client.get("/api/status").json(),
+                client.get("/api/snapshot").json()["status"],
+            ):
+                seen.append(
+                    (
+                        body["worker"],
+                        body["watcher"],
+                        body["worker_error"],
+                        body["watcher_error"],
+                        body["starting"],
+                    )
+                )
+
+        def serve(*_args: Any) -> None:
+            try:
+                self.assertTrue(walking.wait(10.0))
+                read_status()
+            finally:
+                release.set()
+            state = app_module.state
+            assert state is not None
+            deadline = time.monotonic() + 10.0
+            while state.starting.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            read_status()
+
+        with (
+            mock.patch.object(app_module, "_recover_swaps_under", side_effect=walk),
+            mock.patch.object(app_module, "auto_backlog"),
+            mock.patch.object(app_module, "start_watch", side_effect=start_watch),
+            mock.patch.object(app_module, "_supervise_threads"),
+            mock.patch.object(app_module, "_serve_forever", side_effect=serve),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            app_module.run_app(self.root / "test.db", allowed_roots=[self.root])
+
+        booting = ("stopped", "stopped", None, None, True)
+        running = ("running", "running", None, None, False)
+        self.assertEqual(seen, [booting, booting, running, running])
+
+
 class TestTheWatchLoopCrashIsRecorded(unittest.TestCase):
     """A watch-loop crash reaches /api/status (issue #648 round 2): the
     server's run_watch wrapper records the reason, so deleting that line

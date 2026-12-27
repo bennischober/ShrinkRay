@@ -53,6 +53,19 @@ const entriesOf = (job: Job): JobOutcome[] => {
   return result?.outcomes ?? result?.plans ?? []
 }
 
+describe('the boot window', () => {
+  it('is a scenario: the worker and the watcher wait, with no reason but `starting` (issue #840)', () => {
+    expect(open('starting')<Snapshot>('/api/snapshot').status).toMatchObject({
+      starting: true,
+      first_scan_done: false,
+      worker: 'stopped',
+      worker_error: null,
+      watcher: 'stopped',
+      watcher_error: null,
+    })
+  })
+})
+
 describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture %s', (name) => {
   const get = open(name)
   const snapshot = get<Snapshot>('/api/snapshot?jobs_limit=100000')
