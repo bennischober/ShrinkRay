@@ -235,6 +235,35 @@ describe('the Overview', () => {
     expect(main()).toMatch(/\d+ films are waiting for their turn\./)
   })
 
+  it.each([
+    ['a current plan', false, 1, 'Left alone. It would not get enough smaller.'],
+    ['a stale plan', true, 0, ''],
+  ])('counts a film that only %s leaves alone as the specification says', async (_, stale, more, line) => {
+    let plan = false
+    await open('overview-waiting', (s) => {
+      const film = s.library!.find((m) => !m.encode && !m.missing)!
+      film.plan = plan
+        ? {
+            crf: null,
+            achieved_vmaf: null,
+            skipped_reason: 'saving below minimum',
+            estimated_size: null,
+            created_at: '2099-01-01 00:00:00',
+            encoder: null,
+            encoder_preset: null,
+            target_vmaf: 96,
+            stale,
+          }
+        : null
+    })
+    const done = () => Number(heading().match(/^Idle, (\d+) of/)![1])
+    const before = done()
+    plan = true
+    await settle(30_000)
+    expect(done()).toBe(before + more)
+    if (line) expect(main()).toContain(line)
+  })
+
   it('says that everything is done only when no film waits', async () => {
     await open('overview-done')
     expect(heading()).toMatch(/^Idle, (\d+) of \1 done$/)

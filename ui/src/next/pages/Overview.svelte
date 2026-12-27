@@ -16,7 +16,7 @@
   import FilmRow from '../parts/FilmRow.svelte'
   import RunningFilm from '../parts/RunningFilm.svelte'
   import SpaceStorySection from '../parts/SpaceStory.svelte'
-  import { resultLine, waitingLine } from '../status'
+  import { resultLine, verdict, waitingLine } from '../status'
   import { counted, dayAndTime, fileSize, listed, quoted } from '../words'
 
   let { data, originals }: { data: DashboardData; originals: Originals } = $props()
@@ -109,10 +109,10 @@
     reporting && !status?.output_folder ? spaceStory(library, originals.list) : null,
   )
   const smaller = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && m.encode?.outcome === 'applied').length,
+    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'smaller').length,
   )
   const alone = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && m.encode?.outcome === 'skipped').length,
+    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
   const last = $derived(finishedLast(library, data.errorPaths, atWork).slice(0, 3))

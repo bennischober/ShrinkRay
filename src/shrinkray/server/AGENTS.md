@@ -31,7 +31,7 @@ product-rule violation, not a feature.
   place recorded since the last scan), and a prediction for an AV1 file is answered as the
   codec rule's skip, as `/api/movie` does. A plan stays stored after an encode
   in place, so an AV1 row has a plan beside its applied record: a reader lets
-  the record win (`recordStands` in `ui/src/lib/libraryStatus.ts`).
+  the record win (`recordStands` in `ui/src/lib/format.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
   seeding the latest progress per job on every connect, one `data:` frame per engine
   tick, a `: ping` every 15 s (`app.py`). Mailboxes are bounded

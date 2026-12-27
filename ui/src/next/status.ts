@@ -2,11 +2,35 @@
  * "Films" and "Errors"): one place, so that a list and an error block cannot
  * tell two stories about one film. */
 import type { Config, FileFailure, Movie } from '../lib/api'
+import { recordStands } from '../lib/format'
 import { dayAndTime, fileSize, serverTime } from './words'
 
-/** A film made smaller or left alone, by its newest record. */
+export interface Verdict {
+  result: 'smaller' | 'left' | 'waiting'
+  /** why a film was left alone */
+  reason?: string | null
+  /** when that was decided, as the server wrote it */
+  at?: string | null
+}
+
+/** What was decided about a film: its last encode record, or the current plan
+ * where that says more about the file (the specification's "Films"). */
+export function verdict(movie: Movie): Verdict {
+  const { encode, plan } = movie
+  if (encode?.outcome === 'discarded') return { result: 'waiting' }
+  if (plan && !plan.stale && !recordStands(movie, plan))
+    return plan.skipped_reason
+      ? { result: 'left', reason: plan.skipped_reason, at: plan.created_at }
+      : { result: 'waiting' }
+  if (encode?.outcome === 'applied') return { result: 'smaller', at: encode.encoded_at }
+  if (encode?.outcome === 'skipped')
+    return { result: 'left', reason: encode.outcome_reason, at: encode.encoded_at }
+  return { result: 'waiting' }
+}
+
+/** A film made smaller or left alone. */
 export function finished(movie: Movie): boolean {
-  return movie.encode?.outcome === 'applied' || movie.encode?.outcome === 'skipped'
+  return verdict(movie).result !== 'waiting'
 }
 
 /** The line of the reason a film was left alone. An unknown reason says no
@@ -36,9 +60,10 @@ export function leftAlone(reason: string | null | undefined, config: Config | nu
 
 /** "Made smaller yesterday, from 27 GB to 10 GB" or "Left alone. Reason." */
 export function resultLine(movie: Movie, config: Config | null, now: number): string {
-  const encode = movie.encode
-  if (encode?.outcome === 'skipped') return leftAlone(encode.outcome_reason, config)
-  if (encode?.outcome !== 'applied') return 'Waiting to be tested'
+  const { result, reason } = verdict(movie)
+  if (result === 'left') return leftAlone(reason, config)
+  if (result === 'waiting') return 'Waiting to be tested'
+  const encode = movie.encode!
   const at = serverTime(encode.encoded_at)
   let when = ''
   if (at !== null) {

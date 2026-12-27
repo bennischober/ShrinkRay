@@ -1,7 +1,7 @@
 /** What the Overview says about the whole collection: the space it took and
  * takes, how far it is, what comes next and what finished last. */
 import type { Job, Movie, RetainedFile } from '../lib/api'
-import { finished } from './status'
+import { finished, verdict } from './status'
 import { serverTime } from './words'
 
 /** Films that are done: every one that is not under "Waiting". */
@@ -23,7 +23,7 @@ export interface SpaceStory {
 /** The films made smaller and still there. Null when there are none. */
 export function spaceStory(library: Movie[], originals: RetainedFile[] | null): SpaceStory | null {
   const smaller = library.filter(
-    (m) => m.encode?.outcome === 'applied' && !m.encode.output_elsewhere && !m.missing,
+    (m) => verdict(m).result === 'smaller' && !m.encode!.output_elsewhere && !m.missing,
   )
   if (smaller.length === 0) return null
   const after = smaller.reduce((sum, m) => sum + (m.size ?? 0), 0)
@@ -59,5 +59,5 @@ export function upNext(jobs: Job[], waiting: Movie[], atWork: string | null): Mo
 export function finishedLast(library: Movie[], errors: ReadonlySet<string>, atWork: string | null): Movie[] {
   return library
     .filter((m) => finished(m) && !errors.has(m.path) && m.path !== atWork)
-    .sort((a, b) => (serverTime(b.encode!.encoded_at) ?? 0) - (serverTime(a.encode!.encoded_at) ?? 0))
+    .sort((a, b) => (serverTime(verdict(b).at) ?? 0) - (serverTime(verdict(a).at) ?? 0))
 }

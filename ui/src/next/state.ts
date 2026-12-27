@@ -5,7 +5,7 @@
 import type { Config, Job, Movie, ProgressStage, Status } from '../lib/api'
 import type { FileProgressView } from '../lib/progress.svelte'
 import { counted, dayAndTime, serverTime } from './words'
-import { finished } from './status'
+import { finished, verdict } from './status'
 
 export type StateKind =
   | 'connecting'
@@ -196,7 +196,7 @@ export function stateOf(input: StateInput): State {
   const sentence = errorWords ? `Idle, ${errorWords}` : `Idle, ${done}`
   if (waiting === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
     const last = Math.max(
-      ...library.filter(finished).map((m) => serverTime(m.encode!.encoded_at) ?? -Infinity),
+      ...library.filter(finished).map((m) => serverTime(verdict(m).at) ?? -Infinity),
       -Infinity,
     )
     const since = Number.isFinite(last) ? ` Last film finished ${ago(last, now)}.` : ''
