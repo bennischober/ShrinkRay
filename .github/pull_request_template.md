@@ -38,4 +38,4 @@ Closes #
 
 ## Independent review
 
-<!-- Link the "Independent review" comment and the reply that answers every finding. -->
+<!-- Link the "Independent review" comments: one per round, with the reports and the answer to every finding. -->

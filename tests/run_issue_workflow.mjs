@@ -44,18 +44,25 @@ Choose Option A or Option B.`
 const answers = {
   implement: {
     status: 'ready', note: 'done', title: 'A title', branch: 'docs/12-x', worktree: '/r-wt-12',
-    head_sha: SHA, pr: '12',
+    head_sha: SHA, pr: '12', rounds_posted: 0, rounds_counted: 0, reviewed_head: '', passed_head: '',
   },
+  start: { read: true, depends_on: [] },
+  select: {
+    docs_or_tests_only: false, security_touched: false, app_touched: false, why: 'WHY',
+    picks: [{ key: 'recovery', reason: 'r' }, { key: 'data', reason: 'r' }],
+    again: Object.fromEntries(['security', 'user', 'data', 'recovery'].map(key => [key, { unreviewed: false, reason: 'r' }])),
+  },
+  record: { posted: true, note: '' },
   review: prompt => {
     const matched = prompt.match(/commit to review: ([0-9a-f]{7,40})/)
     return {
       reviewed_commit: matched ? matched[1] : SHA, checks_run: true, check_result_line: 'GATE PASSED',
-      findings: [], report_markdown: 'Independent review\n\nNo findings.\n\nBrief check\n- n/a', failure: '', note: '',
+      app_tried: true, findings: [], report_markdown: 'No findings.', failure: '', note: '',
     }
   },
-  answer: { answers_markdown: 'ANSWERS', head_sha: SHA, committed: false, needs_decision: false, needs_human_review: false, note: '' },
-  merge: { status: 'merged', note: 'merged', pr: '12' },
-  park: { status: 'parked', note: 'parked' },
+  answer: { answers_markdown: 'ANSWERS', head_sha: SHA, committed: false, posted: true, needs_decision: false, needs_human_review: false, note: '' },
+  merge: { status: 'merged', note: 'merged', pr: '12', main_ci: 'green' },
+  park: { status: 'parked', recommendation: 'smaller', note: 'parked' },
   frame: {
     status: 'ready', title: 'A decision', question: 'Which option?', options: ['Option A', 'Option B'],
     constraints: ['A constraint'], evidence_needed: ['A measurement'], git_status: ' M someone/elses-file', frame_markdown: 'FRAME', note: '',

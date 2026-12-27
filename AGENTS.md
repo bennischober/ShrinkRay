@@ -121,7 +121,15 @@ Run in the top folder of a checkout (the main checkout, a worktree or a reviewer
 - **If dependencies changed:** re-lock with `uv lock` when `pyproject.toml` changed (CI rejects a stale `uv.lock`), and run `uv audit --locked`.
 - **If the scan, probe, encode, watch or replace path changed:** `SHRINKRAY_SMOKE=1 uv run pytest tests/test_smoke.py --no-cov` (needs ffmpeg with libvmaf and HandBrakeCLI; a single file never reaches the coverage floor) — or say in the PR that you could not run it and why.
 
-A reviewer's copy is a fresh checkout too: clone it outside the repo or add a detached worktree, run `uv sync --dev --locked` there, verify the import line names the copy, run `tools/gate.sh`, and remove the copy afterwards. If the setup fails, report the blocker; do not run checks against another checkout's code.
+A reviewer's copy is a fresh checkout too: clone it outside the repo or add a detached worktree, run `uv sync --dev --locked` there, verify the import line names the copy, run what the review needs (the one reviewer that owes the full check runs `tools/gate.sh`), and remove the copy afterwards. If the setup fails, report the blocker; do not run checks against another checkout's code.
+
+### Trying a change
+
+How a change to the dashboard, the terminal UI or the resident process is tried in the running app. No container image is built and no real media is encoded.
+
+- **Dashboard:** in `ui/`, `npm ci`, then `npm run dev` (add `-- --port <free port>`) and open the URL it prints with `?fixture=<name>` (`ui/AGENTS.md`, "Fixtures and the browser check").
+- **Resident process:** `uv run shrinkray serve --db <new folder>/metadata.db --root <folder> --port <free port>` on synthetic files only (`tools/generate-test-media.sh`; needs ffmpeg).
+- **Terminal UI:** `uv run shrinkray setup --db <new folder>/metadata.db --config <new folder>/config.json`.
 
 ### Edge cases
 
