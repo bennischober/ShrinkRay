@@ -869,7 +869,7 @@ def get_config() -> dict:
     from shrinkray import config as config_module
 
     conf = config_module.refresh_config()
-    return {**_conf_to_dict(conf), "config_error": config_module.config_error}
+    return {**_conf_to_dict(conf), "config_error": servable(config_module.config_error)}
 
 
 def _conf_to_dict(conf: Conf) -> dict:
@@ -1208,7 +1208,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "recent_encodes": recent_encodes,
         # an edited config.json that was NOT applied (issue #247): the app
         # keeps running on the previous settings, and the operator must see why
-        "config_error": config_module.config_error,
+        "config_error": servable(config_module.config_error),
         **_hold_fields(s),
         # the daily encode window (issue #434): the dashboard must not be
         # unaware of why nothing starts (open/closed, or None unconfigured)
@@ -1482,7 +1482,7 @@ def snapshot(
             # does, or the built surfaces behind them can never render
             # (issue #323) - the config-error strip (#247), the pause notice
             # (#250) and the reveal button (#239)
-            "config_error": config_module.config_error,
+            "config_error": servable(config_module.config_error),
             **_hold_fields(s),
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),

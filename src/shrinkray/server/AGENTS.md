@@ -108,7 +108,8 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
   database's folder) and `output_folder` (the folder this start validated,
   `JobQueue.output_folder`; `null` when conversions replace the film in place).
-  No log path is sent: the log goes to standard error only.
+  No log path is sent: the running log goes to standard error only, and the
+  failure reports are in `logs/` inside `data_folder` (`telemetry.logs_dir`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
   applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
   this recency list; `/api/library` is category/name-ordered and must never be the
