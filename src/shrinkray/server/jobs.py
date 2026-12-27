@@ -177,6 +177,9 @@ class Job:
         result_omitted (bool): True when `result` was left out of the list the
             job comes from (`JobQueue.all_jobs`, `queued_jobs`);
             `JobQueue.get` has it.
+        version (int): Which content of its file a watcher job is for, counted
+            up when the file was replaced since it was last queued (issue #922;
+            in memory only).
     """
 
     kind: JobKind
@@ -189,6 +192,7 @@ class Job:
     started_at: str | None = None
     finished_at: str | None = None
     result_omitted: bool = False
+    version: int = 0
 
     def to_dict(self) -> dict:
         """Returns the job as a JSON-able dictionary (for the API/UI).
@@ -401,9 +405,12 @@ class JobQueue:
         self._position: tuple[Job, int, int] | None = None
         # the files of the watcher's one-file jobs ended since none of them was
         # waiting: together with those still queued they are one run to the
-        # operator. Paths, not a number: after a restart the new watcher queues
-        # the restored jobs' files again
-        self._watched_done: set[str] = set()
+        # operator. (path, version), not a number: after a restart the new
+        # watcher queues the restored jobs' files again, while a replaced file
+        # is one more film
+        self._watched_done: set[tuple[str, int]] = set()
+        # per file of that run: the version and the (mtime, size) last queued
+        self._watched_files: dict[str, tuple[int, tuple[int, int] | None]] = {}
         # set as a watcher job leaves the queue, so it is never seen in neither
         self._watched_at_work = False
         self._load_pending()
@@ -456,8 +463,8 @@ class JobQueue:
                     pending.append(job)
             if retired:
                 self._connection.commit()
-        with self._lock:
-            self._pending = pending
+        for job in pending:
+            self._add_pending(job)
 
     def enqueue(self, job: Job) -> Job:
         """Adds a job to the queue and persists it.
@@ -475,10 +482,28 @@ class JobQueue:
             )
             self._connection.commit()
         job.id = int(cursor.lastrowid or 0)
-        with self._lock:
-            self._pending.append(job)
+        self._add_pending(job)
         self._wake.set()
         return job
+
+    def _add_pending(self, job: Job) -> None:
+        """Appends a queued job; a watcher job gets its file's version."""
+        found: list[tuple[str, tuple[int, int] | None]] = []
+        if "watcher" in job.payload:
+            for path in payload_paths(job.payload):
+                try:
+                    stat = path.stat()
+                    found.append((str(path), (stat.st_mtime_ns, stat.st_size)))
+                except OSError:
+                    found.append((str(path), None))
+        with self._lock:
+            for name, content in found:
+                job.version, queued = self._watched_files.get(name, (0, content))
+                # one still waiting takes the new content along, so it is no more
+                if content != queued and all(name != n for n, _ in self._watched_waiting()):
+                    job.version += 1
+                self._watched_files[name] = (job.version, content)
+            self._pending.append(job)
 
     def at_file(self, job: Job, done: int, total: int) -> None:
         """Notes which file of its list the running folder job has reached.
@@ -496,7 +521,8 @@ class JobQueue:
 
         The watcher queues one job per file (issue #231), so its jobs are
         counted together: the files of those that ended since none was
-        waiting, the one at work and those still queued, each file once.
+        waiting, the one at work and those still queued, each file once, and
+        once more when it was replaced since it was last queued.
         Cancelling the last waiting one with none at work ends the run too.
 
         Returns:
@@ -508,8 +534,8 @@ class JobQueue:
                 return None
             job, done, total = self._position
             if "watcher" in job.payload:
-                # a file queued again, while it runs or after, is not one more
-                at_work = {str(p) for p in payload_paths(job.payload)}
+                # an unchanged file queued again, while it runs or after, is not one more
+                at_work = self._watched_units(job)
                 ended = self._watched_done - at_work
                 waiting = self._watched_waiting() - ended - at_work
                 done, total = len(ended), len(ended) + 1 + len(waiting)
@@ -526,17 +552,22 @@ class JobQueue:
             if "watcher" in job.payload:
                 self._watched_at_work = False
                 if self._watched_waiting():
-                    self._watched_done.update(map(str, payload_paths(job.payload)))
+                    self._watched_done.update(self._watched_units(job))
                 else:
                     self._watched_done.clear()
+                    self._watched_files.clear()
 
-    def _watched_waiting(self) -> set[str]:
-        """The files the queued watcher jobs name (the caller holds _lock)."""
+    def _watched_units(self, job: Job) -> set[tuple[str, int]]:
+        """The (path, version) a watcher job counts as."""
+        return {(str(path), job.version) for path in payload_paths(job.payload)}
+
+    def _watched_waiting(self) -> set[tuple[str, int]]:
+        """What the queued watcher jobs count as (the caller holds _lock)."""
         return {
-            path
+            unit
             for job in self._pending
             if job.state is JobState.QUEUED and "watcher" in job.payload
-            for path in map(str, payload_paths(job.payload))
+            for unit in self._watched_units(job)
         }
 
     def stage(self, kind: JobKind, payload: dict) -> Job:
@@ -984,6 +1015,7 @@ class JobQueue:
                         "watcher" in job.payload for job in self._pending
                     ):
                         self._watched_done.clear()
+                        self._watched_files.clear()
         if cancelled is not None:
             return True
         if event is not None:

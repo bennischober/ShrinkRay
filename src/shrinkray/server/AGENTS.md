@@ -98,7 +98,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `job_id`, `done` and `total` in files of the plan or encode job at work, or `null`
   (nothing runs, a scan, a job still listing its files). The watcher's one-file
   jobs count as one run: those ended since none was waiting, the one at work and
-  those queued, each file once (by path: a restart queues files twice); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
+  those queued, each file once (by path: a restart queues files twice), and once more when its modification time or size changed since it was last queued (`Job.version`); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
   counter). `first_scan_done` (`engine.watch.FIRST_SCAN_DONE`) is true once a
   watch pass got through every folder since the start; a folder that cannot be
   read keeps it false and is logged (#935). It says nothing about the library: a

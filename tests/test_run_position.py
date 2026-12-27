@@ -125,6 +125,29 @@ class TestTheRunPosition(StatusCase):
             [(0, 3), (1, 3), (2, 3), (2, 3), (2, 3), (2, 3)],
         )
 
+    def test_a_film_replaced_since_it_was_queued_is_one_more(self) -> None:
+        for moment in ("after its job", "during its job", "after a restored job"):
+            with self.subTest(moment=moment):
+                paths = [self.movie(name) for name in ("a.mkv", "b.mkv", "c.mkv")]
+                for path in paths:
+                    self.watcher_job(path)
+                if moment == "after a restored job":
+                    self._drop_state()
+                    app_module.state = self.state = AppState(self.root / "metadata.db")
+                replaced_at = "a.mkv" if moment == "during its job" else "b.mkv"
+
+                def replace(path: Path, at: str = replaced_at, film: Path = paths[0]) -> None:
+                    if path.name == at and film.stat().st_size == 16:
+                        film.write_bytes(b"y" * 32)
+                        self.watcher_job(film)
+
+                seen = self.run_queue(replace)
+                # "film b of 4": c and the new a wait behind it
+                self.assertEqual(
+                    [(run["done"], run["total"]) for run, _ in seen][1:],
+                    [(1, 4), (2, 4), (3, 4)],
+                )
+
     def test_a_cancel_of_every_waiting_film_ends_the_watchers_run(self) -> None:
         jobs = [self.watcher_job(self.movie(name)) for name in ("a.mkv", "b.mkv", "c.mkv")]
         self.run_queue(jobs=1)
