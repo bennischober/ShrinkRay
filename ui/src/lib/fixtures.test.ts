@@ -353,7 +353,9 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
               ? undefined // the plan made from the search
               : chosen
                 ? `search complete: ${probe.count} probes`
-                : `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
+                : probe.vmaf === null
+                  ? `sample ${probe.sample}/${probe.samples} (CRF ${probe.crf})`
+                  : `CRF ${probe.crf}: VMAF ${probe.vmaf.toFixed(1)}`,
         encode: undefined,
       }
       expect(Object.keys(expected)).toContain(stage)
@@ -392,6 +394,20 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
         Array.from({ length: count }, (_, i) => ({ index: i + 1, count })),
       )
     }
+  })
+
+  it('names the test piece at work at every CRF, and its result keeps the last one', () => {
+    const probed = events.filter((event) => event.probe && event.source !== 'plan')
+    if (!events.some((event) => event.stage === 'samples')) return // no search in these events
+    for (const { probe } of probed) expect(probe.samples).toBeGreaterThan(0)
+    for (const { probe } of probed.filter((event) => event.probe.vmaf !== null)) {
+      expect(probe.sample).toBe(probe.samples)
+    }
+    const atWork = probed.filter((event) => event.probe.vmaf === null)
+    const [first] = atWork
+    expect(atWork.slice(0, first.probe.samples).map((event) => event.probe.sample)).toEqual(
+      Array.from({ length: first.probe.samples }, (_, i) => i + 1),
+    )
   })
 
   it('says the same about a search in its stage row, its events and its plan', () => {
