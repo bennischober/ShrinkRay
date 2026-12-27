@@ -133,6 +133,20 @@ describe('the Overview', () => {
     expect(document.querySelector('.steps dd')!.textContent).toBe(words)
   })
 
+  it('says the space is free when only originals of other films are left', async () => {
+    await open('overview')
+    const rows = await api.retained()
+    const other = { ...rows[0], source_path: '/media/gone.mkv', retained_path: '/media/gone.mkv.shrinkray-original' }
+    vi.mocked(api.retained).mockResolvedValue([
+      ...rows.map((row) => ({ ...row, present: false })),
+      { ...other, present: true },
+    ])
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(main()).toContain('No originals of these films are left, so the space saved is free.')
+    expect(main()).not.toContain('ShrinkRay keeps the originals')
+  })
+
   it('loads the originals again when the page is looked at again', async () => {
     await open('overview')
     const calls = vi.mocked(api.retained).mock.calls.length

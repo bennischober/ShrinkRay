@@ -1,6 +1,6 @@
 <script lang="ts">
-  /** The space the converted films took, take and will take (issue #803). The
-   * originals are still on the disk, and the page says so. */
+  /** The space the converted films took, take and will take (issue #803).
+   * While originals of these films are on the disk, the page says so. */
   import type { SpaceStory } from '../library'
   import { counted, fileSize } from '../words'
   import Bar from './Bar.svelte'
@@ -17,7 +17,7 @@
     ].filter((row) => row !== null),
   )
   const sentence = $derived.by(() => {
-    if (story.noneLeft) return 'No originals are left, so the space saved is free.'
+    if (story.kept === 0) return 'No originals of these films are left, so the space saved is free.'
     if (today === null) return ''
     const lead =
       today > story.before

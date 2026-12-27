@@ -344,7 +344,7 @@ Only the newest 100 failures come with a path ([#952](https://github.com/bennisc
 | Once you delete the originals | 2.1 TB | the sum of `library[].size` | computed |
 | Sentence, more than before | Right now these films take up 1.3 TB more than before, because ShrinkRay keeps the originals. The space becomes free only when you delete them. | as above | computed |
 | Sentence, not more than before | ShrinkRay keeps the originals, so not all of the space is free yet. The space becomes free only when you delete them. | as above | computed |
-| Sentence, no originals left | No originals are left, so the space saved is free. | every `/api/retained` row has `present` `false`, also those that may be the only copy | computed |
+| Sentence, no originals left | No originals of these films are left, so the space saved is free. | no original of these films is still there; originals of other films do not count | computed |
 | Button | See the 182 originals (without originals: Originals) | as above | computed |
 
 Legend: "Smaller versions", "Originals". The longest bar is the full width. With an output folder (`SHRINKRAY_WATCH_OUTPUT`, sent as `status.output_folder`) nothing is replaced and this story is wrong, and the section is left out then.

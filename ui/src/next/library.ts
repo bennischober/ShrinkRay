@@ -18,8 +18,6 @@ export interface SpaceStory {
   kept: number | null
   /** all originals that are there, as the Originals page counts them */
   originals: number | null
-  /** true when the server says that no original is left at all */
-  noneLeft: boolean
 }
 
 /** The films made smaller and still there. Null when there are none. */
@@ -41,7 +39,6 @@ export function spaceStory(library: Movie[], originals: RetainedFile[] | null): 
         ? null
         : own.filter((o) => o.present).reduce((sum, o) => sum + o.size_before, 0),
     originals: originals === null ? null : originals.filter((o) => o.present === true).length,
-    noneLeft: originals !== null && originals.every((o) => o.present === false),
   }
 }
 
