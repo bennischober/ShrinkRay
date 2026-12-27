@@ -2070,6 +2070,32 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
     return states
 
 
+FileState = Literal["there", "other", "gone"]
+
+
+def file_state(path: str, size: int) -> FileState | None:
+    """Whether the file recorded at `path` with `size` bytes is still there.
+
+    The size is all that is recorded of it: another file of exactly the same
+    size is not noticed. An unmounted share reads like a deleted file.
+
+    Args:
+        path (str): Where the file was put.
+        size (int): The bytes it had.
+
+    Returns:
+        FileState | None: "there", "other" (something else is at the path),
+        "gone" (nothing is), or None when the path cannot be read.
+    """
+    try:
+        found = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "gone"
+    except OSError:
+        return None
+    return "there" if stat.S_ISREG(found.st_mode) and found.st_size == size else "other"
+
+
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     """Reports a dead staging copy beside a present source (issue #774).
 

@@ -54,10 +54,11 @@
       </div>
       <div class="rt-body" role="rowgroup">
         {#each files as file (file.retained_path)}
-          <div class="rt-row" role="row" class:gone={!file.present}>
+          <div class="rt-row" role="row" class:gone={file.present === false}>
             <div class="rt-cell c-path" role="cell" data-label="Retained original">
               <FileName path={file.retained_path} />
-              {#if !file.present}<span class="tag mono">already removed</span>{/if}
+              {#if file.present === false}<span class="tag mono">already removed</span>{/if}
+              {#if file.present === null}<span class="tag mono">cannot be checked</span>{/if}
             </div>
             <div class="rt-cell c-path" role="cell" data-label="Replaced">
               <FileName path={file.source_path} />

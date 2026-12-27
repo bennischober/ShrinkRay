@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -63,7 +63,13 @@ from shrinkray.server.jobs import (
     utc_timestamp,
 )
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
-from shrinkray.service import ENDED_BEFORE_OUTPUT, library_root_of, retained_states
+from shrinkray.service import (
+    ENDED_BEFORE_OUTPUT,
+    RetainedState,
+    file_state,
+    library_root_of,
+    retained_states,
+)
 from shrinkray.tools.process import apply_config, apply_reloaded_config
 
 app = FastAPI(title="ShrinkRay", version=__version__)
@@ -1000,27 +1006,67 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
 
     The list is what tells the operator which files they may delete. ShrinkRay
     never removes them: the deletion is their own action, in their own file
-    manager, once they are satisfied with the result.
+    manager, once they are satisfied with the result. The disk is read on each
+    request, so a version deleted since the last scan is not called there.
 
     Args:
         conn: The database connection (db_access dependency).
 
     Returns:
-        list[dict]: One entry per retained original, newest first.
+        list[dict]: One entry per retained path, newest first. `present` says
+        whether the original is there; `new_version` whether the file in the
+        film's place is still the version made from it ("there", "other",
+        "gone", see `service.file_state`). Either is None when the path cannot
+        be read.
     """
     s = get_state()
-    rows = s.with_lock(lambda c: db.list_retained(c))
+    # a file encoded, restored and encoded again has one row per swap, and the
+    # file at the retained path belongs to the newest of them (issue #809)
+    newest: dict[str, RetainedState] = {}
+    for found in retained_states(s.with_lock(db.list_retained)):
+        newest.setdefault(found.row["retained_path"], found)
     return [
         {
-            "source_path": row["source_path"],
-            "retained_path": row["retained_path"],
-            "size_before": row["size_before"],
-            "size_after": row["size_after"],
-            "created_at": row["created_at"],
-            "present": Path(row["retained_path"]).exists(),
+            "source_path": state.row["source_path"],
+            "retained_path": state.row["retained_path"],
+            "size_before": state.row["size_before"],
+            "size_after": state.row["size_after"],
+            "created_at": state.row["created_at"],
+            "present": None if state.status == "unchecked" else state.status == "held",
+            "new_version": file_state(state.row["source_path"], state.row["size_after"]),
         }
-        for row in rows
+        for state in newest.values()
     ]
+
+
+def _output_elsewhere(row: "sqlite3.Row | dict[str, Any]") -> str | None:
+    """Where an applied encode put its version, when not in the film's place.
+
+    Args:
+        row (sqlite3.Row): An encode row.
+
+    Returns:
+        str | None: The output path, or None: the film was replaced, nothing
+        was applied, or the row is too old to say.
+    """
+    source, output = row["source_file"], row["output_file"]
+    if row["outcome"] != "applied" or not source or not output or source == output:
+        return None
+    return str(output)
+
+
+def _output_state(row: "sqlite3.Row | dict[str, Any]") -> str | None:
+    """Whether the version an encode put into another folder is there.
+
+    Args:
+        row (sqlite3.Row): An encode row.
+
+    Returns:
+        str | None: `service.file_state` of it, or None when the row put no
+        version elsewhere or the path cannot be read.
+    """
+    output = _output_elsewhere(row)
+    return None if output is None else file_state(output, row["output_size"])
 
 
 def _encode_window_state() -> str | None:
@@ -1447,6 +1493,7 @@ def snapshot(
                         "outcome": r["outcome"],
                         "outcome_reason": r["outcome_reason"],
                         "encoded_at": r["encoded_at"],
+                        "output_elsewhere": _output_elsewhere(r),
                     }
                     # the identity rule (issue #647): the LATEST row is the
                     # one judged - an applied row claiming this path whose
@@ -1472,6 +1519,7 @@ def snapshot(
                            e.probe_count, e.probe_seconds, e.tool_versions,
                            e.generation, e.input_bitrate, e.output_bitrate,
                            e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
+                           e.source_file,
                            {_RECLAIMED_COLUMN}
                     {_LIBRARY_FROM}
                     ORDER BY f.category, f.name
@@ -1671,7 +1719,7 @@ def library(
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                    e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
-                   e.probe_count, e.probe_seconds, e.tool_versions,
+                   e.probe_count, e.probe_seconds, e.tool_versions, e.source_file,
                    p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                    p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
                    p.created_at AS plan_created, p.target_vmaf AS plan_target,
@@ -1714,6 +1762,7 @@ def library(
                 "outcome": r["outcome"],
                 "outcome_reason": r["outcome_reason"],
                 "encoded_at": r["encoded_at"],
+                "output_elsewhere": _output_elsewhere(r),
             }
             # the identity rule (issue #647): the LATEST row is the one
             # judged - an applied row claiming this path whose recorded
@@ -1918,6 +1967,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                     else None
                 ),
             }
+    # outside the lock: a slow share must not hold up the other routes
+    for entry in history:
+        entry["output_state"] = _output_state(entry)
     return {
         "file": {
             "path": row["path"],

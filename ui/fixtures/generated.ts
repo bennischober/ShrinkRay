@@ -160,6 +160,7 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
       outcome: 'skipped',
       outcome_reason: reason,
       encoded_at,
+      output_elsewhere: null,
     }
   }
   if (state !== 'encoded' && state !== 'declined') return null
@@ -184,6 +185,7 @@ function encodeRecord(index: number, finished: number): Movie['encode'] {
     outcome: state === 'encoded' ? 'applied' : 'discarded',
     outcome_reason: state === 'encoded' ? null : TRACK_LOST,
     encoded_at,
+    output_elsewhere: null,
   }
 }
 
@@ -650,6 +652,7 @@ function workload({ titles, finished, nasty = () => false }: Scale): Fixture {
       size_after: file.encode?.output_size ?? 0,
       created_at: file.encode?.encoded_at ?? '',
       present: true,
+      new_version: 'there' as const,
     })),
     config: {},
     plans,

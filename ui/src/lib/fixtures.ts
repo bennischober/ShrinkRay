@@ -17,11 +17,11 @@ import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status 
  *
  * JSON cannot carry a tuple or a literal union, so exactly six fields are
  * widened here (`resolution` arrives as `number[]`, `watcher`/`worker`/
- * `kind`/`state` and a failure's `kind` as `string`, and `status.queue`'s entries share the jobs
+ * `kind`/`state`, a failure's `kind` and an original's `new_version` as `string`, and `status.queue`'s entries share the jobs
  * widening — a hand-written fixture may carry a truthful queue). Everything else is the API's own type: a field added to
  * `Movie`, `Job` or `Status` without a matching fixture value fails
  * `npm run check`, which is how a fixture cannot drift from the contract. */
-export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failures'> & {
+export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failures' | 'retained'> & {
   status: Omit<Status, 'watcher' | 'worker' | 'queue'> & {
     watcher: string
     worker?: string
@@ -32,6 +32,7 @@ export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failure
   failures: Omit<FileFailures, 'newest'> & {
     newest: (Omit<FileFailures['newest'][number], 'kind'> & { kind: string | null })[]
   }
+  retained: (Omit<RetainedFile, 'new_version'> & { new_version?: string | null })[]
 }
 
 type FixtureBody = {

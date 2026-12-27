@@ -61,7 +61,8 @@
         "output_bitrate": 3.18,
         "outcome": "discarded",
         "outcome_reason": "output lost 1 audio track(s)",
-        "encoded_at": "2026-11-14 09:12:00"
+        "encoded_at": "2026-11-14 09:12:00",
+        "output_elsewhere": null
       }
     },
     {
@@ -107,7 +108,8 @@
         "output_bitrate": 2.02,
         "outcome": "applied",
         "outcome_reason": null,
-        "encoded_at": "2026-11-13 18:00:00"
+        "encoded_at": "2026-11-13 18:00:00",
+        "output_elsewhere": null
       }
     }
   ],
@@ -341,7 +343,8 @@
       "size_before": 4600000000,
       "size_after": 1700000000,
       "created_at": "2026-11-13 18:00:00",
-      "present": true
+      "present": true,
+      "new_version": "there"
     },
     {
       "source_path": "/media/Filme/Weg/Ganz fort (2015) 1080p.mkv",
@@ -349,7 +352,8 @@
       "size_before": 4000000000,
       "size_after": 1500000000,
       "created_at": "2026-11-10 09:00:00",
-      "present": false
+      "present": false,
+      "new_version": "there"
     }
   ],
   "config": {
