@@ -23,6 +23,8 @@ let jobsPayload: unknown[] = []
 let libraryPayload: unknown[] = LIBRARY
 /** The encode history a title page's fetch answers with. */
 let historyPayload: unknown[] = []
+/** The stored plan a title page's fetch answers with. */
+let planPayload: unknown = null
 /** The live-mode snapshot's call count: the silence phase's proof that a
  * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
 let snapshotCalls = 0
@@ -60,7 +62,7 @@ vi.mock('./lib/api', async (importOriginal) => ({
     },
     retained: () => Promise.resolve([]),
     config: () => Promise.resolve({}),
-    movie: () => Promise.resolve({ file: LIBRARY[0], history: historyPayload, plan: null }),
+    movie: () => Promise.resolve({ file: LIBRARY[0], history: historyPayload, plan: planPayload }),
   },
   isAuthFailure: (e: unknown) => (e as { status?: number })?.status === 401,
   isFailedOutcome: () => false,
@@ -213,9 +215,8 @@ describe('the shell data states (issue #629)', () => {
     historyPayload = [first]
     vi.useFakeTimers()
     try {
-      const { container } = render(App)
-      await vi.advanceTimersByTimeAsync(POLL_IDLE)
       window.location.hash = TITLE_HASH
+      const { container } = render(App)
       await vi.advanceTimersByTimeAsync(POLL_IDLE)
       const header = () => container.querySelector('.status-line')!.textContent
       expect(header()).toContain('not smaller')
@@ -234,6 +235,41 @@ describe('the shell data states (issue #629)', () => {
       libraryPayload = LIBRARY
       historyPayload = []
       failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it.each<[string, { encode?: object; plan?: object }, string]>([
+    [
+      'an encode',
+      { encode: { outcome: 'applied', saved_percent: 30, encoded_at: '2026-11-27 11:00:00' } },
+      'DURATION',
+    ],
+    [
+      'a skip',
+      { plan: { skipped_reason: 'no size gain', created_at: '2026-11-27 11:00:00' } },
+      'No compression setting produced a smaller file',
+    ],
+  ])('fetches an open title page\'s history again after %s (issue #800)', async (_, change, told) => {
+    mode = 'live'
+    vi.useFakeTimers()
+    try {
+      window.location.hash = TITLE_HASH
+      render(App)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      const page = () => screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      expect(page().textContent).not.toContain(told)
+
+      libraryPayload = [{ ...LIBRARY[0], ...change }]
+      if (change.encode) historyPayload = [{ id: 1, ...change.encode }]
+      else planPayload = change.plan
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(page().textContent).toContain(told)
+    } finally {
+      vi.useRealTimers()
+      libraryPayload = LIBRARY
+      historyPayload = []
+      planPayload = null
     }
   })
 

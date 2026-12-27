@@ -148,10 +148,17 @@
   /** A new failure of the file gets a new id (`FileFailure`). */
   const openId = $derived(failures.find((f) => normPath(f.path) === normPath(path))?.id ?? null)
 
+  /** The library entry's latest encode and plan: it changes when an attempt
+   * ends without a failure, a skip included. */
+  const latestRecord = $derived(
+    [movie.encode?.encoded_at, movie.encode?.outcome, movie.plan?.created_at, movie.plan?.skipped_reason].join('|'),
+  )
+
   $effect(() => {
-    // again when the file's open failure changes: that attempt may have
-    // written a record since the last fetch (issue #800)
+    // again when the file's open failure or latest record changes: the
+    // history fetched before does not tell that attempt (issue #800)
     void openId
+    void latestRecord
     let current = true
     // the one fetch the title page truly needs: the COMPLETE encode
     // history (the library list carries only the latest encode per title)
