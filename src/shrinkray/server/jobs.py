@@ -2539,7 +2539,7 @@ def _encode_measured(
                 target.parent.mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 if queue is not None and encode_row is not None:
-                    queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+                    queue.fail_stage(encode_row, str(e))
                 # the folder the encode has to write to, or a full disk
                 db.record_failure(
                     connection,
@@ -2692,9 +2692,13 @@ def _encode_measured(
                     db.clear_failure(connection, source)
                     db.clear_failure(connection, movie)
         except TargetOccupied as e:
+            stuck = isinstance(e, PartialStuck)
             if queue is not None and encode_row is not None:
-                queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
-            if isinstance(e, PartialStuck):
+                if stuck:
+                    queue.fail_stage(encode_row, str(e))
+                else:
+                    queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+            if stuck:
                 db.record_failure(connection, source, str(e), encode_failed=True)
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
@@ -2702,12 +2706,16 @@ def _encode_measured(
             # a busy slot is routine contention, not a failure (issue #602):
             # the row reads done with the skip, like the folder outcome. A
             # folder without a slot to take (no permission, a full disk) is one
-            if isinstance(e, EncodeSlotUnavailableError):
+            unavailable = isinstance(e, EncodeSlotUnavailableError)
+            if unavailable:
                 db.record_failure(
                     connection, source, str(e), encode_failed=True, kind=_failure_kind(e)
                 )
             if queue is not None and encode_row is not None:
-                queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
+                if unavailable:
+                    queue.fail_stage(encode_row, str(e))
+                else:
+                    queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
             outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
             continue
         except Cancelled:
@@ -2722,15 +2730,6 @@ def _encode_measured(
             if queue is not None and encode_row is not None:
                 queue.fail_stage(encode_row, str(e))
             raise
-        if queue is not None and encode_row is not None:
-            queue.finish_stage(
-                encode_row,
-                {
-                    "encoded": outcome.encoded,
-                    "declined": declined,
-                    "error": outcome.error,
-                },
-            )
         entry = {
             "movie": movie.name,
             "state": (
@@ -2751,8 +2750,19 @@ def _encode_measured(
         outcomes.append(entry)
         # lost work; a file that is kept at the output name is none
         lost = declined and (in_place or move_failed or not os.path.lexists(target))
+        reason = None
         if entry["state"] == "failed" or lost:
             reason = declined_error or result.error or "the encode failed"
+        # the row says it now: the run can go on for days (issue #800)
+        if queue is not None and encode_row is not None:
+            if reason is None:
+                queue.finish_stage(
+                    encode_row,
+                    {"encoded": outcome.encoded, "declined": declined, "error": outcome.error},
+                )
+            else:
+                queue.fail_stage(encode_row, reason)
+        if reason is not None:
             kind: db.FailureKind = "failed"
             if declined:
                 kind = "not_used"

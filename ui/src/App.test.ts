@@ -21,6 +21,8 @@ const LIBRARY = [
 let jobsPayload: unknown[] = []
 /** The library the live-mode snapshot serves. */
 let libraryPayload: unknown[] = LIBRARY
+/** The encode history a title page's fetch answers with. */
+let historyPayload: unknown[] = []
 /** The live-mode snapshot's call count: the silence phase's proof that a
  * poll actually delivered the tick payload (issue #754 round 2, finding 2). */
 let snapshotCalls = 0
@@ -58,7 +60,7 @@ vi.mock('./lib/api', async (importOriginal) => ({
     },
     retained: () => Promise.resolve([]),
     config: () => Promise.resolve({}),
-    movie: () => Promise.resolve({ file: LIBRARY[0], history: [], plan: null }),
+    movie: () => Promise.resolve({ file: LIBRARY[0], history: historyPayload, plan: null }),
   },
   isAuthFailure: (e: unknown) => (e as { status?: number })?.status === 401,
   isFailedOutcome: () => false,
@@ -170,6 +172,106 @@ describe('the shell data states (issue #629)', () => {
       vi.useRealTimers()
       jobsPayload = []
       failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it('shows a failure of a run that is still going on the three surfaces (issue #800)', async () => {
+    mode = 'live'
+    const path = '/media/Legend (2015)/Legend.mkv'
+    jobsPayload = [
+      { id: 1, kind: 'encode', payload: { paths: ['/media'] }, state: 'running', result: null, error: null },
+    ]
+    failuresPayload = { ids: [1], newest: [{ id: 1, path, error: 'HandBrakeCLI exited with 3' }] }
+    try {
+      const { container } = render(App)
+      await vi.waitFor(() => expect(container.textContent).toContain('1 need you'))
+      expect(container.querySelector('.rail-badge.bad')?.textContent).toBe('1')
+      expect(container.querySelector('.fail-row .bad')?.textContent).toBe('Legend.mkv')
+      window.location.hash = TITLE_HASH
+      await vi.waitFor(() => expect(screen.getByText('WHAT HAPPENED — NEWEST FIRST')).toBeTruthy())
+      const page = screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      await vi.waitFor(() => expect(page.textContent).toContain('HandBrakeCLI exited with 3'))
+      expect(container.textContent).not.toContain('Not yet decided')
+    } finally {
+      jobsPayload = []
+      failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it('keeps an open title page current when a version is not used again (issue #800)', async () => {
+    mode = 'live'
+    const path = '/media/Legend (2015)/Legend.mkv'
+    const record = (id: number, reason: string) => ({
+      id,
+      outcome: 'discarded',
+      outcome_reason: reason,
+      encoded_at: `2026-11-27 1${id}:00:00`,
+    })
+    const first = record(1, 'output not smaller')
+    const second = record(2, 'a subtitle track was lost')
+    libraryPayload = [{ ...LIBRARY[0], encode: first }]
+    historyPayload = [first]
+    vi.useFakeTimers()
+    try {
+      window.location.hash = TITLE_HASH
+      const { container } = render(App)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      const header = () => container.querySelector('.status-line')!.textContent
+      expect(header()).toContain('not smaller')
+
+      libraryPayload = [{ ...LIBRARY[0], encode: second }]
+      historyPayload = [first, second]
+      const error = 'the swap was declined: a subtitle track was lost (the encode is discarded)'
+      failuresPayload = { ids: [2], newest: [{ id: 2, path, error, kind: 'not_used' } as never] }
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(header()).toContain('subtitle track')
+      const page = screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      expect(page.textContent).toContain('subtitle track')
+    } finally {
+      vi.useRealTimers()
+      libraryPayload = LIBRARY
+      historyPayload = []
+      failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it.each<[string, object, string]>([
+    [
+      'an encode',
+      { outcome: 'applied', saved_percent: 30, encoded_at: '2026-11-27 11:00:00' },
+      'DURATION',
+    ],
+    [
+      'a skip',
+      // the row `save_skip` writes
+      {
+        preset: 'skipped (no size gain)',
+        outcome: 'skipped',
+        outcome_reason: 'no size gain',
+        encoded_at: '2026-11-27 11:00:00',
+      },
+      'Skipped',
+    ],
+  ])('fetches an open title page\'s history again after %s (issue #800)', async (_, encode, told) => {
+    mode = 'live'
+    vi.useFakeTimers()
+    try {
+      window.location.hash = TITLE_HASH
+      render(App)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      const page = () => screen.getByText('WHAT HAPPENED — NEWEST FIRST').closest('section')!
+      expect(page().textContent).not.toContain(told)
+
+      libraryPayload = [{ ...LIBRARY[0], encode }]
+      historyPayload = [{ id: 1, ...encode }]
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(page().textContent).toContain(told)
+    } finally {
+      vi.useRealTimers()
+      libraryPayload = LIBRARY
+      historyPayload = []
     }
   })
 

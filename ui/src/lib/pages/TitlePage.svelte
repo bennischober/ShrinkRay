@@ -4,6 +4,7 @@
     humanizeError,
     jobPaths,
     movieOutcome,
+    type FileFailure,
     type Job,
     type Movie,
     type EncodeRecord,
@@ -26,8 +27,10 @@
   } from '../format'
   import {
     STATUS_WORDS,
+    failureOf,
     jobStatusContexts,
     libraryStatus,
+    tellsFailure,
     type LibraryStatusKey,
   } from '../libraryStatus'
   import { workSummary, type FileProgressView } from '../progress.svelte'
@@ -48,6 +51,7 @@
     movie,
     targetVmaf,
     allJobs,
+    failures = [],
     runningProgress = null,
     stale = false,
     revealAvailable = false,
@@ -60,6 +64,8 @@
     /** The snapshot's job list — filtering it locally beats refetching
      * /api/jobs per title-open (zero extra round-trips). */
     allJobs: Job[]
+    /** the open failures the server names (`Snapshot.failures.newest`) */
+    failures?: readonly FileFailure[]
     /** the ONE accumulated model for the running file (issue #631) */
     runningProgress?: FileProgressView | null
     stale?: boolean
@@ -96,14 +102,14 @@
   // the header's status: the SAME derivation the Library's Status column
   // reads (one source, so the two surfaces cannot disagree), with the
   // live WorkProgress summary taking over while the file is in work
-  const jobCtx = $derived(jobStatusContexts(allJobs))
+  const jobCtx = $derived(jobStatusContexts(allJobs, failures))
   const status = $derived(
     libraryStatus(movie, {
       runningHere: isRunning,
       runningStage: runningProgress?.stage ?? null,
       queuedHere: jobCtx.queuedPositions.has(normPath(movie.path)),
       queuedPosition: jobCtx.queuedPositions.get(normPath(movie.path)) ?? null,
-      failedReason: jobCtx.failedReasons.get(movie.name) ?? null,
+      ...failureOf(jobCtx, movie),
     }),
   )
   const statusWord = $derived(STATUS_WORDS[status.key])
@@ -138,20 +144,38 @@
     return text.slice(word.length).replace(/^\s*[—·-]\s*/, '').trim()
   }
 
+  const path = $derived(movie.path)
+  /** A new failure of the file gets a new id (`FileFailure`). */
+  const openId = $derived(failures.find((f) => normPath(f.path) === normPath(path))?.id ?? null)
+
+  /** The library entry's latest encode: it changes when an attempt ends
+   * without a failure, a skipped encode included. */
+  const latestRecord = $derived([movie.encode?.encoded_at, movie.encode?.outcome].join('|'))
+
   $effect(() => {
+    // again when the file's open failure or latest record changes: the
+    // history fetched before does not tell that attempt (issue #800)
+    void openId
+    void latestRecord
+    let current = true
     // the one fetch the title page truly needs: the COMPLETE encode
     // history (the library list carries only the latest encode per title)
     // plus the stored plan (the decision and CRF-search record)
     api
-      .movie(movie.path)
+      .movie(path)
       .then((d) => {
+        if (!current) return
         encodes = d.history ?? []
         plan = d.plan ?? null
         if (d.file?.generation != null) fileGeneration = d.file.generation
       })
-      .catch(() => (encodes = []))
-    pageEl?.focus()
+      .catch(() => {
+        if (current) encodes ??= []
+      })
+    return () => (current = false)
   })
+
+  $effect(() => pageEl?.focus())
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') onback()
@@ -249,7 +273,7 @@
   type TimelineEntry =
     | { type: 'now'; id: string; at: string | null }
     | { type: 'encode'; id: string; at: string | null; rec: EncodeRecord; producedThis: boolean }
-    | { type: 'failed'; id: string; at: string | null; job: Job; reason: string }
+    | { type: 'failed'; id: string; at: string | null; job: Job | null; reason: string }
     | { type: 'crf-search'; id: string; at: string | null; plan: MoviePlan }
     | { type: 'decision'; id: string; at: string | null; skippedReason: string | null }
     | { type: 'scanned'; id: string; at: string | null; missingSince: string | null; scannedAt?: string | null }
@@ -288,6 +312,8 @@
     // DONE. A declined swap is NOT here — the encodes table's discarded
     // row already tells that story, and the one event must never read
     // twice (the same order libraryStatus' derivation applies).
+    const open = failures.find((f) => normPath(f.path) === normPath(movie.path))
+    let openListed = false
     for (const job of allJobs) {
       const o = job.id != null ? movieOutcome(job, movie.name) : null
       if (!o || (o.state !== 'failed' && o.state !== 'error')) continue
@@ -297,6 +323,21 @@
         at: job.finished_at ?? job.started_at ?? null,
         job,
         reason: o.error ? humanizeError(null, o.error) : (o.reason ?? 'the encode failed'),
+      })
+      // the same event, once its run has ended
+      openListed ||=
+        o.error === open?.error &&
+        !(storedTime(job.finished_at) < storedTime(open?.failed_at))
+    }
+    // a run that is still going has no outcomes yet (issue #800); a version
+    // that was not used is already told by its discarded record
+    if (open && !openListed && !tellsFailure(encodesDesc[0], open)) {
+      entries.push({
+        type: 'failed',
+        id: `open-failure-${open.id}`,
+        at: open.failed_at,
+        job: null,
+        reason: humanizeError(null, open.error),
       })
     }
     if (plan) {
@@ -611,7 +652,9 @@
                     <span class="legend">REASON</span>
                     <span class="mono bad">{e.reason}</span>
                   </div>
-                  <div class="fact"><span class="legend">JOB</span><span class="mono">#{e.job.id} · {kindWord(e.job.kind)}</span></div>
+                  {#if e.job}
+                    <div class="fact"><span class="legend">JOB</span><span class="mono">#{e.job.id} · {kindWord(e.job.kind)}</span></div>
+                  {/if}
                 </div>
               {:else if e.type === 'crf-search'}
                 <div class="entry-body">

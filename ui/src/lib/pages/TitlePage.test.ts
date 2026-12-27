@@ -125,6 +125,57 @@ function timelineSection(container: HTMLElement): HTMLElement {
 describe('TitlePage timeline (issue #635)', () => {
   afterEach(() => cleanup())
 
+  const open = (kind: 'failed' | 'not_used') => ({
+    id: 7,
+    path: '/m/a.mkv',
+    error: 'HandBrakeCLI exited with 3',
+    failed_at: '2026-11-27 10:00:00',
+    kind,
+  })
+  const failedEntries = (container: HTMLElement) =>
+    timelineSection(container).textContent!.split('HandBrakeCLI exited with 3').length - 1
+
+  it('tells an open failure once: before its run has ended and after (issue #800)', async () => {
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [], plan: null })
+    const during = renderPage({ failures: [open('failed')] })
+    await waitFor(() => expect(failedEntries(during.container)).toBe(1))
+    expect(during.container.textContent).not.toContain('Not yet decided')
+    cleanup()
+    const ended = job({
+      state: 'done',
+      finished_at: '2026-11-27 12:00:00',
+      result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'HandBrakeCLI exited with 3' }] },
+    })
+    const after = renderPage({ failures: [open('failed')], allJobs: [ended] })
+    await waitFor(() => expect(failedEntries(after.container)).toBe(1))
+  })
+
+  it('leaves a version that was not used to its discarded record (issue #800)', async () => {
+    const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [rec], plan: null })
+    const declined = 'the swap was declined: output not smaller (the encode is discarded)'
+    const { container } = renderPage({ failures: [{ ...open('not_used'), error: declined }] })
+    await waitFor(() => expect(timelineSection(container).textContent).toContain('Discarded'))
+    expect(timelineSection(container).textContent).not.toContain('Failed')
+  })
+
+  it('shows a version not used that no loaded record tells (issue #800)', async () => {
+    const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie(), history: [rec], plan: null })
+    const error = 'the swap was declined: a subtitle track was lost (the encode is discarded)'
+    const { container } = renderPage({ failures: [{ ...open('not_used'), error }] })
+    await waitFor(() => expect(timelineSection(container).textContent).toContain('subtitle track'))
+  })
+
+  it('heads the page with a later failure, not an older discarded record (issue #800)', async () => {
+    const rec = encodeRec({ outcome: 'discarded', outcome_reason: 'output not smaller' })
+    vi.mocked(api.movie).mockResolvedValue({ file: movie({ encode: rec as never }), history: [rec], plan: null })
+    const { container } = renderPage({ movie: movie({ encode: rec as never }), failures: [open('failed')] })
+    await waitFor(() => expect(failedEntries(container)).toBeGreaterThan(0))
+    expect(container.querySelector('.status-line')!.textContent).toContain('Failed')
+    expect(container.querySelector('.status-line')!.textContent).not.toContain('Discarded')
+  })
+
   it('renders an eligible, encoded title from the history record and the plan', async () => {
     vi.mocked(api.movie).mockResolvedValue({
       file: movie({ encode: encodeRec() as never }),
