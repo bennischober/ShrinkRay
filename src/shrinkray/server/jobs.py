@@ -1285,6 +1285,19 @@ def payload_paths(payload: dict) -> list[Path]:
     return resolved
 
 
+def _file_of(movie: Path) -> dict[str, str]:
+    """The fields that name the file of a per-file result.
+
+    Args:
+        movie (Path): The movie file.
+
+    Returns:
+        dict[str, str]: `movie`, the file name, and `path`, spelled as the
+            library row's: the one of the two the dashboard can join on (#801).
+    """
+    return {"movie": movie.name, "path": str(movie)}
+
+
 def resolve_movies(
     payload: dict,
     config: Conf,
@@ -1633,19 +1646,21 @@ def execute_plan(
 
     def failed(movie: Path, error: Exception) -> None:
         db.record_failure(connection, movie, str(error))
-        plans.append({"movie": movie.name, "state": "error", "error": str(error)})
+        plans.append(
+            {**_file_of(movie), "state": "error", "error": str(error), "failure": "decision"}
+        )
 
     total = len(movies)
     for index, movie in enumerate(movies):
         at_work.move_to(None)
         if cancel.is_set():
-            plans.append({"movie": movie.name, "state": "cancelled"})
+            plans.append({**_file_of(movie), "state": "cancelled", "undecided": True})
             continue
         if queue is not None:
             queue.at_file(job, index, total)
         _hold_while_paused(connection, cancel, progress, movie, index, total)
         if cancel.is_set():
-            plans.append({"movie": movie.name, "state": "cancelled"})
+            plans.append({**_file_of(movie), "state": "cancelled", "undecided": True})
             continue
         # a config saved while the job runs applies from the next file on
         # (issue #247)
@@ -1673,13 +1688,14 @@ def execute_plan(
             log(f"Plan for '{movie.name}': skip ({stability.not_settled_reason})")
             plans.append(
                 {
-                    "movie": movie.name,
+                    **_file_of(movie),
                     "state": "skip",
                     "crf": None,
                     "vmaf": None,
                     "estimated_size": 0,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
+                    "undecided": True,
                 }
             )
             continue
@@ -1752,7 +1768,7 @@ def execute_plan(
                     continue
                 plans.append(
                     {
-                        "movie": movie.name,
+                        **_file_of(movie),
                         "state": "skip",
                         "crf": None,
                         "vmaf": None,
@@ -1882,7 +1898,7 @@ def execute_plan(
             failed(movie, e)
             continue
         entry = {
-            "movie": movie.name,
+            **_file_of(movie),
             "state": "skip" if result.skipped_reason else "encode",
             "crf": result.chosen_crf,
             "vmaf": result.achieved_vmaf,
@@ -1985,6 +2001,8 @@ def execute_encode(
     first = payload_paths(payload)
     stale = _stale_output_folder(output_dir, queue)
     if stale is not None:
+        # no `path`: a payload target can be a folder, and nothing was decided
+        # about any file
         return {
             "outcomes": [{"movie": str(path), "state": "skipped", "error": stale} for path in first]
             or [{"movie": "*", "state": "skipped", "error": stale}],
@@ -2250,7 +2268,9 @@ def _encode_measured(
         if refused is not None:
             refused = f"interrupted swap not recovered: {refused}"
             db.record_failure(connection, path, refused, path_empty=True, kind="swap_interrupted")
-            outcomes.append({"movie": path.name, "state": "skipped", "error": refused})
+            outcomes.append(
+                {**_file_of(path), "state": "skipped", "error": refused, "failure": "decision"}
+            )
     movies = resolve_movies(
         payload, config, connection=connection, exclude=output_dir, db_file=_db_file_of(connection)
     )
@@ -2264,7 +2284,7 @@ def _encode_measured(
     for index, movie in enumerate(movies):
         at_work.move_to(None)
         if cancel.is_set():
-            outcomes.append({"movie": movie.name, "state": "cancelled"})
+            outcomes.append({**_file_of(movie), "state": "cancelled", "undecided": True})
             continue
         # before any way out of this file: a skipped file moves the run too.
         # A watcher job counts its run over the queue, so it is read per event
@@ -2274,7 +2294,7 @@ def _encode_measured(
             done, of = _run_counts(queue, index, total)
         _hold_while_paused(connection, cancel, progress, movie, done, of)
         if cancel.is_set():
-            outcomes.append({"movie": movie.name, "state": "cancelled"})
+            outcomes.append({**_file_of(movie), "state": "cancelled", "undecided": True})
             continue
         # a config saved while the job runs applies from the next file on
         # (issue #247); the running encode keeps the settings it started with
@@ -2288,7 +2308,7 @@ def _encode_measured(
             clear_interrupted(connection, output_dir, layout, movie)
         if str(movie) in encoded_paths:
             db.clear_failure(connection, movie)
-            outcomes.append({"movie": movie.name, "state": "already_encoded"})
+            outcomes.append({**_file_of(movie), "state": "already_encoded"})
             continue
         # the completeness witness (issues #437, #479, #586): the boot
         # backlog's encode job runs on whatever the boot scan catalogued,
@@ -2300,7 +2320,9 @@ def _encode_measured(
             stability = check_stability(movie)
         except OSError as e:
             db.record_failure(connection, movie, str(e))
-            outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+            outcomes.append(
+                {**_file_of(movie), "state": "skipped", "error": str(e), "failure": "decision"}
+            )
             continue
         if not stability.settled:
             # the reason comes from the witness itself (#587's review):
@@ -2311,7 +2333,12 @@ def _encode_measured(
             # hover (title={outcome?.error}) shows it
             log(f"Skipping '{movie.name}': {stability.not_settled_reason}")
             outcomes.append(
-                {"movie": movie.name, "state": "skipped", "error": stability.not_settled_reason}
+                {
+                    **_file_of(movie),
+                    "state": "skipped",
+                    "error": stability.not_settled_reason,
+                    "undecided": True,
+                }
             )
             continue
         target = output_dir / movie.name
@@ -2326,7 +2353,18 @@ def _encode_measured(
             except ValueError as e:
                 if isinstance(e, TargetUnreadable):
                     db.record_failure(connection, movie, str(e), encode_failed=True)
-                outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                outcomes.append(
+                    {
+                        **_file_of(movie),
+                        "state": "skipped",
+                        "error": str(e),
+                        **(
+                            {"failure": "encode"}
+                            if isinstance(e, TargetUnreadable)
+                            else {"undecided": True}
+                        ),
+                    }
+                )
                 continue
             partial_output = partial_output_path(target)
             if not payload.get("overwrite"):
@@ -2334,7 +2372,9 @@ def _encode_measured(
                 # under the encode slot (claim_target)
                 reason = occupied_reason(connection, movie, target)
                 if reason is not None:
-                    outcomes.append({"movie": movie.name, "state": "skipped", "error": reason})
+                    outcomes.append(
+                        {**_file_of(movie), "state": "skipped", "error": reason, "undecided": True}
+                    )
                     continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
         # Jobs page shows a decision row, a CRF-search row and an encode row per
@@ -2373,9 +2413,10 @@ def _encode_measured(
             if decided is not None:
                 outcomes.append(
                     {
-                        "movie": movie.name,
+                        **_file_of(movie),
                         "state": "skipped",
                         "error": f"{ALREADY_DECIDED}{decided}",
+                        "undecided": True,
                     }
                 )
                 continue
@@ -2395,7 +2436,9 @@ def _encode_measured(
             except (RuntimeError, FileNotFoundError) as e:
                 queue.fail_stage(decision_row, str(e))
                 db.record_failure(connection, movie, str(e))
-                outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                outcomes.append(
+                    {**_file_of(movie), "state": "skipped", "error": str(e), "failure": "decision"}
+                )
                 continue
             queue.finish_stage(
                 decision_row,
@@ -2422,7 +2465,7 @@ def _encode_measured(
                     record_plan(connection, movie, verdict, config)
                 except (RuntimeError, FileNotFoundError) as e:
                     log(f"could not record the plan for '{movie.name}': {e}")
-                outcomes.append({"movie": movie.name, "state": "skipped", "error": skipped.error})
+                outcomes.append({**_file_of(movie), "state": "skipped", "error": skipped.error})
                 continue
             search_row = at_work.stage = queue.stage(
                 JobKind.CRF_SEARCH, {"paths": [str(movie)], "pipeline": "encode"}
@@ -2468,7 +2511,14 @@ def _encode_measured(
                 except (RuntimeError, FileNotFoundError) as e:
                     queue.fail_stage(search_row, str(e))
                     db.record_failure(connection, movie, str(e))
-                    outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                    outcomes.append(
+                        {
+                            **_file_of(movie),
+                            "state": "skipped",
+                            "error": str(e),
+                            "failure": "decision",
+                        }
+                    )
                     continue
                 stage_source, stage_measured_at = progress_provenance(
                     prediction.probes,
@@ -2507,9 +2557,7 @@ def _encode_measured(
                         config,
                         final_output=movie if in_place else None,
                     )
-                    outcomes.append(
-                        {"movie": movie.name, "state": "skipped", "error": skipped.error}
-                    )
+                    outcomes.append({**_file_of(movie), "state": "skipped", "error": skipped.error})
                     continue
                 # a changed search setting voids the stored plan, and the new
                 # search can still ask for the very encode that did not shrink
@@ -2522,9 +2570,10 @@ def _encode_measured(
                 if decided is not None:
                     outcomes.append(
                         {
-                            "movie": movie.name,
+                            **_file_of(movie),
                             "state": "skipped",
                             "error": f"{ALREADY_DECIDED}{decided}",
+                            "undecided": True,
                         }
                     )
                     continue
@@ -2548,7 +2597,9 @@ def _encode_measured(
                     encode_failed=True,
                     kind="no_space" if e.errno == errno.ENOSPC else "folder_unusable",
                 )
-                outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+                outcomes.append(
+                    {**_file_of(movie), "state": "skipped", "error": str(e), "failure": "encode"}
+                )
                 continue
         at_work.encoding = True
         try:
@@ -2700,7 +2751,14 @@ def _encode_measured(
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
             if stuck:
                 db.record_failure(connection, source, str(e), encode_failed=True)
-            outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+            outcomes.append(
+                {
+                    **_file_of(movie),
+                    "state": "skipped",
+                    "error": str(e),
+                    **({"failure": "encode"} if stuck else {"undecided": True}),
+                }
+            )
             continue
         except EncodeBusyError as e:
             # a busy slot is routine contention, not a failure (issue #602):
@@ -2716,7 +2774,14 @@ def _encode_measured(
                     queue.fail_stage(encode_row, str(e))
                 else:
                     queue.finish_stage(encode_row, {"skipped": True, "error": str(e)})
-            outcomes.append({"movie": movie.name, "state": "skipped", "error": str(e)})
+            outcomes.append(
+                {
+                    **_file_of(movie),
+                    "state": "skipped",
+                    "error": str(e),
+                    **({"failure": "encode"} if unavailable else {"undecided": True}),
+                }
+            )
             continue
         except Cancelled:
             # a stop must not leave the stage row running (issue #602): the
@@ -2731,7 +2796,7 @@ def _encode_measured(
                 queue.fail_stage(encode_row, str(e))
             raise
         entry = {
-            "movie": movie.name,
+            **_file_of(movie),
             "state": (
                 "skipped"
                 if declined
@@ -2762,6 +2827,10 @@ def _encode_measured(
                 )
             else:
                 queue.fail_stage(encode_row, reason)
+        if reason is not None:
+            entry["failure"] = "not_used" if declined else "encode"
+        elif declined:
+            entry["undecided"] = True
         if reason is not None:
             kind: db.FailureKind = "failed"
             if declined:

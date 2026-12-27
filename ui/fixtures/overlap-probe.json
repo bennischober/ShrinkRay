@@ -211,6 +211,7 @@
         "plans": [
           {
             "movie": "Probe Titel (2020).mkv",
+            "path": "/media/Filme/Probe Titel (2020).mkv",
             "state": "encode",
             "crf": 30,
             "vmaf": 96.3,
@@ -306,12 +307,14 @@
         "outcomes": [
           {
             "movie": "Anderer Probe Titel (2021).mkv",
+            "path": "/media/Filme/Anderer Probe Titel (2021).mkv",
             "state": "failed",
             "input_size": 5100000000,
             "output_size": 0,
             "crf": 27,
             "vmaf": 96.2,
-            "error": "Encode failed (error 3).\nHandBrake has exited."
+            "error": "Encode failed (error 3).\nHandBrake has exited.",
+            "failure": "encode"
           }
         ],
         "cancelled": false

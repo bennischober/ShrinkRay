@@ -1855,6 +1855,8 @@ class TestTheOutputFolderMirrorsTheLibrary(unittest.TestCase):
                     )
                 outcome = result["outcomes"][0]
                 self.assertEqual(outcome["movie"], str(self.movies[0]))
+                # nothing was decided about a file: no page joins it (#801)
+                self.assertNotIn("path", outcome)
                 self.assertEqual(outcome["state"], "skipped")
                 self.assertIn(f"queued for the output folder '{gone}'", outcome["error"])
                 self.assertIn(expected, outcome["error"])

@@ -288,6 +288,7 @@
         "outcomes": [
           {
             "movie": "Anderer Titel (2021) 2160p WEB-DL.mkv",
+            "path": "/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv",
             "state": "skipped",
             "input_size": 8800000000,
             "output_size": null,
