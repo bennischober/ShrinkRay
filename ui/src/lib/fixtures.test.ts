@@ -250,14 +250,12 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
       // a plan is stale once its file is gone
       expect(plan!.stale, path).toBe(movie.missing)
       if (encode?.outcome === 'applied') {
-        // the server never predicts for its own output (issue #650)
+        // its own output: the search that led to it (issue #804), and never
+        // a prediction (issue #650)
         expect(plan, path).toMatchObject({
-          crf: null,
+          crf: encode.crf,
           estimated_size: null,
-          skipped_reason: 'already AV1 (the output format)',
-          encoder: null,
-          target_vmaf: null,
-          probes: [],
+          skipped_reason: null,
         })
       } else {
         const crf = encode?.crf ?? outcome?.crf ?? plan!.crf
@@ -276,7 +274,11 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     const searched = [...jobOf.keys()].filter((path) => library.some((movie) => movie.path === path))
     for (const path of [...decided, ...searched]) {
       const plan = planOf(path)
-      if (plan) expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+      // the output of an applied encode has its real size, not an estimate
+      const made = library.some((movie) => movie.path === path && movie.encode?.outcome === 'applied')
+      if (plan && !made) {
+        expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+      }
     }
   })
 

@@ -293,6 +293,15 @@ export interface EncodeRecord extends EncodeInfo {
   /** `output_file` on the disk now, asked only where it is not the film's
    * place (issue #925); null otherwise, or when it cannot be read */
   output_state?: FileState
+  /** what the encode was made from and with (issue #804); null on a skip
+   * record and where an older record does not say */
+  source_codec?: string | null
+  source_resolution?: [number, number] | null
+  /** the quality target the encode was decided against */
+  target_vmaf?: number | null
+  /** the black bars the encode removed, [top, bottom, left, right] in pixels,
+   * all zero when it removed none; null: not recorded */
+  black_bars?: [number, number, number, number] | null
   /** the library file this row belongs to — chain rows may belong to the
    * parent encode's file, not the viewed one (schema v7 chain) */
   file_path?: string | null
@@ -301,6 +310,8 @@ export interface EncodeRecord extends EncodeInfo {
 
 export interface MovieDetail {
   file: Omit<Movie, 'encode' | 'reclaimed_bytes' | 'plan'> & {
+    /** how many encodes made the file's content: 0 for a file ShrinkRay did
+     * not make */
     generation?: number
     /** the file row's scan timestamp (the title page's Scanned entry;
      * first seen / last scanned as separate fields do not exist yet) */
@@ -309,7 +320,10 @@ export interface MovieDetail {
   history: EncodeRecord[]
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's
-   * mtime/size changed since the plan was probed. */
+   * mtime/size changed since the plan was probed. For a file ShrinkRay made,
+   * the search that led to it (issue #804): no estimate, `stale` = the
+   * file on disk is no longer that conversion's output, and `created_at` is
+   * the conversion record's time where the search kept none of its own. */
   plan?: MoviePlan | null
 }
 
@@ -730,7 +744,8 @@ export const api = {
   retained: () => request<RetainedFile[]>('/api/retained'),
   jobs: (limit = 50) => request<Job[]>(`/api/jobs?limit=${limit}`),
   job: (id: number) => request<Job>(`/api/jobs/${id}`),
-  /** One movie's full record: file facts + the COMPLETE encode history. */
+  /** One movie's full record: file facts + the encode history, complete
+   * except that a file ShrinkRay made has no skips from after its conversion. */
   movie: (path: string) => {
     const params = new URLSearchParams({ path })
     return request<MovieDetail>(`/api/movie?${params}`)

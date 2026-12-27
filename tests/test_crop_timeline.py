@@ -1107,9 +1107,9 @@ class TestCropBarsOrFallback(unittest.TestCase):
                 )
             sampled.assert_not_called()
             # the veto's observable effect: the encode runs UNCROPPED — the
-            # command's crop is the zero form (no picture removed; issue #525
-            # round 3, finding 1: result.crop is never set on an encode
-            # result, so that assertion could not fail)
+            # command's crop is the zero form (no picture removed), and the
+            # result its record is made from says the same (issue #804)
+            self.assertIsNone(result.crop)
             self.assertTrue(result.success, result.error)
             self.assertEqual(len(seen_commands), 1)
             self.assertIn("--crop 0:0:0:0", " ".join(seen_commands[0]))
