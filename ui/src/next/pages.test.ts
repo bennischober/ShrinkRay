@@ -361,6 +361,14 @@ describe('the pages of the new dashboard', () => {
     expect(text()).toContain('This key was not accepted.')
   })
 
+  it('keeps the key when a cut-off answer names a position that holds 401', async () => {
+    localStorage.setItem('shrinkray.token', 'right')
+    poll.mockRejectedValue(new SyntaxError('Unterminated string in JSON at position 4016'))
+    await open()
+    expect(localStorage.getItem('shrinkray.token')).toBe('right')
+    expect(text()).toContain('The answer could not be read. Current status unknown.')
+  })
+
   it('says nothing about a key nobody sent when the server goes away', async () => {
     poll
       .mockRejectedValueOnce(new Error('API 401: snapshot'))

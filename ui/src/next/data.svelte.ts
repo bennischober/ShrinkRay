@@ -3,7 +3,6 @@
  * `progress.svelte.ts` open. It adds no request of its own. */
 import {
   api,
-  isAuthFailure,
   storedToken,
   storeToken,
   type FileFailures,
@@ -178,7 +177,9 @@ export class DashboardData {
       this.keyUnanswered = ''
       this.now = this.lastOkAt = Date.now()
     } catch (error) {
-      if (isAuthFailure(error)) {
+      // the status alone: a parse error's text can hold "401" (a position)
+      const status = /^API (\d+)/.exec((error as Error).message)?.[1] ?? null
+      if (status === '401') {
         // an answer to an earlier key says nothing about the one stored now
         if (storedToken() !== key) return
         if (key) {
@@ -195,7 +196,7 @@ export class DashboardData {
       this.failure =
         error instanceof TypeError
           ? { trouble: 'lost', status: null }
-          : { trouble: 'answer', status: /^API (\d+)/.exec((error as Error).message)?.[1] ?? null }
+          : { trouble: 'answer', status }
     }
   }
 }
