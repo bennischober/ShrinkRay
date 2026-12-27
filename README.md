@@ -387,13 +387,17 @@ files under them in place, or into `$SHRINKRAY_WATCH_OUTPUT` when that is set, s
 [docs/docker.md](docs/docker.md)), plus the **web dashboard** (open the printed URL).
 Terminal and browser are just two consumers of the same engine and database:
 
-- the dashboard shows live job status (running/queued with progress and
-  elapsed time), the scanned library with decision chips, plan/encode results
-  and job history
-- the dashboard is read-only: it starts, cancels and reconfigures nothing
-  (issue #134). The resident app plans and encodes its backlog and watches
-  for changes on its own; settings and pause/resume live in the terminal
-  (`shrinkray setup`)
+- the dashboard has four pages: **Overview** (one sentence on what ShrinkRay
+  is doing, the film at work with its progress and time left, errors with
+  what they mean and what to do, the space the smaller versions and originals
+  take, how far the collection is, what comes next and what finished last),
+  **Films** (search, filters and a page per film with its result, sizes,
+  measured quality, original and history), **Originals** and **Settings** (the
+  settings in effect and the command that changes them)
+- the dashboard is read-only: it starts, cancels, reconfigures and deletes
+  nothing (issue #134). The resident app plans and encodes its backlog and
+  watches for changes on its own; settings and pause/resume live in the
+  terminal (`shrinkray setup`)
 - jobs survive restarts; a job a shutdown interrupted is re-queued as the
   same row on the next start (issue #622), while a job the operator
   cancelled stays cancelled
@@ -561,12 +565,12 @@ package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
 that fails validation is not applied, is logged, and is shown on the dashboard
-while the previous settings stay in effect (issue #247). The dashboard's Config
-page shows the settings **in effect** — the loader's own values, never a second
-parse of the file (issue #541): a broken `config.json` renders as a banner naming
-the reason (the same sentence `docker logs` carries) above those values, and the
-open dashboard's poll notices a broken edit within seconds rather than waiting for
-the watcher's next file boundary. There is deliberately no fall-back to the code
+while the previous settings stay in effect (issue #247). The dashboard's
+Settings page shows the settings **in effect** — the loader's own values, never a
+second parse of the file (issue #541): a broken `config.json` renders as a
+"Settings not applied" block naming the reason (the same sentence `docker logs`
+carries) above those values, and the open dashboard's poll notices a broken edit
+within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
 defaults on a broken file: the defaults can widen what gets encoded.
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
@@ -755,6 +759,7 @@ npm ci             # once (the locked dependencies)
 npm run dev        # dev server with hot reload (API proxied to :8420)
 npm run check      # svelte-check (type checking)
 npm run test       # the UI tests
+npm run test:e2e   # the browser checks (Playwright, fixture mock)
 npm run build      # production build to ui/dist (served by the app)
 ```
 
@@ -826,7 +831,8 @@ The behaviour, per file:
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding
 replaces a file in place — the original is renamed aside and kept, and the
-dashboard lists it for manual deletion. ShrinkRay never deletes a source file.
+dashboard's Originals page lists it for manual deletion in the operator's file
+manager. ShrinkRay never deletes a source file.
 Everything else — naming, moving, organizing, matching, deduplicating, acquiring —
 belongs to the tooling that already built the collection, and is out of scope here.
 
@@ -857,7 +863,7 @@ on your `PATH` (the tool also checks the default install locations).
 
 - [Changelog](CHANGELOG.md) — what shipped in each release
 - **Project docs**: [PRODUCT.md](PRODUCT.md) (the contract) ·
-  [DESIGN.md](DESIGN.md) (the dashboard's design system) ·
+  [DESIGN.md](DESIGN.md) (the dashboard specification) ·
   [docs/docker.md](docs/docker.md) (deployment) ·
   [docs/encode-decision.md](docs/encode-decision.md) (every decision gate,
   walked through) · [docs/plan-reuse.md](docs/plan-reuse.md) (the plan

@@ -163,11 +163,10 @@ Every change is thought through against these, as far as they apply to it:
 
 ### Frozen work
 
-The dashboard is being replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624)); `docs/dashboard-redesign/README.md` specifies the new one. Until the switch the pages of the old one are frozen:
+The dashboard was replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624), [#906](https://github.com/bennischober/ShrinkRay/issues/906)); `DESIGN.md` specifies it and the old pages are gone. The open issues labelled `old-ui` were written about the old pages and are checked one by one after the switch ([#907](https://github.com/bennischober/ShrinkRay/issues/907)):
 
 - **An issue labelled `old-ui` is not worked on by itself.** The new pages solve it: its acceptance criteria are their checklist, and it is closed after the switch, checked one by one. The issue workflow stops on such an issue before it claims it.
-- **The old pages change only** for an issue in the v0.9.0 milestone, or where they could mislead an operator into losing files. The maintainer decides the second case by removing the label; an agent never removes it.
-- **Not frozen:** the shared layer (`ui/src/lib/api.ts`, `ui/src/lib/progress.svelte.ts`, the formatters, the fixtures) and the server.
+- **The shared layer** (`ui/src/lib/api.ts`, `ui/src/lib/progress.svelte.ts`, the formatters, the fixtures) and the server remain.
 
 ### Merging and human review
 
@@ -189,8 +188,7 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | The test suite, fixtures, patch seams | `tests/AGENTS.md` |
 | The ignored real-media folder and its synthetic-fixture script | `test_media/README.md` |
 | The Svelte dashboard and its toolchain | `ui/AGENTS.md` |
-| The look of the current dashboard | `DESIGN.md` |
-| The new dashboard that replaces it: pages, wording, colours, the source of every value | `docs/dashboard-redesign/README.md` |
+| The dashboard: pages, wording, colours, the source of every value | `DESIGN.md` |
 | Product direction, modes, deployment target | `PRODUCT.md` |
 | Every gate of the encode decision | `docs/encode-decision.md` |
 | The plan cache | `docs/plan-reuse.md` |

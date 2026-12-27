@@ -191,7 +191,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     expect([...created].sort((a, b) => b - a)).toEqual(created)
   })
 
-  it('tells the same story on the title page as in the library', () => {
+  it('tells the same story on the film page as in the films list', () => {
     const titles = [...library.slice(0, 50), ...library.filter((m) => m.encode).slice(0, 50)]
     for (const movie of titles) {
       const detail = get<MovieDetail>(`/api/movie?path=${encodeURIComponent(movie.path)}`)
@@ -319,7 +319,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     for (const { path, encode } of library) {
       if (encode?.outcome !== 'applied') continue
       const scanned = time(detailOf(path).file.scanned_at!)
-      // on a tie the title page lists the scan below the encode
+      // on a tie the film page lists the scan below the encode
       expect(scanned, path).toBeGreaterThan(time(encode.encoded_at!))
       expect(scanned, path).toBeLessThanOrEqual(Date.now())
     }

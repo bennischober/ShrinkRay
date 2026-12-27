@@ -97,7 +97,7 @@ How to reach the states that do not happen by themselves:
 
 - every number: recompute it from the files. Sizes (and whether GiB or GB is meant), percentages (of what?), counts, sums, "reclaimed", durations.
 - every time: time zone, relative times that go stale on an open tab, and each prediction ("finishes at") written down when it is made and compared when the work ends.
-- every status word against the row in the database and the file on disk. Follow one file through every page: do Overview, Library, Jobs and the title page tell one story about it?
+- every status word against the row in the database and the file on disk. Follow one file through every page: do Overview, Films and the film's page tell one story about it?
 - every filter, sort and search: count the rows yourself; check the empty result.
 - every link and button: does it go where it says, and survive reload and the back button?
 - every empty state, error text and tooltip: written for the operator, or for the developer?

@@ -1,0 +1,214 @@
+/** The state in one true sentence (DESIGN.md,
+ * "States" and "Which state is shown"; issues #763, #769, #805). Several
+ * conditions can hold at once, and the first in the specification's order
+ * wins. Nothing here claims what the server did not say. */
+import type { Config, Job, Movie, ProgressStage, Status } from './lib/api'
+import type { FileProgressView } from './lib/progress.svelte'
+import { counted, dayAndTime, serverTime } from './words'
+import { finished, verdict } from './status'
+
+export type StateKind =
+  | 'connecting'
+  | 'lost'
+  | 'answer'
+  | 'starting'
+  | 'not-working'
+  | 'converting'
+  | 'finishing'
+  | 'testing'
+  | 'pausing'
+  | 'paused'
+  | 'manual'
+  | 'scanning'
+  | 'preparing'
+  | 'disk'
+  | 'no-films'
+  | 'window'
+  | 'done'
+  | 'waiting'
+
+/** The film at work. */
+export interface Work {
+  /** what is being done to it; "finishing" belongs to the conversion */
+  phase: 'testing' | 'converting' | 'finishing'
+  path: string
+  /** the live model; null while it is not to be had */
+  view: FileProgressView | null
+}
+
+export interface State {
+  kind: StateKind
+  /** the Overview's heading */
+  sentence: string
+  /** the line under it */
+  line: string
+  /** what the other pages say */
+  short: string
+  dot: 'ok' | 'mut' | 'err'
+  work: Work | null
+  firstDay: boolean
+}
+
+export interface StateInput {
+  trouble: 'connecting' | 'lost' | 'answer' | null
+  status: Status | null
+  jobs: Job[]
+  library: Movie[]
+  config: Config | null
+  /** the live model of a running job */
+  view: (jobId: number) => FileProgressView | null
+  eventsUp: boolean
+  /** errors of films and failed runs together */
+  errors: number
+  failedRuns: Job[]
+  /** films that are not done, the one at work among them */
+  waiting: number
+  now: number
+}
+
+const TESTING: readonly ProgressStage[] = ['decision', 'bars', 'samples', 'crf-search']
+const WORKING: readonly ProgressStage[] = [...TESTING, 'encode', 'verify', 'swap']
+
+const runs = (job: Job) => job.state === 'running'
+const stageRow = (job: Job) => typeof job.payload.pipeline === 'string'
+
+/** The running jobs, and what they are doing: from the live events, and from
+ * the jobs alone while there are none. */
+function atWork(input: StateInput) {
+  const running = input.jobs.filter(runs)
+  const folder = running.find((job) => !stageRow(job) && (job.kind === 'plan' || job.kind === 'encode'))
+  const view = input.eventsUp && folder?.id != null ? input.view(folder.id) : null
+  const row = running.find((job) => stageRow(job))
+  let work: Work | null = null
+  if (view?.stage && WORKING.includes(view.stage) && view.path) {
+    const phase = view.stage === 'encode' ? 'converting' : TESTING.includes(view.stage) ? 'testing' : 'finishing'
+    work = { phase, path: view.path, view }
+  } else if (!view?.stage && row) {
+    const paths = row.payload.paths as string[] | undefined
+    if (paths?.[0]) work = { phase: row.kind === 'encode' ? 'converting' : 'testing', path: paths[0], view: null }
+  }
+  const scanning = running.some(
+    (job) => job.kind === 'scan' || (input.eventsUp && job.id != null && input.view(job.id)?.stage === 'scan'),
+  )
+  return { running, folder, view, work, scanning }
+}
+
+/** "3 days ago", "today", "yesterday". */
+function ago(at: number, now: number): string {
+  const { day } = dayAndTime(at, now)
+  if (day === 'today' || day === 'yesterday') return day
+  const midnight = (ms: number) => new Date(ms).setHours(0, 0, 0, 0)
+  return `${Math.round((midnight(now) - midnight(at)) / 86_400_000)} days ago`
+}
+
+export function stateOf(input: StateInput): State {
+  const { status, library, errors, waiting, now } = input
+  const firstDay = library.length > 0 && !library.some(finished)
+  const make = (
+    kind: StateKind,
+    sentence: string,
+    line = '',
+    dot: State['dot'] = 'ok',
+    work: Work | null = null,
+    short = sentence,
+  ): State => ({ kind, sentence, line, short, dot, work, firstDay })
+
+  if (input.trouble === 'connecting' || (input.trouble === null && status === null))
+    return make('connecting', 'Connecting', '', 'mut')
+  if (input.trouble === 'lost') return make('lost', 'No connection to server', '', 'err')
+  if (input.trouble === 'answer' || status === null)
+    return make('answer', 'The server answers with an error', '', 'err')
+  if (status.starting)
+    return make('starting', 'Starting', 'ShrinkRay is checking for interrupted work. This can take a few minutes.', 'mut')
+  if (status.worker === 'stopped')
+    return make('not-working', 'Stopped', 'ShrinkRay can’t work on films. Restart it on the server.', 'err')
+
+  const { running, folder, view, work, scanning } = atWork(input)
+  const errorWords = errors > 0 ? counted(errors, 'error') : ''
+  const withErrors = (word: string) => (errorWords ? `${word}, ${errorWords}` : word)
+
+  if (work) {
+    if (status.paused_by) return make('pausing', 'Pausing after this film', '', 'mut', work)
+    if (work.phase === 'converting') {
+      const percent = work.view?.encode?.percent
+      return make(
+        'converting',
+        withErrors('Converting'),
+        errors > 0 && input.failedRuns.length === 0 ? 'Other films in the queue are not affected.' : '',
+        'ok',
+        work,
+        errors > 0 || percent == null ? withErrors('Converting') : `Converting, ${Math.floor(percent)}% done`,
+      )
+    }
+    if (work.phase === 'finishing') return make('finishing', 'Finishing', '', 'ok', work)
+    const run = status.run
+    const sentence =
+      firstDay && run && run.job_id === folder?.id
+        ? `Testing film ${(run.done + 1).toLocaleString('en-US')} of ${run.total.toLocaleString('en-US')}`
+        : 'Testing'
+    return make('testing', sentence, '', 'ok', work)
+  }
+
+  if (status.paused_by === 'operator') {
+    const since = serverTime(status.paused_since)
+    let sentence = 'Paused'
+    if (since !== null) {
+      const { day, time } = dayAndTime(since, now)
+      sentence = `Paused since ${day}, ${time}`
+    }
+    return make('paused', sentence, 'No films are converted until you resume.', 'mut')
+  }
+  if (status.paused_by === 'manual_encode')
+    return make('manual', 'Waiting for a conversion you started yourself', '', 'mut')
+
+  const spaceWait = typeof status.space_wait_free_bytes === 'number'
+  const closed = status.encode_window === 'closed'
+  if (
+    scanning ||
+    (library.length === 0 && !status.first_scan_done && status.watcher === 'running' && !closed && !spaceWait)
+  )
+    return make('scanning', 'Looking through your folder')
+  if (folder || running.some((job) => job.kind === 'plan' || job.kind === 'encode') || view?.stage === 'paused')
+    return make('preparing', withErrors('Preparing'), 'ShrinkRay is checking which films are next.')
+  if (spaceWait) {
+    // rounded down, so that it never reads as the floor the watcher waits for
+    const free = (Math.floor(status.space_wait_free_bytes! / 1e8) / 10).toFixed(1)
+    return make(
+      'disk',
+      'Stopped: disk almost full',
+      `${free}\u00a0GB left. New films wait until at least 1.1\u00a0GB is free. ShrinkRay then goes on by itself.`,
+      'err',
+    )
+  }
+  if (library.length === 0 && (status.first_scan_done || status.watcher === 'stopped'))
+    return make('no-films', 'No films listed', '', 'err')
+  if (closed) {
+    const from = input.config?.app?.encode_window_start
+    const to = input.config?.app?.encode_window_end
+    return make(
+      'window',
+      from ? `Waiting until ${from}` : 'Waiting for the time window',
+      from && to ? `ShrinkRay converts films only between ${from} and ${to}.` : '',
+      'mut',
+    )
+  }
+
+  const done = `${(library.length - waiting).toLocaleString('en-US')} of ${library.length.toLocaleString('en-US')} done`
+  const sentence = errorWords ? `Idle, ${errorWords}` : `Idle, ${done}`
+  if (waiting === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
+    const last = Math.max(
+      ...library.filter(finished).map((m) => serverTime(verdict(m).at) ?? -Infinity),
+      -Infinity,
+    )
+    const since = Number.isFinite(last) ? ` Last film finished ${ago(last, now)}.` : ''
+    return make('done', sentence, `Queue is empty.${since}`)
+  }
+  let line = ''
+  if (waiting > 0) {
+    const films = `${counted(waiting, 'film')} ${waiting === 1 ? 'is' : 'are'} waiting`
+    line = input.failedRuns.some((job) => job.kind === 'encode')
+      ? `${films}. The run that converts them failed.`
+      : `${films} for ${waiting === 1 ? 'its' : 'their'} turn.`
+  }
+  return make('waiting', sentence, line)
+}

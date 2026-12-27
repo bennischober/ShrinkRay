@@ -46,7 +46,7 @@ Every comment is public text like an issue: write it to `drafts/comment-<N>.md`,
 One file per issue in `<workspace>/drafts/`, named `NN-short-slug.md`, starting with two header lines the posting step reads:
 
 ```
-title: The Jobs page shows a finished run as running after a restart
+title: The Overview shows a finished run as running after a restart
 labels: bug,area: dashboard,impact: misleading
 ```
 
@@ -66,7 +66,7 @@ The title states the defect or the need, not the solution. Labels come from the 
 - **The area, for anything about the product:** `area: dashboard`, `area: setup`, `area: cli`, `area: server` (watcher, job queue, API), `area: swap` (replace, retain, recover), `area: encode` (gates, plan, CRF search, crop), `area: scan`, `area: db` or `area: container`. Two only when the defect really sits in both.
 - **One impact, for every `bug`, the worst that applies:** `impact: data` (a library file or stored record is wrong, missing, or rewritten when it should not be), `impact: run-stops` (one problem ends a whole run or command), `impact: misleading` (something false is shown, recorded or reported) or `impact: minor`.
 - **Where they apply:** `needs-decision`, `blocker`, `performance`, `security` (hardening only, nothing exploitable - see below).
-- **`old-ui`, while that label exists:** a defect of a dashboard page the new dashboard replaces ([#624](https://github.com/bennischober/ShrinkRay/issues/624)) gets it as well, because those pages are not fixed on their own. Leave it off when the cause is the server or the shared layer (`api.ts`, `progress.svelte.ts`, the formatters, the fixtures). A defect that could mislead an operator into losing files keeps the label, and the issue says in its first line that it may be an exception to the freeze: the maintainer decides that by removing the label.
+- **`old-ui`, while that label exists:** a defect of an old-dashboard page that the dashboard replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624)) gets it as well, because those pages are not fixed on their own; after the switch ([#906](https://github.com/bennischober/ShrinkRay/issues/906)) the old pages are gone and the open `old-ui` issues are checked one by one ([#907](https://github.com/bennischober/ShrinkRay/issues/907)). Leave it off when the cause is the server or the shared layer (`api.ts`, `progress.svelte.ts`, the formatters, the fixtures).
 
 Never include a film title, a file or folder name from the library, a token, a user name, an e-mail address or a local path. Describe media by properties: size, resolution, codec, bit depth, track count, whether it has bars or grain. AGENTS.md's invariant 2 also bars naming certain kinds of third-party products anywhere - read it before describing an operator's setup.
 

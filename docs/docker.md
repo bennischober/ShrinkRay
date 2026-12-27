@@ -157,7 +157,7 @@ the killed run's encode lock left to its heartbeat.
    renamed aside as `<name>.shrinkray-original` **inside the library** (never deleted -
    the sacred-source rule holds; the original lives beside the source so the final
    rename is same-filesystem and therefore atomic). `shrinkray retained list` and the
-   dashboard's Retained page tell the operator what they may delete. A read-only mount
+   dashboard's Originals page tell the operator what they may delete. A read-only mount
    disables the product: the watch loop crashes with `[Errno 30] Read-only file system`
    on its staging folder (issue #193 owns the startup refusal). `--replace` is a Mode A
    CLI flag and has nothing to do with the container; the compose file mounts `/media`
@@ -287,7 +287,7 @@ fresh" cost. Details below.
    `<name>.shrinkray-original` (issue #35). Not a configured mirror and not a
    `./retained` volume: the final rename must be same-filesystem to be atomic,
    and a fixed suffix works on any mount with no configuration. The operator
-   reads the list with `shrinkray retained list` or the Retained page and deletes
+   reads the list with `shrinkray retained list` or the Originals page and deletes
    them in their own file manager.
 2. **PUID/PGID at runtime** (issue #248, superseding the fixed build-time user).
    The first decision was a fixed non-root user built with `--build-arg UID/GID`,
@@ -517,9 +517,10 @@ comment line in their place says why. An unmounted share looks like deleted file
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
 a swap is declined or a restored original stops corroborating a record, because it
 counts only the applied rows the library's records still corroborate. The
-dashboard's RECLAIMED figure is a different, deliberately named quantity - the
-per-title library delta plus output-directory savings (issue #646) - so the two
-intentionally differ on a multi-hop in-place chain.
+dashboard's space story (the "instead of" figure for the films made smaller) reads a
+different, deliberately named quantity - the per-title library delta plus
+output-directory savings (issue #646) - so the two intentionally differ on a multi-hop
+in-place chain.
 
 ## Not problems
 

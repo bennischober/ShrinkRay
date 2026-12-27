@@ -675,63 +675,6 @@ export function busy(): Fixture {
   return workload({ titles: 2_000, finished: 300 })
 }
 
-/** `busy-history`: the busy stream with the encode at 8 percent, so almost two
- * hours are left and the summary shows a `finishes ≈ HH:MM` line (issue #631). */
-export function busyHistory(): Fixture {
-  const fixture = busy()
-  const running = fixture.jobs.find((row) => row.state === 'running' && row.payload.pipeline)!
-  const [path] = running.payload.paths as string[]
-  const encode = encodeProgress(8, fixture.library.find((file) => file.path === path)!.duration!)
-  return {
-    ...fixture,
-    events: fixture.events.map((event) => {
-      const frame = event as { stage?: string }
-      return frame.stage === 'encode' ? { ...frame, encode } : event
-    }),
-  }
-}
-
-/** `busy-cached`: the busy stream with every probe reused from the probe cache
- * (cached=true, measured_at; maintainer 2026-11-14, issue #631). The events, the
- * search's stage row and the stored plan come from the same probes, so all three
- * say it. The encode's own reuse of the plan stays the last word, as in `busy`. */
-export function busyCached(): Fixture {
-  const fixture = busy()
-  const measuredAt = minutesAgo(228)
-  const search = fixture.jobs.find((row) => row.kind === 'crf-search')!
-  const [path] = search.payload.paths as string[]
-  const plan = fixture.plans[path]
-  return {
-    ...fixture,
-    jobs: fixture.jobs.map((row) =>
-      row === search
-        ? { ...row, result: { ...row.result, source: 'cache', measured_at: measuredAt } }
-        : row,
-    ),
-    plans: {
-      ...fixture.plans,
-      [path]: {
-        ...plan,
-        probes: plan.probes?.map((probe) => ({ ...probe, cached: true, measured_at: measuredAt })),
-      },
-    },
-    events: fixture.events.map((event) => {
-      const frame = event as {
-        source?: string
-        probe?: Record<string, unknown>
-        probes?: Record<string, unknown>[]
-        chosen?: Record<string, unknown>
-      }
-      const cached = { cached: true, measured_at: measuredAt }
-      const next = { ...frame }
-      if (frame.probe) next.probe = { ...frame.probe, ...cached }
-      if (frame.probes) next.probes = frame.probes.map((probe) => ({ ...probe, ...cached }))
-      if (frame.source !== 'measured') return next
-      return { ...next, chosen: { ...frame.chosen, source: 'cache' }, source: 'cache', measured_at: measuredAt }
-    }),
-  }
-}
-
 /** `huge`: 20 000 titles and 1 500 finished jobs — scale and performance. */
 export function huge(): Fixture {
   return workload({ titles: 20_000, finished: 1_500, nasty: (index) => index % 13 === 0 })

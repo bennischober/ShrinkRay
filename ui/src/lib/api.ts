@@ -1,5 +1,7 @@
 /** Typed client for the resident app's API. */
 
+import { isStageRow } from './format'
+
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
 export type JobKind = 'scan' | 'plan' | 'decision' | 'crf-search' | 'encode' | 'legacy'
 
@@ -45,8 +47,7 @@ export function jobPaths(job: Job): string[] {
 }
 
 /** One per-movie entry inside a job's result payload (encode `outcomes`,
- * plan `plans`). The detail trail reads these to show THIS movie's
- * outcome inside a batch job — the job-level state alone hides it. */
+ * plan `plans`). */
 export interface JobOutcome {
   /** the file name, for display. The entries of a job refused for a stale
    * output folder have the payload's target (a file or a folder) in full */
@@ -101,42 +102,6 @@ export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[
     settled.set(job.kind, newer)
     return job.state === 'failed' && open
   })
-}
-
-/** The movie's own entry in a job's per-movie result list (null when the
- * job didn't touch this movie individually — scans, legacy rows). */
-export function movieOutcome(job: Job, moviePath: string): JobOutcome | null {
-  if (job.kind !== 'encode' && job.kind !== 'plan') return null
-  const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
-  if (!r) return null
-  const list = job.kind === 'encode' ? r.outcomes : r.plans
-  if (!Array.isArray(list)) return null
-  const key = pathKey(moviePath)
-  return list.find((o) => o.path != null && pathKey(o.path) === key) ?? null
-}
-
-import { isFailedOutcome, isStageRow } from './format'
-
-/** Re-exported so a page keeps importing the vocabulary from one module;
- * the definition lives in `format.ts` beside the rest of it. */
-export { isFailedOutcome }
-
-/** A DONE job whose per-movie outcomes failed is not a clean done: the
- * lifecycle completed, but the work did not. An encode writes `outcomes`, a
- * plan `plans` (`jobs.py`); both are read by kind. Shared by the jobs page
- * and the detail trail — two audit trails must speak one language. It names
- * the first files only: DETAIL lists them all, and with thousands of failures
- * the closed row would fill the page. */
-export function failedOutcomeNote(job: Job): string {
-  if (job.state !== 'done' || (job.kind !== 'encode' && job.kind !== 'plan')) return ''
-  const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
-  const list = job.kind === 'encode' ? r?.outcomes : r?.plans
-  if (!list) return ''
-  const failed = list.filter(isFailedOutcome)
-  if (failed.length === 0) return ''
-  const named = failed.slice(0, 3).map((o) => o.movie).join(', ')
-  const more = failed.length > 3 ? ` and ${failed.length - 3} more` : ''
-  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${named}${more}`
 }
 
 /** The stage enum of the structured progress event (issue #631): kept in
@@ -313,8 +278,8 @@ export interface MovieDetail {
     /** how many encodes made the file's content: 0 for a file ShrinkRay did
      * not make */
     generation?: number
-    /** the file row's scan timestamp (the title page's Scanned entry;
-     * first seen / last scanned as separate fields do not exist yet) */
+    /** the file row's scan timestamp (the film page's Technical details and
+     * history; first seen / last scanned as separate fields do not exist yet) */
     scanned_at?: string | null
   }
   history: EncodeRecord[]
@@ -370,22 +335,22 @@ export interface Movie {
   codec: string | null
   resolution: [number, number] | null
   size: number | null
-  /** The dashboard's reclaimed figure (issue #646): the true per-title
-   * library delta for an in-place chain plus applied output-directory/legacy
-   * rows' own savings, clamped at 0. The server applies #625 (a discarded
-   * attempt reclaimed nothing) and #647 (a missing or restored file reclaimed
-   * nothing); the dashboard never re-derives a single hop. */
+  /** The figure the dashboard's space story reads (issue #646): the true
+   * per-title library delta for an in-place chain plus applied
+   * output-directory/legacy rows' own savings, clamped at 0. The server applies
+   * #625 (a discarded attempt reclaimed nothing) and #647 (a missing or restored
+   * file reclaimed nothing); the dashboard never re-derives a single hop. */
   reclaimed_bytes: number
   hdr: boolean
   missing?: boolean
   missing_since?: string | null
   /** The last scan that saw this file (only `/api/movie`'s file payload
-   * carries it today; the library list does not). The title page's
-   * timeline Scanned entry reads it. */
+   * carries it today; the library list does not). The film page's Technical
+   * details and history read it. */
   scanned_at?: string | null
   encode: EncodeInfo | null
-  /** The stored plan per title (issue #634), which the status of a title
-   * reads. Null when the title has no plan. */
+  /** The stored plan per title (issue #634), which a film's status reads.
+   * Null when the title has no plan. */
   plan: LibraryPlan | null
 }
 
@@ -443,8 +408,7 @@ export interface Status {
   worker_error?: string | null
   /** true while the boot's interrupted-swap recovery walk holds the worker
    * and the watcher back; false once both have had their first start (issue
-   * #773). The current dashboard does not show it; the new one says
-   * "Starting" */
+   * #773). The Overview says "Starting" until it is done */
   starting?: boolean
   database: string
   /** the folders the server was started with */
@@ -602,7 +566,7 @@ const ERROR_TRANSLATIONS: [RegExp, (m: RegExpMatchArray) => string][] = [  [
   ],
   [
     /\[Errno 22\] Invalid argument/,
-    () => 'a file could not be read (invalid path or unreadable source) — check the title in FOLDER',
+    () => 'a file could not be read (invalid path or unreadable source) — check the film page',
   ],
   [
     /\[Errno 2\] No such file or directory: '([^']+)'/,
@@ -654,13 +618,6 @@ export function stripErrorTelemetry(raw: string): string {
     )
   if (lines.length === 0) return raw.trim()
   return lines[lines.length - 1]
-}
-
-/** The raw exception for surfaces that DIAGNOSE (the jobs DETAIL JSON) —
- * deliberately not humanized; translation is for the interrupting strip,
- * the raw text is for the operator reading a log. */
-export function rawErrorText(raw: string): string {
-  return raw.trim()
 }
 
 /** Known collection ETags: kept across polls, sent as If-None-Match (a

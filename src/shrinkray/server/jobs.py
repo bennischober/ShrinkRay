@@ -1705,7 +1705,7 @@ def execute_plan(
         sample_every, sample_count, sample_seconds = config.probe_settings()
         # the per-file pipeline is its own job rows (issue #602): the
         # decision (the gates) and the CRF search are separate kinds, so the
-        # Jobs page can follow each file stage by stage. This folder job stays
+        # dashboard can follow each file stage by stage. This folder job stays
         # their runner; a direct executor call (the CLI, tests) has no queue
         # and keeps the single-call shape.
         if queue is not None:
@@ -2377,8 +2377,8 @@ def _encode_measured(
                     )
                     continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
-        # Jobs page shows a decision row, a CRF-search row and an encode row per
-        # file. A direct executor call (the one-shot CLI, tests) has no queue
+        # film page's history shows a decision row, a CRF-search row and an encode
+        # row per file. A direct executor call (the one-shot CLI, tests) has no queue
         # and keeps the single-call shape below.
         encode_row: Job | None = None
         # every stage row shows the same live progress as the folder job

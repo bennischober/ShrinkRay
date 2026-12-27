@@ -1,0 +1,14 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+
+/** OFL 1.1, condition 2: every distributed copy of a font carries its licence.
+ * The image holds `dist` only, so the text has to be where the build copies it
+ * from. */
+describe('the licence of the typeface', () => {
+  it('is in public/ for the files the dashboard builds in', () => {
+    expect(readdirSync('src/fonts').some((f) => f.startsWith('atkinson-next-'))).toBe(true)
+    const licence = readFileSync('public/atkinson-next-OFL.txt', 'utf8')
+    expect(licence).toContain('Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors')
+    expect(licence).toContain('SIL OPEN FONT LICENSE Version 1.1')
+  })
+})

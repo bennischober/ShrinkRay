@@ -2049,7 +2049,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "target_vmaf": plan_row["target_vmaf"],
                 "stale": not file_ok,
                 # the persisted probe trail (issue #631): what the search
-                # measured, so the title page can show it. The search does not
+                # measured, so the dashboard can show it. The search does not
                 # compute a predicted size per probe, so the pairs carry only
                 # crf/vmaf (the plan's estimated_size is the whole-file
                 # prediction).
@@ -2161,7 +2161,7 @@ def _plan_probes(raw: str | None) -> list[dict]:
     """Parses a stored plan's probe trail (``[(crf, vmaf)]`` JSON).
 
     The plans table has carried the pairs since #98; the route exposes them as
-    objects so the title page can render one row per probe (issue #631). A
+    objects so the film page can count its probes (issue #631). A
     damaged or missing column is an empty trail, never a crash: the plan's
     chosen CRF and VMAF are the decision, and the trail is the evidence.
 
