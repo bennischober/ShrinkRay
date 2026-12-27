@@ -468,11 +468,13 @@ class TestIssueWorkflow(unittest.TestCase):
         agents = {
             "implement #12": resumed(3, reviewed_head=SHA2, owed=["user"]),
             "select #12 r4": {"app_touched": True},
-            "review #12 r4 user": {"app_tried": False},
+            **{f"review #12 r{n} user": {"app_tried": False} for n in range(4, 8)},
         }
         result, calls = run(**agents)
         self.assert_parked(result, calls)
-        self.assertIn("AGENTS.md Part II (Trying a change)", prompt_of(calls, "review #12 r4 user"))
+        for n in (4, 5):
+            prompt = prompt_of(calls, f"review #12 r{n} user")
+            self.assertIn("AGENTS.md Part II (Trying a change)", prompt)
 
     def test_the_short_check_repeats_the_reviews_that_are_still_owed(self) -> None:
         untried = {f"review #12 r{n} user": {"app_tried": False} for n in (1, 2, 3)}
@@ -487,8 +489,21 @@ class TestIssueWorkflow(unittest.TestCase):
         user = prompt_of(calls, "review #12 r4 user")
         self.assertIn("AGENTS.md Part II (Trying a change)", user)
         self.assertNotIn("Short check, not a round", user)
-        result, calls = run(**agents, **{"review #12 r4 user": {"app_tried": False}})
-        self.assert_parked(result, calls)
+        never = {f"review #12 r{n} user": {"app_tried": False} for n in range(4, 8)}
+        result, calls = run(**{**agents, **never})
+        park = self.assert_parked(result, calls)
+        self.assertIn("Reports did not count", park)
+        self.assertNotIn("ONE recommendation", park)
+
+    def test_an_owed_report_that_fails_in_the_short_check_is_repeated(self) -> None:
+        agents = {"implement #12": resumed(3, reviewed_head=SHA2, owed=["data"])}
+        result, calls = run(**agents, **{"review #12 r4 data": None})
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 5))
+        self.assertIn("Repeated with a fresh subagent: Data", prompt_of(calls, "record #12 r4"))
+        self.assertEqual(
+            [c for c in labels_of(calls) if c.startswith("review #12 r5")],
+            reviews(5, ["data"]),
+        )
 
     def test_only_round_comments_of_trusted_authors_are_counted(self) -> None:
         _, calls = run()

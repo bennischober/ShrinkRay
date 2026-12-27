@@ -159,7 +159,7 @@ const ROUND_COMMENT = 'A round comment is one whose first line, without leading 
 // What a reviewer has to know of the process it is part of. It stands here and not in AGENTS.md.
 const REVIEW_RULES = `How the review works: a change is reviewed by fresh subagents in parallel, one per perspective, at most ${MAX_ROUNDS} rounds that count per pull request. You do not see the other reports of your round. Keep to the questions of your perspective, but report a blocker you come across outside it.
 Each finding has a weight and a class. Weight: blocker (the change must not go in like this), minor (it should be fixed before the merge), nit (may stay; it is fixed only along with a commit that is needed anyway). Class: change (the change introduces it or makes it worse), pre_existing (the flaw is on ${MAIN} already and the change does not make it worse), rare (a rare case that the change does not make worse). A pre_existing or rare finding becomes its own issue and does not hold up the merge; a finding with an unknown or missing class holds it up. The review passes when no blocker or minor of class change is open in any perspective and correctness has reviewed the last commit; ${MAIN} merged in later without conflicts needs the checks and CI, no review.
-A later round has the perspectives with an open finding that holds up the merge, correctness for every new commit, perspectives whose area a new commit touches and that have not reviewed yet, and ${COME_BACK.join(', ')} again if a new commit brings something in their area that was not reviewed yet; for those who do not come back, correctness checks the answers to their other findings and looks at the new commits with their questions. After the last round that counts, fixes that no round has seen get one short check limited to them, together with the reviews that never counted; if it finds something that holds up the merge, the run stops.
+A later round has the perspectives with an open finding that holds up the merge, correctness for every new commit, perspectives whose area a new commit touches and that have not reviewed yet, and ${COME_BACK.join(', ')} again if a new commit brings something in their area that was not reviewed yet; for those who do not come back, correctness checks the answers to their other findings and looks at the new commits with their questions. After the last round that counts, fixes that no round has seen get one short check limited to them, together with the reviews that never counted, and a report of it that does not count is repeated like any other; if it finds something that holds up the merge, the run stops.
 Your report counts only if it names the full commit you reviewed and reports no failure; that of correctness only if its reviewer ran the check command on that commit; that of user, for a change to a user interface, only if its reviewer tried it in the running app. Whoever is not correctness runs what the questions need and leaves the full check to correctness: reviewers run at the same time.
 The issue is not beyond question: if what it asks for is wrong, incomplete or not good for the user, or if it settles something the user should decide, that is a finding too (place: "issue"), also when the change does exactly what the issue says.
 A change that breaks the docs rule of AGENTS.md Part I, 5 (text that restates code, an AGENTS.md that grows without need) is a finding.
@@ -423,9 +423,10 @@ let docsOrTestsOnly = false
 let tryApp = false // a change to an interface that no user report that counts has tried yet
 let owed = new Set(alreadyPassed ? [] : impl.owed) // perspectives whose last report does not count
 
-// Whether a short check of fixes no round has seen is owed: the rounds that count are used up and
-// the branch has moved since correctness last reviewed it.
-const shortDue = () => !resolvedFrom && used >= MAX_ROUNDS && reviewedHead !== null && head !== reviewedHead
+// Whether a short check is owed: the rounds that count are used up, and the branch has moved since
+// correctness last reviewed it, or a report of the short check of this run does not count yet.
+let shortOpen = false
+const shortDue = () => !resolvedFrom && used >= MAX_ROUNDS && reviewedHead !== null && (head !== reviewedHead || shortOpen)
 const roundLeft = () => resolvedFrom ? resolutionRounds < MAX_RESOLUTION_ROUNDS : used < MAX_ROUNDS || shortDue()
 const stillDue = () => [...due].map(([key, why]) => `${PERSPECTIVES[key].title} (${why})`).join(', ')
 // Findings as another agent gets them: `id` names the perspective, so its key and number are left out.
@@ -541,7 +542,8 @@ outer: while (true) {
     const short = shortDue()
     if (short) {
       // A review that never counted is still owed: the short check does not stand in for it.
-      due = new Map([['correctness', 'short check of fixes no round has seen'], ...[...owed].filter(key => key !== 'correctness').map(key => [key, 'no report of it counts yet'])])
+      // Correctness is not repeated once it has seen the fixes and only other reports are missing.
+      due = new Map([...(head === reviewedHead ? [] : [['correctness', 'short check of fixes no round has seen']]), ...[...owed].filter(key => key !== 'correctness' || head === reviewedHead).map(key => [key, 'no report of it counts yet'])])
       away = []
     }
     round++
@@ -616,6 +618,7 @@ ${b.earlier && record.length ? `Earlier rounds of this run verbatim:\n${earlier}
       ? `Does not count: ${stillDue()}. The run stops, so nothing is repeated.`
       : `Repeated with a fresh subagent: ${stillDue()}; findings on the right commit are answered all the same.`
     owed = invalid
+    shortOpen = short && !stop && invalid.size > 0
 
     // What the round is, as its comment says and as a later run counts it. A round after which only
     // unusable reports are repeated does not count, unless the answers commit something.
