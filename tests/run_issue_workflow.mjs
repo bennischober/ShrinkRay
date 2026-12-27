@@ -44,7 +44,7 @@ Choose Option A or Option B.`
 const answers = {
   implement: {
     status: 'ready', note: 'done', title: 'A title', branch: 'docs/12-x', worktree: '/r-wt-12',
-    head_sha: SHA, pr: '12', rounds_posted: 0, rounds_counted: 0, reviewed_head: '', passed_head: '',
+    head_sha: SHA, pr: '12', rounds_posted: 0, rounds_counted: 0, reviewed_head: '', passed_head: '', owed: [],
   },
   start: { read: true, depends_on: [] },
   select: {

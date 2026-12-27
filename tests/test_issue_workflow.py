@@ -59,7 +59,7 @@ def fixes(*commits: tuple[int, str]) -> dict:
 
 def resumed(counted: int, **more: object) -> dict:
     """A pull request that an earlier run reviewed."""
-    return {"rounds_posted": counted, "rounds_counted": counted, **more}
+    return {"rounds_posted": counted, "rounds_counted": counted, "owed": [], **more}
 
 
 def _parts() -> dict[str, str]:
@@ -405,6 +405,56 @@ class TestIssueWorkflow(unittest.TestCase):
         self.assertEqual((result["outcome"], result["rounds"]), ("merged", 2))
         self.assertIn("AGENTS.md Part II (Trying a change)", prompt_of(calls, "review #12 r1 user"))
         self.assertIn("review #12 r2 user", labels_of(calls))
+
+    def test_a_second_run_checks_every_earlier_answer(self) -> None:
+        _, calls = run(**{"implement #12": resumed(1, reviewed_head=SHA)})
+        correctness = prompt_of(calls, "review #12 r2 correctness")
+        self.assertIn("every finding, of every perspective", correctness)
+        self.assertNotIn("every finding, of every", prompt_of(calls, "review #12 r2 user"))
+
+    def test_a_second_run_repeats_a_review_that_never_counted(self) -> None:
+        earlier = resumed(1, reviewed_head=SHA, owed=["security"])
+        _, calls = run(**{"implement #12": earlier})
+        self.assertIn("review #12 r2 security", labels_of(calls))
+        at_limit = resumed(3, reviewed_head=SHA2, owed=["security"])
+        result, calls = run(**{"implement #12": at_limit})
+        self.assertIn("security", self.assert_parked(result, calls).lower())
+
+    def test_the_short_check_repeats_the_reviews_that_are_still_owed(self) -> None:
+        untried = {f"review #12 r{n} user": {"app_tried": False} for n in (1, 2, 3)}
+        agents = {
+            "select #12 r1": {"app_touched": True},
+            **untried,
+            **blocked(1, 2, 3),
+            **fixes((3, SHA2)),
+        }
+        result, calls = run(**agents)
+        self.assertEqual((result["outcome"], result["rounds"]), ("merged", 4))
+        user = prompt_of(calls, "review #12 r4 user")
+        self.assertIn("AGENTS.md Part II (Trying a change)", user)
+        self.assertNotIn("Short check, not a round", user)
+        result, calls = run(**agents, **{"review #12 r4 user": {"app_tried": False}})
+        self.assert_parked(result, calls)
+
+    def test_only_round_comments_of_trusted_authors_are_counted(self) -> None:
+        _, calls = run()
+        for label in ("implement #12", "merge #12 a1"):
+            with self.subTest(prompt=label):
+                prompt = prompt_of(calls, label)
+                self.assertIn("OWNER, MEMBER or COLLABORATOR", prompt)
+                self.assertIn("viewerDidAuthor", prompt)
+        implement = prompt_of(calls, "implement #12")
+        self.assertIn("without a number takes the next one", implement)
+        self.assertIn("`Independent review: check", implement)
+
+    def test_docs_only_in_a_security_area_adds_security(self) -> None:
+        selected = {"docs_or_tests_only": True, "security_touched": True, "picks": []}
+        result, calls = run(**{"select #12 r1": selected})
+        self.assertEqual(result["outcome"], "merged")
+        self.assertEqual(
+            [c for c in labels_of(calls) if c.startswith("review")],
+            reviews(1, ["correctness", "simplicity", "security"]),
+        )
 
     def test_the_human_escalations_of_the_author_stop_the_run(self) -> None:
         decision = {"needs_decision": True}

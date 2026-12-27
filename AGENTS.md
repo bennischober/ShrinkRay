@@ -129,7 +129,7 @@ How a change to the dashboard, the terminal UI or the resident process is tried 
 
 - **Dashboard:** in `ui/`, `npm ci`, then `npm run dev` (add `-- --port <free port>`) and open the URL it prints with `?fixture=<name>` (`ui/AGENTS.md`, "Fixtures and the browser check").
 - **Resident process:** `uv run shrinkray serve --db <new folder>/metadata.db --root <folder> --port <free port>` on synthetic files only (`tools/generate-test-media.sh`; needs ffmpeg).
-- **Terminal UI:** `uv run shrinkray setup --db <new folder>/metadata.db --config <new folder>/config.json`.
+- **Terminal UI:** `uv run shrinkray setup --db <new folder>/metadata.db --config <new folder>/config.json`. It exits without a terminal: give it one with tmux (`tmux new-session -d -s <unique name> -x 120 -y 40 -c "$PWD" '<command>'`, then `tmux send-keys` and `tmux capture-pane -p` with `-t <name>`, and `tmux kill-session -t <name>` when done).
 
 ### Edge cases
 
