@@ -178,7 +178,7 @@ class Job:
             job comes from (`JobQueue.all_jobs`, `queued_jobs`);
             `JobQueue.get` has it.
         version (int): Which content of its file a watcher job is for, counted
-            up when the file was replaced since it was last queued (issue #922;
+            up when the file was replaced after a job for it began (issue #922;
             in memory only).
     """
 
@@ -412,7 +412,7 @@ class JobQueue:
         # per file of that run: the version and the (mtime, size) last queued
         self._watched_files: dict[str, tuple[int, tuple[int, int] | None]] = {}
         # set as a watcher job leaves the queue, so it is never seen in neither
-        self._watched_at_work = False
+        self._watched_at_work: Job | None = None
         self._load_pending()
 
     def _conn_gate(self) -> "contextlib.AbstractContextManager[None]":
@@ -508,9 +508,17 @@ class JobQueue:
             for job, contents in found:
                 for name, content in contents:
                     job.version, queued = self._watched_files.get(name, (0, content))
-                    # one still waiting takes the new content along: it is no more
-                    if content != queued and all(name != n for n, _ in self._watched_waiting()):
+                    # one only waiting takes the new content along: it is no more
+                    begun = set(self._watched_done)
+                    if self._watched_at_work is not None:
+                        begun |= self._watched_units(self._watched_at_work)
+                    if content != queued and (name, job.version) in begun:
                         job.version += 1
+                        # the file's other queued jobs are for the new content too
+                        for other in self._pending:
+                            before = (name, job.version - 1)
+                            if "watcher" in other.payload and before in self._watched_units(other):
+                                other.version = job.version
                     self._watched_files[name] = (job.version, content)
                 self._pending.append(job)
 
@@ -531,7 +539,7 @@ class JobQueue:
         The watcher queues one job per file (issue #231), so its jobs are
         counted together: the files of those that ended since none was
         waiting, the one at work and those still queued, each file once, and
-        once more when it was replaced since it was last queued.
+        once more when it was replaced after a job for it began.
         Cancelling the last waiting one with none at work ends the run too.
 
         Returns:
@@ -559,7 +567,7 @@ class JobQueue:
         with self._lock:
             self._position = None
             if "watcher" in job.payload:
-                self._watched_at_work = False
+                self._watched_at_work = None
                 if self._watched_waiting():
                     self._watched_done.update(self._watched_units(job))
                 else:
@@ -678,7 +686,7 @@ class JobQueue:
         with self._lock:
             self._pending.remove(job)
             if "watcher" in job.payload:
-                self._watched_at_work = True
+                self._watched_at_work = job
         return job
 
     def report_progress(self, job: Job, progress: dict) -> None:
@@ -1020,7 +1028,7 @@ class JobQueue:
                     if cancelled in self._pending:
                         self._pending.remove(cancelled)
                     # the last watcher job gone without one at work ends the run
-                    if not self._watched_at_work and not any(
+                    if self._watched_at_work is None and not any(
                         "watcher" in job.payload for job in self._pending
                     ):
                         self._watched_done.clear()

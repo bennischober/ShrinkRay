@@ -360,8 +360,8 @@ export interface RetainedFile {
 
 /** Where the running run stands, counted in files (issue #922). The watcher
  * queues one job per file, and its jobs count as one run, which grows as it
- * finds files and counts each file once, and once more when it was replaced since it was last
- * queued. The files still waiting after the one at work are `total - done - 1`. */
+ * finds files and counts each file once, and once more when it was replaced after its turn
+ * began. The files still waiting after the one at work are `total - done - 1`. */
 export interface RunPosition {
   /** the job at work, a `running` row of `Status.queue` */
   job_id: number

@@ -126,15 +126,25 @@ class TestTheRunPosition(StatusCase):
         )
 
     def test_a_film_replaced_since_it_was_queued_is_one_more(self) -> None:
-        for moment in ("after its job", "during its job", "after a restored job"):
-            with self.subTest(moment=moment):
+        for moment, restart, again in (
+            ("after its job", False, False),
+            ("during its job", False, False),
+            ("after a restored job", True, False),
+            # the new watcher submits every restored file again
+            ("after a restored job", True, True),
+            ("during a restored job", True, True),
+        ):
+            with self.subTest(moment=moment, queued_again=again):
                 paths = [self.movie(name) for name in ("a.mkv", "b.mkv", "c.mkv")]
                 for path in paths:
                     self.watcher_job(path)
-                if moment == "after a restored job":
+                if restart:
                     self._drop_state()
                     app_module.state = self.state = AppState(self.root / "metadata.db")
-                replaced_at = "a.mkv" if moment == "during its job" else "b.mkv"
+                if again:
+                    for path in paths:
+                        self.watcher_job(path)
+                replaced_at = "a.mkv" if moment.startswith("during") else "b.mkv"
 
                 def replace(path: Path, at: str = replaced_at, film: Path = paths[0]) -> None:
                     if path.name == at and film.stat().st_size == 16:
@@ -142,10 +152,11 @@ class TestTheRunPosition(StatusCase):
                         self.watcher_job(film)
 
                 seen = self.run_queue(replace)
-                # "film b of 4": c and the new a wait behind it
+                # "film b of 4": c and the new a wait behind it; the second jobs
+                # of a restart add none
                 self.assertEqual(
                     [(run["done"], run["total"]) for run, _ in seen][1:],
-                    [(1, 4), (2, 4), (3, 4)],
+                    [(1, 4), (2, 4), (3, 4)] + [(3, 4)] * (3 if again else 0),
                 )
 
     def test_a_cancel_of_every_waiting_film_ends_the_watchers_run(self) -> None:
