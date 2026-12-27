@@ -171,7 +171,9 @@ class TestTheFixturesShape(unittest.TestCase):
         self.state.queue.finish(job, result)
         stages = {
             row["kind"]: sorted(json.loads(row["result"]))
-            for row in self.connection.execute("SELECT kind, result FROM jobs WHERE stage = 1 AND result IS NOT NULL")
+            for row in self.connection.execute(
+                "SELECT kind, result FROM jobs WHERE stage = 1 AND result IS NOT NULL"
+            )
         }
         return result, stages
 
