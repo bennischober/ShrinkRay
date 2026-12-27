@@ -39,7 +39,7 @@
 
   $effect(() => {
     if (!current || !originals.failed) return
-    const timer = setInterval(() => void originals.load(), POLL_IDLE)
+    const timer = setInterval(() => originals.retry(), POLL_IDLE)
     return () => clearInterval(timer)
   })
 
@@ -267,6 +267,8 @@
     justify-content: flex-end;
     gap: 16px;
   }
+  /* a path shown for copying needs the row's width, not the buttons' column */
+  .actions:has(:global(.command)) { grid-column: 1 / -1; }
   .back {
     grid-column: 1 / -1;
     display: flex;

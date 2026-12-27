@@ -198,6 +198,18 @@ describe('the Originals page', () => {
     expect(heading()).toBe('1 original takes up 42 GB')
   })
 
+  it('takes an answer that is slower than the retry, without asking twice at once', async () => {
+    retained.mockRejectedValueOnce(new Error('API 500: retained'))
+    retained.mockImplementation(
+      () => new Promise((answer) => setTimeout(() => answer([original('A')]), 4_000)),
+    )
+    await open()
+    await settle(3_000)
+    await settle(4_000)
+    expect(heading()).toBe('1 original takes up 42 GB')
+    expect(retained).toHaveBeenCalledTimes(2)
+  })
+
   it('reloads after a new conversion, once the film has its new size', async () => {
     library = [movie('A', 42e9, '2026-12-07 10:00:00')]
     await open()

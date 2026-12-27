@@ -32,6 +32,7 @@
 <style>
   .button { border: 1px solid var(--copy-edge); }
   .command {
+    order: 1; /* under the buttons, also under one that follows it */
     flex-basis: 100%;
     min-width: 0;
     padding: 8px 14px;
@@ -41,5 +42,6 @@
   code {
     font-size: 15px;
     overflow-wrap: anywhere;
+    white-space: pre-wrap; /* a selection keeps the name's every space */
   }
 </style>

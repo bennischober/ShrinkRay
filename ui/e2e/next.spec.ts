@@ -461,6 +461,35 @@ for (const theme of ['light', 'dark'] as const) {
   })
 }
 
+// plain http on a LAN address has no clipboard: the text is shown and selected
+test('without a clipboard, a shown path leaves its row readable and keeps every space', async ({
+  page,
+}) => {
+  const path = '/media/A  double   space (2001).mkv'
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }))
+  await page.route('**/api/retained', async (route) => {
+    const [first] = await (await route.fetch()).json()
+    const row = {
+      ...first,
+      source_path: path,
+      retained_path: `${path}.shrinkray-original`,
+      present: true,
+    }
+    await route.fulfill({ json: [{ ...row, new_version: 'gone' }] })
+  })
+  await page.goto('/?fixture=busy#/next/originals')
+  const row = page.locator('main li')
+  const width = async () => (await row.locator('.text').boundingBox())!.width
+  const before = await width()
+  const selected = () => page.evaluate(() => getSelection()!.toString())
+  await row.getByRole('button', { name: /^Copy path/ }).click()
+  await expect.poll(selected).toBe(`${path}.shrinkray-original`)
+  expect(await width()).toBeGreaterThanOrEqual(before - 1)
+  await expectSoundLayout(page)
+  await row.getByRole('button', { name: 'Copy', exact: true }).click()
+  await expect.poll(selected).toContain(`'${path}.shrinkray-original' '${path}'`)
+})
+
 test('thousands of originals are listed 30 at a time, and Back finds the place', async ({ page }) => {
   await page.route('**/api/retained', async (route) => {
     const list = await (await route.fetch()).json()

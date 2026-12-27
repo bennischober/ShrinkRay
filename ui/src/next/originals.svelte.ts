@@ -11,15 +11,25 @@ export class Originals {
   failed = $state(false)
   order = $state<Order>('biggest')
   private latest = 0
+  /** whether the latest load still waits for its answer */
+  private loading = false
 
   /** Forgets the list, for when it may be out of date as a whole. */
   forget(): void {
     this.list = null
     this.latest += 1
+    this.loading = false
+  }
+
+  /** Loads again unless an answer is still awaited: a load supersedes the one
+   * before, so asking again would discard every answer slower than the retry. */
+  retry(): void {
+    if (!this.loading) void this.load()
   }
 
   async load(): Promise<void> {
     const request = ++this.latest
+    this.loading = true
     // "No originals" from before is not said again while the server is asked
     if (this.list?.length === 0) this.list = null
     try {
@@ -33,5 +43,6 @@ export class Originals {
       this.list = null
       this.failed = true
     }
+    this.loading = false
   }
 }
