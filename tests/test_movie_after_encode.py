@@ -178,6 +178,13 @@ class TestTheMovieAfterItsConversion(unittest.TestCase):
         self.assertIsNone(plan["estimated_size"])
         self.assertFalse(plan["stale"])
 
+    def test_an_unscanned_change_of_the_file_makes_the_search_stale(self) -> None:
+        self._convert()
+        self.movie.write_bytes(b"z" * 32)
+        self.assertTrue(self._movie()["plan"]["stale"])
+        self.movie.unlink()
+        self.assertTrue(self._movie()["plan"]["stale"])
+
     def test_the_codec_rules_own_skip_is_not_an_event_of_the_conversion(self) -> None:
         self._convert()
         db.add_skip(self.connection, self._file_id(), AV1_REASON)

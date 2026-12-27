@@ -604,6 +604,33 @@ class TestDb(unittest.TestCase):
             self.assertEqual(version["version"], db.SCHEMA_VERSION)
             migrated.close()
 
+    def test_migration_to_v26_takes_the_target_from_the_label(self):
+        """Issue #804: an older record names its quality target in `preset`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            old = db.connect(db_path)
+            old.execute(
+                "INSERT INTO files (path, mtime, size, name, category) "
+                "VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+            )
+            db.add_encode(old, 1, "VMAF>94.0", "svt_av1", 100, 40, 60.0)
+            db.add_encode(old, 1, "VMAF>95.5", "svt_av1", 100, 40, 60.0)
+            db.add_encode(old, 1, "Fast 1080p30", "svt_av1", 100, 40, 60.0)
+            db.add_skip(old, 1, "no size gain")
+            for column in ("crop", "probes", "target_vmaf"):
+                old.execute(f"ALTER TABLE encodes DROP COLUMN {column}")
+            old.execute("UPDATE schema_version SET version = 25")
+            old.commit()
+            old.close()
+
+            migrated = db.connect(db_path)
+            rows = migrated.execute(
+                "SELECT target_vmaf, crop, probes FROM encodes ORDER BY id"
+            ).fetchall()
+            self.assertEqual([row["target_vmaf"] for row in rows], [94.0, 95.5, None, None])
+            self.assertEqual({(row["crop"], row["probes"]) for row in rows}, {(None, None)})
+            migrated.close()
+
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""

@@ -2004,7 +2004,12 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             # ShrinkRay's own output: the stored plan is about the source or,
             # once the output was looked at, the codec rule's skip. What the
             # operator asks is what led to this file (issue #804)
-            plan = _plan_of_encode(made_by)
+            # the scan record can be behind the disk, as for any other plan
+            try:
+                changed = not p.is_file() or p.stat().st_size != made_by["output_size"]
+            except OSError:
+                changed = True
+            plan = _plan_of_encode(made_by, stale=changed)
         elif plan_row is not None and row["codec"] == "av1" and plan_row["skipped_reason"] is None:
             # the output format is never a source (issue #650): a stored
             # PREDICTION for an AV1 file predates the rule and is never a
@@ -2124,11 +2129,12 @@ def reveal(request: RevealRequest) -> dict:
 # dashboard's per-title chain and `shrinkray retained`.
 
 
-def _plan_of_encode(row: sqlite3.Row) -> dict | None:
+def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
     """Shapes an encode record as the plan that led to it (issue #804).
 
     Args:
         row (sqlite3.Row): An applied encode row.
+        stale (bool): The file on disk is no longer the encode's output.
 
     Returns:
         dict | None: `/api/movie`'s plan, or None for a record without a CRF
@@ -2149,7 +2155,7 @@ def _plan_of_encode(row: sqlite3.Row) -> dict | None:
         "encoder_preset": row["probe_encoder_preset"],
         "probe_encoder_preset": row["probe_encoder_preset"],
         "target_vmaf": row["target_vmaf"],
-        "stale": False,
+        "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),
     }

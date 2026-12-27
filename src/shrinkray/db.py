@@ -573,10 +573,13 @@ MIGRATIONS = {
     ],
     26: [
         # what an encode removed and was decided by (issue #804). Older rows
-        # cannot say it: they stay NULL, which is unknown.
+        # cannot say bars and probes: NULL, which is unknown. Their target
+        # stands in the preset label
         "ALTER TABLE encodes ADD COLUMN crop TEXT",
         "ALTER TABLE encodes ADD COLUMN probes TEXT",
         "ALTER TABLE encodes ADD COLUMN target_vmaf REAL",
+        "UPDATE encodes SET target_vmaf = CAST(substr(preset, 6) AS REAL) "
+        "WHERE preset LIKE 'VMAF>%'",
     ],
 }
 
