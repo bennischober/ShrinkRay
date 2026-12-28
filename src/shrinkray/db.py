@@ -58,8 +58,9 @@ CREATE TABLE IF NOT EXISTS files (
     missing_scans INTEGER NOT NULL DEFAULT 0,
     missing_since TEXT,
     scanned_at TEXT NOT NULL DEFAULT (datetime('now')),
-    -- when the film was first catalogued; NULL for a row older than the column
-    -- (unknown, never guessed when it is next scanned, issue #945)
+    -- when the film was first seen: when it was catalogued, or earlier by the
+    -- watcher while its copy was still in progress; NULL for a row older than
+    -- the column (unknown, never guessed when it is next scanned, issue #945)
     first_seen TEXT
 );
 

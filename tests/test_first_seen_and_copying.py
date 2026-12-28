@@ -1,7 +1,7 @@
 """When a film was first seen and which files are still being copied (issue #945).
 
-`files.scanned_at` is overwritten by every scan, so `files.first_seen` keeps the
-first cataloguing and older rows stay unknown (NULL). The watcher names the
+`files.scanned_at` is overwritten by every scan, so `files.first_seen` keeps when
+the film was first seen and older rows stay unknown (NULL). The watcher names the
 files it is waiting for because they are still being copied (`status.copying`)
 in memory; a watcher that stops waits for nothing.
 """
@@ -21,6 +21,27 @@ from shrinkray.engine import watch as watch_mod
 from shrinkray.engine.watch import Stability
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
+
+
+def scan_data(movie: Path, root: Path, *args: object, **kwargs: object) -> tuple[dict, None]:
+    from shrinkray.engine.scan import get_category
+
+    return {
+        "name": movie.stem,
+        "category": get_category(movie, root),
+        "duration": "00:10:00",
+        "duration_raw": 600.0,
+        "fps": 25.0,
+        "codec": "h264",
+        "bitrate": 1000.0,
+        "aspect_ratio": "16:9",
+        "dimensions": {"width": 1920, "height": 1080},
+        "crop": None,
+        "hdr": False,
+        "other_codecs": "",
+        "audio_languages": "",
+        "hash": None,
+    }, None
 
 
 class FirstSeenCase(unittest.TestCase):
@@ -235,26 +256,6 @@ class CopyingCase(unittest.TestCase):
             Stability(young_for=0.0, incomplete=None),
         ]
 
-        def scan(movie: Path, root: Path, *args: object, **kwargs: object) -> tuple[dict, None]:
-            from shrinkray.engine.scan import get_category
-
-            return {
-                "name": movie.stem,
-                "category": get_category(movie, root),
-                "duration": "00:10:00",
-                "duration_raw": 600.0,
-                "fps": 25.0,
-                "codec": "h264",
-                "bitrate": 1000.0,
-                "aspect_ratio": "16:9",
-                "dimensions": {"width": 1920, "height": 1080},
-                "crop": None,
-                "hdr": False,
-                "other_codecs": "",
-                "audio_languages": "",
-                "hash": None,
-            }, None
-
         def between_passes(*args: object, **kwargs: object) -> None:
             seen.append(self.statuses())
             if len(seen) == 2:
@@ -263,7 +264,7 @@ class CopyingCase(unittest.TestCase):
         with (
             mock.patch.object(watch_mod, "check_stability", side_effect=verdicts),
             mock.patch.object(watch_mod, "decide", return_value="encode"),
-            mock.patch.object(watch_mod, "process_movie", side_effect=scan),
+            mock.patch.object(watch_mod, "process_movie", side_effect=scan_data),
             mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
             mock.patch.object(watch_mod, "_now_stamp", side_effect=["2026-12-27 10:04:00"]),
         ):
@@ -277,6 +278,46 @@ class CopyingCase(unittest.TestCase):
 
         self.assertEqual(seen[0][0][0]["first_seen"], "2026-12-27 10:04:00")
         row = db.get_file_by_path(self.state.connection, young.resolve())
+        self.assertIsNotNone(row)
+        self.assertEqual(row["first_seen"], "2026-12-27 10:04:00")
+
+    def test_a_symlink_is_named_and_catalogued_by_its_resolved_path(self) -> None:
+        target = self.media / ".hidden" / "real.mkv"
+        target.parent.mkdir()
+        target.write_bytes(b"x" * 16)
+        link = self.media / "link.mkv"
+        link.symlink_to(target)
+        stop = threading.Event()
+        seen: list[Any] = []
+        verdicts = [
+            Stability(young_for=30.0, incomplete=None),
+            Stability(young_for=0.0, incomplete=None),
+        ]
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses())
+            if len(seen) == 2:
+                stop.set()
+
+        with (
+            mock.patch.object(watch_mod, "check_stability", side_effect=verdicts),
+            mock.patch.object(watch_mod, "decide", return_value="encode"),
+            mock.patch.object(watch_mod, "process_movie", side_effect=scan_data),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_now_stamp", side_effect=["2026-12-27 10:04:00"]),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.out,
+                db_file=self.state.db_file,
+                stop_event=stop,
+                submit=lambda movie: False,
+            )
+
+        resolved = str(target.resolve())
+        self.assertEqual([entry["path"] for entry in seen[0][0]], [resolved])
+        self.assertEqual(seen[0][0][0]["first_seen"], "2026-12-27 10:04:00")
+        row = db.get_file_by_path(self.state.connection, target.resolve())
         self.assertIsNotNone(row)
         self.assertEqual(row["first_seen"], "2026-12-27 10:04:00")
 

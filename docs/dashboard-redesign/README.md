@@ -357,13 +357,13 @@ While the list of originals is not loaded, or one of these films’ originals co
 
 | Shown | Example | Source | State |
 |---|---|---|---|
-| Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library`: done is every film that is not under Waiting (see Films) | computed |
+| Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library` plus `status.copying`: done is every film that is not under Waiting (see Films); a file still being copied without a library row counts as waiting | computed |
 | Split | 214 films were made smaller and 341 were left alone. | `library[].encode.outcome` | sent |
 | Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted. | as above | sent |
 
 #### First day
 
-"No results yet", then "ShrinkRay found 412 films, 10.6 TB in all. It takes them one at a time." (`library`, computed), then the steps, then "First estimate, for this one film" with a hatched bar.
+"No results yet", then "ShrinkRay found 412 films, 10.6 TB in all. It takes them one at a time." (`library` plus `status.copying`, computed; a file still being copied counts as a film, with no size yet), then the steps, then "First estimate, for this one film" with a hatched bar.
 
 | Shown | Source | State |
 |---|---|---|
@@ -376,7 +376,7 @@ Each row: name, size now, second half of the name (for both see "On every page")
 
 | List | Rows | Button | Source | State |
 |---|---|---|---|---|
-| New in your folder | the newest arrivals, up to 3: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | `library[].first_seen`, `status.copying` | sent; films waiting to be tested or still being copied, newest `first_seen` first; a film whose first sighting is unknown is left out, and a file still being copied has no size until it has a library row |
+| New in your folder | the newest arrivals, up to 3: "Seen today at 10:04, still being copied. Its turn comes once the copy is complete.", "Seen today at 09:12, waiting to be tested" | | `library[].first_seen`, `status.copying` | sent; films waiting to be tested or still being copied, newest `first_seen` first; a film whose first sighting is unknown is left out, and a file still being copied has no size until it has a library row. A file the watcher later skips once its copy is complete (shorter than 90 s, or HandBrakeCLI not found) leaves the list and gets no library row ([#936](https://github.com/bennischober/ShrinkRay/issues/936)); a film page opened at its address then reads "Film not found" |
 | Up next | the next 3 | See all 2,444 waiting films (from 5 on) | queued `jobs`, oldest first | partly: a job for a folder names the folder, not the order of its films |
 | Finished last | the last 3 made smaller or left alone | See all films | `library[].encode.encoded_at` | sent |
 
@@ -384,7 +384,7 @@ Each row: name, size now, second half of the name (for both see "On every page")
 
 `h1` "Films", the field "Part of the file name", the filters with counts, the number found, the list.
 
-Filters: All, Made smaller, Left alone, Waiting, and Errors only when there is one. The counts follow the search. Found: "54 films of 3,000. Showing the first 30."; without a search "3,000 films."; nothing found: "No file name contains “harb”. Try fewer letters."
+Filters: All, Made smaller, Left alone, Waiting, and Errors only when there is one. The counts follow the search. Found: "54 films of 3,000. Showing the first 30."; without a search "3,000 films."; nothing found: "No file name contains “harb”. Try fewer letters." A file the watcher is still copying without a library row is a film here in Waiting too (`status.copying`), with no size until it has a row ([#945](https://github.com/bennischober/ShrinkRay/issues/945)).
 
 Apart from All, every film belongs to exactly one filter, the first that fits:
 
@@ -404,7 +404,7 @@ The order without a search is: running, errors, then newest result first, then w
 | Made smaller yesterday, from 27 GB to 10 GB | `encode.outcome` `applied` | `library[].encode`: `encoded_at`, `input_size`, `output_size` | partly: a swap reads the new file at once; until then, or if that read fails, `encode` is empty and `size` is still the old one, after a failed read until the watcher has seen the new file. The film reads "Waiting to be tested" for so long ([#780](https://github.com/bennischober/ShrinkRay/issues/780)) |
 | Left alone. *Reason.* | `encode.outcome` `skipped`; a test run without a conversion leaves only a plan | `library[].encode.outcome_reason`; `library[].plan.skipped_reason`, not when `stale` | sent |
 | Waiting to be tested | none of the others | | computed; in "New in your folder" with `first_seen` when known: "Seen today at 09:12, waiting to be tested" |
-| Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | `status.copying` names the film | `status.copying[].first_seen`, `library[].first_seen` | sent |
+| Seen today at 10:04, still being copied. Its turn comes once the copy is complete. | `status.copying` names the film | `status.copying[].first_seen`, `library[].first_seen` | sent; a library row's `first_seen` is preferred, and a `null` there (unknown) is not filled from the copying stamp, so the line starts "Still being copied." |
 | Conversion failed | an open failure | `failures.newest[].path` | partly: the newest 100 only; [#952](https://github.com/bennischober/ShrinkRay/issues/952), [#801](https://github.com/bennischober/ShrinkRay/issues/801) |
 | Conversion finished, new version not used (not drawn) | an open failure of `kind` `not_used` with `path_empty` `false`; without an open failure, `encode.outcome` `discarded` | `failures.newest[]`, `library[].encode.outcome` | partly: as "Conversion failed" |
 | Error after converting (not drawn) | an open failure of `kind` `after_replace` | `failures.newest[].kind` | partly: as "Conversion failed" |
@@ -498,7 +498,7 @@ The film’s line in the lists is "Made smaller yesterday, from 27 GB to 10 GB",
 
 | Line | Source | State |
 |---|---|---|
-| Noticed in the folder. | `movie.file.first_seen` | sent; left out when unknown (a film catalogued before the column) |
+| Noticed in the folder. | `movie.file.first_seen`; for a film with no library row yet, `status.copying[].first_seen` | sent; left out when unknown (a film catalogued before the column) |
 | Checked. Worth trying. / Checked. (`result.eligible` true / false) | the film's `decision` job that counts, see below: `finished_at` | partly: those rows are kept for 24 hours |
 | Tested short pieces for 54 minutes. / Tested short pieces. (without a duration) | the film's `crf-search` job that counts, see below: `started_at`, `finished_at` | partly: 24 hours; after that the duration is **missing**. `movie.history[].probe_seconds` is 0 on a server, because the conversion reuses the test's result |
 | The best size saved about 63%. (second sentence of the line above) | `movie.plan.estimated_size` against `movie.file.size` | partly: left out when there is no estimate, that is for a film left alone and once the film has been replaced |

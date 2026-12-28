@@ -125,7 +125,10 @@ export function seenPrefix(firstSeen: string | null | undefined, now: number): s
 
 /** The line of a film the watcher is waiting for to finish copying. */
 function copyingLine(movie: Movie, copying: CopyingFile, now: number): string {
-  const seen = seenPrefix(movie.first_seen ?? copying.first_seen, now)
+  // a library row's explicit null is an unknown first sighting, not a gap to
+  // fill from the copy's own stamp (issue #945)
+  const firstSeen = movie.first_seen === undefined ? copying.first_seen : movie.first_seen
+  const seen = seenPrefix(firstSeen, now)
   const tail = 'still being copied. Its turn comes once the copy is complete.'
   return seen ? `${seen}${tail}` : `Still being copied. Its turn comes once the copy is complete.`
 }

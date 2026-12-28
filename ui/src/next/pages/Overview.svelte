@@ -102,17 +102,20 @@
   )
 
   const atWork = $derived(at.work?.path ?? null)
+  /** every film the pages show: the library and the files still being copied
+   * without a row (issue #945), so the Overview and the Films page count alike */
+  const shown = $derived(data.displayFilms)
   const films = $derived(new Map<string, Movie>(library.map((m) => [m.path, m])))
-  const waiting = $derived(waitingFilms(library, data.errorPaths, atWork))
-  const done = $derived(library.length - waiting.length)
+  const waiting = $derived(waitingFilms(shown, data.errorPaths, atWork))
+  const done = $derived(shown.length - waiting.length)
   const story = $derived(
     reporting && !status?.output_folder ? spaceStory(library, originals.list) : null,
   )
   const smaller = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'smaller').length,
+    shown.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'smaller').length,
   )
   const alone = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
+    shown.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
   )
   const newest = $derived(
     newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork),
@@ -126,7 +129,7 @@
     return () => clearInterval(timer)
   })
 
-  const total = $derived(fileSize(library.reduce((sum, m) => sum + (m.size ?? 0), 0)))
+  const total = $derived(fileSize(shown.reduce((sum, m) => sum + (m.size ?? 0), 0)))
   const estimate = $derived.by(() => {
     const work = at.work
     const size = work ? films.get(work.path)?.size : null
@@ -291,7 +294,7 @@
     {#if library.length}
       <section>
         <h2>No results yet</h2>
-        <p class="prose">ShrinkRay found {counted(library.length, 'film')}, {total} in all. It takes them one at a time.</p>
+        <p class="prose">ShrinkRay found {counted(shown.length, 'film')}, {total} in all. It takes them one at a time.</p>
         {#if at.work}
           <dl class="steps">
             <dt>Now</dt>
@@ -313,16 +316,16 @@
       <SpaceStorySection {story} failed={originals.failed} />
     {/if}
 
-    {#if library.length}
+    {#if shown.length}
       <section>
         <h2>
           {#if waiting.length}
             {counted(done, 'film')} done, {waiting.length.toLocaleString('en-US')} still waiting
           {:else}
-            {done.toLocaleString('en-US')} of {counted(library.length, 'film')} done
+            {done.toLocaleString('en-US')} of {counted(shown.length, 'film')} done
           {/if}
         </h2>
-        <Bar fraction={done / library.length} label="{done} of {library.length} films done" height={12} />
+        <Bar fraction={done / shown.length} label="{done} of {shown.length} films done" height={12} />
         {#if smaller || alone}
           <p class="prose">
             {#if waiting.length}

@@ -136,6 +136,7 @@ const STATES = [
   { name: 'overview-preparing', heading: 'Preparing' },
   { name: 'overview-not-working', heading: 'Stopped' },
   { name: 'overview-waiting', heading: /^Idle, \d+ of \d+ done$/ },
+  { name: 'overview-copying', heading: 'Being copied' },
   { name: 'overview-done', heading: /^Idle, \d+ of \d+ done$/ },
   { name: 'overview-idle-errors', heading: 'Idle, 1 error' },
   { name: 'overview-interrupted', heading: 'Converting' },
@@ -164,6 +165,31 @@ for (const state of STATES) {
     })
   }
 }
+
+/** A file the watcher is still copying, on its page and in the Films list
+ * (issue #945): the box and the status line say why it waits. */
+test('a film that is still being copied shows why it waits', async ({ page }) => {
+  const copying = '/media/Filme/Being Copied (2026).mkv'
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto(`/?fixture=overview-copying${filmHash(copying)}`)
+    await expect(page.locator('main h2').first()).toHaveText('Still being copied')
+    await expect(
+      page.getByText('The file is still growing. ShrinkRay waits until the copy is complete.'),
+    ).toBeVisible()
+    await expect(page.getByText('Noticed in the folder.')).toBeVisible()
+    await page.evaluate(() => document.fonts.ready)
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.goto('/?fixture=overview-copying#/next/films')
+    const row = page.locator('main li a[title="Being Copied (2026).mkv"]')
+    await expect(row).toContainText(
+      /still being copied\. Its turn comes once the copy is complete\./,
+    )
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+  }
+})
 
 test('the typeface is loaded and the theme follows the device', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' })

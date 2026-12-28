@@ -84,4 +84,15 @@ describe('the state', () => {
     const done = stateOf(input({ copying }, { waiting: 0 }))
     expect(done.sentence).toBe('Being copied')
   })
+
+  it('counts a film still being copied as waiting in the totals, as the Films page does', () => {
+    const copying = [{ path: '/media/new.mkv', first_seen: '2026-12-27 11:00:00' }]
+    const waitingFilm = { path: '/media/b.mkv', encode: null, plan: null, missing: false } as Movie
+    const state = stateOf(
+      input({ copying }, { library: [film, waitingFilm], waiting: 1 }),
+    )
+    expect(state.kind).toBe('waiting')
+    expect(state.sentence).toBe('Idle, 1 of 3 done')
+    expect(state.line).toBe('2 films are waiting for their turn.')
+  })
 })

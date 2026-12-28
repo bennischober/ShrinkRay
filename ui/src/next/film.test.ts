@@ -402,6 +402,29 @@ describe('the page of one film', () => {
     expect(main()).toContain('still being copied. Its turn comes once the copy is complete.')
   })
 
+  it('keeps an unknown first sighting unknown when a catalogued film is copied again', async () => {
+    film = row({ encode: null, first_seen: null })
+    detail = { ...detail, file: { ...detail.file, ...film, first_seen: null }, history: [] }
+    retained = []
+    vi.mocked(api.snapshot).mockImplementation(
+      async () =>
+        ({
+          status: {
+            in_container: true,
+            roots: ['/media'],
+            first_scan_done: true,
+            copying: [{ path, first_seen: '2026-12-26 09:12:00' }],
+          },
+          jobs: [],
+          library: [film],
+          failures: { ids: [], newest: [] },
+        }) as never,
+    )
+    await open()
+    expect(headings()[0]).toBe('Still being copied')
+    expect(events()).not.toContain('Noticed in the folder.')
+  })
+
   it('says a film with a row is still being copied before another open failure', async () => {
     film = row({ encode: null, first_seen: '2026-12-26 09:12:00' })
     detail = { ...detail, file: { ...detail.file, ...film }, history: [] }

@@ -145,6 +145,14 @@ describe('the status line', () => {
     expect(
       statusLine(unknown, { ...context, copying: { path: unknown.path, first_seen: '' } }),
     ).toBe('Still being copied. Its turn comes once the copy is complete.')
+    // a library row's explicit null stays unknown while its file is copied again
+    const unknownRow = movie('b', { first_seen: null })
+    expect(
+      statusLine(unknownRow, {
+        ...context,
+        copying: { path: unknownRow.path, first_seen: localStamp(10, 4) },
+      }),
+    ).toBe('Still being copied. Its turn comes once the copy is complete.')
     expect(statusLine(unknown, { ...context, arrival: true })).toBe('Waiting to be tested')
     expect(statusLine(movie('c', { first_seen: localStamp(9, 12) }), { ...context, arrival: true })).toBe(
       'Seen today at 09:12, waiting to be tested',

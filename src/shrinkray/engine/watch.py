@@ -197,8 +197,9 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
         connection = db.connect(db_file)
         try:
             record = movie_record_from_data(movie, data)
-            # keep the sighting from the passes that waited for the copy (#945)
-            record.first_seen = COPYING.get(str(movie))
+            # keep the sighting from the passes that waited for the copy (#945);
+            # the record's path is resolved, like the COPYING key
+            record.first_seen = COPYING.get(str(record.path))
             db.upsert_file(connection, record)
             connection.commit()
         finally:
@@ -1015,9 +1016,10 @@ SPACE_WAIT_FREE_BYTES: int | None = None
 FIRST_SCAN_DONE = False
 
 # the files the watcher is waiting for because they are still being copied
-# (issue #945): path -> when the watcher first saw it, UTC. Kept in memory
-# because an unsettled file has no library row yet; replaced as a whole every
-# pass, cleared while the watcher is held back or stops.
+# (issue #945): resolved path (the path a library row gets) -> when the watcher
+# first saw it, UTC. Kept in memory because an unsettled file has no library
+# row yet; replaced as a whole every pass, cleared while the watcher is held
+# back or stops.
 COPYING: dict[str, str] = {}
 
 
@@ -1351,7 +1353,7 @@ def watch(
                         # old code added it to `known` first and never looked
                         # at it again, starving every normal copy arrival)
                         if stability is not None and stability.young_for > 0:
-                            key = str(movie)
+                            key = str(movie.resolve())
                             copying_now[key] = previous_copying.get(key) or _now_stamp()
                         log(f"'{movie.name}' is not stable yet (still copying?) => later.")
                         continue
@@ -1577,8 +1579,9 @@ def watch(
                             )
                             reported_unreadable = unreadable
 
-                # what this pass found still young; a pause that broke the pass
-                # keeps only what was looked at before it
+                # what this pass found still young; a pause or a closed time
+                # window that broke the pass discards the whole pass's copying
+                # list (COPYING is cleared while the watcher is held back)
                 COPYING = dict(copying_now)
                 sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
                 if once:

@@ -125,10 +125,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   wake the watcher) and `in_container` (`true` or `null`, never `false`).
 - `/api/status` and `/api/snapshot` carry `copying` (#945): the files the watcher
   is waiting for because they are still being copied, from its in-memory
-  `engine.watch.COPYING` as `[{path, first_seen}]` (UTC); cleared while the
-  watcher is held back or stops. A library row and `/api/movie`'s file carry
-  `first_seen` (#945), the time the file was first catalogued (`NULL` for a
-  pre-migration row: unknown, never a guess).
+  `engine.watch.COPYING` as `[{path, first_seen}]` (UTC, resolved paths like the
+  library rows); cleared while the watcher is held back or stops. A library row
+  and `/api/movie`'s file carry `first_seen` (#945), when the film was first seen
+  (when catalogued, or earlier by the watcher while its copy was in progress;
+  `NULL` for a pre-migration row: unknown, never a guess).
 - `/api/status` and `/api/snapshot` carry `starting` (#773, #840): true from before
   the boot's swap-recovery thread starts until the worker and the watcher have had
   their first start. Both read `stopped` with a null error meanwhile, so a reader

@@ -46,7 +46,10 @@ export function newestArrivals(
     if (errors.has(movie.path) || movie.missing || movie.path === atWork) continue
     const copy = copying.get(movie.path) ?? null
     if (!copy && verdict(movie).result !== 'waiting') continue
-    const at = serverTime(movie.first_seen ?? copy?.first_seen)
+    // a library row's explicit null is an unknown first sighting, not a gap to
+    // fill from the copy's own stamp (issue #945)
+    const firstSeen = movie.first_seen === undefined ? copy?.first_seen : movie.first_seen
+    const at = serverTime(firstSeen)
     if (at === null) continue
     found.push({ movie, copying: copy, at })
   }

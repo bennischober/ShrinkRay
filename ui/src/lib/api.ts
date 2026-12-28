@@ -314,7 +314,8 @@ export interface MovieDetail {
      * not make */
     generation?: number
     /** the file row's last scan timestamp (the title page's Scanned entry);
-     * `first_seen` is when it was first catalogued (issue #945) */
+     * `first_seen` is when the film was first seen (when catalogued, or earlier
+     * by the watcher while its copy was in progress, issue #945) */
     scanned_at?: string | null
   }
   history: EncodeRecord[]
@@ -383,8 +384,9 @@ export interface Movie {
    * carries it today; the library list does not). The title page's
    * timeline Scanned entry reads it. */
   scanned_at?: string | null
-  /** When the film was first catalogued (issue #945), in UTC; null for a
-   * film catalogued before the column existed (unknown, never a guess). */
+  /** When the film was first seen (when catalogued, or earlier by the watcher
+   * while its copy was in progress, issue #945), in UTC; null for a film
+   * catalogued before the column existed (unknown, never a guess). */
   first_seen?: string | null
   encode: EncodeInfo | null
   /** The stored plan per title (issue #634), which the status of a title

@@ -106,19 +106,48 @@ describe('the Overview', () => {
   })
 
   it('names a file that is still being copied and says when it was seen', async () => {
+    await open('overview-copying')
+    expect(heading()).toBe('Being copied')
+    expect(main()).toContain('7 films done, 1 still waiting')
+    expect(main()).toContain('New in your folder')
+    expect(main()).toContain('Being Copied (2026)')
+    expect(main()).toMatch(
+      /Seen (today|yesterday|on .+) at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./,
+    )
+  })
+
+  it('counts a film still being copied in the waiting totals, as the Films page does', async () => {
     const path = '/media/Copying.mkv'
     const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
     await open('overview-waiting', (snapshot) => {
       snapshot.status.copying = [{ path, first_seen }]
     })
-    expect(main()).toContain('New in your folder')
-    expect(main()).toContain('Copying.mkv')
-    expect(main()).toMatch(/Seen today at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./)
+    expect(heading()).toBe('Idle, 8 of 66 done')
+    expect(main()).toContain('8 films done, 58 still waiting')
+    expect(main()).toContain('See all 58 waiting films')
+  })
+
+  it('counts a film still being copied in the first-day found line', async () => {
+    const path = '/media/Copying.mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-first-day', (snapshot) => {
+      snapshot.status.copying = [{ path, first_seen }]
+    })
+    expect(main()).toContain('ShrinkRay found 54 films')
   })
 
   it('leaves out a film whose first sighting is unknown from the new arrivals', async () => {
     await open('overview-waiting', (snapshot) => {
       for (const movie of snapshot.library ?? []) movie.first_seen = null
+    })
+    expect(main()).not.toContain('New in your folder')
+  })
+
+  it('does not take a copying stamp for a library film whose first sighting is unknown', async () => {
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-waiting', (snapshot) => {
+      for (const movie of snapshot.library ?? []) movie.first_seen = null
+      snapshot.status.copying = [{ path: snapshot.library![0].path, first_seen }]
     })
     expect(main()).not.toContain('New in your folder')
   })

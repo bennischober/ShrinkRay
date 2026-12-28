@@ -124,6 +124,15 @@ export function stateOf(input: StateInput): State {
   if (status.worker === 'stopped')
     return make('not-working', 'Stopped', 'ShrinkRay can’t work on films. Restart it on the server.', 'err')
 
+  const copying = status.copying ?? []
+  // A file the watcher is copying without a library row is a film on the Films
+  // page in Waiting, so the counts here include it as waiting too (issue #945).
+  // Step 12 below still goes by the catalogued films the specification names.
+  const catalogued = new Set(library.map((movie) => movie.path))
+  const copyingOnly = copying.filter((file) => !catalogued.has(file.path)).length
+  const shown = library.length + copyingOnly
+  const waitingAll = waiting + copyingOnly
+
   const { running, folder, view, work, scanning } = atWork(input)
   const errorWords = errors > 0 ? counted(errors, 'error') : ''
   const withErrors = (word: string) => (errorWords ? `${word}, ${errorWords}` : word)
@@ -181,7 +190,6 @@ export function stateOf(input: StateInput): State {
       'err',
     )
   }
-  const copying = status.copying ?? []
   if (copying.length > 0 && (library.length === 0 || waiting === 0)) {
     const n = copying.length
     return make(
@@ -205,9 +213,9 @@ export function stateOf(input: StateInput): State {
     )
   }
 
-  const done = `${(library.length - waiting).toLocaleString('en-US')} of ${library.length.toLocaleString('en-US')} done`
+  const done = `${(shown - waitingAll).toLocaleString('en-US')} of ${shown.toLocaleString('en-US')} done`
   const sentence = errorWords ? `Idle, ${errorWords}` : `Idle, ${done}`
-  if (waiting === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
+  if (waitingAll === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
     const last = Math.max(
       ...library.filter(finished).map((m) => serverTime(verdict(m).at) ?? -Infinity),
       -Infinity,
@@ -216,11 +224,11 @@ export function stateOf(input: StateInput): State {
     return make('done', sentence, `Queue is empty.${since}`)
   }
   let line = ''
-  if (waiting > 0) {
-    const films = `${counted(waiting, 'film')} ${waiting === 1 ? 'is' : 'are'} waiting`
+  if (waitingAll > 0) {
+    const films = `${counted(waitingAll, 'film')} ${waitingAll === 1 ? 'is' : 'are'} waiting`
     line = input.failedRuns.some((job) => job.kind === 'encode')
       ? `${films}. The run that converts them failed.`
-      : `${films} for ${waiting === 1 ? 'its' : 'their'} turn.`
+      : `${films} for ${waitingAll === 1 ? 'its' : 'their'} turn.`
   }
   return make('waiting', sentence, line)
 }
