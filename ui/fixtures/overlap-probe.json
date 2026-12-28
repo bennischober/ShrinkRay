@@ -1,7 +1,9 @@
 {
   "status": {
+    "copying": [],
     "run": {"job_id": 8, "done": 0, "total": 2},
     "first_scan_done": true,
+    "watcher_looked_at": null,
     "watcher": "running",
     "watcher_error": null,
     "worker": "running",
@@ -38,6 +40,7 @@
       "hdr": false,
       "missing": false,
       "missing_since": null,
+      "first_seen": "2026-11-10 08:00:00",
       "encode": null
     },
     {
@@ -52,6 +55,7 @@
       "hdr": false,
       "missing": false,
       "missing_since": null,
+      "first_seen": "2026-11-10 08:00:00",
       "encode": null
     }
   ],

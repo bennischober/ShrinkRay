@@ -95,6 +95,7 @@ export const FIXTURES = [
   'overview-preparing',
   'overview-not-working',
   'overview-waiting',
+  'overview-copying',
   'overview-done',
   'overview-idle-errors',
   // polls are answered, the live events are not

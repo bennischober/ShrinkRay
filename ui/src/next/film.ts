@@ -58,7 +58,8 @@ export interface HistoryLine {
 
 export interface HistoryInput {
   movie: Movie
-  detail: MovieDetail
+  /** null for a film that has no library row yet (still being copied) */
+  detail: MovieDetail | null
   jobs: readonly Job[]
   failure: FileFailure | undefined
   original: RetainedFile | undefined
@@ -90,7 +91,7 @@ function checkAndTest(stages: Job[], input: HistoryInput): { at: number; text: s
   const { detail, movie } = input
   const done = (kind: Job['kind']) => stages.filter((job) => job.kind === kind && job.state === 'done').sort(byId)
   const searches = done('crf-search')
-  const plan = detail.plan
+  const plan = detail?.plan
 
   let test: { at: number; text: string } | null = null
   /** when the test started: a check after it is a repetition */
@@ -150,12 +151,14 @@ export function history(input: HistoryInput): HistoryLine[] {
     if (at !== null) lines.push({ at, text })
   }
 
+  add(serverTime(detail?.file.first_seen ?? movie.first_seen), 'Noticed in the folder.')
+
   const conversion = stages.filter((job) => job.kind === 'encode').sort(byId)[0]
   if (conversion && (conversion.state === 'running' || failedAfterStart(conversion)))
     add(serverTime(conversion.started_at), 'Started converting.')
 
   const applied = appliedRecord(detail)
-  const records = [...detail.history].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
+  const records = [...(detail?.history ?? [])].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
   for (const row of records) {
     const at = serverTime(row.encoded_at)
     const converted = `Converted the whole film${row.encode_seconds ? ` in ${spoken(row.encode_seconds)}` : ''}.`

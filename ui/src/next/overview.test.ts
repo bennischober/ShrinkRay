@@ -75,6 +75,13 @@ describe('the Overview', () => {
   const main = () => clean(document.querySelector('main')!.textContent!)
   const heading = () => clean(document.querySelector('h1')!.textContent!)
   const sections = () => [...document.querySelectorAll('main h2')].map((h) => clean(h.textContent!))
+  /** the film paths (data-key) of one list section of the Overview */
+  const rowsIn = (title: string) =>
+    [
+      ...([...document.querySelectorAll('main section')].find(
+        (section) => clean(section.querySelector('h2')?.textContent ?? '') === title,
+      )?.querySelectorAll('ul a') ?? []),
+    ].map((a) => a.getAttribute('data-key')!)
   const commands = () => [...document.querySelectorAll('.command code')].map((c) => c.textContent)
   /** the page without what is folded away under Technical details */
   const unfolded = () => {
@@ -93,15 +100,164 @@ describe('the Overview', () => {
     expect(sections()).toEqual([
       expect.stringMatching(/^\d+ films? now takes? .+ instead of .+$/),
       expect.stringMatching(/^\d+ films done, \d+ still waiting$/),
+      'New in your folder',
       'Up next',
       'Finished last',
     ])
     expect(main()).toContain('Once you delete the originals')
     expect(main()).toContain('On your disk today')
     expect(main()).toMatch(/because ShrinkRay keeps the originals\. The space becomes free only when you delete them\./)
-    expect(main()).toContain('Waiting to be tested')
+    expect(main()).toMatch(/Seen (today|yesterday|on .+) at \d\d:\d\d, waiting to be tested/)
     expect(main()).toMatch(/See all \d+ waiting films/)
     expect(main()).toMatch(/Made smaller \S+.*, from .+ to /)
+  })
+
+  it('names a file that is still being copied and says when it was seen', async () => {
+    await open('overview-copying')
+    expect(heading()).toBe('Being copied')
+    expect(main()).toContain('7 films done, 1 still waiting')
+    expect(main()).toContain('New in your folder')
+    expect(main()).toContain('Being Copied (2026)')
+    expect(main()).toMatch(
+      /Seen (today|yesterday|on .+) at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./,
+    )
+  })
+
+  it('counts a film still being copied in the waiting totals, as the Films page does', async () => {
+    const path = '/media/Copying.mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-waiting', (snapshot) => {
+      snapshot.status.copying = [{ path, first_seen }]
+    })
+    expect(heading()).toBe('Idle, 8 of 66 done')
+    expect(main()).toContain('8 films done, 58 still waiting')
+    expect(main()).toContain('See all 58 waiting films')
+  })
+
+  it('counts a film still being copied in the first-day found line and heading', async () => {
+    const path = '/media/Copying.mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-first-day', (snapshot) => {
+      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library!.length }
+      snapshot.status.copying = [{ path, first_seen }]
+    })
+    expect(heading()).toBe('Testing film 1 of 54')
+    expect(main()).toContain('ShrinkRay found 54 films')
+  })
+
+  it('counts a stat-only library row still being copied once in the first-day numbers', async () => {
+    const path = '/media/Arriving.mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-first-day', (snapshot) => {
+      const first = snapshot.library![0]
+      snapshot.library = [
+        ...snapshot.library!,
+        {
+          ...first,
+          path,
+          name: 'Arriving',
+          duration: null,
+          codec: null,
+          size: null,
+          first_seen,
+          encode: null,
+          plan: null,
+        },
+      ]
+      // a folder run's walk lists the still-copied file, so run.total already includes it
+      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library.length }
+      snapshot.status.copying = [{ path, first_seen }]
+    })
+    expect(heading()).toBe('Testing film 1 of 54')
+    expect(main()).toContain('ShrinkRay found 54 films')
+  })
+
+  it('counts a queued film copied again once in the first-day numbers', async () => {
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-first-day', (snapshot) => {
+      // the watcher's run counts every queued film, including the one copied again
+      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library!.length }
+      snapshot.status.copying = [{ path: snapshot.library![0].path, first_seen }]
+    })
+    expect(heading()).toBe('Testing film 1 of 53')
+    expect(main()).toContain('ShrinkRay found 53 films')
+  })
+
+  it('counts a stat-only library row named as still being copied once and says Being copied', async () => {
+    const path = '/media/Filme/Arriving (2026).mkv'
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-copying', (snapshot) => {
+      const first = snapshot.library![0]
+      snapshot.library = [
+        ...snapshot.library!,
+        {
+          ...first,
+          path,
+          name: 'Arriving (2026)',
+          duration: null,
+          codec: null,
+          size: null,
+          first_seen,
+          encode: null,
+          plan: null,
+        },
+      ]
+      snapshot.status.copying = [...snapshot.status.copying!, { path, first_seen }]
+    })
+    expect(heading()).toBe('Being copied')
+    expect(main()).toContain('7 films done, 2 still waiting')
+    expect(main()).toContain('Arriving (2026)')
+  })
+
+  it('treats a catalogued film whose file is copied again as waiting, not finished', async () => {
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    let chosen = ''
+    await open('overview-done', (snapshot) => {
+      const film = snapshot.library!.find((movie) => movie.encode?.outcome === 'applied')!
+      chosen = film.path
+      snapshot.status.copying = [{ path: film.path, first_seen }]
+    })
+    expect(heading()).toBe('Being copied')
+    expect(main()).toContain('6 films done, 1 still waiting')
+    expect(rowsIn('New in your folder')).toEqual([chosen])
+    expect(rowsIn('Finished last')).not.toContain(chosen)
+    const name = chosen.slice(chosen.lastIndexOf('/') + 1)
+    const shown = [...document.querySelectorAll('main a')].filter(
+      (a) => a.getAttribute('title') === name,
+    ).length
+    expect(shown).toBe(1)
+    expect(main()).toMatch(
+      /Seen (today|yesterday|on .+) at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./,
+    )
+  })
+
+  it.each(['overview', 'overview-waiting'])(
+    'gives each film one place in the Overview lists (%s)',
+    async (name) => {
+      await open(name)
+      const newest = rowsIn('New in your folder')
+      const next = rowsIn('Up next')
+      const last = rowsIn('Finished last')
+      expect(newest.length).toBeGreaterThan(0)
+      expect(next.length).toBeGreaterThan(0)
+      const all = [...newest, ...next, ...last]
+      expect(new Set(all).size).toBe(all.length)
+    },
+  )
+
+  it('leaves out a film whose first sighting is unknown from the new arrivals', async () => {
+    await open('overview-waiting', (snapshot) => {
+      for (const movie of snapshot.library ?? []) movie.first_seen = null
+    })
+    expect(main()).not.toContain('New in your folder')
+  })
+
+  it('does not take a copying stamp for a library film whose first sighting is unknown', async () => {
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-waiting', (snapshot) => {
+      for (const movie of snapshot.library ?? []) movie.first_seen = null
+      snapshot.status.copying = [{ path: snapshot.library![0].path, first_seen }]
+    })
     expect(main()).not.toContain('New in your folder')
   })
 
@@ -187,7 +343,8 @@ describe('the Overview', () => {
 
   it('has the first day without any result', async () => {
     await open('overview-first-day')
-    expect(heading()).toMatch(/^Testing film 1 of \d+$/)
+    // the run's own total (18) never falls below the 53 films the found line names
+    expect(heading()).toBe('Testing film 1 of 53')
     expect(sections()).toEqual(['No results yet'])
     expect(main()).toMatch(/ShrinkRay found 53 films, .+ in all\. It takes them one at a time\./)
     expect(main()).toContain('Testing the first film')

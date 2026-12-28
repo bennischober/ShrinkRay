@@ -1268,6 +1268,29 @@ def _hold_fields(s: "AppState") -> dict:
     }
 
 
+def _copying_field() -> dict:
+    """The files the watcher is waiting for because they are still being copied.
+
+    One read for both /api/status and /api/snapshot (issue #945). The watcher
+    keeps them in memory until it has handled the settled file (its row is
+    written, or it skips or stalls it); a stat-only row from a scan leaves the
+    file listed. A file whose name is not valid UTF-8 is escaped like every
+    other response string.
+
+    Returns:
+        dict: `copying`: a list of `{"path", "first_seen"}` (UTC), empty when
+            nothing is being copied.
+    """
+    return {
+        "copying": servable(
+            [
+                {"path": path, "first_seen": first_seen}
+                for path, first_seen in sorted(watch_mod.COPYING.items())
+            ]
+        )
+    }
+
+
 def _setup_fields(s: "AppState") -> dict:
     """What this server is and where it writes (issue #924).
 
@@ -1330,6 +1353,9 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return {
         "run": s.queue.run_position(),
         "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+        # when the watcher last went through its files without being held back
+        # (UTC), null until it has (issue #945)
+        "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
         "watcher": "running" if _watcher_running(s) else "stopped",
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
@@ -1354,6 +1380,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # keeps running on the previous settings, and the operator must see why
         "config_error": servable(config_module.config_error),
         **_hold_fields(s),
+        **_copying_field(),
         # the daily encode window (issue #434): the dashboard must not be
         # unaware of why nothing starts (open/closed, or None unconfigured)
         "encode_window": _encode_window_state(),
@@ -1530,7 +1557,10 @@ def snapshot(
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
-                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
+                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), ''),
+                   -- first_seen can be lowered by an UPDATE (issue #945): the
+                   -- sum moves even when mtime and the row count stay
+                   COALESCE((SELECT SUM(CAST(strftime('%s', first_seen) AS INTEGER)) FROM files), 0)
             FROM files f
             """,
             (ENDED_BEFORE_OUTPUT,),
@@ -1567,6 +1597,7 @@ def snapshot(
                     "hdr": bool(r["hdr"]),
                     "missing": bool(r["missing_scans"]),
                     "missing_since": r["missing_since"],
+                    "first_seen": r["first_seen"],
                     "encode": {
                         "preset": r["preset"],
                         "crf": r["chosen_crf"],
@@ -1609,7 +1640,7 @@ def snapshot(
                 for r in c.execute(
                     f"""
                     SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                           f.size, f.hdr, f.missing_scans, f.missing_since,
+                           f.size, f.hdr, f.missing_scans, f.missing_since, f.first_seen,
                            e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                            e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                            e.encode_seconds,
@@ -1637,6 +1668,7 @@ def snapshot(
         "status": {
             "run": s.queue.run_position(),
             "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+            "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
             "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs
@@ -1661,6 +1693,7 @@ def snapshot(
             # (#250) and the reveal button (#239)
             "config_error": servable(config_module.config_error),
             **_hold_fields(s),
+            **_copying_field(),
             "encode_window": _encode_window_state(),
             "reveal_available": _reveal_available(),
             **_setup_fields(s),
@@ -1797,7 +1830,10 @@ def library(
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
-                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
+                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), ''),
+                   -- first_seen can be lowered by an UPDATE (issue #945): the
+                   -- sum moves even when mtime and the row count stay
+                   COALESCE((SELECT SUM(CAST(strftime('%s', first_seen) AS INTEGER)) FROM files), 0)
             FROM files f
             """,
                 (ENDED_BEFORE_OUTPUT,),
@@ -1813,7 +1849,7 @@ def library(
         lambda c: c.execute(
             f"""
             SELECT f.path, f.name, f.category, f.duration, f.codec, f.width, f.height,
-                   f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime,
+                   f.size, f.hdr, f.missing_scans, f.missing_since, f.mtime, f.first_seen,
                    e.preset, e.chosen_crf, e.achieved_vmaf, e.input_size, e.output_size,
                    e.saved_percent, e.encoder_preset, e.probe_encoder_preset,
                    e.encode_seconds, e.outcome, e.outcome_reason, e.encoded_at, e.output_file,
@@ -1838,6 +1874,7 @@ def library(
             "hdr": bool(r["hdr"]),
             "missing": bool(r["missing_scans"]),
             "missing_since": r["missing_since"],
+            "first_seen": r["first_seen"],
             "encode": {
                 "preset": r["preset"],
                 "crf": r["chosen_crf"],
@@ -1914,7 +1951,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             """
             SELECT f.id, f.path, f.name, f.category, f.duration, f.codec,
                    f.width, f.height, f.size, f.hdr, f.missing_scans,
-                   f.missing_since, f.scanned_at
+                   f.missing_since, f.scanned_at, f.first_seen
             FROM files f WHERE f.path = ?
             """,
             (str(p),),
@@ -2079,6 +2116,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             "missing": bool(row["missing_scans"]),
             "missing_since": row["missing_since"],
             "scanned_at": row["scanned_at"],
+            "first_seen": row["first_seen"],
             "generation": generation,
         },
         "history": history,

@@ -81,6 +81,16 @@ describe('the Films list', () => {
     expect(findFilms(index, 'media', 'all', null).counts.all).toBe(0)
   })
 
+  it('puts a catalogued film whose file is copied again under Waiting', () => {
+    const film = movie('Rewritten', {
+      encode: encode('applied', '2026-12-19 10:00:00'),
+      first_seen: '2026-12-20 09:00:00',
+    })
+    const copying = new Map([[film.path, { path: film.path, first_seen: '2026-12-21 10:04:00' }]])
+    const found = findFilms(filmIndex([film], new Map(), copying), '', 'all', null)
+    expect(found.counts).toMatchObject({ all: 1, smaller: 0, waiting: 1 })
+  })
+
   it('keeps two paths that differ only in letter case apart (issue #873)', () => {
     const twins = [movie('x', { path: '/m/Show/x.mkv' }), movie('x', { path: '/m/show/x.mkv' })]
     const found = findFilms(filmIndex(twins, new Map([['/m/Show/x.mkv', failure('/m/Show/x.mkv')]])), '', 'all', null)
@@ -90,6 +100,9 @@ describe('the Films list', () => {
 
 describe('the status line', () => {
   const context = { config: null, now: Date.parse('2026-12-21T12:00:00Z') }
+  /** A local time as the server's UTC stamp, so the wording does not depend on the test's zone. */
+  const localStamp = (hour: number, minute: number) =>
+    new Date(2026, 11, 21, hour, minute, 0).toISOString().slice(0, 19).replace('T', ' ')
   const line = (film: Movie, open?: Partial<FileFailure>) =>
     statusLine(film, { ...context, failure: open && failure(film.path, open) }).replace(/\u00a0/g, ' ')
 
@@ -125,5 +138,57 @@ describe('the status line', () => {
       encode: encode('applied', '2026-12-20 10:00:00', { output_elsewhere: '/out/a.mkv' }),
     })
     expect(line(film)).toBe('Another file is here now')
+  })
+
+  it('says when a film was first seen, and that it is still being copied', () => {
+    const seen = localStamp(10, 4)
+    const film = movie('a', { first_seen: seen })
+    const copying = { path: film.path, first_seen: seen }
+    expect(statusLine(film, { ...context, copying })).toBe(
+      'Seen today at 10:04, still being copied. Its turn comes once the copy is complete.',
+    )
+    expect(statusLine(film, { ...context, copying, arrival: true })).toBe(
+      'Seen today at 10:04, still being copied. Its turn comes once the copy is complete.',
+    )
+    // unknown first sighting is never a guess
+    const unknown = movie('b')
+    expect(
+      statusLine(unknown, { ...context, copying: { path: unknown.path, first_seen: '' } }),
+    ).toBe('Still being copied. Its turn comes once the copy is complete.')
+    // a library row's explicit null stays unknown while its file is copied again
+    const unknownRow = movie('b', { first_seen: null })
+    expect(
+      statusLine(unknownRow, {
+        ...context,
+        copying: { path: unknownRow.path, first_seen: localStamp(10, 4) },
+      }),
+    ).toBe('Still being copied. Its turn comes once the copy is complete.')
+    expect(statusLine(unknown, { ...context, arrival: true })).toBe('Waiting to be tested')
+    expect(statusLine(movie('c', { first_seen: localStamp(9, 12) }), { ...context, arrival: true })).toBe(
+      'Seen today at 09:12, waiting to be tested',
+    )
+    expect(line(movie('c', { first_seen: localStamp(9, 12) }))).toBe('Waiting to be tested')
+    // a film copied again is dated by this copy, not its older first sighting
+    const again = movie('d', { first_seen: '2026-12-20 09:00:00', encode: encode('applied', '2026-12-19 10:00:00') })
+    expect(
+      statusLine(again, { ...context, copying: { path: again.path, first_seen: localStamp(10, 4) } }),
+    ).toBe('Seen today at 10:04, still being copied. Its turn comes once the copy is complete.')
+  })
+
+  it('shows a still-copied film before an open failure that did not empty its place', () => {
+    const film = movie('a')
+    const copying = { path: film.path, first_seen: localStamp(10, 4) }
+    expect(
+      statusLine(film, { ...context, copying, failure: failure(film.path, { kind: 'failed' }) }),
+    ).toBe('Seen today at 10:04, still being copied. Its turn comes once the copy is complete.')
+    expect(
+      statusLine(film, { ...context, copying, failure: failure(film.path, { path_empty: true, empty_now: true }) }),
+    ).toBe('Film not in its place, original kept')
+    expect(
+      statusLine(movie('m', { missing: true, first_seen: localStamp(10, 4) }), {
+        ...context,
+        copying,
+      }),
+    ).toBe('File missing')
   })
 })
