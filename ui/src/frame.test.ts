@@ -43,9 +43,12 @@ describe('addresses', () => {
       ['#/jobs/5', '#/'],
       ['#/retained', '#/originals'],
       ['#/config', '#/settings'],
+      ['#library', '#/films'],
+      ['#jobs/5', '#/'],
       ['#/title', '#/films'],
       ['#/title/', '#/films'],
       ['#/title/%2Fmedia%2FA%20film.mkv', '#/film/%2Fmedia%2FA%20film.mkv'],
+      ['#/title//media/A film.mkv', '#/film/%2Fmedia%2FA%20film.mkv'],
     ]
     for (const [old, now] of cases) expect(redirectHash(old), old).toBe(now)
     for (const hash of ['', '#/', '#/films', '#/film/x', '#/next', '#/next/films', '#/nowhere'])

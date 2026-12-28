@@ -48,8 +48,8 @@ is re-encoded in place. The original is renamed aside and kept; nothing is delet
 It scans the collection into its own sqlite database, detects black bars for every file,
 runs the CRF search for the ones that pass the gates, works through the backlog on its
 own, and keeps a watchdog on the folder so new and changed files are picked up within
-seconds. The dashboard is its status window — what is running, what is planned, what is
-left, what was reclaimed — not a control panel. Configuration and control belong to the
+seconds. The dashboard is its status window — what is running, what was made smaller or
+left alone, what is left and which originals are kept — not a control panel. Configuration and control belong to the
 terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 
 > [!IMPORTANT]
@@ -787,8 +787,9 @@ gets it there.
 The concrete target is an **Unraid Community App** (issue #244), built on two surfaces
 with separate jobs:
 
-- **The dashboard observes.** The WebUI button opens it: what is running, planned,
-  remaining, reclaimed and retained. It cannot start, stop or reconfigure anything.
+- **The dashboard observes.** The WebUI button opens it: what is running, what was
+  made smaller or left alone, how far it is, the space smaller versions and originals
+  take, and which originals are kept. It cannot start, stop or reconfigure anything.
 - **The terminal controls.** The Console button opens a shell in the container that
   prints what to type: `shrinkray setup`, a terminal UI that configures everything
   (required VMAF, thread caps, eligibility gates) and pauses or resumes the backlog;

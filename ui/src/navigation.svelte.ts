@@ -56,7 +56,6 @@ export class Navigation {
   /** Takes over the history; returns the stop. */
   start(): () => void {
     history.scrollRestoration = 'manual'
-    settleHash()
     this.adopt()
     const click = (e: MouseEvent) => this.click(e)
     const popstate = () => this.popstate()

@@ -165,7 +165,7 @@ Every change is thought through against these, as far as they apply to it:
 
 The dashboard was replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624), [#906](https://github.com/bennischober/ShrinkRay/issues/906)); `DESIGN.md` specifies it and the old pages are gone. The open issues labelled `old-ui` were written about the old pages and are checked one by one after the switch ([#907](https://github.com/bennischober/ShrinkRay/issues/907)):
 
-- **An issue labelled `old-ui` is not worked on by itself.** The new pages solve it: its acceptance criteria are their checklist, and it is closed after the switch. The issue workflow stops on such an issue before it claims it.
+- **An issue labelled `old-ui` is not worked on by itself.** It is checked after the switch ([#907](https://github.com/bennischober/ShrinkRay/issues/907)). The issue workflow stops on such an issue before it claims it.
 
 ### Merging and human review
 

@@ -11,7 +11,7 @@
 //
 //   node capture.mjs --base http://127.0.0.1:8431 --token-file <instance>/data/token \
 //        --out <sweep>/evidence/dashboard/<label> [--title "<library path>"]
-//        [--pages overview,library] [--widths 1440,1024,390] [--schemes dark,light]
+//        [--pages overview,films] [--widths 1440,1024,390] [--schemes dark,light]
 //        [--settle 2000] [--no-axe]
 //
 // The page list is read from the dashboard's own navigation, so a page added

@@ -146,12 +146,13 @@ export function history(input: HistoryInput): HistoryLine[] {
     const paths = job.payload.paths as string[] | undefined
     return isStageRow(job) && !!paths?.[0] && pathKey(paths[0]) === key
   })
-  const lines = checkAndTest(stages, input)
+  const lines: { at: number; text: string }[] = []
   const add = (at: number | null, text: string) => {
     if (at !== null) lines.push({ at, text })
   }
 
   add(serverTime(detail?.file.first_seen ?? movie.first_seen), 'Noticed in the folder.')
+  lines.push(...checkAndTest(stages, input))
 
   const conversion = stages.filter((job) => job.kind === 'encode').sort(byId)[0]
   if (conversion && (conversion.state === 'running' || failedAfterStart(conversion)))

@@ -2088,11 +2088,11 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "probe_encoder_preset": plan_row["encoder_preset"],
                 "target_vmaf": plan_row["target_vmaf"],
                 "stale": not file_ok,
-                # the persisted probe trail (issue #631): what the search
-                # measured, so the dashboard can show it. The search does not
-                # compute a predicted size per probe, so the pairs carry only
-                # crf/vmaf (the plan's estimated_size is the whole-file
-                # prediction).
+                # the persisted probe trail (issue #631): the film page reads
+                # it to date a stored plan's "Tested short pieces." line when
+                # the job rows are gone. The search does not compute a
+                # predicted size per probe, so the pairs carry only crf/vmaf
+                # (the plan's estimated_size is the whole-file prediction).
                 "probes": _plan_probes(plan_row["probes"]),
                 # the HDR estimate bias note (issue #98): derived, not stored -
                 # the files row's hdr flag is the same one the plan used
@@ -2202,9 +2202,10 @@ def _plan_probes(raw: str | None) -> list[dict]:
     """Parses a stored plan's probe trail (``[(crf, vmaf)]`` JSON).
 
     The plans table has carried the pairs since #98; the route exposes them as
-    objects so the film page can count its probes (issue #631). A
-    damaged or missing column is an empty trail, never a crash: the plan's
-    chosen CRF and VMAF are the decision, and the trail is the evidence.
+    objects so the film page can tell a stored plan was measured (issue #631)
+    and date its "Tested short pieces." line. A damaged or missing column is an
+    empty trail, never a crash: the plan's chosen CRF and VMAF are the
+    decision, and the trail is the evidence.
 
     Args:
         raw (str | None): The plans.probes JSON column.

@@ -1,6 +1,7 @@
 /** The wording the pages share (DESIGN.md). */
 
-/** "today", "yesterday", then "19 Dec", and the clock time, both local. */
+/** "today", "yesterday", then "19 Dec" (with the year when it is not this
+ * year), and the clock time, both local. */
 export function dayAndTime(at: number, now = Date.now()): { day: string; time: string } {
   const then = new Date(at)
   const midnight = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())
@@ -10,7 +11,12 @@ export function dayAndTime(at: number, now = Date.now()): { day: string; time: s
       ? 'today'
       : days === 1
         ? 'yesterday'
-        : then.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+        : then.toLocaleDateString(
+            'en-GB',
+            then.getFullYear() === new Date(now).getFullYear()
+              ? { day: 'numeric', month: 'short' }
+              : { day: 'numeric', month: 'short', year: 'numeric' },
+          )
   const time = then.toLocaleTimeString('en-GB', {
     hour: '2-digit',
     minute: '2-digit',
@@ -33,16 +39,21 @@ export function quoted(path: string): string | null {
   return `'${path.replaceAll("'", "'\\''")}'`
 }
 
-/** A size in decimal units: one decimal below 1 GB, whole below 1,000 GB, then
- * TB with one decimal. A no-break space keeps number and unit together. */
+/** A size in decimal units: MB with one decimal below 1 GB (a non-zero size
+ * below 0.05 MB as "< 0.1 MB"), whole GB below 1,000 GB, then TB with one
+ * decimal. A no-break space keeps number and unit together. */
 export function fileSize(bytes: number): string {
-  const gb = bytes / 1e9
   const format = (value: number, digits: number) =>
     value.toLocaleString('en-US', {
       minimumFractionDigits: digits,
       maximumFractionDigits: digits,
     })
-  if (gb < 0.95) return `${format(gb, 1)}\u00a0GB`
+  if (bytes < 1e9) {
+    const mb = bytes / 1e6
+    if (bytes > 0 && mb < 0.05) return '<\u00a00.1\u00a0MB'
+    return `${format(mb, 1)}\u00a0MB`
+  }
+  const gb = bytes / 1e9
   if (Math.round(gb) < 1000) return `${format(gb, 0)}\u00a0GB`
   return `${format(gb / 1000, 1)}\u00a0TB`
 }

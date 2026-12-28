@@ -33,7 +33,7 @@ ui/
 | Task | Location | Notes |
 |------|----------|-------|
 | Add/change a server call | `src/lib/api.ts` | `api`; mirror the FastAPI field |
-| New page or route | `src/route.ts` | `PAGES`, `parseRoute`, `redirectHash`, `filmHref` |
+| New page or route | `src/route.ts`, `src/App.svelte`, `src/pages/` | `PAGES`, `parseRoute`, `redirectHash`, `filmHref`; add the page component and its branch in `src/App.svelte` |
 | Shared state, poll cadence | `src/data.svelte.ts`, `src/lib/connection.ts` | 1 s busy / 3 s idle / 10 s hidden |
 | Navigation, Back, scroll and focus | `src/navigation.svelte.ts` | place in session storage per history entry |
 | Live progress | `src/lib/progress.svelte.ts` | `hello` seeds and rebuilds, `data` merges into the per-file model |
@@ -65,7 +65,7 @@ ui/
 - `fetch`/`EventSource` in a component, or a locally re-declared API shape: extend `api.ts` instead — it mirrors the FastAPI JSON, so new server fields land there first.
 - Branching a component on theme, hardcoding a hex, or adding shadows/glow/blur. Depth is tone, seams and hatching only.
 - Red for anything but failure/irreversible work; amber for anything but progress/fill. Informational feedback uses the quiet notice, never `role="alert"`.
-- A new page missing from `PAGES`, the navigation, or an old saved address missing from `redirectHash`.
+- A new page missing from `PAGES`, `src/App.svelte` or `src/pages/`, from the navigation, or an old saved address missing from `redirectHash`.
 - Refetching what the snapshot already delivered: the film page filters jobs in memory.
 - Showing an engine string, CRF or VMAF outside Technical details; raw reasons go through `status.ts`'s table and stay under Technical details.
 

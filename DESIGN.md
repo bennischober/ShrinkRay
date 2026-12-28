@@ -84,7 +84,7 @@ The brand is 20 px in the sidebar, 19 px on a phone, 22 px on the access-key pag
 ### Space and shape
 
 - Text column at most 760 px wide, running text at most 62 characters.
-- Page padding: computer `40px 48px 56px`, header `32px 48px 30px`; phone `28px 24px 36px`, header on the Overview `16px 24px 24px`, on the other pages `12px 24px 14px`.
+- Page padding: computer `40px 48px 56px` (the side rail carries the brand; no header); phone `28px 24px 36px`, header `12px 24px 14px`, on the Overview `16px 24px 0`.
 - 40 px between sections, 18 px inside a page's first block, 12 to 16 px between a heading and its content. List rows have 10 px above and below and a 1 px `line` on top.
 - Buttons and inputs: corners 4 px, height at least 44 px (search and key inputs 52 px), side padding 14 to 16 px, border 1.5 px `ink` (Copy: 1 px `mut`). A disabled button has a 1.5 px dashed `mut` border and `mut` text.
 - Bars: space story 30 px, a film's sizes 26 px, quality 16 px, running film 14 px (corners 2 px), collection 12 px; border 1.5 px `ink`.
@@ -135,7 +135,7 @@ On a phone the Overview's header scrolls away; the header of the other pages sta
 
 CRF, VMAF and internal reasons appear only under Technical details. "Films" is the maintainer's word for the library. It is not exact for a library that also holds series, and nothing the server sends tells a film from an episode, so the dashboard cannot choose the word by itself; it stays "Films" unless this file changes.
 
-Sizes: below 1 GB one decimal, below 1,000 GB whole, from there TB with one decimal; a no-break space before the unit; an estimate says "about" and "estimated" or "(estimate)". Numbers have a thousands comma. Times are the browser's local time (the server sends UTC): "today", "yesterday", then "19 Dec"; with a clock time "25 Dec, 09:20".
+Sizes: below 1 GB in MB with one decimal (a non-zero size below 0.05 MB as "< 0.1 MB"), below 1,000 GB whole GB, from there TB with one decimal; a no-break space before the unit; an estimate says "about" and "estimated" or "(estimate)". Numbers have a thousands comma. Times are the browser's local time (the server sends UTC): "today", "yesterday", then "19 Dec", with the year when it is not this year; with a clock time "25 Dec, 09:20".
 
 ## The pages
 
@@ -154,7 +154,7 @@ In the tables, **Source** names the field as `ui/src/lib/api.ts` types it: `stat
 | Error count ("2 errors") | `failures.ids`, the `library` rows with `missing`, and the failed runs (`failedRuns(jobs, status.roots)` in `api.ts`). The badge on "Films" leaves the runs out, because the Films page lists films | partly: a file with both a failure and `missing` counts once, but only the newest 100 failures carry a path ([#952](https://github.com/bennischober/ShrinkRay/issues/952)) |
 | "Last contact 09:46" | the browser's own time of the last answered poll | computed |
 | A film's file name: lists, headings, the film's page, `title`, search | the last part of the path: `library[].path`, `movie.file.path`, `event.file.path`, `failures.newest[].path`, `payload.paths` of a job for one film, `source_path` in Originals. **Never `name`**: `library[].name` and `movie.file.name` have no extension, and for a file with "title" or "_t0" in its name they hold the name of its folder (`get_name`, `engine/scan.py`) | computed |
-| A film's size now | `library[].size`, on its page `movie.file.size`; left out when it is empty | sent |
+| A film's size now | `library[].size`; on its page in the conversion bars and the original's wording; left out when it is empty | sent |
 
 The last part is what follows the last `/`; in a path without `/` (a server on Windows), what follows the last `\`.
 
@@ -559,7 +559,7 @@ A list that could not be loaded says "The list of originals could not be loaded.
 | Your films are in /media | ShrinkRay looks here and in every folder inside it. This is the folder you connected when you set up the container. To use another one, change it there. | `status.roots` (there can be several) | sent |
 | Originals are kept until you delete them | ShrinkRay never deletes an original by itself. You delete them in your file manager. This command lists them. (`docker exec shrinkray shrinkray retained list`) | | fixed text |
 
-[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart. “Work the backlog on start” waits for the next start of ShrinkRay."
+[#810](https://github.com/bennischober/ShrinkRay/issues/810) asks for more than the mockup draws. Under the command: "A change you save there applies from the next film, without a restart. “Work the backlog on start”, “Below-normal priority” and “File extensions” wait for the next start of ShrinkRay."
 
 Same form, not drawn:
 
@@ -593,13 +593,14 @@ The key is kept in `localStorage` (`shrinkray.token`); nothing on this page come
 - A savings forecast for films that have not been tested: it would be invented.
 - A Jobs page, a queue to reorder, and any button that starts, stops or changes work.
 - Deleting originals, for now (see "Decided").
-- The database's path, memory use and the poll mode.
+- The database's path, memory use and the poll mode, and the old Overview's source and measured counts.
+- The old dashboard's live probe table and chosen CRF/VMAF line while a film runs, the output bitrate and stale-plan warning on a film's page, and the Library's Saving column (actual and predicted); CRF, VMAF, the probe count and the source's codec, size and bitrate are under Technical details where a conversion is shown.
 
 ## Filled in here
 
 The mockup leaves these open. Each has a default so that nobody waits; the maintainer changes one by changing this file.
 
 - **Theme**: follows the device (`prefers-color-scheme`). There is no switch, because none is drawn.
-- **Units**: 1 GB is 1,000,000,000 bytes, since the mockup goes from GB to TB at 1,000. `shrinkray retained list` divides by 1,024³ and writes GB, so its numbers differ from the dashboard's by about 7 % until [#803](https://github.com/bennischober/ShrinkRay/issues/803)'s "the words match" is settled.
+- **Units**: 1 GB is 1,000,000,000 bytes, since the mockup goes from GB to TB at 1,000; sizes below 1 GB are shown in MB. `shrinkray retained list` divides by 1,024³ and writes GB, so its numbers differ from the dashboard's by about 7 % until [#803](https://github.com/bennischober/ShrinkRay/issues/803)'s "the words match" is settled (still open).
 - **The sentences marked "not drawn"** in the tables above.
 - **Order**: which state, status line and filter wins when several fit.

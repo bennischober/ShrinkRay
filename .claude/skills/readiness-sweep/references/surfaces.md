@@ -62,7 +62,7 @@ Lifecycle, each step with a truth snapshot and a dashboard capture:
 Things to check against ground truth throughout:
 
 - Every count and status the API reports against the database rows and the files (`instance.sh truth`).
-- Job history: after more jobs than any page shows, is the story still right? Produce a run longer than the API's window (the hard-link trick under D makes a large library for free).
+- Job history: after more jobs than the API's recent window keeps, is the story still right? Produce a run longer than the API's window (the hard-link trick under D makes a large library for free).
 - The log as an operator reads it: time zone, noise per hour when nothing happens, whether a failure is one findable line with a file and a reason.
 - The operator who is not looking: the product runs unattended for weeks. When something fails or needs a decision, what reaches a person who has no browser tab open - and does PRODUCT.md say anything should?
 - Health: `docker inspect --format '{{.State.Health.Status}}'` against reality. Make the instance unhealthy in ways an operator would care about (media mount gone, database unreadable, worker stuck) and see whether the health check, the dashboard and the log each notice.
@@ -78,7 +78,7 @@ The dashboard is the operator's only window. It is judged on two things: is what
 - first start on an empty library; first start before the first scan ends
 - scanning, planning (mid CRF search), encoding (early and late), swapping
 - just finished: one encoded, some skipped
-- a failure present; a failure after it was dismissed
+- a failure present; a failure after it leaves the open list once the server settles it
 - paused; outside the encode window
 - server stopped while the page is open; server back; token missing; token wrong
 - a large library and a long history. Hard links make one for free: link one small fixture under a few thousand names (a file allows about a thousand links on NTFS, so spread them over several fixtures) - each link is a title to the scanner and costs no space.
@@ -95,7 +95,7 @@ How to reach the states that do not happen by themselves:
 
 **Truth.** For each capture, read the page's `.txt` next to `api/*.json` and the truth snapshot from the same moment:
 
-- every number: recompute it from the files. Sizes (and whether GiB or GB is meant), percentages (of what?), counts, sums, "reclaimed", durations.
+- every number: recompute it from the files. Sizes (and whether GiB or GB is meant), percentages (of what?), counts, sums, the space story's figures (smaller versions, originals, on disk), durations.
 - every time: time zone, relative times that go stale on an open tab, and each prediction ("finishes at") written down when it is made and compared when the work ends.
 - every status word against the row in the database and the file on disk. Follow one file through every page: do Overview, Films and the film's page tell one story about it?
 - every filter, sort and search: count the rows yourself; check the empty result.
@@ -105,7 +105,7 @@ How to reach the states that do not happen by themselves:
 
 **Layout and input.** At 1440, 1024 and 390 wide, in both colour schemes (the capture does all six; add 768 and a 200 % zoom by hand): sideways overflow, truncation that hides the part of a name that distinguishes it, sticky bars that cover content, rows that become unreadable, touch targets a thumb cannot hit.
 
-**Accessibility.** The capture's axe scan finds only what a rule can find. Also: do the whole walk with the keyboard alone (order, visible focus, no trap, Escape), check that every status conveyed by colour or shape has a text name, that live updates are announced without flooding, and that reduced-motion is respected. PRODUCT.md's accessibility section is the yardstick.
+**Accessibility.** The capture's axe scan finds only what a rule can find. Also: do the whole walk with the keyboard alone (order, visible focus, no trap, Escape), check that every status conveyed by colour or shape has a text name, that the Films search count is announced when it changes, and that reduced-motion is respected. PRODUCT.md's accessibility section is the yardstick.
 
 **Liveness.** With a page open: restart the server, stop it for two minutes, change the token. Does the page say that what it shows is stale, and recover by itself?
 

@@ -367,7 +367,8 @@ to its quality** and whether its **frame matches its content**.
 - Encodes run for hours. The service must be a polite guest: idle priority, thread
   caps, and a stall watchdog, so playback on the same box keeps its cores.
 - The dashboard is reached over the LAN and is **read-only in intent**: it reports
-  Mode B's state (running, planned, remaining, reclaimed, retained) and does not start
+  Mode B's state (what is running, what was made smaller or left alone, how far it is,
+  the space taken and the originals kept) and does not start
   work. The terminal is the control surface: `shrinkray setup` configures, pauses
   and cancels a queued or running job, `shrinkray encode` runs a single file. The CLI
   is a first-class product: every
@@ -382,8 +383,8 @@ to its quality** and whether its **frame matches its content**.
   file / folder / glob, and a resident container that scans a mounted tree, detects
   bars and CRF for the whole collection, encodes the backlog, and watches for changes.
 - **The dashboard observes, it does not steer**: it shows the collection's state, the
-  running job, the plan, what remains and what was reclaimed. It is Mode B's status
-  window; it is not a second control path into the library.
+  running job, what was made smaller or left alone, what remains and how much space is
+  used. It is Mode B's status window; it is not a second control path into the library.
 - **The terminal configures and controls** (issue #244): `shrinkray setup` edits
   every setting, pauses or resumes the backlog, and cancels a queued or running job;
   a manual `shrinkray encode` pauses the resident watcher while it runs. No network

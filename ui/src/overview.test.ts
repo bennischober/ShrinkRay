@@ -96,7 +96,7 @@ describe('the Overview', () => {
     expect(main()).toContain('88% done')
     expect(main()).toMatch(/About \d+ minutes? left, until around \d\d:\d\d/)
     expect(main()).toMatch(/\d+ min \d+ s of \d h \d+ min of film converted\./)
-    expect(main()).toMatch(/File size: \d+(\.\d)? GB now, about \d+(\.\d)? GB after conversion \(estimate\)/)
+    expect(main()).toMatch(/File size: \d+(?:\.\d)?\s?(?:MB|GB|TB) now, about \d+(?:\.\d)?\s?(?:MB|GB|TB) after conversion \(estimate\)/)
     expect(sections()).toEqual([
       expect.stringMatching(/^\d+ films? now takes? .+ instead of .+$/),
       expect.stringMatching(/^\d+ films done, \d+ still waiting$/),

@@ -356,6 +356,12 @@ describe('the page of one film', () => {
     expect(events()[0]).toBe('Noticed in the folder.')
   })
 
+  it('shows noticed before checked when both have the same time', async () => {
+    detail = { ...detail, file: { ...detail.file, first_seen: '2026-12-25 09:20:00' } }
+    await open()
+    expect(events().slice(0, 2)).toEqual(['Noticed in the folder.', 'Checked. Worth trying.'])
+  })
+
   it('shows a film that is still being copied before it has a library row', async () => {
     const first_seen = '2026-12-26 09:12:00'
     vi.mocked(api.snapshot).mockImplementation(

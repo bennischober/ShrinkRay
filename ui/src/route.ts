@@ -15,18 +15,25 @@ export const PAGES: { page: PageName; label: string; href: string }[] = [
   { page: 'settings', label: 'Settings', href: '#/settings' },
 ]
 
-/** The address a saved link from the old dashboard (or from the preview
- * at `#/next` before the switch) stands for now, or null when the hash is not one.
- * `#/next` itself is not an address of the dashboard and leads nowhere. */
+/** The address a saved link from the old dashboard stands for now, or null when
+ * the hash is not one. `#/next` and other preview addresses are not redirected. */
 export function redirectHash(hash: string): string | null {
-  const path = hash.split('?')[0]
+  const raw = hash.startsWith('#') && !hash.startsWith('#/') ? `#/${hash.slice(1)}` : hash
+  if (raw === '#/title' || raw === '#/title/') return '#/films'
+  if (raw.startsWith('#/title/')) {
+    const tail = raw.slice('#/title/'.length)
+    try {
+      return `#/film/${encodeURIComponent(decodeURIComponent(tail))}`
+    } catch {
+      return `#/film/${tail}`
+    }
+  }
+  const path = raw.split('?')[0]
   if (path === '#/overview' || path === '#/overview/') return '#/'
   if (path === '#/library' || path === '#/library/') return '#/films'
   if (path === '#/jobs' || path === '#/jobs/' || path.startsWith('#/jobs/')) return '#/'
   if (path === '#/retained' || path === '#/retained/') return '#/originals'
   if (path === '#/config' || path === '#/config/') return '#/settings'
-  if (path === '#/title' || path === '#/title/') return '#/films'
-  if (path.startsWith('#/title/')) return `#/film/${path.slice('#/title/'.length)}`
   return null
 }
 
