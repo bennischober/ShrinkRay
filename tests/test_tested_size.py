@@ -18,10 +18,8 @@ from fastapi.testclient import TestClient
 
 import shrinkray.server.app as app_module
 from shrinkray import db
-from shrinkray.engine import pipeline as engine_pipeline
 from shrinkray.engine import plan as engine_plan
 from shrinkray.engine.plan import QualityResult
-from shrinkray.engine.search import SkipEncode
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
@@ -91,55 +89,6 @@ class TestTheSearchReportsATestedSize(unittest.TestCase):
         self.assertIsNone(result.tested_size)
 
 
-class TestTheEncodePathReportsATestedSize(unittest.TestCase):
-    """The encode path's own search reports the same tested size on a skip."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.movie = Path(self.tmp.name) / "movie.mkv"
-        self.movie.write_bytes(b"x" * 1000)
-
-    def _encode(self, skip: SkipEncode) -> QualityResult:
-        with (
-            patch.object(engine_pipeline, "capture_run_identity") as ident,
-            patch.object(engine_pipeline, "_source_snapshot", return_value={}),
-            patch.object(engine_pipeline, "_probe_movie", side_effect=skip),
-            patch.object(engine_pipeline, "check_disk_space", return_value=(True, "", None)),
-        ):
-            ident.return_value.size = self.movie.stat().st_size
-            ident.return_value.mtime = self.movie.stat().st_mtime
-            return engine_pipeline.encode_with_quality(
-                self.movie, self.movie.with_suffix(".enc.mkv"), db_file=None
-            )
-
-    def test_saving_below_minimum_carries_the_tested_size(self) -> None:
-        result = self._encode(
-            SkipEncode(
-                "predicted saving 8.0% < required 15%",
-                chosen_crf=24,
-                achieved_vmaf=96.4,
-                probe_count=3,
-                size_factor=0.92,
-            )
-        )
-        self.assertEqual(result.skipped_reason, "saving below minimum")
-        self.assertEqual(result.tested_size, int(self.movie.stat().st_size * 0.92))
-
-    def test_an_unreachable_search_carries_no_tested_size(self) -> None:
-        result = self._encode(
-            SkipEncode(
-                "target VMAF 96.0 unreachable",
-                chosen_crf=14,
-                achieved_vmaf=92.7,
-                probe_count=3,
-                size_factor=0.9,
-            )
-        )
-        self.assertEqual(result.skipped_reason, "target unreachable")
-        self.assertIsNone(result.tested_size)
-
-
 class TestTheServerSendsTheTestedSize(unittest.TestCase):
     """Through the server's plan job and the routes it feeds."""
 
@@ -203,7 +152,9 @@ class TestTheServerSendsTheTestedSize(unittest.TestCase):
         movie = self._movie("left-alone.mkv")
         result = self._plan_job(movie, skipped_reason="saving below minimum", tested_size=920)
         self.assertNotIn("error", {entry["state"] for entry in result["plans"]})
-        self.assertEqual(result["plans"][0]["estimated_size"], 920)
+        # the plan job's result table is a prediction, so a skip has no size
+        # there; the stored plan the routes read carries the tested size
+        self.assertIsNone(result["plans"][0]["estimated_size"])
 
         detail = self.client.get("/api/movie", params={"path": str(movie)}).json()
         self.assertEqual(detail["plan"]["skipped_reason"], "saving below minimum")

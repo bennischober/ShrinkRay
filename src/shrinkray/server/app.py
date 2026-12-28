@@ -2051,8 +2051,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 # the persisted probe trail (issue #631): what the search
                 # measured, so the title page can show it. The search does not
                 # compute a predicted size per probe, so the pairs carry only
-                # crf/vmaf (the plan's estimated_size is the whole-file
-                # prediction).
+                # crf/vmaf (the plan's estimated_size is the whole-file size:
+                # the prediction for a plan that encodes, the tested size for
+                # a search skip that measured one, issue #946).
                 "probes": _plan_probes(plan_row["probes"]),
                 # the HDR estimate bias note (issue #98): derived, not stored -
                 # the files row's hdr flag is the same one the plan used

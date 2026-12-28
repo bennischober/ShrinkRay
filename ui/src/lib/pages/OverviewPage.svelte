@@ -182,7 +182,7 @@
     state: string
     crf?: number | null
     vmaf?: number | null
-    estimated_size?: number
+    estimated_size?: number | null
     saved_percent?: number
     reason?: string
     error?: string

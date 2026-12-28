@@ -268,7 +268,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     }
   })
 
-  it('has a plan for every file a plan job decided, with a size only for a predicted encode', () => {
+  it('has a plan for every file a plan job decided, with a predicted size for an encode and a tested size only for a measured search skip', () => {
     const decided = runs.filter((job) => job.kind === 'plan' && job.state === 'done').flatMap(jobPaths)
     for (const path of decided) expect(planOf(path), path).toBeTruthy()
     const searched = [...jobOf.keys()].filter((path) => library.some((movie) => movie.path === path))

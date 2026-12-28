@@ -352,6 +352,67 @@ describe('the page of one film', () => {
 
   it.each([
     [
+      '14.9%',
+      Math.trunc(27e9 * 0.851),
+      'It would only get about 14% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+    ],
+    [
+      '0.1%',
+      Math.trunc(27e9 * 0.999),
+      'It would only get less than 1% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+    ],
+  ])('words a %s saving below the limit without reaching it', async (_, estimated, sentence) => {
+    const plan = leftAlonePlan({ estimated_size: estimated })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(main()).toContain(sentence)
+    expect(main()).not.toContain('about 15%')
+    expect(main()).not.toContain('about 0%')
+  })
+
+  it('leaves out the saving when the plan was skipped under a stricter threshold than the one in force', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan()
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(main()).toContain(
+      'ShrinkRay replaces a film only when that saves at least 5%. The film is unchanged and there is nothing to do.',
+    )
+    expect(main()).not.toContain('It would only get')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+  })
+
+  it('keeps the tested size from the snapshot when the film detail fails to load', async () => {
+    const plan = leftAlonePlan()
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    vi.mocked(api.movie).mockRejectedValue(new Error('API 500'))
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(main()).toContain(
+      'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+    )
+    expect(main()).toContain('Now27 GB')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+    expect(main()).toContain('The film’s history could not be loaded.')
+  })
+
+  it.each([
+    [
       'stale',
       record({ outcome: 'skipped', outcome_reason: 'saving below minimum' }),
       { stale: true },

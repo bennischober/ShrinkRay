@@ -1902,11 +1902,10 @@ def execute_plan(
             "state": "skip" if result.skipped_reason else "encode",
             "crf": result.chosen_crf,
             "vmaf": result.achieved_vmaf,
-            # a skip reports the source size as output_size; its estimate (if
-            # any) is the tested size its search measured (issue #946)
-            "estimated_size": (
-                result.output_size if result.success else getattr(result, "tested_size", None)
-            ),
+            # a skip predicts no output size; its tested size lives in the
+            # stored plan the routes send, never in this prediction table
+            # (issue #946)
+            "estimated_size": result.output_size if result.success else None,
             "saved_percent": result.saved_percent,
         }
         if result.skipped_reason:

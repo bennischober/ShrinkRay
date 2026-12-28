@@ -7,9 +7,9 @@ import {
   type EncodeRecord,
   type FileFailure,
   type Job,
+  type LibraryPlan,
   type Movie,
   type MovieDetail,
-  type MoviePlan,
   type RetainedFile,
 } from '../lib/api'
 import { bitrate, isStageRow } from '../lib/format'
@@ -30,7 +30,7 @@ export function savedPercent(before: number | null | undefined, after: number | 
 export interface TestedSize {
   /** bytes */
   size: number
-  /** percent smaller, rounded as the box words it */
+  /** whole percent smaller, rounded down; 0 means less than 1% */
   percent: number
 }
 
@@ -38,13 +38,17 @@ export interface TestedSize {
  * that left it alone measured a smaller output size at a CRF that met the
  * target. Null when the plan is stale, is not the plan that left the film
  * alone for the saving threshold, or has no tested size (an older record). */
-export function testedSize(movie: Movie, plan: MoviePlan | null | undefined): TestedSize | null {
+export function testedSize(movie: Movie, plan: LibraryPlan | null | undefined): TestedSize | null {
   if (!plan || plan.stale || plan.skipped_reason !== 'saving below minimum') return null
   const decision = verdict(movie)
   if (decision.result !== 'left' || decision.reason !== plan.skipped_reason) return null
+  const before = movie.size
   const size = plan.estimated_size
-  const percent = savedPercent(movie.size, size)
-  return size != null && percent !== null ? { size, percent } : null
+  if (!before || size == null || size >= before) return null
+  // rounded down, so "about N%" never reaches the threshold that skipped the
+  // film (a saving of 14.9% under a 15% limit reads "about 14%")
+  const percent = Math.floor(((before - size) / before) * 100 + 1e-9)
+  return { size, percent }
 }
 
 export interface SizeBar {

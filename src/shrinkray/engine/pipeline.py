@@ -1190,7 +1190,6 @@ def _probe_movie(
                 chosen_crf=crf,
                 achieved_vmaf=achieved,
                 probe_count=len(probes),
-                size_factor=chosen_factor if achieved > 0 and achieved >= target_vmaf else None,
             )
         # the minimum-saving threshold (issue #316): the decision to SPEND
         # the encode demands more than "smaller" - the same gate the plan
@@ -1219,7 +1218,6 @@ def _probe_movie(
                 chosen_crf=crf,
                 achieved_vmaf=achieved,
                 probe_count=len(probes),
-                size_factor=chosen_factor,
             )
         if progress:
             progress(
@@ -1599,7 +1597,6 @@ def encode_with_quality(
                 probes=_plan_probes(plan),
                 input_size=identity.size,
                 output_size=identity.size,
-                tested_size=plan["estimated_size"],
                 error=f"skipped: {reason}",
                 skipped_reason=reason,
                 input_mtime=identity.mtime,
@@ -1702,11 +1699,6 @@ def encode_with_quality(
                 probes=[],
                 input_size=identity.size,
                 output_size=identity.size,
-                tested_size=(
-                    int(identity.size * e.size_factor)
-                    if skip_reason != "target unreachable" and e.size_factor is not None
-                    else None
-                ),
                 skipped_reason=skip_reason,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
