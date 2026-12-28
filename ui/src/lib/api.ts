@@ -278,8 +278,10 @@ export interface MovieDetail {
     /** how many encodes made the file's content: 0 for a file ShrinkRay did
      * not make */
     generation?: number
-    /** the file row's scan timestamp (the film page's Technical details and
-     * history; first seen / last scanned as separate fields do not exist yet) */
+    /** the file row's last scan timestamp (the film page's Technical details
+     * and history); `first_seen` is when the film was first seen (when
+     * catalogued, or earlier by the watcher while its copy was in progress,
+     * issue #945) */
     scanned_at?: string | null
   }
   history: EncodeRecord[]
@@ -348,6 +350,10 @@ export interface Movie {
    * carries it today; the library list does not). The film page's Technical
    * details and history read it. */
   scanned_at?: string | null
+  /** When the film was first seen (when catalogued, or earlier by the watcher
+   * while its copy was in progress, issue #945), in UTC; null for a film
+   * catalogued before the column existed (unknown, never a guess). */
+  first_seen?: string | null
   encode: EncodeInfo | null
   /** The stored plan per title (issue #634), which a film's status reads.
    * Null when the title has no plan. */
@@ -382,7 +388,26 @@ export interface RunPosition {
   total: number
 }
 
+/** A file the watcher is waiting for because it is still being copied
+ * (issue #945): it may have no library row yet, a stat-only row from a scan
+ * that caught it unfinished, or a full row whose file is being replaced. The
+ * copying stamp dates this copy; a library row's `first_seen` of `null` stays
+ * unknown and is not filled from it. */
+export interface CopyingFile {
+  path: string
+  /** when the watcher first saw this copy, in UTC */
+  first_seen: string
+}
+
 export interface Status {
+  /** files the watcher is waiting for because they are still being copied
+   * (issue #945); empty when none. As of the watcher's last look: a path leaves
+   * when the watcher has handled the settled file (its row is written, or it
+   * skips or stalls it); a stat-only row from a scan leaves it listed. */
+  copying?: CopyingFile[]
+  /** when the watcher last went through every candidate of a pass without
+   * being held back (issue #945), in UTC; null until it has */
+  watcher_looked_at?: string | null
   /** null while no plan or encode job has a file at work: nothing runs, the
    * folder is scanned, or the job is still listing its files */
   run?: RunPosition | null

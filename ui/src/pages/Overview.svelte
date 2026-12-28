@@ -7,7 +7,7 @@
   import { POLL_IDLE } from '../lib/connection'
   import type { DashboardData } from '../data.svelte'
   import { errorList, freeSpaceExtras } from '../errors'
-  import { finishedLast, spaceStory, upNext, waitingFilms } from '../library'
+  import { finishedLast, newestArrivals, spaceStory, upNext, waitingFilms } from '../library'
   import type { Originals } from '../originals.svelte'
   import Bar from '../parts/Bar.svelte'
   import Command from '../parts/Command.svelte'
@@ -102,20 +102,42 @@
   )
 
   const atWork = $derived(at.work?.path ?? null)
+  /** every film the pages show: the library and the files still being copied
+   * without a row (issue #945), so the Overview and the Films page count alike */
+  const shown = $derived(data.displayFilms)
   const films = $derived(new Map<string, Movie>(library.map((m) => [m.path, m])))
-  const waiting = $derived(waitingFilms(library, data.errorPaths, atWork))
-  const done = $derived(library.length - waiting.length)
+  const waiting = $derived(waitingFilms(shown, data.errorPaths, atWork, data.copyingOf))
+  const done = $derived(shown.length - waiting.length)
   const story = $derived(
-    reporting && !status?.output_folder ? spaceStory(library, originals.list) : null,
+    reporting && !status?.output_folder
+      ? spaceStory(library, originals.list, data.copyingOf)
+      : null,
   )
   const smaller = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'smaller').length,
+    shown.filter(
+      (m) =>
+        !data.errorPaths.has(m.path) &&
+        m.path !== atWork &&
+        verdict(m, data.copyingOf.get(m.path) ?? null).result === 'smaller',
+    ).length,
   )
   const alone = $derived(
-    library.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
+    shown.filter(
+      (m) =>
+        !data.errorPaths.has(m.path) &&
+        m.path !== atWork &&
+        verdict(m, data.copyingOf.get(m.path) ?? null).result === 'left',
+    ).length,
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
-  const last = $derived(finishedLast(library, data.errorPaths, atWork).slice(0, 3))
+  /** a film already shown in "Up next" is not repeated in "New in your folder" */
+  const upNextPaths = $derived(new Set(next.map((m) => m.path)))
+  const newest = $derived(
+    newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork, 3, upNextPaths),
+  )
+  const last = $derived(
+    finishedLast(library, data.errorPaths, atWork, data.copyingOf).slice(0, 3),
+  )
   /** ticks, for "a few seconds ago", the time left and "today" */
   let now = $state(Date.now())
   $effect(() => {
@@ -123,7 +145,7 @@
     return () => clearInterval(timer)
   })
 
-  const total = $derived(fileSize(library.reduce((sum, m) => sum + (m.size ?? 0), 0)))
+  const total = $derived(fileSize(shown.reduce((sum, m) => sum + (m.size ?? 0), 0)))
   const estimate = $derived.by(() => {
     const work = at.work
     const size = work ? films.get(work.path)?.size : null
@@ -288,7 +310,7 @@
     {#if library.length}
       <section>
         <h2>No results yet</h2>
-        <p class="prose">ShrinkRay found {counted(library.length, 'film')}, {total} in all. It takes them one at a time.</p>
+        <p class="prose">ShrinkRay found {counted(shown.length, 'film')}, {total} in all. It takes them one at a time.</p>
         {#if at.work}
           <dl class="steps">
             <dt>Now</dt>
@@ -310,16 +332,16 @@
       <SpaceStorySection {story} failed={originals.failed} />
     {/if}
 
-    {#if library.length}
+    {#if shown.length}
       <section>
         <h2>
           {#if waiting.length}
             {counted(done, 'film')} done, {waiting.length.toLocaleString('en-US')} still waiting
           {:else}
-            {done.toLocaleString('en-US')} of {counted(library.length, 'film')} done
+            {done.toLocaleString('en-US')} of {counted(shown.length, 'film')} done
           {/if}
         </h2>
-        <Bar fraction={done / library.length} label="{done} of {library.length} films done" height={12} />
+        <Bar fraction={done / shown.length} label="{done} of {shown.length} films done" height={12} />
         {#if smaller || alone}
           <p class="prose">
             {#if waiting.length}
@@ -332,12 +354,23 @@
       </section>
     {/if}
 
+    {#if newest.length}
+      <section>
+        <h2>New in your folder</h2>
+        <ul>
+          {#each newest as { movie, copying } (movie.path)}
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
     {#if next.length && kind !== 'done'}
       <section>
         <h2>Up next</h2>
         <ul>
           {#each next as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying: data.copyingOf.get(movie.path), config: data.config, now })} /></li>
           {/each}
         </ul>
         {#if waiting.length >= 5}
@@ -351,7 +384,7 @@
         <h2>Finished last</h2>
         <ul>
           {#each last as movie (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { config: data.config, now })} /></li>
+            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying: data.copyingOf.get(movie.path), config: data.config, now })} /></li>
           {/each}
         </ul>
         <a class="button" href="#/films">See all films</a>

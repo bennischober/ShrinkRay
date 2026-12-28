@@ -1,7 +1,7 @@
 /** The Films list (DESIGN.md, "Films"): which filter a
  * film belongs to, the order, and the search. The index is made once per
  * library, so that a keystroke only compares names (issue #819). */
-import type { FileFailure, Movie } from './lib/api'
+import type { CopyingFile, FileFailure, Movie } from './lib/api'
 import { fileName } from './names'
 import { verdict } from './status'
 import { serverTime } from './words'
@@ -21,8 +21,13 @@ export interface Indexed {
 const comparable = (text: string) => text.normalize('NFC').toLowerCase()
 
 /** The films in the list's order: errors, then the newest result first, then
- * those that wait, which keep the server's order. */
-export function filmIndex(library: readonly Movie[], failures: ReadonlyMap<string, FileFailure>): Indexed[] {
+ * those that wait, which keep the server's order. A film whose file the watcher
+ * is still copying waits, also when it has a result from before (issue #945). */
+export function filmIndex(
+  library: readonly Movie[],
+  failures: ReadonlyMap<string, FileFailure>,
+  copying: ReadonlyMap<string, CopyingFile> = new Map(),
+): Indexed[] {
   const errors: Indexed[] = []
   const results: (Indexed & { at: number })[] = []
   const waiting: Indexed[] = []
@@ -32,7 +37,7 @@ export function filmIndex(library: readonly Movie[], failures: ReadonlyMap<strin
       errors.push({ movie, name, group: 'errors' })
       continue
     }
-    const { result, at } = verdict(movie)
+    const { result, at } = verdict(movie, copying.get(movie.path) ?? null)
     if (result === 'waiting') waiting.push({ movie, name, group: 'waiting' })
     else results.push({ movie, name, group: result, at: serverTime(at) ?? 0 })
   }

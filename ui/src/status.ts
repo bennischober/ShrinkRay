@@ -1,10 +1,10 @@
 /** What a film's row says about it (DESIGN.md,
  * "Films" and "Errors"): one place, so that a list and an error block cannot
  * tell two stories about one film. */
-import type { Config, FileFailure, Movie } from './lib/api'
+import type { Config, CopyingFile, FileFailure, Movie } from './lib/api'
 import { recordStands } from './lib/format'
 import type { Work } from './state'
-import { fileSize, onDay, serverTime } from './words'
+import { dayAndTime, fileSize, onDay, serverTime } from './words'
 
 export interface Verdict {
   result: 'smaller' | 'left' | 'waiting'
@@ -15,8 +15,12 @@ export interface Verdict {
 }
 
 /** What was decided about a film: its last encode record, or the current plan
- * where that says more about the file (the specification's "Films"). */
-export function verdict(movie: Movie): Verdict {
+ * where that says more about the file (the specification's "Films"). While the
+ * watcher is waiting for the film's file to finish being copied, the film is
+ * waiting: an earlier result belongs to the file that is being replaced
+ * (issue #945). */
+export function verdict(movie: Movie, copying?: CopyingFile | null): Verdict {
+  if (copying) return { result: 'waiting' }
   const { encode, plan } = movie
   if (encode?.outcome === 'discarded') return { result: 'waiting' }
   if (plan && !plan.stale && !recordStands(movie, plan))
@@ -30,8 +34,8 @@ export function verdict(movie: Movie): Verdict {
 }
 
 /** A film made smaller or left alone. */
-export function finished(movie: Movie): boolean {
-  return verdict(movie).result !== 'waiting'
+export function finished(movie: Movie, copying?: CopyingFile | null): boolean {
+  return verdict(movie, copying).result !== 'waiting'
 }
 
 /** Why a film was left alone: the line of the lists and the sentence its page
@@ -113,15 +117,44 @@ export function replacedSince(movie: Movie): boolean {
   )
 }
 
+/** "Seen today at 10:04, " when the first sighting is known; empty otherwise
+ * (issue #945: a film catalogued before the column is unknown, never a guess). */
+export function seenPrefix(firstSeen: string | null | undefined, now: number): string {
+  const at = serverTime(firstSeen)
+  if (at === null) return ''
+  const { day, time } = dayAndTime(at, now)
+  const when = day === 'today' || day === 'yesterday' ? day : `on ${day}`
+  return `Seen ${when} at ${time}, `
+}
+
+/** When the copy at this film's path was first seen (issue #945): the copying
+ * stamp speaks for the copy in progress, not an older film's first sighting. A
+ * library row's explicit null is unknown and is not filled from it; null means
+ * no date. */
+export function copyingSeen(movie: Movie, copying: CopyingFile): string | null {
+  return movie.first_seen === null ? null : copying.first_seen
+}
+
+/** The line of a film the watcher is waiting for to finish copying. */
+function copyingLine(movie: Movie, copying: CopyingFile, now: number): string {
+  const seen = seenPrefix(copyingSeen(movie, copying), now)
+  const tail = 'still being copied. Its turn comes once the copy is complete.'
+  return seen ? `${seen}${tail}` : `Still being copied. Its turn comes once the copy is complete.`
+}
+
 /** "Made smaller yesterday, from 27 GB to 10 GB" or "Left alone. Reason." */
-function resultLine(movie: Movie, config: Config | null, now: number): string {
+function resultLine(movie: Movie, config: Config | null, now: number, arrival: boolean): string {
   if (replacedSince(movie)) return 'Another file is here now'
   const { result, reason } = verdict(movie)
   if (result === 'left') return leftAlone(reason, config)
-  if (result === 'waiting')
-    return movie.encode?.outcome === 'discarded'
-      ? 'Conversion finished, new version not used'
-      : 'Waiting to be tested'
+  if (result === 'waiting') {
+    if (movie.encode?.outcome === 'discarded') return 'Conversion finished, new version not used'
+    if (arrival) {
+      const seen = seenPrefix(movie.first_seen, now)
+      if (seen) return `${seen}waiting to be tested`
+    }
+    return 'Waiting to be tested'
+  }
   const encode = movie.encode!
   const at = serverTime(encode.encoded_at)
   const sizes =
@@ -152,13 +185,21 @@ export interface StatusContext {
   failure?: FileFailure
   /** the film at work, when it is this one */
   work?: Work | null
+  /** the watcher is waiting for this file because it is still being copied */
+  copying?: CopyingFile | null
+  /** the row of the Overview's "New in your folder" list: a waiting film there
+   * says when it was first seen */
+  arrival?: boolean
   config: Config | null
   now: number
 }
 
 /** The one status line of a film, in the lists and behind its page's box: the
  * first that fits, in the specification's order. */
-export function statusLine(movie: Movie, { failure, work, config, now }: StatusContext): string {
+export function statusLine(
+  movie: Movie,
+  { failure, work, copying, arrival = false, config, now }: StatusContext,
+): string {
   if (work && work.path === movie.path) {
     if (work.phase === 'testing') return 'Being tested'
     const percent = work.phase === 'converting' ? work.view?.encode?.percent : null
@@ -166,6 +207,7 @@ export function statusLine(movie: Movie, { failure, work, config, now }: StatusC
   }
   if (failure?.path_empty) return emptyPlaceLine(failure)
   if (movie.missing) return 'File missing'
+  if (copying) return copyingLine(movie, copying, now)
   if (failure) return FAILURE_LINES[failure.kind ?? ''] ?? 'Conversion failed'
-  return resultLine(movie, config, now)
+  return resultLine(movie, config, now, arrival)
 }
