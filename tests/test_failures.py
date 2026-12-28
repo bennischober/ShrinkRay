@@ -309,6 +309,13 @@ class TestTheRecord(FailuresCase):
         db.record_failure(self.connection, self.movie, "cannot search 'out\udcff'")
         self.assertEqual(self._open(), [("A/S01E01.mkv", "cannot search 'out\\udcff'")])
 
+    def test_a_multi_line_error_keeps_its_line_breaks(self) -> None:
+        """The dashboard splits ffmpeg/HandBrake errors on line breaks to keep
+        the diagnosis line, so storing one keeps its prose."""
+        error = "HandBrakeCLI failed (exit 1):\n[11:59:15] banner\nMuxing: invalid track\n"
+        db.record_failure(self.connection, self.movie, error)
+        self.assertEqual(self._open(), [("A/S01E01.mkv", error)])
+
     @long_missing
     def test_a_scan_asks_the_disk_before_it_writes(self) -> None:
         """Its answer can take long, and another process must be able to write
@@ -533,15 +540,22 @@ class TestTheWatcher(FailuresCase):
         self.assertEqual(self._open(), [])
 
     def test_a_short_file_whose_name_is_not_utf8_does_not_end_the_watcher(self) -> None:
-        """The database can hold no such name, and so no failure to drop."""
+        """The database can hold no such name: it is reported and skipped, and
+        the other short files still get their turn."""
         try:
             self._file("A/caf\udce9.mkv")
         except (OSError, UnicodeError):
             self.skipTest("the filesystem takes no such name")
-        with patch.object(watch, "log") as logged:
+        with (
+            patch.object(watch, "log") as logged,
+            patch.object(watch, "log_error") as logged_errors,
+        ):
             self.assertEqual(self._pass(seconds=30.0), [])
         said = "".join(call.args[0] for call in logged.call_args_list)
-        self.assertEqual(said.count("too short"), 3)
+        self.assertEqual(said.count("too short"), 2)
+        errors = "".join(call.args[0] for call in logged_errors.call_args_list)
+        self.assertIn("caf\\udce9.mkv", errors)
+        self.assertIn("not valid UTF-8", errors)
 
     def test_a_database_that_cannot_be_written_does_not_end_the_watcher(self) -> None:
         failing = sqlite3.OperationalError("database is locked")

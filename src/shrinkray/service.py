@@ -306,7 +306,13 @@ def ensure_file_row(connection: sqlite3.Connection, movie: Path) -> int:
 
     Returns:
         int: The file id.
+
+    Raises:
+        RuntimeError: The file's path is not valid UTF-8, so the database
+            cannot hold its row.
     """
+    if not db.is_storable_path(movie):
+        raise RuntimeError(db.unstorable_message(movie))
     movie = movie.resolve()
     file_row = db.get_file_by_path(connection, movie)
     if file_row is not None:
