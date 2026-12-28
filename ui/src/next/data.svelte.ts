@@ -17,7 +17,7 @@ import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/co
 import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from '../lib/progress.svelte'
 import { filmIndex } from './films'
 import { copyingMovie, waitingFilms } from './library'
-import { stateOf } from './state'
+import { stateOf, watcherHold } from './state'
 
 /** How long "Connecting" may wait for a first answer (the specification's
  * "First load"). */
@@ -155,26 +155,38 @@ export class DashboardData {
 
   /** The Films list's index, made again only when the library, the copying
    * files or the failures change. */
-  filmIndex = $derived(filmIndex(this.displayFilms, this.failureOf))
+  filmIndex = $derived(filmIndex(this.displayFilms, this.failureOf, this.copyingOf))
 
   /** The path of the film at work; a path, so that a tick changes nothing. */
   atWork = $derived.by((): string | null => this.state.work?.path ?? null)
 
   /** The state in one sentence, on every page. */
-  state = $derived.by(() =>
-    stateOf({
+  state = $derived.by(() => {
+    const library = this.library ?? []
+    const waiting = waitingFilms(library, this.errorPaths, null, this.copyingOf)
+    return stateOf({
       trouble: this.trouble,
       status: this.status,
       jobs: this.jobs,
-      library: this.library ?? [],
+      library,
       config: this.config,
       view: fileProgressFor,
       eventsUp: eventsConnected(),
       errors: this.errorFilms + (this.connection === 'live' ? this.failedRuns.length : 0),
       failedRuns: this.failedRuns,
-      waiting: waitingFilms(this.library ?? [], this.errorPaths, null).length,
+      waiting: waiting.length,
+      waitingOutsideCopying: waiting.filter((movie) => !this.copyingOf.has(movie.path)).length,
       now: this.now,
-    }),
+    })
+  })
+
+  /** Why a film named by the address but absent from the list is not listed
+   * yet: no contact, or the watcher is not looking; null while it looks
+   * normally, so the film may have been moved, renamed or removed (issue #945). */
+  notListed = $derived(
+    this.stateLine !== ''
+      ? 'The film shows once there is contact with the server.'
+      : watcherHold(this.status, this.state.kind),
   )
 
   /** True when the server says it has nothing to list, and nothing that comes

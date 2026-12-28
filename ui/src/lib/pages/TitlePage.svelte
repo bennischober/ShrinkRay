@@ -364,10 +364,9 @@
       // file was eligible
       entries.push({ type: 'decision', id: 'decision', at: null, skippedReason: null })
     }
-    // TODO(server): the Scanned entry renders from scanned_at and
-    // missing_since — "first seen" has no schema column yet and is not
-    // invented here. When a first_seen column lands, this entry shows it
-    // beside the last-scan and missing dates.
+    // The `files.first_seen` column exists and the server sends it on
+    // `/api/movie` and the library rows (issue #945); the new film page shows
+    // it. This old title page stays frozen (#624) and does not render it here.
     // the Scanned entry renders whenever the file carries a scan or a
     // missing date (issue #753 round 1, finding 4): a present file shows
     // its last scan; the missing date rides beside it when set

@@ -402,6 +402,61 @@ describe('the page of one film', () => {
     expect(main()).toContain('still being copied. Its turn comes once the copy is complete.')
   })
 
+  it('does not call a film moved or removed while the watcher is held back', async () => {
+    const first_seen = '2026-12-26 09:12:00'
+    let paused = false
+    vi.mocked(api.snapshot).mockImplementation(
+      async () =>
+        ({
+          status: {
+            in_container: true,
+            roots: ['/media'],
+            first_scan_done: true,
+            watcher: 'running',
+            copying: paused ? [] : [{ path, first_seen }],
+            paused_by: paused ? 'operator' : null,
+            paused_since: paused ? '2026-12-26 11:55:00' : null,
+          },
+          jobs: [],
+          library: [],
+          failures: { ids: [], newest: [] },
+        }) as never,
+    )
+    retained = []
+    await open()
+    expect(headings()).toContain('Still being copied')
+    paused = true
+    await vi.advanceTimersByTimeAsync(3000)
+    flushSync()
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not listed')
+    expect(main()).toContain('ShrinkRay is paused. It lists the film again when you resume.')
+    expect(main()).not.toContain('moved, renamed or removed')
+    expect(document.title).toBe('Film not listed · ShrinkRay')
+  })
+
+  it('shows a catalogued film being copied again as still being copied, not made smaller', async () => {
+    film = row({ first_seen: '2026-12-20 09:00:00' })
+    detail = { ...detail, file: { ...detail.file, ...film, first_seen: '2026-12-20 09:00:00' }, history: [record()] }
+    vi.mocked(api.snapshot).mockImplementation(
+      async () =>
+        ({
+          status: {
+            in_container: true,
+            roots: ['/media'],
+            first_scan_done: true,
+            copying: [{ path, first_seen: '2026-12-26 09:12:00' }],
+          },
+          jobs,
+          library: [film],
+          failures: { ids: [], newest: [] },
+        }) as never,
+    )
+    await open()
+    expect(headings()[0]).toBe('Still being copied')
+    expect(headings()).not.toContain('Quality: 96.1 out of 100')
+    expect(document.querySelector('.bars')).toBeNull()
+  })
+
   it('keeps an unknown first sighting unknown when a catalogued film is copied again', async () => {
     film = row({ encode: null, first_seen: null })
     detail = { ...detail, file: { ...detail.file, ...film, first_seen: null }, history: [] }

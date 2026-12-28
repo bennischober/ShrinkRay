@@ -423,16 +423,20 @@ export interface RunPosition {
 }
 
 /** A file the watcher is waiting for because it is still being copied
- * (issue #945): it has no library row yet, or its row is still stat-only. */
+ * (issue #945): it has no library row yet, a stat-only row from a scan that
+ * caught it unfinished, or a full row whose file is being replaced. The
+ * copying stamp dates this copy; a library row's `first_seen` of `null` stays
+ * unknown and is not filled from it. */
 export interface CopyingFile {
   path: string
-  /** when the watcher first saw it, in UTC */
+  /** when the watcher first saw this copy, in UTC */
   first_seen: string
 }
 
 export interface Status {
   /** files the watcher is waiting for because they are still being copied
-   * (issue #945); empty when none. As of the watcher's last pass. */
+   * (issue #945); empty when none. As of the watcher's last look: a path leaves
+   * as soon as its library row is written. */
   copying?: CopyingFile[]
   /** null while no plan or encode job has a file at work: nothing runs, the
    * folder is scanned, or the job is still listing its files */

@@ -81,6 +81,16 @@ describe('the Films list', () => {
     expect(findFilms(index, 'media', 'all', null).counts.all).toBe(0)
   })
 
+  it('puts a catalogued film whose file is copied again under Waiting', () => {
+    const film = movie('Rewritten', {
+      encode: encode('applied', '2026-12-19 10:00:00'),
+      first_seen: '2026-12-20 09:00:00',
+    })
+    const copying = new Map([[film.path, { path: film.path, first_seen: '2026-12-21 10:04:00' }]])
+    const found = findFilms(filmIndex([film], new Map(), copying), '', 'all', null)
+    expect(found.counts).toMatchObject({ all: 1, smaller: 0, waiting: 1 })
+  })
+
   it('keeps two paths that differ only in letter case apart (issue #873)', () => {
     const twins = [movie('x', { path: '/m/Show/x.mkv' }), movie('x', { path: '/m/show/x.mkv' })]
     const found = findFilms(filmIndex(twins, new Map([['/m/Show/x.mkv', failure('/m/Show/x.mkv')]])), '', 'all', null)
@@ -158,6 +168,11 @@ describe('the status line', () => {
       'Seen today at 09:12, waiting to be tested',
     )
     expect(line(movie('c', { first_seen: localStamp(9, 12) }))).toBe('Waiting to be tested')
+    // a film copied again is dated by this copy, not its older first sighting
+    const again = movie('d', { first_seen: '2026-12-20 09:00:00', encode: encode('applied', '2026-12-19 10:00:00') })
+    expect(
+      statusLine(again, { ...context, copying: { path: again.path, first_seen: localStamp(10, 4) } }),
+    ).toBe('Seen today at 10:04, still being copied. Its turn comes once the copy is complete.')
   })
 
   it('shows a still-copied film before an open failure that did not empty its place', () => {

@@ -15,8 +15,12 @@ export interface Verdict {
 }
 
 /** What was decided about a film: its last encode record, or the current plan
- * where that says more about the file (the specification's "Films"). */
-export function verdict(movie: Movie): Verdict {
+ * where that says more about the file (the specification's "Films"). While the
+ * watcher is waiting for the film's file to finish being copied, the film is
+ * waiting: an earlier result belongs to the file that is being replaced
+ * (issue #945). */
+export function verdict(movie: Movie, copying?: CopyingFile | null): Verdict {
+  if (copying) return { result: 'waiting' }
   const { encode, plan } = movie
   if (encode?.outcome === 'discarded') return { result: 'waiting' }
   if (plan && !plan.stale && !recordStands(movie, plan))
@@ -30,8 +34,8 @@ export function verdict(movie: Movie): Verdict {
 }
 
 /** A film made smaller or left alone. */
-export function finished(movie: Movie): boolean {
-  return verdict(movie).result !== 'waiting'
+export function finished(movie: Movie, copying?: CopyingFile | null): boolean {
+  return verdict(movie, copying).result !== 'waiting'
 }
 
 /** Why a film was left alone: the line of the lists and the sentence its page
@@ -123,12 +127,17 @@ export function seenPrefix(firstSeen: string | null | undefined, now: number): s
   return `Seen ${when} at ${time}, `
 }
 
+/** When the copy at this film's path was first seen (issue #945): the copying
+ * stamp speaks for the copy in progress, not an older film's first sighting. A
+ * library row's explicit null is unknown and is not filled from it; null means
+ * no date. */
+export function copyingSeen(movie: Movie, copying: CopyingFile): string | null {
+  return movie.first_seen === null ? null : copying.first_seen
+}
+
 /** The line of a film the watcher is waiting for to finish copying. */
 function copyingLine(movie: Movie, copying: CopyingFile, now: number): string {
-  // a library row's explicit null is an unknown first sighting, not a gap to
-  // fill from the copy's own stamp (issue #945)
-  const firstSeen = movie.first_seen === undefined ? copying.first_seen : movie.first_seen
-  const seen = seenPrefix(firstSeen, now)
+  const seen = seenPrefix(copyingSeen(movie, copying), now)
   const tail = 'still being copied. Its turn comes once the copy is complete.'
   return seen ? `${seen}${tail}` : `Still being copied. Its turn comes once the copy is complete.`
 }

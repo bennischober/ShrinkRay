@@ -2,7 +2,7 @@
  * takes, how far it is, what comes next and what finished last. */
 import type { CopyingFile, Job, Movie, RetainedFile } from '../lib/api'
 import { fileName } from './names'
-import { finished, verdict } from './status'
+import { copyingSeen, finished, verdict } from './status'
 import { serverTime } from './words'
 
 /** A file the watcher is waiting on while it is copied, shown as a film before
@@ -33,22 +33,25 @@ export interface Arrival {
 
 /** The newest arrivals that have not finished yet, up to `limit`, newest
  * first: still being copied, or waiting to be tested (issue #945). A film
- * whose first sighting is unknown cannot be ranked and is left out. */
+ * whose first sighting is unknown cannot be ranked and is left out, and a film
+ * already shown in "Up next" is left out through `exclude`. */
 export function newestArrivals(
   films: readonly Movie[],
   copying: ReadonlyMap<string, CopyingFile>,
   errors: ReadonlySet<string>,
   atWork: string | null,
   limit = 3,
+  exclude: ReadonlySet<string> = new Set(),
 ): Arrival[] {
   const found: (Arrival & { at: number })[] = []
   for (const movie of films) {
     if (errors.has(movie.path) || movie.missing || movie.path === atWork) continue
+    if (exclude.has(movie.path)) continue
     const copy = copying.get(movie.path) ?? null
     if (!copy && verdict(movie).result !== 'waiting') continue
     // a library row's explicit null is an unknown first sighting, not a gap to
-    // fill from the copy's own stamp (issue #945)
-    const firstSeen = movie.first_seen === undefined ? copy?.first_seen : movie.first_seen
+    // fill from the copy's own stamp; a copy in progress uses its own sighting (issue #945)
+    const firstSeen = copy ? copyingSeen(movie, copy) : movie.first_seen
     const at = serverTime(firstSeen)
     if (at === null) continue
     found.push({ movie, copying: copy, at })
@@ -57,9 +60,19 @@ export function newestArrivals(
   return found.slice(0, limit).map(({ movie, copying }) => ({ movie, copying }))
 }
 
-/** Films that are done: every one that is not under "Waiting". */
-export function waitingFilms(library: Movie[], errors: ReadonlySet<string>, atWork: string | null): Movie[] {
-  return library.filter((m) => !errors.has(m.path) && (m.path === atWork || !finished(m)))
+/** Films that are waiting: every one that is not done, including a film whose
+ * file the watcher is still copying. */
+export function waitingFilms(
+  library: Movie[],
+  errors: ReadonlySet<string>,
+  atWork: string | null,
+  copying: ReadonlyMap<string, CopyingFile> = new Map(),
+): Movie[] {
+  return library.filter(
+    (m) =>
+      !errors.has(m.path) &&
+      (m.path === atWork || !finished(m, copying.get(m.path) ?? null)),
+  )
 }
 
 export interface SpaceStory {
@@ -73,10 +86,18 @@ export interface SpaceStory {
   originals: number | null
 }
 
-/** The films made smaller and still there. Null when there are none. */
-export function spaceStory(library: Movie[], originals: RetainedFile[] | null): SpaceStory | null {
+/** The films made smaller and still there. Null when there are none. A film
+ * whose file is being copied again is not counted until its copy is done. */
+export function spaceStory(
+  library: Movie[],
+  originals: RetainedFile[] | null,
+  copying: ReadonlyMap<string, CopyingFile> = new Map(),
+): SpaceStory | null {
   const smaller = library.filter(
-    (m) => verdict(m).result === 'smaller' && !m.encode!.output_elsewhere && !m.missing,
+    (m) =>
+      verdict(m, copying.get(m.path) ?? null).result === 'smaller' &&
+      !m.encode!.output_elsewhere &&
+      !m.missing,
   )
   if (smaller.length === 0) return null
   const after = smaller.reduce((sum, m) => sum + (m.size ?? 0), 0)
@@ -108,9 +129,24 @@ export function upNext(jobs: Job[], waiting: Movie[], atWork: string | null): Mo
   return [...next]
 }
 
-/** The films made smaller or left alone, the newest first. */
-export function finishedLast(library: Movie[], errors: ReadonlySet<string>, atWork: string | null): Movie[] {
+/** The films made smaller or left alone, the newest first. A film whose file
+ * is being copied again is waiting, not finished. */
+export function finishedLast(
+  library: Movie[],
+  errors: ReadonlySet<string>,
+  atWork: string | null,
+  copying: ReadonlyMap<string, CopyingFile> = new Map(),
+): Movie[] {
   return library
-    .filter((m) => finished(m) && !errors.has(m.path) && m.path !== atWork)
-    .sort((a, b) => (serverTime(verdict(b).at) ?? 0) - (serverTime(verdict(a).at) ?? 0))
+    .filter(
+      (m) =>
+        finished(m, copying.get(m.path) ?? null) &&
+        !errors.has(m.path) &&
+        m.path !== atWork,
+    )
+    .sort(
+      (a, b) =>
+        (serverTime(verdict(b, copying.get(b.path) ?? null).at) ?? 0) -
+        (serverTime(verdict(a, copying.get(a.path) ?? null).at) ?? 0),
+    )
 }

@@ -825,6 +825,11 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
 def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     """Inserts or updates a movie record and returns the file id.
 
+    `first_seen` is written on insert; an update keeps the stored value, or
+    takes an earlier one when both are known (a scan-written row and the
+    watcher's earlier sighting), and never fills a stored NULL (unknown, issue
+    #945).
+
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
@@ -859,6 +864,11 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             audio_languages = excluded.audio_languages,
             missing_scans = 0,
             missing_since = NULL,
+            first_seen = CASE
+                WHEN first_seen IS NULL OR excluded.first_seen IS NULL THEN first_seen
+                WHEN excluded.first_seen < first_seen THEN excluded.first_seen
+                ELSE first_seen
+            END,
             scanned_at = datetime('now')
         """,
         (

@@ -56,9 +56,10 @@
   const filmFound = $derived(
     route.page !== 'film' || data.library === null ? null : data.films.has(route.path),
   )
-  // the first page, the key's page and "Film not found" bring a new heading
-  // without a navigation
+  // the first page, the key's page and "Film not found" / "Film not listed"
+  // bring a new heading without a navigation
   const missing = $derived(filmFound === false)
+  const notListed = $derived(missing && data.notListed !== null)
   $effect(() => {
     void data.locked
     void missing
@@ -67,7 +68,12 @@
 
   const title = $derived.by(() => {
     if (data.locked) return 'Access key'
-    if (route.page === 'film') return filmFound === false ? 'Film not found' : fileName(route.path)
+    if (route.page === 'film')
+      return filmFound === false
+        ? notListed
+          ? 'Film not listed'
+          : 'Film not found'
+        : fileName(route.path)
     return PAGES.find((p) => p.page === route.page)?.label ?? 'Page not found'
   })
   $effect(() => {

@@ -202,6 +202,9 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
             record.first_seen = COPYING.get(str(record.path))
             db.upsert_file(connection, record)
             connection.commit()
+            # the row exists now: the file is no longer waiting for its copy,
+            # even while the rest of this pass runs (issue #945)
+            _drop_copying(str(record.path))
         finally:
             connection.close()
     except (OSError, sqlite3.Error) as e:
@@ -1018,9 +1021,25 @@ FIRST_SCAN_DONE = False
 # the files the watcher is waiting for because they are still being copied
 # (issue #945): resolved path (the path a library row gets) -> when the watcher
 # first saw it, UTC. Kept in memory because an unsettled file has no library
-# row yet; replaced as a whole every pass, cleared while the watcher is held
-# back or stops.
+# row yet; replaced as a whole every pass and when a file gets its row, cleared
+# while the watcher is held back or stops.
 COPYING: dict[str, str] = {}
+
+
+def _drop_copying(path: str) -> None:
+    """Removes one path from the published copying list as soon as its row exists.
+
+    The whole dict is replaced, never mutated, so a request reads a complete
+    list; called as soon as a file's row is committed, so a reader does not see
+    the row and the copying entry together while the rest of the pass runs
+    (issue #945).
+
+    Args:
+        path (str): The resolved path whose row was just recorded.
+    """
+    global COPYING
+    if path in COPYING:
+        COPYING = {key: stamp for key, stamp in COPYING.items() if key != path}
 
 
 def _now_stamp() -> str:

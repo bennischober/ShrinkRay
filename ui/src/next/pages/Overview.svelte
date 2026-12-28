@@ -106,22 +106,38 @@
    * without a row (issue #945), so the Overview and the Films page count alike */
   const shown = $derived(data.displayFilms)
   const films = $derived(new Map<string, Movie>(library.map((m) => [m.path, m])))
-  const waiting = $derived(waitingFilms(shown, data.errorPaths, atWork))
+  const waiting = $derived(waitingFilms(shown, data.errorPaths, atWork, data.copyingOf))
   const done = $derived(shown.length - waiting.length)
   const story = $derived(
-    reporting && !status?.output_folder ? spaceStory(library, originals.list) : null,
+    reporting && !status?.output_folder
+      ? spaceStory(library, originals.list, data.copyingOf)
+      : null,
   )
   const smaller = $derived(
-    shown.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'smaller').length,
+    shown.filter(
+      (m) =>
+        !data.errorPaths.has(m.path) &&
+        m.path !== atWork &&
+        verdict(m, data.copyingOf.get(m.path) ?? null).result === 'smaller',
+    ).length,
   )
   const alone = $derived(
-    shown.filter((m) => !data.errorPaths.has(m.path) && m.path !== atWork && verdict(m).result === 'left').length,
-  )
-  const newest = $derived(
-    newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork),
+    shown.filter(
+      (m) =>
+        !data.errorPaths.has(m.path) &&
+        m.path !== atWork &&
+        verdict(m, data.copyingOf.get(m.path) ?? null).result === 'left',
+    ).length,
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
-  const last = $derived(finishedLast(library, data.errorPaths, atWork).slice(0, 3))
+  /** a film already shown in "Up next" is not repeated in "New in your folder" */
+  const upNextPaths = $derived(new Set(next.map((m) => m.path)))
+  const newest = $derived(
+    newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork, 3, upNextPaths),
+  )
+  const last = $derived(
+    finishedLast(library, data.errorPaths, atWork, data.copyingOf).slice(0, 3),
+  )
   /** ticks, for "a few seconds ago", the time left and "today" */
   let now = $state(Date.now())
   $effect(() => {

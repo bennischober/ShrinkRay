@@ -137,6 +137,50 @@ class FirstSeenCase(unittest.TestCase):
         for where, body in self.routes(path).items():
             self.assertIsNone(body["first_seen"], where)
 
+    def test_an_earlier_sighting_wins_over_a_later_row_and_unknown_stays_unknown(self) -> None:
+        path = self._movie("scanned.mkv")
+        self.state.connection.execute(
+            "UPDATE files SET first_seen = '2026-12-27 10:10:00' WHERE path = ?", (str(path),)
+        )
+        self.state.connection.commit()
+        earlier = db.MovieRecord(
+            path=path,
+            mtime=path.stat().st_mtime,
+            size=16,
+            name=path.stem,
+            category="media",
+            first_seen="2026-12-27 10:04:00",
+        )
+        # a row a scan wrote while the copy was running keeps the watcher's earlier sighting
+        db.upsert_file(self.state.connection, earlier)
+        self.assertEqual(
+            db.get_file_by_path(self.state.connection, path)["first_seen"],
+            "2026-12-27 10:04:00",
+        )
+        # a later stamp never moves it
+        db.upsert_file(
+            self.state.connection,
+            db.MovieRecord(
+                path=path,
+                mtime=path.stat().st_mtime,
+                size=16,
+                name=path.stem,
+                category="media",
+                first_seen="2026-12-27 10:20:00",
+            ),
+        )
+        self.assertEqual(
+            db.get_file_by_path(self.state.connection, path)["first_seen"],
+            "2026-12-27 10:04:00",
+        )
+        # a pre-migration NULL stays unknown, never filled from a stamp
+        self.state.connection.execute(
+            "UPDATE files SET first_seen = NULL WHERE path = ?", (str(path),)
+        )
+        self.state.connection.commit()
+        db.upsert_file(self.state.connection, earlier)
+        self.assertIsNone(db.get_file_by_path(self.state.connection, path)["first_seen"])
+
     def test_migration_adds_first_seen_as_unknown_for_existing_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "old.db"
@@ -277,6 +321,48 @@ class CopyingCase(unittest.TestCase):
             )
 
         self.assertEqual(seen[0][0][0]["first_seen"], "2026-12-27 10:04:00")
+        row = db.get_file_by_path(self.state.connection, young.resolve())
+        self.assertIsNotNone(row)
+        self.assertEqual(row["first_seen"], "2026-12-27 10:04:00")
+
+    def test_a_settled_file_leaves_the_copying_list_before_it_is_queued(self) -> None:
+        young = self.media / "queued.mkv"
+        young.write_bytes(b"x" * 16)
+        stop = threading.Event()
+        at_submit: list[dict[str, str]] = []
+        seen: list[Any] = []
+        verdicts = [
+            Stability(young_for=30.0, incomplete=None),
+            Stability(young_for=0.0, incomplete=None),
+        ]
+
+        def submit(movie: Path) -> bool:
+            at_submit.append(dict(watch_mod.COPYING))
+            return False
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses())
+            if len(seen) == 2:
+                stop.set()
+
+        with (
+            mock.patch.object(watch_mod, "check_stability", side_effect=verdicts),
+            mock.patch.object(watch_mod, "decide", return_value="encode"),
+            mock.patch.object(watch_mod, "process_movie", side_effect=scan_data),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_now_stamp", side_effect=["2026-12-27 10:04:00"]),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.out,
+                db_file=self.state.db_file,
+                stop_event=stop,
+                submit=submit,
+            )
+
+        self.assertEqual(seen[0][0][0]["first_seen"], "2026-12-27 10:04:00")
+        # by the time the row is queued, the file is no longer in status.copying
+        self.assertEqual(at_submit, [{}])
         row = db.get_file_by_path(self.state.connection, young.resolve())
         self.assertIsNotNone(row)
         self.assertEqual(row["first_seen"], "2026-12-27 10:04:00")

@@ -109,7 +109,7 @@
   const container = $derived(data.status?.in_container === true)
   const original = $derived(originals.list?.find((row) => row.source_path === path))
   const applied = $derived(appliedRecord(detail))
-  const result = $derived(movie ? verdict(movie) : null)
+  const result = $derived(movie ? verdict(movie, copying) : null)
   const elsewhere = $derived(
     movie?.encode?.outcome === 'applied' && movie.encode.output_elsewhere ? movie.encode : null,
   )
@@ -311,8 +311,13 @@
 
 <a class="back" href="#/next/films" onclick={back}>All films</a>
 {#if data.library !== null && !movie}
-  <h1 tabindex="-1">Film not found</h1>
-  <p class="note">There is no film at this address. It may have been moved, renamed or removed.</p>
+  {#if data.notListed}
+    <h1 tabindex="-1">Film not listed</h1>
+    <p class="note">{data.notListed}</p>
+  {:else}
+    <h1 tabindex="-1">Film not found</h1>
+    <p class="note">There is no film at this address. It may have been moved, renamed or removed.</p>
+  {/if}
 {:else}
   <div>
     <h1 tabindex="-1"><Bidi text={parts.head} /></h1>
