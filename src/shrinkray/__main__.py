@@ -624,16 +624,16 @@ def _swap_into_place(
     gb = (outcome.size_before or 0) / (1024**3)
     if connection is not None:
         console.print(
-            f"[green]Replaced '{escape(source.name)}': the original is retained at "
-            f"'{escape(retained.name)}' ({gb:.2f} GB); delete it "
+            f"[green]Replaced '{escape(db.escaped_text(source.name))}': the original is retained at "
+            f"'{escape(db.escaped_text(retained.name))}' ({gb:.2f} GB); delete it "
             f"when you are satisfied (see `shrinkray retained list`).[/green]",
             emoji=False,
             soft_wrap=True,
         )
     else:
         console.print(
-            f"[green]Replaced '{escape(source.name)}': the original is retained at "
-            f"'{escape(retained.name)}' ({gb:.2f} GB); delete it "
+            f"[green]Replaced '{escape(db.escaped_text(source.name))}': the original is retained at "
+            f"'{escape(db.escaped_text(retained.name))}' ({gb:.2f} GB); delete it "
             f"when you are satisfied. This run used no database, so the swap is "
             f"not in `retained list`.[/green]",
             emoji=False,
@@ -1391,8 +1391,9 @@ def plan(
                 stability = check_stability(movie)
             except OSError as e:
                 name = db.escaped_text(movie.name)
-                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
-                error_rows.append((name, str(e)))
+                reason = db.escaped_text(str(e))
+                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(reason))
+                error_rows.append((name, reason))
                 errors += 1
                 continue
             if not stability.settled:
@@ -1438,8 +1439,9 @@ def plan(
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 name = db.escaped_text(movie.name)
-                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
-                error_rows.append((name, str(e)))
+                reason = db.escaped_text(str(e))
+                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(reason))
+                error_rows.append((name, reason))
                 errors += 1
                 continue
             # quicksave: persist the decision (CRF or skip verdict) so a
@@ -1453,8 +1455,9 @@ def plan(
                     record_plan(connection, movie, result, config)
                 except (RuntimeError, FileNotFoundError) as e:
                     name = db.escaped_text(movie.name)
-                    table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
-                    error_rows.append((name, str(e)))
+                    reason = db.escaped_text(str(e))
+                    table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(reason))
+                    error_rows.append((name, reason))
                     errors += 1
                     continue
             plans.append(result)

@@ -309,6 +309,13 @@ class TestTheRecord(FailuresCase):
         db.record_failure(self.connection, self.movie, "cannot search 'out\udcff'")
         self.assertEqual(self._open(), [("A/S01E01.mkv", "cannot search 'out\\udcff'")])
 
+    def test_a_multi_line_error_keeps_its_line_breaks(self) -> None:
+        """The dashboard splits ffmpeg/HandBrake errors on line breaks to keep
+        the diagnosis line, so storing one keeps its prose."""
+        error = "HandBrakeCLI failed (exit 1):\n[11:59:15] banner\nMuxing: invalid track\n"
+        db.record_failure(self.connection, self.movie, error)
+        self.assertEqual(self._open(), [("A/S01E01.mkv", error)])
+
     @long_missing
     def test_a_scan_asks_the_disk_before_it_writes(self) -> None:
         """Its answer can take long, and another process must be able to write

@@ -727,7 +727,9 @@ def scan_movies(
 
     If a database connection is given, unchanged files (mtime + size) are
     taken from the cache instead of being probed again, and all results are
-    written back to the database.
+    written back to the database. A file whose path is not valid UTF-8 is not
+    probed or recorded: its escaped message is returned in the error list and
+    the file stays in the returned movie list, so the entry points report it.
 
     Args:
         root (Path): Root directory to search in.

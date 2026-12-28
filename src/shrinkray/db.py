@@ -1299,8 +1299,9 @@ def _storable(path: str) -> str | None:
     return path
 
 
-# what a run reports for a file whose path sqlite cannot hold; the console
-# cannot write the odd bytes either, so such a file is left alone everywhere
+# what a run with a database reports for a file whose path sqlite cannot hold;
+# the odd bytes are escaped when the path is shown, and a one-shot run without
+# a database handles the file like any other
 UNSTORABLE_REASON = (
     "the path is not valid UTF-8, so ShrinkRay cannot handle it; "
     "rename the file or folder to a valid UTF-8 name and run again"
@@ -1431,8 +1432,10 @@ def record_failure(
             "?, ?, ?)",
             (
                 resolved,
-                # it can name another file, whose name is not valid UTF-8
-                escaped_text(error),
+                # it can name another file, whose name is not valid UTF-8;
+                # keep the prose (line breaks, tabs) for the dashboard, only
+                # backslash-replacing what UTF-8 cannot encode
+                error.encode("utf-8", "backslashreplace").decode("utf-8"),
                 encode_failed,
                 resolved,
                 path_empty,
