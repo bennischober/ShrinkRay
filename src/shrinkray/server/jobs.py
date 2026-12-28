@@ -591,10 +591,10 @@ class JobQueue:
         """Records one per-file stage row a running folder job executes.
 
         The folder job stays the runner (issue #602): the decision, the CRF
-        search and the encode of one file are rows of their own so the Jobs
-        page can follow each stage, but the worker already holds the folder
-        job - the row is written RUNNING directly instead of being queued
-        and picked up a second time.
+        search and the encode of one file are rows of their own so the film
+        page's history can follow each stage, but the worker already holds
+        the folder job - the row is written RUNNING directly instead of being
+        queued and picked up a second time.
 
         Args:
             kind (JobKind): The stage's kind (decision, crf-search, encode).
