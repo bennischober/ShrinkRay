@@ -136,6 +136,12 @@ export class DashboardData {
   copying = $derived(this.status?.copying ?? [])
   copyingOf = $derived(new Map(this.copying.map((file) => [file.path, file])))
 
+  /** The watcher look at which each copying film was last listed: path -> the
+   * `status.watcher_looked_at` of that status (issue #945). A film that left
+   * `copying` while the watcher has not finished another look keeps its "not
+   * listed" note instead of reading "moved, renamed or removed". */
+  private copiedAtLook = $state.raw<Map<string, string>>(new Map())
+
   /** The catalogued films by path, as the server's library has them. */
   libraryFilms = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
 
@@ -180,14 +186,26 @@ export class DashboardData {
     })
   })
 
-  /** Why a film named by the address but absent from the list is not listed
-   * yet: no contact, or the watcher is not looking; null while it looks
-   * normally, so the film may have been moved, renamed or removed (issue #945). */
-  notListed = $derived(
-    this.stateLine !== ''
-      ? 'The film shows once there is contact with the server.'
-      : watcherHold(this.status, this.state.kind),
+  /** What a film's page says while the data is not current: there is no
+   * contact, or the server answered with an error (issue #945). */
+  unansweredFilm = $derived(
+    this.trouble === 'answer'
+      ? 'The film shows once the server answers again.'
+      : 'The film shows once there is contact with the server.',
   )
+
+  /** Why the film at `path`, named by the address but absent from the list, is
+   * not listed yet: no contact, the watcher is not looking, or its last look is
+   * still owed; null while it looks normally, so the film may have been moved,
+   * renamed or removed (issue #945). */
+  notListedFor(path: string): string | null {
+    if (this.trouble !== null) return this.unansweredFilm
+    const hold = watcherHold(this.status, this.state.kind)
+    if (hold !== null) return hold
+    if (this.copiedAtLook.has(path))
+      return 'ShrinkRay is looking through your folder again. It lists the film when it has finished.'
+    return null
+  }
 
   /** True when the server says it has nothing to list, and nothing that comes
    * first in the specification's order of states says otherwise. */
@@ -256,6 +274,20 @@ export class DashboardData {
     void this.loadConfig()
   }
 
+  /** Remembers the copying films of this status against its watcher look. */
+  private rememberCopying(status: Status): void {
+    const looked = status.watcher_looked_at ?? null
+    const listing = new Set((status.copying ?? []).map((file) => file.path))
+    const known = new Set((this.library ?? []).map((movie) => movie.path))
+    const next = new Map<string, string>()
+    for (const [path, stamp] of this.copiedAtLook) {
+      if (listing.has(path) || known.has(path)) continue
+      if (stamp === looked) next.set(path, stamp)
+    }
+    if (looked !== null) for (const path of listing) next.set(path, looked)
+    this.copiedAtLook = next
+  }
+
   /** A setting that cannot be read is left out of the sentences that name it;
    * the Settings page says that it could not be loaded. */
   private async loadConfig(): Promise<void> {
@@ -294,6 +326,7 @@ export class DashboardData {
       this.failure = null
       this.keyUnanswered = ''
       this.now = this.lastOkAt = Date.now()
+      this.rememberCopying(snap.status)
     } catch (error) {
       // the status alone: a parse error's text can hold "401" (a position)
       const status = /^API (\d+)/.exec((error as Error).message)?.[1] ?? null

@@ -26,7 +26,7 @@ export function copyingMovie(file: CopyingFile): Movie {
   }
 }
 
-export interface Arrival {
+interface Arrival {
   movie: Movie
   copying: CopyingFile | null
 }
@@ -40,8 +40,8 @@ export function newestArrivals(
   copying: ReadonlyMap<string, CopyingFile>,
   errors: ReadonlySet<string>,
   atWork: string | null,
-  limit = 3,
-  exclude: ReadonlySet<string> = new Set(),
+  limit: number,
+  exclude: ReadonlySet<string>,
 ): Arrival[] {
   const found: (Arrival & { at: number })[] = []
   for (const movie of films) {

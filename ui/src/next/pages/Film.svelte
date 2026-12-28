@@ -29,6 +29,7 @@
 
   const current = $derived(data.stateLine === '')
   const movie = $derived(data.films.get(path))
+  const notListed = $derived(data.notListedFor(path))
   const inLibrary = $derived(data.libraryFilms.has(path))
   const copying = $derived(data.copyingOf.get(path))
   const parts = $derived(splitName(fileName(path)))
@@ -311,9 +312,9 @@
 
 <a class="back" href="#/next/films" onclick={back}>All films</a>
 {#if data.library !== null && !movie}
-  {#if data.notListed}
+  {#if notListed}
     <h1 tabindex="-1">Film not listed</h1>
-    <p class="note">{data.notListed}</p>
+    <p class="note">{notListed}</p>
   {:else}
     <h1 tabindex="-1">Film not found</h1>
     <p class="note">There is no film at this address. It may have been moved, renamed or removed.</p>
@@ -326,7 +327,7 @@
   {#if !movie}
     <p class="note">Waiting for the server.</p>
   {:else if !current}
-    <p class="note">The film shows once there is contact with the server.</p>
+    <p class="note">{data.unansweredFilm}</p>
   {:else}
     {#if box}
       <section class="box">

@@ -59,7 +59,9 @@
   // the first page, the key's page and "Film not found" / "Film not listed"
   // bring a new heading without a navigation
   const missing = $derived(filmFound === false)
-  const notListed = $derived(missing && data.notListed !== null)
+  const notListed = $derived(
+    missing && route.page === 'film' && data.notListedFor(route.path) !== null,
+  )
   $effect(() => {
     void data.locked
     void missing

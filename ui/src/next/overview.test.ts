@@ -164,11 +164,23 @@ describe('the Overview', () => {
           plan: null,
         },
       ]
-      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library.length - 1 }
+      // a folder run's walk lists the still-copied file, so run.total already includes it
+      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library.length }
       snapshot.status.copying = [{ path, first_seen }]
     })
     expect(heading()).toBe('Testing film 1 of 54')
     expect(main()).toContain('ShrinkRay found 54 films')
+  })
+
+  it('counts a queued film copied again once in the first-day numbers', async () => {
+    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
+    await open('overview-first-day', (snapshot) => {
+      // the watcher's run counts every queued film, including the one copied again
+      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library!.length }
+      snapshot.status.copying = [{ path: snapshot.library![0].path, first_seen }]
+    })
+    expect(heading()).toBe('Testing film 1 of 53')
+    expect(main()).toContain('ShrinkRay found 53 films')
   })
 
   it('counts a stat-only library row named as still being copied once and says Being copied', async () => {
@@ -331,7 +343,8 @@ describe('the Overview', () => {
 
   it('has the first day without any result', async () => {
     await open('overview-first-day')
-    expect(heading()).toMatch(/^Testing film 1 of \d+$/)
+    // the run's own total (18) never falls below the 53 films the found line names
+    expect(heading()).toBe('Testing film 1 of 53')
     expect(sections()).toEqual(['No results yet'])
     expect(main()).toMatch(/ShrinkRay found 53 films, .+ in all\. It takes them one at a time\./)
     expect(main()).toContain('Testing the first film')

@@ -159,6 +159,7 @@ export const OVERVIEW: Record<string, () => Fixture> = {
   'overview-copying': () =>
     status(done(base()), {
       copying: [{ path: '/media/Filme/Being Copied (2026).mkv', first_seen: minutesAgo(4) }],
+      watcher_looked_at: minutesAgo(1),
     }),
   'overview-done': () => done(base()),
   'overview-idle-errors': () => oneMissing(done(base())),

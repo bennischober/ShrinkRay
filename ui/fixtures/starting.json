@@ -3,6 +3,7 @@
     "copying": [],
     "run": null,
     "first_scan_done": false,
+    "watcher_looked_at": null,
     "watcher": "stopped",
     "watcher_error": null,
     "worker": "stopped",

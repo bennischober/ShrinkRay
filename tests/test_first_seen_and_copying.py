@@ -6,6 +6,7 @@ files it is waiting for because they are still being copied (`status.copying`)
 in memory; a watcher that stops waits for nothing.
 """
 
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -180,6 +181,63 @@ class FirstSeenCase(unittest.TestCase):
         self.state.connection.commit()
         db.upsert_file(self.state.connection, earlier)
         self.assertIsNone(db.get_file_by_path(self.state.connection, path)["first_seen"])
+
+    def test_an_update_with_no_sighting_does_not_move_a_stored_future_stamp(self) -> None:
+        path = self._movie("future.mkv")
+        self.state.connection.execute(
+            "UPDATE files SET first_seen = '2099-01-01 00:00:00' WHERE path = ?", (str(path),)
+        )
+        self.state.connection.commit()
+        db.upsert_file(
+            self.state.connection,
+            db.MovieRecord(
+                path=path,
+                mtime=path.stat().st_mtime,
+                size=16,
+                name=path.stem,
+                category="media",
+            ),
+        )
+        self.assertEqual(
+            db.get_file_by_path(self.state.connection, path)["first_seen"],
+            "2099-01-01 00:00:00",
+        )
+
+    def test_a_lowered_first_sighting_moves_both_library_etags(self) -> None:
+        path = self._movie("lowered.mkv")
+        self.state.connection.execute(
+            "UPDATE files SET first_seen = '2026-12-28 10:10:00' WHERE path = ?", (str(path),)
+        )
+        self.state.connection.commit()
+        snapshot = self.client.get("/api/snapshot")
+        snapshot_etag = snapshot.json()["library_etag"]
+        library = self.client.get("/api/library")
+        library_etag = library.headers["etag"]
+
+        # same mtime and size; only the sighting is corrected to the earlier one
+        db.upsert_file(
+            self.state.connection,
+            db.MovieRecord(
+                path=path,
+                mtime=path.stat().st_mtime,
+                size=16,
+                name=path.stem,
+                category="media",
+                first_seen="2026-12-28 10:04:00",
+            ),
+        )
+        moved = self.client.get("/api/snapshot", headers={"If-None-Match": snapshot_etag}).json()
+        self.assertIsNotNone(moved["library"], "the snapshot ETag must move on a first_seen update")
+        self.assertEqual(
+            next(row for row in moved["library"] if row["path"] == str(path))["first_seen"],
+            "2026-12-28 10:04:00",
+        )
+        relisted = self.client.get("/api/library", headers={"If-None-Match": library_etag})
+        self.assertEqual(relisted.status_code, 200)
+        self.assertEqual(
+            next(row for row in relisted.json() if row["path"] == str(path))["first_seen"],
+            "2026-12-28 10:04:00",
+        )
 
     def test_migration_adds_first_seen_as_unknown_for_existing_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,6 +464,103 @@ class CopyingCase(unittest.TestCase):
         row = db.get_file_by_path(self.state.connection, target.resolve())
         self.assertIsNotNone(row)
         self.assertEqual(row["first_seen"], "2026-12-27 10:04:00")
+
+    def test_a_settled_file_leaves_the_copying_list_even_when_its_row_write_fails(self) -> None:
+        young = self.media / "failing.mkv"
+        young.write_bytes(b"x" * 16)
+        stop = threading.Event()
+        at_submit: list[dict[str, str]] = []
+        verdicts = [
+            Stability(young_for=30.0, incomplete=None),
+            Stability(young_for=0.0, incomplete=None),
+        ]
+
+        def submit(movie: Path) -> bool:
+            at_submit.append(dict(watch_mod.COPYING))
+            return False
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            if dict(watch_mod.COPYING) == {} and len(at_submit) == 1:
+                stop.set()
+
+        with (
+            mock.patch.object(watch_mod, "check_stability", side_effect=verdicts),
+            mock.patch.object(watch_mod, "decide", return_value="encode"),
+            mock.patch.object(watch_mod, "process_movie", side_effect=scan_data),
+            mock.patch.object(
+                watch_mod.db,
+                "upsert_file",
+                side_effect=sqlite3.OperationalError("database or disk is full"),
+            ),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_now_stamp", side_effect=["2026-12-27 10:04:00"]),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.out,
+                db_file=self.state.db_file,
+                stop_event=stop,
+                submit=submit,
+            )
+
+        # the row write failed, yet the settled file left the list before submit ran
+        self.assertEqual(at_submit, [{}])
+        self.assertEqual(self.statuses(), ([], []))
+
+    def test_a_skipped_settled_file_leaves_the_copying_list_before_the_pass_ends(self) -> None:
+        young = self.media / "short.mkv"
+        young.write_bytes(b"x" * 16)
+        stop = threading.Event()
+        at_skip: list[dict[str, str]] = []
+        verdicts = [
+            Stability(young_for=30.0, incomplete=None),
+            Stability(young_for=0.0, incomplete=None),
+        ]
+
+        def set_failure(*args: object, **kwargs: object) -> None:
+            at_skip.append(dict(watch_mod.COPYING))
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            if at_skip:
+                stop.set()
+
+        with (
+            mock.patch.object(watch_mod, "check_stability", side_effect=verdicts),
+            mock.patch.object(watch_mod, "decide", return_value=watch_mod.TOO_SHORT),
+            mock.patch.object(watch_mod, "_set_failure", side_effect=set_failure),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_now_stamp", side_effect=["2026-12-27 10:04:00"]),
+        ):
+            watch_mod.watch([self.media], self.out, db_file=self.state.db_file, stop_event=stop)
+
+        self.assertEqual(at_skip, [{}])
+        self.assertEqual(self.statuses(), ([], []))
+
+    def test_the_watcher_reports_when_it_last_finished_a_look(self) -> None:
+        self.addCleanup(setattr, watch_mod, "WATCHER_LOOKED_AT", None)
+        young = self.media / "looked.mkv"
+        young.write_bytes(b"x" * 16)
+        with (
+            mock.patch.object(watch_mod, "pause_reason", return_value="paused by operator"),
+            mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:04:00"),
+        ):
+            watch_mod.watch([self.media], self.out, once=True)
+        self.assertIsNone(watch_mod.WATCHER_LOOKED_AT)
+        with (
+            mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:05:00"),
+            mock.patch.object(watch_mod, "check_stability", return_value=Stability(0.0, None)),
+            mock.patch.object(watch_mod, "decide", return_value=watch_mod.TOO_SHORT),
+            mock.patch.object(watch_mod, "_set_failure"),
+        ):
+            watch_mod.watch([self.media], self.out, db_file=self.state.db_file, once=True)
+        self.assertEqual(watch_mod.WATCHER_LOOKED_AT, "2026-12-27 10:05:00")
+
+    def test_both_status_routes_carry_watcher_looked_at(self) -> None:
+        with mock.patch.object(watch_mod, "WATCHER_LOOKED_AT", "2026-12-27 10:04:00"):
+            status = self.client.get("/api/status").json()
+            snapshot = self.client.get("/api/snapshot").json()
+        self.assertEqual(status["watcher_looked_at"], "2026-12-27 10:04:00")
+        self.assertEqual(snapshot["status"]["watcher_looked_at"], "2026-12-27 10:04:00")
 
 
 if __name__ == "__main__":

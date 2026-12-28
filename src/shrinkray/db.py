@@ -707,7 +707,9 @@ class MovieRecord:
         audio_languages (str): Comma separated audio languages.
         scanned_at (str | None): ISO timestamp of the last scan.
         first_seen (str | None): When the film was first seen; None on insert
-            means now, and an update never moves it.
+            means now. An update keeps the stored value, or takes an earlier
+            known stamp, never moves it later, and never fills a stored NULL
+            (unknown).
     """
 
     path: Path
@@ -825,10 +827,10 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
 def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     """Inserts or updates a movie record and returns the file id.
 
-    `first_seen` is written on insert; an update keeps the stored value, or
-    takes an earlier one when both are known (a scan-written row and the
-    watcher's earlier sighting), and never fills a stored NULL (unknown, issue
-    #945).
+    `first_seen` is written on insert (None means now); an update keeps the
+    stored value, takes an earlier one when both are known (a scan-written row
+    and the watcher's earlier sighting), never moves it later, and never fills
+    a stored NULL (unknown, issue #945).
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -865,8 +867,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             missing_scans = 0,
             missing_since = NULL,
             first_seen = CASE
-                WHEN first_seen IS NULL OR excluded.first_seen IS NULL THEN first_seen
-                WHEN excluded.first_seen < first_seen THEN excluded.first_seen
+                WHEN first_seen IS NULL OR ? IS NULL THEN first_seen
+                WHEN ? < first_seen THEN ?
                 ELSE first_seen
             END,
             scanned_at = datetime('now')
@@ -890,6 +892,9 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.hdr,
             record.other_codecs,
             record.audio_languages,
+            record.first_seen,
+            record.first_seen,
+            record.first_seen,
             record.first_seen,
         ),
     )

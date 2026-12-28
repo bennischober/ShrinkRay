@@ -20,6 +20,7 @@ function input(status: Partial<Status> = {}, more: Partial<StateInput> = {}): St
     errors: 0,
     failedRuns: [],
     waiting: 0,
+    waitingOutsideCopying: 0,
     now: Date.parse('2026-12-27T12:00:00Z'),
     ...more,
   }
@@ -89,14 +90,14 @@ describe('the state', () => {
     const copying = [{ path: '/media/new.mkv', first_seen: '2026-12-27 11:00:00' }]
     const waitingFilm = { path: '/media/b.mkv', encode: null, plan: null, missing: false } as Movie
     const state = stateOf(
-      input({ copying }, { library: [film, waitingFilm], waiting: 1 }),
+      input({ copying }, { library: [film, waitingFilm], waiting: 1, waitingOutsideCopying: 1 }),
     )
     expect(state.kind).toBe('waiting')
     expect(state.sentence).toBe('Idle, 1 of 3 done')
     expect(state.line).toBe('2 films are waiting for their turn.')
   })
 
-  it('adds the films still being copied to the first-day testing total', () => {
+  it('counts a copying-only film the run does not name in the first-day total', () => {
     const waitingFilm = { path: '/media/b.mkv', encode: null, plan: null, missing: false } as Movie
     const copying = [{ path: '/media/new.mkv', first_seen: '2026-12-27 11:00:00' }]
     const state = stateOf(
@@ -113,6 +114,43 @@ describe('the state', () => {
     )
     expect(state.kind).toBe('testing')
     expect(state.sentence).toBe('Testing film 1 of 2')
+  })
+
+  it('double-counts no copying film the folder run already names in its total', () => {
+    const old = { path: '/media/old.mkv', encode: null, plan: null, missing: false } as Movie
+    const young = { path: '/media/young.mkv', encode: null, plan: null, missing: false } as Movie
+    const copying = [{ path: young.path, first_seen: '2026-12-27 11:00:00' }]
+    const state = stateOf(
+      input(
+        { copying, run: { job_id: 1, done: 0, total: 2 } },
+        {
+          library: [old, young],
+          jobs: [run],
+          view: at('crf-search'),
+          waiting: 2,
+          waitingOutsideCopying: 1,
+        },
+      ),
+    )
+    expect(state.sentence).toBe('Testing film 1 of 2')
+  })
+
+  it('counts a queued film copied again once in the first-day total', () => {
+    const queued = { path: '/media/a.mkv', encode: null, plan: null, missing: false } as Movie
+    const copying = [{ path: queued.path, first_seen: '2026-12-27 11:00:00' }]
+    const state = stateOf(
+      input(
+        { copying, run: { job_id: 1, done: 0, total: 1 } },
+        {
+          library: [queued],
+          jobs: [run],
+          view: at('crf-search'),
+          waiting: 1,
+          waitingOutsideCopying: 0,
+        },
+      ),
+    )
+    expect(state.sentence).toBe('Testing film 1 of 1')
   })
 
   it('counts a catalogued film whose file is copied again as waiting and being copied', () => {

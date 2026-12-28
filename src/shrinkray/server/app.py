@@ -1272,8 +1272,10 @@ def _copying_field() -> dict:
     """The files the watcher is waiting for because they are still being copied.
 
     One read for both /api/status and /api/snapshot (issue #945). The watcher
-    keeps them in memory until a file settles or has a library row; a file
-    whose name is not valid UTF-8 is escaped like every other response string.
+    keeps them in memory until it has handled the settled file (its row is
+    written, or it skips or stalls it); a stat-only row from a scan leaves the
+    file listed. A file whose name is not valid UTF-8 is escaped like every
+    other response string.
 
     Returns:
         dict: `copying`: a list of `{"path", "first_seen"}` (UTC), empty when
@@ -1351,6 +1353,9 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return {
         "run": s.queue.run_position(),
         "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+        # when the watcher last went through its files without being held back
+        # (UTC), null until it has (issue #945)
+        "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
         "watcher": "running" if _watcher_running(s) else "stopped",
         # a stopped watcher says why (issue #648): the refusal reason, null
         # while it runs
@@ -1552,7 +1557,10 @@ def snapshot(
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
-                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
+                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), ''),
+                   -- first_seen can be lowered by an UPDATE (issue #945): the
+                   -- sum moves even when mtime and the row count stay
+                   COALESCE((SELECT SUM(CAST(strftime('%s', first_seen) AS INTEGER)) FROM files), 0)
             FROM files f
             """,
             (ENDED_BEFORE_OUTPUT,),
@@ -1660,6 +1668,7 @@ def snapshot(
         "status": {
             "run": s.queue.run_position(),
             "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+            "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
             "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
             # while it runs
@@ -1821,7 +1830,10 @@ def library(
                    -- the identity rule (issue #647): a restore rewrites the file's
                    -- size without touching any encode row, and the restored
                    -- original's mtime is typically not the library maximum
-                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), '')
+                   COALESCE((SELECT GROUP_CONCAT(e.id) FROM files f JOIN encodes e ON e.file_id = f.id WHERE e.outcome = 'applied' AND e.output_file = f.path AND e.output_size != f.size), ''),
+                   -- first_seen can be lowered by an UPDATE (issue #945): the
+                   -- sum moves even when mtime and the row count stay
+                   COALESCE((SELECT SUM(CAST(strftime('%s', first_seen) AS INTEGER)) FROM files), 0)
             FROM files f
             """,
                 (ENDED_BEFORE_OUTPUT,),

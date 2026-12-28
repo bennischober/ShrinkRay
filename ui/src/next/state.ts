@@ -65,9 +65,8 @@ export interface StateInput {
   /** films that are not done, the one at work among them; a film whose file
    * is still being copied counts as waiting too */
   waiting: number
-  /** of those, the catalogued films whose file is not named by `status.copying`;
-   * defaults to `waiting` when the caller does not separate them */
-  waitingOutsideCopying?: number
+  /** of those, the waiting films whose path is not named by `status.copying` */
+  waitingOutsideCopying: number
   now: number
 }
 
@@ -134,11 +133,9 @@ export function stateOf(input: StateInput): State {
   // include it there (issue #945).
   const catalogued = new Set(library.map((movie) => movie.path))
   const copyingOnly = copying.filter((file) => !catalogued.has(file.path)).length
-  const cataloguedCopying = copying.length - copyingOnly
   const shown = library.length + copyingOnly
   const waitingAll = waiting + copyingOnly
-  const waitingOutsideCopying =
-    input.waitingOutsideCopying ?? Math.max(0, waiting - cataloguedCopying)
+  const { waitingOutsideCopying } = input
 
   const { running, folder, view, work, scanning } = atWork(input)
   const errorWords = errors > 0 ? counted(errors, 'error') : ''
@@ -159,9 +156,10 @@ export function stateOf(input: StateInput): State {
     }
     if (work.phase === 'finishing') return make('finishing', 'Finishing', '', 'ok', work)
     const run = status.run
-    // the films still being copied are not in the run yet; count them so the
-    // heading names the same films as the first day's found line (issue #945)
-    const total = run ? run.total + copying.length : 0
+    // a run's total may or may not count the films still being copied (a
+    // folder run lists them, a watcher run queues them later); never fall
+    // below the first day's found line, so each film counts once (issue #945)
+    const total = run ? Math.max(run.total, shown) : 0
     const sentence =
       firstDay && run && run.job_id === folder?.id
         ? `Testing film ${(run.done + 1).toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`

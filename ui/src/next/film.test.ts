@@ -434,6 +434,80 @@ describe('the page of one film', () => {
     expect(document.title).toBe('Film not listed · ShrinkRay')
   })
 
+  it('keeps the note after a hold lifts until the watcher has finished another look', async () => {
+    const first_seen = '2026-12-26 09:12:00'
+    let copying: { path: string; first_seen: string }[] = [{ path, first_seen }]
+    let paused_by: string | null = null
+    let looked_at = '2026-12-26 11:58:00'
+    vi.mocked(api.snapshot).mockImplementation(
+      async () =>
+        ({
+          status: {
+            in_container: true,
+            roots: ['/media'],
+            first_scan_done: true,
+            watcher: 'running',
+            watcher_looked_at: looked_at,
+            copying,
+            paused_by,
+          },
+          jobs: [],
+          library: [],
+          failures: { ids: [], newest: [] },
+        }) as never,
+    )
+    retained = []
+    await open()
+    expect(headings()).toContain('Still being copied')
+    paused_by = 'operator'
+    copying = []
+    await vi.advanceTimersByTimeAsync(3000)
+    flushSync()
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not listed')
+    expect(main()).toContain('ShrinkRay is paused. It lists the film again when you resume.')
+    // the flag is gone, but the watcher has not finished its next look yet
+    paused_by = null
+    await vi.advanceTimersByTimeAsync(3000)
+    flushSync()
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not listed')
+    expect(main()).toContain(
+      'ShrinkRay is looking through your folder again. It lists the film when it has finished.',
+    )
+    expect(main()).not.toContain('moved, renamed or removed')
+    // the next look lists it again as still being copied
+    looked_at = '2026-12-26 11:59:00'
+    copying = [{ path, first_seen }]
+    await vi.advanceTimersByTimeAsync(3000)
+    flushSync()
+    expect(headings()).toContain('Still being copied')
+    // a later look that does not list it makes it "Film not found"
+    looked_at = '2026-12-26 12:00:00'
+    copying = []
+    await vi.advanceTimersByTimeAsync(3000)
+    flushSync()
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not found')
+    expect(main()).toContain('There is no film at this address. It may have been moved, renamed or removed.')
+  })
+
+  it('says the server answers with an error on an absent film’s page', async () => {
+    vi.mocked(api.snapshot)
+      .mockResolvedValueOnce({
+        status: { in_container: true, roots: ['/media'], first_scan_done: true, watcher: 'running' },
+        jobs,
+        library: [film],
+        failures: { ids: [], newest: [] },
+      } as never)
+      .mockRejectedValue(new Error('API 502: snapshot'))
+    await open(filmHref('/media/gone.mkv'))
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not found')
+    await vi.advanceTimersByTimeAsync(3000)
+    await vi.advanceTimersByTimeAsync(25_000)
+    flushSync()
+    expect(document.querySelector('main h1')!.textContent).toBe('Film not listed')
+    expect(main()).toContain('The film shows once the server answers again.')
+    expect(main()).not.toContain('The film shows once there is contact with the server.')
+  })
+
   it('shows a catalogued film being copied again as still being copied, not made smaller', async () => {
     film = row({ first_seen: '2026-12-20 09:00:00' })
     detail = { ...detail, file: { ...detail.file, ...film, first_seen: '2026-12-20 09:00:00' }, history: [record()] }

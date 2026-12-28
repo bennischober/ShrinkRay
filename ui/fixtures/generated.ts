@@ -618,6 +618,7 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
       // the folder job's first title is the one at work
       run: { job_id: folderId, done: 0, total: files.filter((f) => f.category === 'Filme').length },
       first_scan_done: true,
+      watcher_looked_at: null,
       watcher: 'running',
       watcher_error: null,
       worker: 'running',
