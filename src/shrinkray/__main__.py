@@ -532,6 +532,15 @@ def encode(
         _, movies, _ = scan_movies(
             root, config, connection=connection, exclude=output_dir, files=files, walked=walked
         )
+        if dry_run and connection is not None:
+            # the dry run encodes nothing, so a file the database cannot hold
+            # would otherwise be skipped without a word; report it by name and
+            # fail like the real run does
+            unstorable = [movie for movie in movies if not db.is_storable_path(movie)]
+            if unstorable:
+                for movie in unstorable:
+                    log_error(f"Skipping {db.unstorable_message(movie)}.")
+                raise typer.Exit(1)
         # in place: the encode needs a real path, so it lands in a working
         # directory INSIDE the library root - the same filesystem, so the swap's
         # two renames stay atomic and cheap. The output directory only says
@@ -797,8 +806,8 @@ def _record_encodes(
                 quality_progress = _quality_progress_callback(progress, progress_task)
                 for i, movie in enumerate(movies, 1):
                     with file_scope(i, len(movies)):
-                        if not db.is_storable_path(movie):
-                            log_error(f"Encoding {db.unstorable_message(movie)}")
+                        if connection is not None and not db.is_storable_path(movie):
+                            log_error(f"Skipping {db.unstorable_message(movie)}.")
                             failed_count += 1
                             size = counted_size(movie)
                             bytes_before += size
@@ -1349,22 +1358,26 @@ def plan(
         errors = 0
         waits = 0
         wait_rows: list[tuple[str, str]] = []
+        error_rows: list[tuple[str, str]] = []
         cancel = signals.enter_context(_cancel_on_terminal_close())
         for movie in movies:
             # a signal that landed while no child ran (recording the previous
             # plan) is honoured here: plan_quality's crop pass would not see it
             if cancel.is_set():
                 raise _EncodeCancelled("cancelled by user")
-            if not db.is_storable_path(movie):
+            if connection is not None and not db.is_storable_path(movie):
+                name = db.escaped_text(movie.name)
+                message = db.unstorable_message(movie)
                 table.add_row(
-                    Text(db.escaped_text(movie.name)),
+                    Text(name),
                     "[red]error[/red]",
                     "",
                     "",
                     "",
                     "",
-                    Text(db.UNSTORABLE_REASON),
+                    Text(message),
                 )
+                error_rows.append((db.escaped_text(str(movie)), db.UNSTORABLE_REASON))
                 errors += 1
                 continue
             # the stability witness, the same one encode asks (issues #437,
@@ -1377,15 +1390,18 @@ def plan(
             try:
                 stability = check_stability(movie)
             except OSError as e:
-                table.add_row(Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e)))
+                name = db.escaped_text(movie.name)
+                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
+                error_rows.append((name, str(e)))
                 errors += 1
                 continue
             if not stability.settled:
                 # the reason comes from the witness itself (#587's review):
                 # the CLI builds no sentence of its own, so the wording
                 # lives with the verdict it explains
+                name = db.escaped_text(movie.name)
                 table.add_row(
-                    Text(movie.name),
+                    Text(name),
                     "[yellow]wait[/yellow]",
                     "",
                     "",
@@ -1393,7 +1409,7 @@ def plan(
                     "",
                     Text(stability.not_settled_reason),
                 )
-                wait_rows.append((movie.name, stability.not_settled_reason))
+                wait_rows.append((name, stability.not_settled_reason))
                 waits += 1
                 continue
             try:
@@ -1421,7 +1437,9 @@ def plan(
                     cancel=cancel,
                 )
             except (RuntimeError, FileNotFoundError) as e:
-                table.add_row(Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e)))
+                name = db.escaped_text(movie.name)
+                table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
+                error_rows.append((name, str(e)))
                 errors += 1
                 continue
             # quicksave: persist the decision (CRF or skip verdict) so a
@@ -1434,16 +1452,16 @@ def plan(
                 try:
                     record_plan(connection, movie, result, config)
                 except (RuntimeError, FileNotFoundError) as e:
-                    table.add_row(
-                        Text(movie.name), "[red]error[/red]", "", "", "", "", Text(str(e))
-                    )
+                    name = db.escaped_text(movie.name)
+                    table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(str(e)))
+                    error_rows.append((name, str(e)))
                     errors += 1
                     continue
             plans.append(result)
 
             if result.skipped_reason is not None:
                 table.add_row(
-                    Text(movie.name),
+                    Text(db.escaped_text(movie.name)),
                     "[yellow]skip[/yellow]",
                     str(result.chosen_crf or ""),
                     str(result.achieved_vmaf or ""),
@@ -1464,7 +1482,7 @@ def plan(
             total_input += result.input_size
             total_output += result.output_size
             table.add_row(
-                Text(movie.name),
+                Text(db.escaped_text(movie.name)),
                 "[green]encode[/green]",
                 str(result.chosen_crf),
                 f"{result.achieved_vmaf:.2f}" if result.achieved_vmaf else "",
@@ -1475,6 +1493,15 @@ def plan(
 
         if not no_table:
             console.print(table)
+        elif error_rows:
+            # a scripted run still says WHICH file failed and why: the table
+            # carries the error rows, --no-table printed only a count
+            for name, reason in error_rows:
+                console.print(
+                    f"[red]error[/red] {escape(name)}: {escape(reason)}",
+                    emoji=False,
+                    soft_wrap=True,
+                )
         if waits:
             # a wait row is not an error row, but a scripted run (--no-table)
             # during a copy must still say WHAT it did not decide, with the
@@ -1492,9 +1519,10 @@ def plan(
             )
         if errors:
             if plans:
+                where = "the errors above" if no_table else "the error rows above"
                 console.print(
                     f"[yellow]{errors} of {len(movies)} movie(s) could not be planned; "
-                    "see the error rows above.[/yellow]"
+                    f"see {where}.[/yellow]"
                 )
             else:
                 log_error(f"None of the {errors} movie(s) could be planned; see the errors above.")

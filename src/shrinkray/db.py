@@ -1301,19 +1301,39 @@ def _storable(path: str) -> str | None:
 
 # what a run reports for a file whose path sqlite cannot hold; the console
 # cannot write the odd bytes either, so such a file is left alone everywhere
-UNSTORABLE_REASON = "the path is not valid UTF-8, so it cannot be handled"
+UNSTORABLE_REASON = (
+    "the path is not valid UTF-8, so ShrinkRay cannot handle it; "
+    "rename the file or folder to a valid UTF-8 name and run again"
+)
 
 
 def escaped_text(value: str) -> str:
-    """Text with characters outside UTF-8 written as backslash escapes.
+    """Text safe to write as UTF-8 and print: unencodable and control characters escaped.
+
+    Lone surrogates (from file names that are not valid UTF-8), C0/C1 control
+    characters, DEL and the Unicode line/paragraph separators are written as
+    backslash escapes, so a name cannot forge a log line or send a terminal
+    sequence. Valid non-ASCII text is kept as it is.
 
     Args:
-        value (str): The text, which may carry lone surrogates.
+        value (str): The text, which may carry lone surrogates or control characters.
 
     Returns:
-        str: ASCII-safe text for a message or a table cell.
+        str: Text that encodes as UTF-8 and is safe for a message, log line or
+            table cell.
     """
-    return value.encode("utf-8", "backslashreplace").decode()
+    escaped: list[str] = []
+    for char in value:
+        code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            escaped.append(f"\\u{code:04x}")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            escaped.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            escaped.append(f"\\u{code:04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
 
 
 def _bad_path(path: Path) -> Path | None:
@@ -1396,7 +1416,12 @@ def record_failure(
     # not Path.resolve: it raises for a link to itself before Python 3.13
     resolved = os.path.realpath(path)
     if _storable(resolved) is None:
-        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        shown = escaped_text(resolved)
+        message = escaped_text(error)
+        if shown in message:
+            log_error(f"{message} (not kept)")
+        else:
+            log_error(f"{message} (not kept: '{shown}' is not valid UTF-8)")
         return
     with shared_write(connection):
         connection.execute(
@@ -1407,7 +1432,7 @@ def record_failure(
             (
                 resolved,
                 # it can name another file, whose name is not valid UTF-8
-                error.encode("utf-8", "backslashreplace").decode(),
+                escaped_text(error),
                 encode_failed,
                 resolved,
                 path_empty,

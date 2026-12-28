@@ -69,11 +69,14 @@ class InvalidUtf8Case(unittest.TestCase):
         os.utime(path, (old, old))
         return path
 
-    def _odd(self, name: str = ODD_NAME) -> Path:
+    def _odd_file(self, name: str) -> Path:
         try:
             return self._file(name)
         except (OSError, UnicodeError):
             self.skipTest("the filesystem takes no such name")
+
+    def _odd(self, name: str = ODD_NAME) -> Path:
+        return self._odd_file(name)
 
     def _file_paths(self) -> list[str]:
         return [row["path"] for row in self.connection.execute("SELECT path FROM files")]
@@ -117,6 +120,38 @@ class TestTheDatabase(InvalidUtf8Case):
             service.ensure_file_row(self.connection, odd)
         self.assertEqual(self._file_paths(), [])
 
+    def test_escaped_text_escapes_controls_and_surrogates_and_keeps_utf8(self) -> None:
+        self.assertEqual(db.escaped_text("café.mkv"), "café.mkv")
+        self.assertEqual(db.escaped_text("caf\udce9.mkv"), "caf\\udce9.mkv")
+        self.assertEqual(
+            db.escaped_text("a\udce9\n\x1b[31m\u2028"),
+            "a\\udce9\\x0a\\x1b[31m\\u2028",
+        )
+
+    def test_the_message_names_the_path_and_the_remedy(self) -> None:
+        odd = self._odd()
+        message = db.unstorable_message(odd)
+        self.assertIn("caf\\udce9.mkv", message)
+        self.assertIn("not valid UTF-8", message)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", message)
+
+    def test_the_message_names_an_odd_folder_of_a_validly_named_file(self) -> None:
+        inner = self._odd_file("dir\udce9/inside.mkv")
+        self.assertFalse(db.is_storable_path(inner))
+        message = db.unstorable_message(inner)
+        self.assertIn("dir\\udce9", message)
+        self.assertIn("inside.mkv", message)
+
+    def test_record_failure_for_it_logs_one_clean_sentence(self) -> None:
+        odd = self._odd()
+        with patch("shrinkray.db.log_error") as logged:
+            db.record_failure(self.connection, odd, db.unstorable_message(odd))
+        self.assertEqual(logged.call_count, 1)
+        said = logged.call_args.args[0]
+        self.assertEqual(said.count("caf\\udce9.mkv"), 1)
+        self.assertIn("not kept", said)
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM failures").fetchone()[0], 0)
+
 
 class TestTheScan(InvalidUtf8Case):
     def test_a_scan_reports_it_by_name_and_records_the_other_files(self) -> None:
@@ -144,9 +179,23 @@ class TestTheScan(InvalidUtf8Case):
         self.assertEqual(next(iter(by_category.values()))[0]["name"], "good.mkv")
         self.assertEqual(self._file_paths(), [str(self.good)])
 
+    def test_a_stateless_scan_probes_it_like_any_other_file(self) -> None:
+        odd = self._odd()
+        seen: list[Path] = []
+
+        def process_movie(movie: Path, *args: object, **kwargs: object) -> tuple[dict, None]:
+            seen.append(movie)
+            return _movie_data(movie.name), None
+
+        with patch.object(scan, "process_movie", side_effect=process_movie):
+            _, movies, errors = scan.scan_movies(self.root, load_config(), workers=1)
+        self.assertEqual(sorted(seen), sorted([self.good, odd]))
+        self.assertEqual(sorted(movies), sorted([self.good, odd]))
+        self.assertEqual(errors, [])
+
 
 class TestThePlanCommand(InvalidUtf8Case):
-    def _plan(self, *argv: str) -> "object":
+    def _plan(self, *argv: str, db: bool = True) -> "object":
         seen: list[Path] = []
         errors: list[str] = []
 
@@ -181,7 +230,8 @@ class TestThePlanCommand(InvalidUtf8Case):
                 patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
                 patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
             ):
-                result = CliRunner().invoke(app, ["plan", *argv, "--db", str(self.db_file)])
+                args = ["plan", *argv] + (["--db", str(self.db_file)] if db else [])
+                result = CliRunner().invoke(app, args)
         finally:
             os.chdir(previous)
         self.seen = seen
@@ -196,9 +246,35 @@ class TestThePlanCommand(InvalidUtf8Case):
         self.assertEqual(self.seen, [self.good])
         self.assertIn("caf\\udce9.mkv", output)
         self.assertIn("valid UTF-8", output)
+        self.assertIn("rename", output)
+        self.assertIn("run again", output)
         self.assertIn("1 of 2 movie(s) could not be planned", output)
         self.assertEqual(self._file_paths(), [str(self.good)])
         self.assertEqual(self._plan_count(), 1)
+
+    def test_plan_names_the_odd_folder_of_a_validly_named_file(self) -> None:
+        self._odd_file("dir\udce9/inside.mkv")
+        result = self._plan(str(self.root))
+        output = " ".join(result.output.split())
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.seen, [self.good])
+        self.assertIn("dir\\udce9", output)
+        self.assertIn("inside.mkv", output)
+        self.assertIn("rename", output)
+        self.assertIn("run again", output)
+
+    def test_plan_no_table_names_the_file_and_the_remedy(self) -> None:
+        self._odd()
+        result = self._plan(str(self.root), "--no-table")
+        output = " ".join(result.output.split())
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.seen, [self.good])
+        self.assertIn("error ", result.output)
+        self.assertIn("caf\\udce9.mkv", output)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", output)
+        self.assertIn("see the errors above", output)
+        self.assertNotIn("see the error rows above", output)
+        self.assertNotIn("┃", result.output)
 
     def test_plan_whose_only_file_it_cannot_handle_exits_1(self) -> None:
         self.good.unlink()
@@ -210,6 +286,28 @@ class TestThePlanCommand(InvalidUtf8Case):
         self.assertTrue(
             any("None of the 1 movie(s) could be planned" in line for line in self.errors)
         )
+
+    def test_plan_no_table_whose_only_file_it_cannot_handle_names_it(self) -> None:
+        self.good.unlink()
+        self._odd()
+        result = self._plan(str(self.root), "--no-table")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(self.seen, [])
+        self.assertIn("caf\\udce9.mkv", result.output)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", result.output)
+        self.assertTrue(
+            any("None of the 1 movie(s) could be planned" in line for line in self.errors)
+        )
+
+    def test_plan_without_a_database_plans_the_odd_file(self) -> None:
+        odd = self._odd()
+        result = self._plan(str(self.root), db=False)
+        output = " ".join(result.output.split())
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(sorted(self.seen), sorted([self.good, odd]))
+        self.assertIn("caf\\udce9.mkv", output)
+        self.assertNotIn("not valid UTF-8", output)
+        self.assertIn("Plan: 2 of 2 movies", output)
 
 
 class TestTheEncodeCommand(InvalidUtf8Case):
@@ -279,8 +377,108 @@ class TestTheEncodeCommand(InvalidUtf8Case):
         said = "\n".join(messages)
         self.assertIn("caf\\udce9.mkv", said)
         self.assertIn("not valid UTF-8", said)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
         self.assertIn("failed 1", result.output)
         self.assertEqual(self._file_paths(), [str(self.good)])
+
+    def test_encode_without_a_database_encodes_the_odd_file(self) -> None:
+        odd = self._odd()
+        out = self.tmp_root / "out"
+        calls: list[Path] = []
+
+        def fake_encode(movie: Path, output: Path, **kwargs: object) -> QualityResult:
+            calls.append(Path(movie))
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"e" * 8)
+            return QualityResult(
+                input=Path(movie),
+                output=target,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=Path(movie).stat().st_size,
+                output_size=8,
+                encode_seconds=1.0,
+            )
+
+        previous = os.getcwd()
+        os.chdir(self.tmp_root)
+        try:
+            with (
+                patch.object(
+                    scan,
+                    "process_movie",
+                    side_effect=lambda movie, *a, **k: (_movie_data(movie.name), None),
+                ),
+                patch(
+                    "shrinkray.engine.pipeline.encode_with_quality",
+                    side_effect=fake_encode,
+                ),
+                patch("shrinkray.__main__.log", side_effect=lambda *a, **k: None),
+                patch("shrinkray.__main__.log_error", side_effect=lambda *a, **k: None),
+                patch("shrinkray.tools.handbrake.find_handbrake", return_value="hb"),
+                patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
+                patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
+                patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+                patch.object(watch, "STABLE_MIN_AGE", 0.0),
+                patch.object(watch, "STABLE_CHECK_INTERVAL", 0.0),
+            ):
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "encode",
+                        str(self.root),
+                        str(out),
+                        "--quality",
+                    ],
+                )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(sorted(calls), sorted([self.good, odd]))
+        self.assertEqual((out / "good.mkv").read_bytes(), b"e" * 8)
+        self.assertEqual((out / ODD_NAME).read_bytes(), b"e" * 8)
+
+    def test_encode_dry_run_reports_it_and_exits_1(self) -> None:
+        self._odd()
+        messages: list[str] = []
+
+        def recording(message: object, *args: object, **kwargs: object) -> None:
+            messages.append(str(message))
+
+        previous = os.getcwd()
+        os.chdir(self.tmp_root)
+        try:
+            with (
+                patch.object(
+                    scan,
+                    "process_movie",
+                    side_effect=lambda movie, *a, **k: (_movie_data(movie.name), None),
+                ),
+                patch("shrinkray.__main__.log_error", side_effect=recording),
+                patch("shrinkray.tools.handbrake.find_handbrake", return_value="hb"),
+                patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
+                patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
+                patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+            ):
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "encode",
+                        str(self.root),
+                        "--dry-run",
+                        "--db",
+                        str(self.db_file),
+                    ],
+                )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(result.exit_code, 1, result.output)
+        said = "\n".join(messages)
+        self.assertIn("caf\\udce9.mkv", said)
+        self.assertIn("not valid UTF-8", said)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
 
 
 class TestTheWatcher(InvalidUtf8Case):
@@ -311,6 +509,7 @@ class TestTheWatcher(InvalidUtf8Case):
         said = "".join(call.args[0] for call in log_error.call_args_list)
         self.assertIn("caf\\udce9.mkv", said)
         self.assertIn("not valid UTF-8", said)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
         self.assertEqual(self._file_paths(), [str(self.good)])
 
     def test_the_scans_own_entry_refuses_it(self) -> None:
@@ -320,6 +519,7 @@ class TestTheWatcher(InvalidUtf8Case):
         said = "".join(call.args[0] for call in log_error.call_args_list)
         self.assertIn("caf\\udce9.mkv", said)
         self.assertIn("not valid UTF-8", said)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
 
     def test_a_valid_link_name_to_such_a_file_is_skipped_too(self) -> None:
         odd = self._odd()
@@ -412,8 +612,42 @@ class TestTheResidentJobs(InvalidUtf8Case):
         self.assertEqual(odd_entry["state"], "error")
         self.assertIn("caf\\udce9.mkv", odd_entry["error"])
         self.assertIn("not valid UTF-8", odd_entry["error"])
+        self.assertIn("rename the file or folder to a valid UTF-8 name", odd_entry["error"])
         self.assertEqual(by_path[str(self.good)]["state"], "skip")
         self.assertEqual(self._file_paths(), [str(self.good)])
+
+    def test_a_plan_job_logs_one_plain_sentence_for_it(self) -> None:
+        odd = self._odd()
+        with (
+            patch.object(
+                scan,
+                "process_movie",
+                side_effect=lambda movie, *a, **k: (_movie_data(movie.name), None),
+            ),
+            patch(
+                "shrinkray.engine.plan.plan_quality",
+                side_effect=lambda movie, **k: QualityResult(
+                    input=movie,
+                    output=movie,
+                    success=False,
+                    skipped_reason="below min size",
+                    input_size=movie.stat().st_size,
+                    output_size=movie.stat().st_size,
+                ),
+            ),
+            patch("shrinkray.server.jobs.log_error") as job_log,
+            patch("shrinkray.db.log_error") as db_log,
+        ):
+            jobs.execute_plan(
+                self._job(jobs.JobKind.PLAN, {"paths": [str(self.root)]}),
+                self.connection,
+                threading.Event(),
+            )
+        said = "".join(call.args[0] for call in job_log.call_args_list)
+        self.assertEqual(said.count("caf\\udce9.mkv"), 1)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
+        self.assertEqual(db_log.call_args_list, [])
+        self.assertEqual(odd.exists(), True)
 
     def test_an_encode_job_reports_it_and_encodes_the_other_files(self) -> None:
         odd = self._odd()
@@ -467,8 +701,60 @@ class TestTheResidentJobs(InvalidUtf8Case):
         self.assertEqual(odd_entry["state"], "failed")
         self.assertIn("caf\\udce9.mkv", odd_entry["error"])
         self.assertIn("not valid UTF-8", odd_entry["error"])
+        self.assertIn("rename the file or folder to a valid UTF-8 name", odd_entry["error"])
         self.assertEqual(by_path[str(self.good)]["state"], "encoded")
         self.assertEqual(self._file_paths(), [str(self.good)])
+
+    def test_an_encode_job_logs_one_plain_sentence_for_it(self) -> None:
+        odd = self._odd()
+        out = self.tmp_root / "out"
+
+        def fake_encode(movie: Path, output: Path, **kwargs: object) -> QualityResult:
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"e" * 8)
+            return QualityResult(
+                input=Path(movie),
+                output=target,
+                success=True,
+                chosen_crf=20,
+                achieved_vmaf=96.0,
+                input_size=Path(movie).stat().st_size,
+                output_size=8,
+                encode_seconds=1.0,
+            )
+
+        with (
+            patch.object(
+                scan,
+                "process_movie",
+                side_effect=lambda movie, *a, **k: (_movie_data(movie.name), None),
+            ),
+            patch(
+                "shrinkray.engine.pipeline.encode_with_quality",
+                side_effect=fake_encode,
+            ),
+            patch("shrinkray.server.jobs.log_error") as job_log,
+            patch("shrinkray.db.log_error") as db_log,
+        ):
+            jobs.execute_encode(
+                self._job(
+                    jobs.JobKind.ENCODE,
+                    {
+                        "paths": [str(self.root)],
+                        "quality": True,
+                        "output_dir": str(out),
+                        "roots": [str(self.root)],
+                    },
+                ),
+                self.connection,
+                threading.Event(),
+            )
+        said = "".join(call.args[0] for call in job_log.call_args_list)
+        self.assertEqual(said.count("caf\\udce9.mkv"), 1)
+        self.assertIn("rename the file or folder to a valid UTF-8 name", said)
+        self.assertEqual(db_log.call_args_list, [])
+        self.assertEqual(odd.exists(), True)
 
 
 if __name__ == "__main__":

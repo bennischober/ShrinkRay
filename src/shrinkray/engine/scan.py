@@ -822,8 +822,8 @@ def scan_movies(
     results: list[dict | None] = [None] * len(movies)
 
     def scan_one(filename: Path) -> tuple[dict | None, str | None]:
-        """Probes one file, or reports the name sqlite and the console cannot hold."""
-        if not db.is_storable_path(filename):
+        """Probes one file; with a database, a name sqlite cannot hold is reported."""
+        if connection is not None and not db.is_storable_path(filename):
             return None, db.unstorable_message(filename)
         return process_movie(
             filename,

@@ -173,7 +173,7 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
     if db_file is None:
         return True
     if not db.is_storable_path(movie):
-        log_error(f"Scanning {db.unstorable_message(movie)}")
+        log_error(f"Scanning {db.unstorable_message(movie)}.")
         return False
     from shrinkray.config import load_config
     from shrinkray.engine.scan import movie_record_from_data
@@ -1315,7 +1315,7 @@ def watch(
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
                         return
-                    if not db.is_storable_path(movie):
+                    if db_file is not None and not db.is_storable_path(movie):
                         log_error(f"Skipping {db.unstorable_message(movie)}.")
                         with suppress(OSError):
                             known.add(_identity(movie))
