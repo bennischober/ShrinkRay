@@ -503,7 +503,7 @@ kind, queue depth, whether a job is running, encodes and bytes reclaimed, the
 stall-watchdog count, retained-original totals, the catalog size, the free
 space on the filesystem conversions are written to (`shrinkray_disk_free_bytes`:
 the `SHRINKRAY_WATCH_OUTPUT` folder when it is set, otherwise the first watched
-folder, issue #940), and whether the job worker and the watcher are
+folder, [#940](https://github.com/bennischober/ShrinkRay/issues/940)), and whether the job worker and the watcher are
 running, whether new work is paused and whether the boot's recovery walk still
 holds both back (`shrinkray_worker_up`, `shrinkray_watcher_up`, `shrinkray_paused`,
 `shrinkray_starting`, issue #773; the two `_up` gauges read 0 while
