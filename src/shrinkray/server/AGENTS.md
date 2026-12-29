@@ -183,7 +183,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 
 - The token comes from `$SHRINKRAY_TOKEN` (`app.py`) — never from `config.json`,
   which is tracked. It is a MIDDLEWARE, not a per-route dependency, so a new route
-  cannot be added unauthenticated. Comparison is `hmac.compare_digest`.
+  cannot be added unauthenticated. Comparison goes through `_tokens_match`
+  (ASCII-only `hmac.compare_digest`, issue #943): a non-ASCII presented key gets
+  401, and a non-ASCII configured token refuses startup (`run_app`); the
+  docstrings explain why.
   `/api/events` additionally accepts `?token=` because `EventSource` cannot set a
   header — only there. The SPA shell (`GET /`, `/assets/*`, the favicon routes) is
   the one path-shape exemption (issue #600): the browser navigation that loads the
@@ -240,7 +243,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `render_metrics` uses a gauge for anything that can fall (job counts, retained
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
   unreadable filesystem omits the disk gauge instead of reporting a misleading zero,
-  and an original that cannot be checked omits the retained gauges. The originals are
+  and an original that cannot be checked omits the retained gauges. The disk gauge
+  measures the output folder when `$SHRINKRAY_WATCH_OUTPUT` is set and the first
+  watched folder otherwise (`app.py`, [#940](https://github.com/bennischober/ShrinkRay/issues/940)). The originals are
   checked before the render, outside the database lock (`app.py`, #790).
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
   exits loudly when unwritable, when it overlaps an allowed root (the output folder
