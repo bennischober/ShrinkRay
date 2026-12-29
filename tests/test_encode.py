@@ -2,6 +2,8 @@
 
 import contextlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,9 +24,11 @@ from shrinkray.tools import process as tools_process
 from shrinkray.tools import vmaf as tools_vmaf
 
 
-def _track(kind: str, language: str, default: bool = False, forced: bool = False):
+def _track(kind: str, language: str, default: bool = False, forced: bool = False, name: str = ""):
     """Builds one pipeline track record for the mocked ffprobe seam."""
-    return engine_pipeline._TrackInfo(kind=kind, language=language, default=default, forced=forced)
+    return engine_pipeline._TrackInfo(
+        kind=kind, language=language, default=default, forced=forced, name=name
+    )
 
 
 class TestEncode(unittest.TestCase):
@@ -2432,7 +2436,9 @@ class TestSubtitleFlags(unittest.TestCase):
         self.assertEqual(tools_handbrake.lookup_language(" ger"), "any")
         self.assertEqual(tools_handbrake.canonical_language("en"), "und")
         self.assertEqual(tools_handbrake.canonical_language("en-US"), "und")
+        self.assertEqual(tools_handbrake.canonical_language("eng-US"), "eng")
         self.assertEqual(tools_handbrake.canonical_language("ger"), "deu")
+        self.assertEqual(tools_handbrake.canonical_language("ger-AT"), "deu")
         self.assertEqual(tools_handbrake.canonical_language("scr"), "hrv")
         self.assertEqual(tools_handbrake.canonical_language("cmn"), "und")
         # the configured filter trims, drops blanks and resolves once
@@ -2446,7 +2452,9 @@ class TestSubtitleFlags(unittest.TestCase):
         self.assertEqual(tools_handbrake.tag_lookup_language("en"), "eng")
         self.assertEqual(tools_handbrake.tag_lookup_language("en-US"), "eng")
         self.assertEqual(tools_handbrake.tag_lookup_language("en_US"), "eng")
+        self.assertEqual(tools_handbrake.tag_lookup_language("eng-US"), "eng")
         self.assertEqual(tools_handbrake.tag_lookup_language("iw"), "heb")
+        self.assertEqual(tools_handbrake.tag_lookup_language("scr"), "hrv")
         self.assertEqual(tools_handbrake.tag_lookup_language("cmn"), "any")
 
     def test_build_encode_command_passes_the_resolved_language_codes(self):
@@ -2585,11 +2593,13 @@ class TestSubtitleFlags(unittest.TestCase):
         self.assertEqual(command[command.index("-f") + 1], "matroska")
         self.assertNotIn("-movflags", command)
 
-    def test_remux_command_pins_handbrakes_muxer_and_movflags(self):
-        """HandBrake picks the container by extension (libhb/common.c): .mkv
-        -> Matroska, .mov -> MOV, .webm -> WebM, every other extension -> the
-        CLI default preset's MP4. ffmpeg's suffix-derived muxer disagrees for
-        .m4v/.3gp/.ts/.avi and rejects AV1 in some, so the remux names -f."""
+    def test_remux_command_pins_handbrakes_muxer_and_mp4_options(self):
+        """HandBrake picks the container by extension (libhb/common.c and the
+        CLI default preset): .mkv -> Matroska, .webm -> WebM, and every other
+        extension - including .mov (HandBrake 1.6-1.10 write MP4 for it; 1.11's
+        MOV muxer cannot carry AV1, #1005) - -> MP4. ffmpeg's suffix-derived
+        muxer disagrees for .m4v/.3gp/.ts/.avi and rejects AV1 in some, so the
+        remux names -f and HandBrake's MP4 muxer options."""
         for suffix, muxer, movflags in (
             (".mkv", "matroska", None),
             (".MKV", "matroska", None),
@@ -2601,7 +2611,7 @@ class TestSubtitleFlags(unittest.TestCase):
             (".avi", "mp4", "+faststart+disable_chpl+write_colr"),
             (".3gp", "mp4", "+faststart+disable_chpl+write_colr"),
             (".3g2", "mp4", "+faststart+disable_chpl+write_colr"),
-            (".mov", "mov", "+faststart+disable_chpl+write_colr+negative_cts_offsets"),
+            (".mov", "mp4", "+faststart+disable_chpl+write_colr"),
             (".webm", "webm", None),
         ):
             with self.subTest(suffix=suffix):
@@ -2612,14 +2622,37 @@ class TestSubtitleFlags(unittest.TestCase):
                 self.assertEqual(command[-1], f"out{suffix}")
                 if movflags is None:
                     self.assertNotIn("-movflags", command)
+                    self.assertNotIn("-brand", command)
+                    self.assertNotIn("-strict", command)
                 else:
                     self.assertEqual(command[command.index("-movflags") + 1], movflags)
+                    self.assertEqual(command[command.index("-brand") + 1], "mp42")
+                    self.assertEqual(command[command.index("-strict") + 1], "experimental")
+
+    def test_remux_command_carries_track_titles_and_handbrakes_mp4_options(self):
+        titles = [
+            ("audio", 0, "English audio"),
+            ("audio", 1, "Mono"),
+            ("subtitle", 0, "English subs"),
+        ]
+        command = tools_vmaf.build_disposition_remux_command(
+            Path("in.mp4"), Path("out.mp4"), [(True, False)], stream_titles=titles
+        )
+        for kind, index, title in titles:
+            letter = {"audio": "a", "subtitle": "s"}[kind]
+            option = f"-metadata:s:{letter}:{index}"
+            self.assertEqual(command[command.index(option) + 1], f"title={title}")
+        self.assertLess(command.index("-metadata:s:a:0"), command.index("-f"))
+        # other muxers keep their own title tags; no metadata override there
+        mkv = tools_vmaf.build_disposition_remux_command(
+            Path("in.mkv"), Path("out.mkv"), [(True, False)], stream_titles=titles
+        )
+        self.assertFalse(any(token.startswith("-metadata:s:") for token in mkv))
 
     def test_output_muxer_matches_handbrake_extension_choice(self):
         self.assertEqual(tools_handbrake.output_muxer(Path("x.mkv")), "matroska")
-        self.assertEqual(tools_handbrake.output_muxer(Path("x.mov")), "mov")
         self.assertEqual(tools_handbrake.output_muxer(Path("x.webm")), "webm")
-        for suffix in (".mp4", ".m4v", ".3gp", ".3g2", ".ts", ".m2ts", ".avi", ".txt"):
+        for suffix in (".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".ts", ".m2ts", ".avi", ".txt"):
             with self.subTest(suffix=suffix):
                 self.assertEqual(tools_handbrake.output_muxer(Path(f"x{suffix}")), "mp4")
 
@@ -2687,7 +2720,7 @@ class TestSubtitleFlags(unittest.TestCase):
 
             seen = {}
 
-            def fake_remux(input_file, output_file, dispositions, cancel=None):
+            def fake_remux(input_file, output_file, dispositions, cancel=None, stream_titles=None):
                 seen["args"] = (input_file, output_file, dispositions, cancel)
                 self.assertTrue(output_file.exists(), "temp file is created before ffmpeg")
                 self.assertEqual(output_file.parent, out.parent)
@@ -2736,7 +2769,7 @@ class TestSubtitleFlags(unittest.TestCase):
 
             dispositions = []
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 dispositions.append(wanted)
                 output_file.write_bytes(b"fixed!!")
 
@@ -2793,7 +2826,7 @@ class TestSubtitleFlags(unittest.TestCase):
 
             dispositions = []
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 dispositions.append(wanted)
                 output_file.write_bytes(b"fixed!!")
 
@@ -2832,7 +2865,12 @@ class TestSubtitleFlags(unittest.TestCase):
                 dispositions = []
 
                 def fake_remux(
-                    input_file, output_file, wanted, cancel=None, dispositions=dispositions
+                    input_file,
+                    output_file,
+                    wanted,
+                    cancel=None,
+                    dispositions=dispositions,
+                    stream_titles=None,
                 ):
                     dispositions.append(wanted)
                     output_file.write_bytes(b"fixed!!")
@@ -2897,7 +2935,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     return [_track("subtitle", "eng", default=True, forced=True)]
                 return [_track("subtitle", "eng", default=True, forced=False)]
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 output_file.write_bytes(b"fixed!!")
 
             with (
@@ -2940,7 +2978,7 @@ class TestSubtitleFlags(unittest.TestCase):
                 # ffmpeg's remux did not take the forced flag
                 return [_track("subtitle", "eng", default=True, forced=True)]
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 output_file.write_bytes(b"fixed!!")
 
             with (
@@ -2973,7 +3011,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     return [_track("subtitle", "eng", default=True, forced=True)]
                 return [_track("subtitle", "eng", default=True, forced=False)]
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 output_file.write_bytes(b"fixed!!")
 
             def fake_duration(file: Path):
@@ -3012,7 +3050,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     return [_track("subtitle", "eng", default=True, forced=True)]
                 return [_track("subtitle", "eng", default=True, forced=False)]
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 # 10% of the bytes, like the measured 57,862 of 578,628
                 output_file.write_bytes(b"x" * 100)
 
@@ -3057,6 +3095,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     output_file,
                     wanted,
                     cancel=None,
+                    stream_titles=None,
                     remux_failed=remux_failed,
                     error=error,
                 ):
@@ -3219,7 +3258,7 @@ class TestSubtitleFlags(unittest.TestCase):
 
             dispositions = []
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 dispositions.append(wanted)
                 output_file.write_bytes(b"fixed!!")
 
@@ -3282,7 +3321,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     return [_track("subtitle", "eng", default=True, forced=True)]
                 return [_track("subtitle", "eng", default=True, forced=False)]
 
-            def fake_remux(input_file, output_file, wanted, cancel=None):
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
                 output_file.write_bytes(b"fixed!!")
 
             with (
@@ -3640,77 +3679,93 @@ class TestSubtitleFlags(unittest.TestCase):
         self.assertEqual(log_error.call_count, 1)
         self.assertIn("(cause: ", str(log_error.call_args.args[0]))
 
-    def test_unrestorable_subtitle_flag_only_refuses_a_forced_track_in_mov(self):
+    def test_restore_subtitle_flags_accepts_forced_tracks_in_a_mov_output(self):
+        """A .mov output is the MP4 HandBrake 1.6-1.10 write for .mov (1.11's
+        MOV muxer cannot carry AV1, #1005), so its forced flags are restored
+        through the MP4 muxer rather than refused."""
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src.mov"
-            src.write_bytes(b"x")
-            forced = [_track("subtitle", "ger", default=False, forced=True)]
-            plain = [_track("subtitle", "ger", default=False, forced=False)]
-            with mock.patch.object(engine_pipeline, "_stream_tracks", return_value=forced):
-                refused = engine_pipeline._unrestorable_subtitle_flag(src, Path("out.mov"), None)
-                self.assertIsNotNone(refused)
-                self.assertIn("'ger'", refused)
-                self.assertIsNone(
-                    engine_pipeline._unrestorable_subtitle_flag(src, Path("out.mp4"), None)
-                )
-                self.assertIsNone(
-                    engine_pipeline._unrestorable_subtitle_flag(src, Path("out.m4v"), None)
-                )
-            with mock.patch.object(engine_pipeline, "_stream_tracks", return_value=plain):
-                self.assertIsNone(
-                    engine_pipeline._unrestorable_subtitle_flag(src, Path("out.mov"), None)
-                )
+            out = Path(tmp) / "out.mov"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
 
-    def test_encode_refuses_a_forced_subtitle_in_a_mov_output_before_the_final_encode(self):
-        from shrinkray.engine.pipeline import encode_with_quality
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=True),
+                    ]
+                if file == out:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=True),
+                        _track("subtitle", "ger", default=False, forced=False),
+                    ]
+                return [
+                    _track("subtitle", "eng", default=True, forced=False),
+                    _track("subtitle", "ger", default=False, forced=True),
+                ]
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            src = root / "in.mov"
-            out_dir = root / "enc"
-            out_dir.mkdir()
-            out = out_dir / "in.mov"
-            src.write_bytes(b"x" * 64)
-            encoded = []
+            dispositions = []
 
-            def fake_encode(*args, **kwargs):
-                encoded.append(True)
-                raise AssertionError("the final encode must not run")
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
+                dispositions.append(wanted)
+                output_file.write_bytes(b"fixed!!")
 
             with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
                 mock.patch(
-                    "shrinkray.engine.pipeline._source_snapshot",
-                    return_value={
-                        "width": 1920,
-                        "height": 1080,
-                        "codec": "h264",
-                        "duration": 6000.0,
-                        "bit_depth": 8,
-                        "bitrate": None,
-                    },
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
-                mock.patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=6000.0),
-                mock.patch.object(engine_pipeline, "source_codec", return_value="h264"),
-                mock.patch.object(
-                    engine_pipeline, "_probe_movie", return_value=(20, 96.0, [], None)
-                ),
-                mock.patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode),
-                mock.patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
-                mock.patch.object(
-                    engine_pipeline, "check_disk_space", return_value=(True, "", None)
-                ),
-                mock.patch.object(
-                    engine_pipeline,
-                    "_stream_tracks",
-                    return_value=[_track("subtitle", "eng", default=False, forced=True)],
-                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
             ):
-                result = encode_with_quality(src, out, target_vmaf=95.0)
-        self.assertFalse(result.success)
-        self.assertEqual(encoded, [])
-        self.assertIn("forced subtitle", result.error)
-        self.assertIn("MOV", result.error)
-        self.assertIn("'eng'", result.error)
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            self.assertEqual(dispositions, [[(True, False), (False, True)]])
+            self.assertEqual(out.read_bytes(), b"fixed!!")
+
+    def test_restore_subtitle_flags_passes_output_stream_titles_to_remux(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mp4"
+            out = Path(tmp) / "out.mp4"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                if file == out:
+                    return [
+                        _track("audio", "eng", default=True, name="English audio"),
+                        _track("audio", "ger", default=False, name="Mono"),
+                        _track("subtitle", "eng", default=True, forced=True, name="English subs"),
+                    ]
+                return [_track("subtitle", "eng", default=True, forced=False)]
+
+            seen_titles = []
+
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
+                seen_titles.append(stream_titles)
+                output_file.write_bytes(b"fixed!!")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            self.assertEqual(
+                seen_titles,
+                [
+                    [
+                        ("audio", 0, "English audio"),
+                        ("audio", 1, "Mono"),
+                        ("subtitle", 0, "English subs"),
+                    ]
+                ],
+            )
 
     def test_encode_budgets_the_remux_copy_before_the_final_encode(self):
         from shrinkray.engine.pipeline import encode_with_quality
@@ -3788,6 +3843,203 @@ class TestSubtitleFlags(unittest.TestCase):
         enough, encoded = run(1400)
         self.assertTrue(enough.success, enough.error)
         self.assertEqual(encoded, [True])
+
+
+FFMPEG_FFPROBE_OK = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+@unittest.skipUnless(FFMPEG_FFPROBE_OK, "ffmpeg and ffprobe not on PATH")
+class TestSubtitleFlagRemuxWithRealFfmpeg(unittest.TestCase):
+    """The .mov/AV1 remux path and the MP4 metadata preservation, against real
+    ffmpeg/ffprobe; skipped where the binaries or an AV1 encoder are absent."""
+
+    def _encoders(self) -> str:
+        ffmpeg = shutil.which("ffmpeg")
+        assert ffmpeg is not None
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+
+    def _av1_args(self) -> list[str] | None:
+        encoders = self._encoders()
+        if "libsvtav1" in encoders:
+            return ["-c:v", "libsvtav1", "-preset", "12", "-crf", "60"]
+        if "libaom-av1" in encoders:
+            return ["-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "60", "-b:v", "0"]
+        return None
+
+    def test_restore_subtitle_flags_remuxes_a_low_rate_mp3_in_mp4(self):
+        """HandBrake's MP4 muxer sets strict=experimental and passes low-rate
+        MP3 through; the remux must set it too or ffmpeg refuses the output."""
+        if "libmp3lame" not in self._encoders():
+            self.skipTest("ffmpeg has no libmp3lame encoder")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srt = root / "sub.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:00,800\nHi\n", encoding="utf-8")
+
+            def make(path: Path, disposition: str) -> None:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=160x120:d=1:r=5",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=1",
+                        "-i",
+                        str(srt),
+                        "-map",
+                        "0:v",
+                        "-map",
+                        "1:a",
+                        "-map",
+                        "2:s",
+                        "-c:v",
+                        "mpeg4",
+                        "-q:v",
+                        "10",
+                        "-c:a",
+                        "libmp3lame",
+                        "-ar",
+                        "11025",
+                        "-c:s",
+                        "mov_text",
+                        "-strict",
+                        "-2",
+                        "-disposition:s:0",
+                        disposition,
+                        "-f",
+                        "mp4",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=300,
+                )
+
+            src = root / "source.mp4"
+            out = root / "encoded.mp4"
+            make(src, "default")
+            make(out, "default+forced")
+            problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            ok, detail = engine_pipeline.tracks_survived(src, out)
+            self.assertTrue(ok, detail)
+
+    def test_mov_av1_output_remuxes_through_mp4_and_keeps_flags_titles_and_brand(self):
+        av1 = self._av1_args()
+        if av1 is None:
+            self.skipTest("ffmpeg has no AV1 encoder")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srt_en = root / "en.srt"
+            srt_ger = root / "ger.srt"
+            srt_en.write_text("1\n00:00:00,000 --> 00:00:00,800\nHello\n", encoding="utf-8")
+            srt_ger.write_text("1\n00:00:00,000 --> 00:00:00,800\nHallo\n", encoding="utf-8")
+
+            def make(path: Path, subtitle_flags: list[str]) -> None:
+                command = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=160x120:d=1:r=10",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=48000:cl=mono:d=1",
+                    "-i",
+                    str(srt_en),
+                    "-i",
+                    str(srt_ger),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "2:a",
+                    "-map",
+                    "3:s",
+                    "-map",
+                    "4:s",
+                    *av1,
+                    "-c:a",
+                    "aac",
+                    "-c:s",
+                    "mov_text",
+                    "-metadata:s:a:0",
+                    "title=English audio",
+                    "-metadata:s:a:1",
+                    "title=Mono",
+                    "-metadata:s:s:0",
+                    "title=English subs",
+                    "-metadata:s:s:1",
+                    "title=German subs",
+                    "-t",
+                    "1",
+                    "-disposition:s:0",
+                    subtitle_flags[0],
+                    "-disposition:s:1",
+                    subtitle_flags[1],
+                    "-brand",
+                    "mp42",
+                    "-f",
+                    "mp4",
+                    str(path),
+                ]
+                subprocess.run(command, check=True, capture_output=True, timeout=300)
+
+            src = root / "source.mov"
+            out = root / "encoded.mov"
+            make(src, ["default", "forced"])
+            make(out, ["default+forced", "0"])
+            before = tools_ffprobe.run_ffprobe(out)
+            subs_before = [s for s in before["streams"] if s.get("codec_type") == "subtitle"]
+            self.assertEqual(subs_before[0]["disposition"]["forced"], 1)
+            self.assertEqual(subs_before[1]["disposition"]["forced"], 0)
+
+            problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            ok, detail = engine_pipeline.tracks_survived(src, out)
+            self.assertTrue(ok, detail)
+            after = tools_ffprobe.run_ffprobe(out)
+            streams = after["streams"]
+            video = next(s for s in streams if s.get("codec_type") == "video")
+            self.assertEqual(video["codec_name"], "av1")
+            subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+            self.assertEqual(
+                (subs[0]["disposition"]["default"], subs[0]["disposition"]["forced"]),
+                (1, 0),
+            )
+            self.assertEqual(
+                (subs[1]["disposition"]["default"], subs[1]["disposition"]["forced"]),
+                (0, 1),
+            )
+            audio_names = [
+                (s.get("tags") or {}).get("name") for s in streams if s.get("codec_type") == "audio"
+            ]
+            self.assertEqual(audio_names, ["English audio", "Mono"])
+            subtitle_names = [(s.get("tags") or {}).get("name") for s in subs]
+            self.assertEqual(subtitle_names, ["English subs", "German subs"])
+            self.assertEqual((after.get("format") or {}).get("tags", {}).get("major_brand"), "mp42")
 
 
 if __name__ == "__main__":

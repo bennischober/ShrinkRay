@@ -131,7 +131,8 @@ class HandbrakeSection(BaseModel):
     max_threads: int = Field(DEFAULT_MAX_THREADS, ge=0)
     stall_minutes: float = Field(DEFAULT_STALL_MINUTES, ge=0)
     # the track filters (issue #240's keys; DEFAULT EMPTY since #297's
-    # decision): ISO 639-2 codes. EMPTY = no filter = every track in every
+    # decision): ISO 639-1/639-2 codes or language names, resolved to
+    # HandBrake's codes. EMPTY = no filter = every track in every
     # language — the DEFAULT, because PRODUCT.md promises 1:1 track copy
     # and invariant 3 makes a track-removing default an un-opted
     # destructive action. The reference preset's lists (audio: deu, eng,

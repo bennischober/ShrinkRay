@@ -287,9 +287,12 @@ the claim, because `--verify` arrived in v0.11.7.
   refuses a drive that cannot hold it. `tracks_survived` then checks the subtitle default/forced flags as well as
   every track, and a flag mismatch that could not be restored declines the swap (the result also carries the
   restore cause). In MP4/MOV-family containers the muxer always enables the first subtitle track when no source
-  subtitle is default, and that container-required default is accepted; a forced subtitle in a MOV output, which
-  ffmpeg's mov muxer cannot store, is refused before the final encode. What is verified is the artifact, and the
-  sampling density is the quality lever.
+  subtitle is default, and that container-required default is accepted. `output_muxer` maps `.mov` to the MP4
+  muxer: HandBrake 1.6–1.10 have no MOV container row and write MP4 for `.mov`, while HandBrake 1.11's MOV muxer
+  cannot carry AV1 (pre-existing, [#1005](https://github.com/bennischober/ShrinkRay/issues/1005)), so no AV1 output
+  that reaches the remux is a MOV container. The remux passes HandBrake's MP4 muxer options (`movflags`, major brand
+  `mp42`, `strict=experimental`) and carries each named audio/subtitle stream's title across. What is verified is
+  the artifact, and the sampling density is the quality lever.
 
 **Search-side differences outside this milestone** (the measurement is not the search): #313 (the round
 structure of the CRF search), #314 (the size estimate), #315 (the CRF range), #316 (the minimum saving),

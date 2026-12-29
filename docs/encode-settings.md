@@ -170,9 +170,14 @@ track-count verification does not flag a track the configured filter removed on 
 resolved with HandBrake's language table (ISO 639-1, 639-2/T and /B codes, English and
 native names, obsolete aliases; surrounding whitespace is trimmed and blank entries are
 ignored) and passed to HandBrake as canonical ISO 639-2/T codes (or `any` for an unknown
-entry). HandBrake's scan reads a source stream tag of 2 letters or a BCP 47 tag as `und`,
-so a filter naming that language drops the track; the track-count check expects it and
-reports the dropped track with its tag rather than approving the drop.
+entry). HandBrake's scan looks only at the first three lowercased characters of a source
+stream tag and matches ISO 639-2/T and /B: 2-letter tags, BCP 47 tags whose first three
+characters are not a 639-2 code (such as `en-US` or `cmn-Hans`) and unknown 3-letter codes
+become `und`, so a filter naming that language drops the track; a 639-2 prefix such as
+`eng-US` resolves to `eng`, and an obsolete 639-2/B code in the table such as `scr`
+resolves to its language (`hrv`). The track-count check expects a dropped tag whose raw
+name still names the filtered language and reports it with its tag rather than approving
+the drop.
 
 **Encoder tune.** `VideoTune: ssim` is a real encoder change (SVT `tune=2` instead of
 `0`). If it is adopted, the plan fingerprint (`db.get_valid_plan`) must gain the tune,

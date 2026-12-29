@@ -351,20 +351,23 @@ class EncodeResult:
 
 @dataclass(frozen=True)
 class _TrackInfo:
-    """One audio or subtitle stream's kind, language and disposition flags."""
+    """One audio or subtitle stream's kind, language, flags and title."""
 
     kind: str
     language: str
     default: bool
     forced: bool
+    name: str = ""
 
 
 def _same_language(first: str, second: str) -> bool:
     """Whether two tags name the same language as HandBrake resolves them.
 
     Both sides go through HandBrake's lang_for_code2 rule: ISO 639-2/T and /B
-    spellings unify, while 2-letter, BCP 47, obsolete and unknown tags all
-    resolve to "und" (the code HandBrake writes for them).
+    spellings unify, while 2-letter tags, BCP 47 tags whose first three
+    characters are not a 639-2 code (such as "en-US") and unknown 3-letter
+    codes resolve to "und" (the code HandBrake writes for them). A 639-2
+    prefix such as "eng-US" resolves to that language.
     """
     return canonical_language(first) == canonical_language(second)
 
@@ -379,8 +382,9 @@ def _kept_tracks(
     same codes HandBrake receives: ISO 639-2/T or "any" for an unknown entry)
     and a track in the file's own order is kept when HandBrake's scan finds
     its language, or when the raw tag itself names a filtered language even
-    though HandBrake's lang_for_code2 scan turns it into "und" (a 2-letter or
-    BCP 47 tag such as "en" or "en-US", or an obsolete code such as "iw").
+    though HandBrake's lang_for_code2 scan turns it into "und" (a 2-letter
+    tag such as "en", a BCP 47 tag whose first three characters are not a
+    639-2 code such as "en-US", or an obsolete 2-letter code such as "iw").
     Keeping that expectation visible is what makes HandBrake dropping such a
     track a reported lost track instead of a silently approved drop. Tracks
     without a language tag count as "und" and a filter that does not list
@@ -475,31 +479,37 @@ def _subtitle_pairing_detail(expected: list[_TrackInfo], output_subs: list[_Trac
 
 def _desired_subtitle_flags(
     pairs: list[tuple[_TrackInfo, _TrackInfo]], output_file: Path
-) -> list[tuple[bool, bool]]:
-    """Returns the (default, forced) flags each output subtitle stream should carry.
+) -> tuple[list[tuple[bool, bool]], bool]:
+    """Returns the desired (default, forced) flags and the container-default flag.
 
     The source track's flags, except that a container whose muxer always
-    enables the first subtitle track (MP4/MOV family; HandBrake's MP4 and MOV
-    outputs) requires default on the first subtitle stream when no source
-    subtitle is default, so that container-required default is accepted as
-    the desired value there.
+    enables the first subtitle track (MP4/MOV family; HandBrake's MP4 output)
+    requires default on the first subtitle stream when no source subtitle is
+    default, so that container-required default is accepted as the desired
+    value there. The second return value says whether that rule replaced the
+    source flags, so the log line and the desired flags come from the same
+    rule.
 
     Args:
         pairs (list): (source, output) subtitle pairs in output stream order.
         output_file (Path): The output file (its extension names the container).
 
     Returns:
-        list[tuple[bool, bool]]: Desired (default, forced) flags per output
-            subtitle stream.
+        tuple[list[tuple[bool, bool]], bool]: Desired (default, forced) flags
+            per output subtitle stream, and whether the container-required
+            first-subtitle default was applied.
     """
     desired = [(source.default, source.forced) for source, _ in pairs]
-    if _is_isobff(output_file) and desired and not any(default for default, _ in desired):
+    container_default = (
+        _is_isobff(output_file) and bool(desired) and not any(default for default, _ in desired)
+    )
+    if container_default:
         desired[0] = (True, desired[0][1])
-    return desired
+    return desired, container_default
 
 
 def _stream_tracks(file: Path) -> list[_TrackInfo]:
-    """Reads audio/subtitle stream languages and default/forced flags via ffprobe.
+    """Reads audio/subtitle stream languages, flags and names via ffprobe.
 
     tools.ffprobe.run_ffprobe is the one ffprobe implementation (review
     finding 5: no second subprocess copy in the engine); its RuntimeError
@@ -509,7 +519,9 @@ def _stream_tracks(file: Path) -> list[_TrackInfo]:
     when tracks are paired. Any control characters in the tag are escaped
     where it enters a message (issue #889 review). The disposition flags come
     from the same probe, so track counts and the issue #889 flag check read
-    one external fact.
+    one external fact. The name is the stream's title metadata as ffprobe
+    exposes it (the `name` tag of an MP4 track, or `title`), used to keep
+    HandBrake's track names across the disposition remux.
 
     Args:
         file (Path): The media file to probe.
@@ -523,7 +535,9 @@ def _stream_tracks(file: Path) -> list[_TrackInfo]:
         kind = stream.get("codec_type")
         if kind not in ("audio", "subtitle"):
             continue
-        language = ((stream.get("tags") or {}).get("language") or "und").strip().lower()
+        tags = stream.get("tags") or {}
+        language = (tags.get("language") or "und").strip().lower()
+        name = str(tags.get("name") or tags.get("title") or "")
         disposition = stream.get("disposition") or {}
         tracks.append(
             _TrackInfo(
@@ -531,6 +545,7 @@ def _stream_tracks(file: Path) -> list[_TrackInfo]:
                 language=language,
                 default=bool(disposition.get("default")),
                 forced=bool(disposition.get("forced")),
+                name=name,
             )
         )
     return tracks
@@ -538,7 +553,7 @@ def _stream_tracks(file: Path) -> list[_TrackInfo]:
 
 def _is_isobff(path: Path) -> bool:
     """Whether HandBrake writes this output's container as ISO base media (MP4/MOV)."""
-    return output_muxer(path) in ("mp4", "mov")
+    return output_muxer(path) == "mp4"
 
 
 FLAGS_TEMP_PREFIX = ".shrinkray-flags-"
@@ -594,12 +609,13 @@ def restore_subtitle_flags(
     file and atomically replaces the output after verifying the temp file's
     duration, size (a same-container stream copy is nearly identical, so a
     big drop is a truncated file whose header still states the full duration)
-    and subtitle flags, and preserving the output's mode. In an MP4/MOV-family
-    container whose muxer requires an enabled first subtitle track, a source
-    with no default subtitle keeps that container-required default (logged).
-    The 1:1 check that follows verifies the result; a restore that cannot run
-    leaves the output as HandBrake wrote it and returns the cause, which the
-    1:1 check carries in its finding (which declines the swap).
+    and subtitle flags, and preserving the output's mode and the MP4 brand
+    and track names HandBrake wrote. In an MP4/MOV-family container whose
+    muxer requires an enabled first subtitle track, a source with no default
+    subtitle keeps that container-required default (logged). The 1:1 check
+    that follows verifies the result; a restore that cannot run leaves the
+    output as HandBrake wrote it and returns the cause, which the 1:1 check
+    carries in its finding (which declines the swap).
 
     Args:
         input_file (Path): The source file (the flags to restore).
@@ -627,14 +643,23 @@ def restore_subtitle_flags(
     pairs = _pair_subtitle_tracks(expected, output_subs)
     if pairs is None:
         return None
-    desired = _desired_subtitle_flags(pairs, output_file)
-    if _is_isobff(output_file) and expected and not any(track.default for track in expected):
+    desired, container_default = _desired_subtitle_flags(pairs, output_file)
+    if container_default:
         log(
             "MP4/MOV enables the first subtitle track; the source had no "
             f"default subtitle on '{escaped_text(input_file.name)}'"
         )
     if desired == [(track.default, track.forced) for track in output_subs]:
         return None
+    stream_titles: list[tuple[str, int, str]] = []
+    for kind in ("audio", "subtitle"):
+        ordinal = 0
+        for track in tracks_out:
+            if track.kind != kind:
+                continue
+            if track.name:
+                stream_titles.append((kind, ordinal, track.name))
+            ordinal += 1
     try:
         info = output_file.stat()
     except OSError as e:
@@ -656,7 +681,9 @@ def restore_subtitle_flags(
     except OSError as e:
         return f"cannot create the temporary file: {e}"
     try:
-        remux_subtitle_dispositions(output_file, temp_path, desired, cancel=cancel)
+        remux_subtitle_dispositions(
+            output_file, temp_path, desired, cancel=cancel, stream_titles=stream_titles
+        )
         if not durations_match(input_file, temp_path):
             raise RuntimeError("the remuxed file is truncated (duration mismatch)")
         remux_size = temp_path.stat().st_size
@@ -732,44 +759,6 @@ def _subtitle_flags_restore_planned(input_file: Path, subtitle_languages: list[s
     )
 
 
-def _unrestorable_subtitle_flag(
-    input_file: Path, output_file: Path, subtitle_languages: list[str] | None
-) -> str | None:
-    """Returns why a kept subtitle flag cannot be kept in the output container.
-
-    HandBrake never writes a source forced flag, and ffmpeg's mov muxer does
-    not store the forced disposition on any subtitle stream, so a forced
-    subtitle in a MOV output could never keep its flag. Refuse before the
-    final encode instead of spending the encode and declining the swap.
-
-    Args:
-        input_file (Path): The source file.
-        output_file (Path): The output file (its extension names the container).
-        subtitle_languages (list | None): The configured subtitle filter.
-
-    Returns:
-        str | None: A message naming the forced tracks when the flag cannot
-            be kept, or None when it can.
-    """
-    if output_muxer(output_file) != "mov":
-        return None
-    try:
-        tracks = _stream_tracks(input_file)
-    except (RuntimeError, OSError, ValueError):
-        return None
-    forced = [
-        track for track in _kept_tracks(tracks, "subtitle", subtitle_languages) if track.forced
-    ]
-    if not forced:
-        return None
-    tags = ", ".join(f"'{escaped_text(track.language)}'" for track in forced)
-    return (
-        "cannot keep the forced subtitle flag in a MOV output: HandBrake does not "
-        f"write a forced flag and ffmpeg's mov muxer cannot store it (source track(s): {tags}); "
-        "use an MKV or MP4 source or remove the forced flag"
-    )
-
-
 def tracks_survived(
     input_file: Path,
     output_file: Path,
@@ -826,8 +815,9 @@ def tracks_survived(
         # survive. Tracks without a language tag count as "und" and a
         # filter that does not list "und" may drop them. A track whose raw
         # tag names a filtered language while HandBrake's scan reads it as
-        # "und" (2-letter, BCP 47, obsolete) is expected, so HandBrake
-        # dropping it is reported with the tag and what to change.
+        # "und" (a 2-letter tag, a BCP 47 tag without a 639-2 prefix, or an
+        # obsolete 2-letter code) is expected, so HandBrake dropping it is
+        # reported with the tag and what to change.
         expected_tracks = _kept_tracks(tracks_in, kind, kept_languages)
         got_out = len(_kept_tracks(tracks_out, kind, kept_languages))
         if got_out < len(expected_tracks):
@@ -853,7 +843,7 @@ def tracks_survived(
     pairs = _pair_subtitle_tracks(expected_subs, got_subs)
     if pairs is None:
         return False, _subtitle_pairing_detail(expected_subs, got_subs)
-    desired = _desired_subtitle_flags(pairs, output_file)
+    desired, _ = _desired_subtitle_flags(pairs, output_file)
     changes: list[str] = []
     for index, ((source, output), want) in enumerate(zip(pairs, desired, strict=True), 1):
         if want == (output.default, output.forced):
@@ -2131,19 +2121,6 @@ def encode_with_quality(
     # cheapest insurance in the repo. Loud abort: the entry points catch
     # RuntimeError and report it per file.
     ensure_unchanged(input_file, identity, "encode")
-    refusal = _unrestorable_subtitle_flag(input_file, output_file, subtitle_languages)
-    if refusal is not None:
-        return QualityResult(
-            input=input_file,
-            output=output_file,
-            success=False,
-            target_vmaf=target_vmaf,
-            error=refusal,
-            input_size=identity.size,
-            input_mtime=identity.mtime,
-            hdr=hdr,
-            encoder=effective_encoder,
-        )
     # the subtitle-flag restore needs one more output-sized copy plus the
     # free-space floor (issue #889 review); when HandBrake is expected to
     # change a kept subtitle's flags, a drive that cannot hold the encode and

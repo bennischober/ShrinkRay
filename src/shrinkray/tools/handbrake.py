@@ -43,28 +43,30 @@ def find_handbrake() -> str | None:
 def output_muxer(output: Path) -> str:
     """Returns HandBrake's output container as an ffmpeg muxer name.
 
-    HandBrake 1.11.2 picks the muxer from the extension through
+    HandBrake 1.6-1.10 pick the muxer from the extension through
     libhb/common.c's extension table (the generic m4v/mp4 rows resolve to
-    av_mp4, mkv to av_mkv, mov to av_mov, webm to av_webm) and falls back to
-    the CLI default preset's MP4 for every other extension (.ts, .m2ts,
-    .avi, .3gp, .3g2, ...). ffmpeg's own suffix-derived muxer disagrees for
-    several of them (.m4v -> ipod, .3gp -> 3gp, .ts -> mpegts, .avi -> avi)
-    and some reject AV1, so the disposition remux pins `-f` to this muxer
-    instead of letting ffmpeg guess from the temp name. Its MP4 and MOV
-    muxers are the ISO base media (ISOBFF) family whose muxer requires an
-    enabled first subtitle track.
+    av_mp4, mkv to av_mkv, webm to av_webm) and fall back to the CLI default
+    preset's MP4 for every other extension (.mov, .ts, .m2ts, .avi, .3gp,
+    .3g2, ...). HandBrake 1.11 added a MOV row whose av_mov muxer cannot
+    carry AV1 (pre-existing issue #1005), so a `.mov` source fails at
+    HandBrake's final encode before any output exists; an AV1 output that
+    reaches the remux is the MP4 HandBrake 1.6-1.10 wrote, so `.mov` maps
+    to mp4 here. ffmpeg's own suffix-derived muxer disagrees for several
+    extensions (.m4v -> ipod, .3gp -> 3gp, .ts -> mpegts, .avi -> avi) and
+    some reject AV1, so the disposition remux pins `-f` to this muxer
+    instead of letting ffmpeg guess from the temp name. Its MP4 container is
+    the ISO base media (ISOBFF) family whose muxer requires an enabled first
+    subtitle track.
 
     Args:
         output (Path): The encoded output path.
 
     Returns:
-        str: The muxer name: "matroska", "mov", "webm" or "mp4".
+        str: The muxer name: "matroska", "webm" or "mp4".
     """
     suffix = output.suffix.lower()
     if suffix == ".mkv":
         return "matroska"
-    if suffix == ".mov":
-        return "mov"
     if suffix == ".webm":
         return "webm"
     return "mp4"
@@ -285,9 +287,11 @@ def canonical_language(tag: str) -> str:
 
     HandBrake lowercases the first three characters and matches only the ISO
     639-2/T and /B fields of its lang.c table; a 2-letter tag, a BCP 47 tag
-    such as 'en-US', an obsolete 2-letter code such as 'iw' or an unknown
-    3-letter code becomes 'und'. Deprecated 'scr' (an obsolete ISO 639-2/B
-    code in the table) matches Croatian and resolves to 'hrv'.
+    whose first three characters are not a 639-2 code such as 'en-US' or
+    'cmn-Hans', an obsolete 2-letter code such as 'iw' or an unknown 3-letter
+    code becomes 'und'. A 639-2 prefix such as 'eng-US' resolves to 'eng', and
+    deprecated 'scr' (an obsolete ISO 639-2/B code in the table) matches
+    Croatian and resolves to 'hrv'.
 
     Args:
         tag (str): The raw ffprobe language tag.
@@ -351,11 +355,14 @@ def tag_lookup_language(tag: str) -> str:
     """Resolves a source stream tag by name, including a BCP 47 prefix.
 
     HandBrake scans source tags with lang_for_code2 (canonical_language), so
-    a 2-letter, BCP 47 or obsolete tag becomes "und" and a language filter
-    naming that language no longer matches it. This resolves the tag itself
-    through lang_lookup so the expectation can still see that the tag names
-    a filtered language: "en" and "en-US"/"en_US" (via their prefix) name
-    "eng"; an unknown tag stays "any".
+    a 2-letter tag, a BCP 47 tag whose first three characters are not a
+    639-2 code (such as 'en-US' or 'cmn-Hans') and an unknown 3-letter code
+    become "und" and a language filter naming that language no longer
+    matches them. This resolves the tag itself through lang_lookup so the
+    expectation can still see that the tag names a filtered language: "en"
+    and "en-US"/"en_US" (via their prefix) name "eng"; a 639-2 prefix such as
+    "eng-US" names "eng" and an obsolete 639-2/B code such as "scr" names
+    "hrv"; an unknown tag stays "any".
 
     Args:
         tag (str): The raw ffprobe language tag.
