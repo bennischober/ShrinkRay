@@ -22,6 +22,7 @@ export type StateKind =
   | 'scanning'
   | 'preparing'
   | 'disk'
+  | 'copying'
   | 'no-films'
   | 'window'
   | 'done'
@@ -61,8 +62,11 @@ export interface StateInput {
   /** errors of films and failed runs together */
   errors: number
   failedRuns: Job[]
-  /** films that are not done, the one at work among them */
+  /** films that are not done, the one at work among them; a film whose file
+   * is still being copied counts as waiting too */
   waiting: number
+  /** of those, the waiting films whose path is not named by `status.copying` */
+  waitingOutsideCopying: number
   now: number
 }
 
@@ -103,7 +107,7 @@ function ago(at: number, now: number): string {
 
 export function stateOf(input: StateInput): State {
   const { status, library, errors, waiting, now } = input
-  const firstDay = library.length > 0 && !library.some(finished)
+  const firstDay = library.length > 0 && !library.some((movie) => finished(movie))
   const make = (
     kind: StateKind,
     sentence: string,
@@ -122,6 +126,16 @@ export function stateOf(input: StateInput): State {
     return make('starting', 'Starting', 'ShrinkRay is checking for interrupted work. This can take a few minutes.', 'mut')
   if (status.worker === 'stopped')
     return make('not-working', 'Stopped', 'ShrinkRay can’t work on films. Restart it on the server.', 'err')
+
+  const copying = status.copying ?? []
+  // A film whose file the watcher is still copying is a film on the Films page
+  // in Waiting, whether or not it has a library row, so the counts and step 12
+  // include it there (issue #945).
+  const catalogued = new Set(library.map((movie) => movie.path))
+  const copyingOnly = copying.filter((file) => !catalogued.has(file.path)).length
+  const shown = library.length + copyingOnly
+  const waitingAll = waiting + copyingOnly
+  const { waitingOutsideCopying } = input
 
   const { running, folder, view, work, scanning } = atWork(input)
   const errorWords = errors > 0 ? counted(errors, 'error') : ''
@@ -142,9 +156,13 @@ export function stateOf(input: StateInput): State {
     }
     if (work.phase === 'finishing') return make('finishing', 'Finishing', '', 'ok', work)
     const run = status.run
+    // a run's total may or may not count the films still being copied (a
+    // folder run lists them, a watcher run queues them later); never fall
+    // below the first day's found line, so each film counts once (issue #945)
+    const total = run ? Math.max(run.total, shown) : 0
     const sentence =
       firstDay && run && run.job_id === folder?.id
-        ? `Testing film ${(run.done + 1).toLocaleString('en-US')} of ${run.total.toLocaleString('en-US')}`
+        ? `Testing film ${(run.done + 1).toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`
         : 'Testing'
     return make('testing', sentence, '', 'ok', work)
   }
@@ -180,6 +198,16 @@ export function stateOf(input: StateInput): State {
       'err',
     )
   }
+  if (copying.length > 0 && (library.length === 0 || waitingOutsideCopying === 0)) {
+    const n = copying.length
+    return make(
+      'copying',
+      withErrors('Being copied'),
+      `${counted(n, 'film')} ${n === 1 ? 'is' : 'are'} still being copied. ` +
+        `${n === 1 ? 'Its turn comes' : 'Their turns come'} once ` +
+        `${n === 1 ? 'the copy is' : 'the copies are'} complete.`,
+    )
+  }
   if (library.length === 0 && (status.first_scan_done || status.watcher === 'stopped'))
     return make('no-films', 'No films listed', '', 'err')
   if (closed) {
@@ -193,22 +221,46 @@ export function stateOf(input: StateInput): State {
     )
   }
 
-  const done = `${(library.length - waiting).toLocaleString('en-US')} of ${library.length.toLocaleString('en-US')} done`
+  const done = `${(shown - waitingAll).toLocaleString('en-US')} of ${shown.toLocaleString('en-US')} done`
   const sentence = errorWords ? `Idle, ${errorWords}` : `Idle, ${done}`
-  if (waiting === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
+  if (waitingAll === 0 && !input.jobs.some((job) => job.state === 'queued' || job.state === 'running')) {
     const last = Math.max(
-      ...library.filter(finished).map((m) => serverTime(verdict(m).at) ?? -Infinity),
+      ...library.filter((m) => finished(m)).map((m) => serverTime(verdict(m).at) ?? -Infinity),
       -Infinity,
     )
     const since = Number.isFinite(last) ? ` Last film finished ${ago(last, now)}.` : ''
     return make('done', sentence, `Queue is empty.${since}`)
   }
   let line = ''
-  if (waiting > 0) {
-    const films = `${counted(waiting, 'film')} ${waiting === 1 ? 'is' : 'are'} waiting`
+  if (waitingAll > 0) {
+    const films = `${counted(waitingAll, 'film')} ${waitingAll === 1 ? 'is' : 'are'} waiting`
     line = input.failedRuns.some((job) => job.kind === 'encode')
       ? `${films}. The run that converts them failed.`
-      : `${films} for ${waiting === 1 ? 'its' : 'their'} turn.`
+      : `${films} for ${waitingAll === 1 ? 'its' : 'their'} turn.`
   }
   return make('waiting', sentence, line)
+}
+
+/** Why the watcher is not listing films right now, for a film address that is
+ * not in the list; null while ShrinkRay looks normally, so a film the list does
+ * not hold may have been moved, renamed or removed (issue #945). */
+export function watcherHold(status: Status | null, kind: StateKind): string | null {
+  if (status === null) return null
+  if (status.starting)
+    return 'ShrinkRay is starting. It lists the film again once it has looked through your folder.'
+  if (status.watcher === 'stopped')
+    return 'ShrinkRay stopped watching your folder. It lists the film again once it is running.'
+  if (status.paused_by === 'operator')
+    return 'ShrinkRay is paused. It lists the film again when you resume.'
+  if (status.paused_by === 'manual_encode')
+    return 'ShrinkRay is waiting for a conversion you started yourself. It lists the film again when it continues.'
+  if (status.encode_window === 'closed')
+    return 'ShrinkRay is not looking for new films until its time window opens. It lists the film again then.'
+  if (typeof status.space_wait_free_bytes === 'number')
+    return 'ShrinkRay is waiting for free disk space. It lists the film again when it continues.'
+  if (!status.first_scan_done)
+    return 'ShrinkRay has not finished looking through your folder. It lists the film when it has.'
+  if (kind === 'scanning')
+    return 'ShrinkRay is looking through your folder. It lists the film when it has finished.'
+  return null
 }

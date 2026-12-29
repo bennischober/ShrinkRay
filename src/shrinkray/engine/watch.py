@@ -22,6 +22,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from shrinkray import db
 from shrinkray.config import (
     DEFAULT_ENCODER_PRESET,
     DEFAULT_EXTENSIONS,
@@ -144,7 +145,9 @@ def next_poll_interval(current: float, base: float, found_new: bool) -> float:
     return min(current * 2.0, base * MAX_POLL_MULTIPLIER)
 
 
-def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
+def _scan_into_db(
+    movie: Path, root: Path, db_file: Path | None, first_seen: str | None = None
+) -> bool:
     """Scans one file into the database before its encode job runs (issue #231).
 
     PRODUCT.md's watchdog contract is two halves: a stable new or changed file
@@ -162,6 +165,9 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
         movie (Path): The file to scan.
         root (Path): The watch root (the scan's category root).
         db_file (Path | None): The database file; None records nothing.
+        first_seen (str | None): The sighting from the passes that waited for
+            the copy, when the caller already took it from `COPYING`; None
+            falls back to looking it up there.
 
     Returns:
         bool: True when the scan succeeded (the row recorded, or - on a
@@ -169,9 +175,15 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
             recording, `service.ensure_file_row`'s minimal row), False when
             the scan itself failed.
     """
+    resolved = str(movie.resolve())
+    # keep the sighting from the passes that waited for the copy (#945); the
+    # record's path is resolved, like the COPYING key
+    sighting = first_seen if first_seen is not None else COPYING.get(resolved)
+    # the watcher has handled the settled file: it leaves the copying list even
+    # if the scan fails or the row write below does (issue #945)
+    _drop_copying(resolved)
     if db_file is None:
         return True
-    from shrinkray import db
     from shrinkray.config import load_config
     from shrinkray.engine.scan import movie_record_from_data
 
@@ -196,7 +208,9 @@ def _scan_into_db(movie: Path, root: Path, db_file: Path | None) -> bool:
     try:
         connection = db.connect(db_file)
         try:
-            db.upsert_file(connection, movie_record_from_data(movie, data))
+            record = movie_record_from_data(movie, data)
+            record.first_seen = sighting
+            db.upsert_file(connection, record)
             connection.commit()
         finally:
             connection.close()
@@ -1011,6 +1025,56 @@ SPACE_WAIT_FREE_BYTES: int | None = None
 # nothing about the library: a skipped file has no row (issue #936)
 FIRST_SCAN_DONE = False
 
+# the files the watcher is waiting for because they are still being copied
+# (issue #945): resolved path (the path a library row gets) -> when the watcher
+# first saw it, UTC. Kept in memory because an unsettled file has no library
+# row yet; replaced as a whole every pass, a settled file leaves it when the
+# watcher has handled it in a pass (its row written, or it was skipped or
+# stalled), cleared while the watcher is held back or stops. A stat-only row a
+# scan writes for a still-copied file leaves it listed.
+COPYING: dict[str, str] = {}
+
+# when the watcher last went through every candidate of a pass without being
+# held back, UTC, or None until then (issue #945): a copying path that left
+# COPYING while this is unchanged has not been looked at again yet.
+WATCHER_LOOKED_AT: str | None = None
+
+
+def _drop_copying(path: str) -> None:
+    """Removes one path from the published copying list.
+
+    The whole dict is replaced, never mutated, so a request reads a complete
+    list; called when the watcher has handled a file that is no longer young
+    (in a pass before its row is written, or when it skips or stalls it), so a
+    reader does not see the copying entry while the rest of the pass runs
+    (issue #945).
+
+    Args:
+        path (str): The resolved path the watcher has handled.
+    """
+    global COPYING
+    if path in COPYING:
+        COPYING = {key: stamp for key, stamp in COPYING.items() if key != path}
+
+
+def _utc_stamp() -> str:
+    """The current UTC time in the shape the database writes timestamps.
+
+    Returns:
+        str: `YYYY-MM-DD HH:MM:SS` in UTC.
+    """
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time()))
+
+
+def _now_stamp() -> str:
+    """The current UTC time for a copying sighting (tests pin this clock).
+
+    Returns:
+        str: `YYYY-MM-DD HH:MM:SS` in UTC.
+    """
+    return _utc_stamp()
+
+
 # the descriptor the OS lock is held on (issue #648): the lock lives on the
 # open file description, so the descriptor stays open for the process
 # lifetime and the OS releases the lock when the process dies
@@ -1189,8 +1253,10 @@ def watch(
                 f"must not live inside the inbox): inbox='{roots[0]}', output='{output_dir}'"
             )
 
-    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE
+    global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE, COPYING, WATCHER_LOOKED_AT
     FIRST_SCAN_DONE = False
+    COPYING = {}
+    WATCHER_LOOKED_AT = None
     reported_unreadable: str | None = None
     try:
         acquired = acquire_lock(lock_file)
@@ -1256,6 +1322,7 @@ def watch(
                         log(f"Watcher paused: {reason}. Files stay eligible.")
                     paused_reason = reason
                     SPACE_WAIT_FREE_BYTES = None
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1278,6 +1345,7 @@ def watch(
                         )
                         window_reason = "outside the encode window"
                     SPACE_WAIT_FREE_BYTES = None
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1299,6 +1367,7 @@ def watch(
                         f"(floor 1.0 GB) => waiting. Movies stay eligible; the "
                         "watcher retries when space frees up."
                     )
+                    COPYING = {}
                     if once:
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
@@ -1308,10 +1377,17 @@ def watch(
                     for root in roots
                     for movie in find_new_movies(root, extensions, known)
                 ]
+                copying_now: dict[str, str] = {}
+                previous_copying = COPYING
                 for movie_root, movie in candidates:
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
                         return
+                    if db_file is not None and not db.is_storable_path(movie):
+                        log_error(f"Skipping {db.unstorable_message(movie)}.")
+                        with suppress(OSError):
+                            known.add(_identity(movie))
+                        continue
                     if db_file is not None and _is_own_output(movie, db_file):
                         with suppress(OSError):
                             known.add(_identity(movie))
@@ -1325,8 +1401,23 @@ def watch(
                         # eligible (it must be reconsidered once stable - the
                         # old code added it to `known` first and never looked
                         # at it again, starving every normal copy arrival)
+                        if stability is not None and stability.young_for > 0:
+                            key = str(movie.resolve())
+                            copying_now[key] = previous_copying.get(key) or _now_stamp()
+                        else:
+                            # unreadable or vanished: not waiting for a copy; the
+                            # next pass lists it again if it comes back (issue #945)
+                            _drop_copying(str(movie.resolve()))
                         log(f"'{movie.name}' is not stable yet (still copying?) => later.")
                         continue
+                    # the file is no longer young: it leaves the copying list
+                    # now, whatever the rest of this pass decides (a skip, a
+                    # stalled download, a failed row write or a queue refusal
+                    # all drop it too; issue #945). Its earlier sighting is kept
+                    # for the row this pass may write.
+                    key = str(movie.resolve())
+                    sighting = COPYING.get(key)
+                    _drop_copying(key)
                     if stability.incomplete is not None:
                         # an old file that is still incomplete is a stalled
                         # download: another pass will not finish it. Marked known
@@ -1344,10 +1435,12 @@ def watch(
                     # mid-pass: hold this file and the rest back; the next pass
                     # reports it (issue #434)
                     if pause_reason(state_dir) is not None:
+                        copying_now = {}
                         break
                     if not encode_window_open(
                         current.encode_window_start, current.encode_window_end
                     ):
+                        copying_now = {}
                         break
                     try:
                         known.add(_identity(movie))
@@ -1374,7 +1467,7 @@ def watch(
                         # cannot import server); False means the queue refused
                         # (e.g. the same file is already queued) and the file
                         # stays eligible for a later pass.
-                        if _scan_into_db(movie, movie_root, db_file):
+                        if _scan_into_db(movie, movie_root, db_file, sighting):
                             try:
                                 queued = submit(movie)
                             except sqlite3.Error as e:
@@ -1535,7 +1628,10 @@ def watch(
                         continue
 
                 else:
-                    # no break: every file the listing returned was looked at
+                    # no break: every file the listing returned was looked at,
+                    # so the watcher has finished a look for the status routes'
+                    # watcher_looked_at (issue #945)
+                    WATCHER_LOOKED_AT = _utc_stamp()
                     if not FIRST_SCAN_DONE:
                         unreadable = _unreadable_folder(roots)
                         if unreadable is None:
@@ -1547,6 +1643,10 @@ def watch(
                             )
                             reported_unreadable = unreadable
 
+                # what this pass found still young; a pause or a closed time
+                # window that broke the pass discards the whole pass's copying
+                # list (COPYING is cleared while the watcher is held back)
+                COPYING = dict(copying_now)
                 sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
                 if once:
                     return
@@ -1557,6 +1657,7 @@ def watch(
         if waiter is not None:
             waiter.stop()
         SPACE_WAIT_FREE_BYTES = None
+        COPYING = {}
         release_lock(lock_file)
 
 

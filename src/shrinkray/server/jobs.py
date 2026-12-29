@@ -1658,6 +1658,13 @@ def execute_plan(
             continue
         if queue is not None:
             queue.at_file(job, index, total)
+        if not db.is_storable_path(movie):
+            message = db.unstorable_message(movie)
+            log_error(f"Skipping {message}.")
+            plans.append(
+                {**_file_of(movie), "state": "error", "error": message, "failure": "decision"}
+            )
+            continue
         _hold_while_paused(connection, cancel, progress, movie, index, total)
         if cancel.is_set():
             plans.append({**_file_of(movie), "state": "cancelled", "undecided": True})
@@ -2295,6 +2302,11 @@ def _encode_measured(
         if queue is not None:
             queue.at_file(job, index, total)
             done, of = _run_counts(queue, index, total)
+        if not db.is_storable_path(movie):
+            message = db.unstorable_message(movie)
+            log_error(f"Skipping {message}.")
+            outcomes.append({**_file_of(movie), "state": "failed", "error": message})
+            continue
         _hold_while_paused(connection, cancel, progress, movie, done, of)
         if cancel.is_set():
             outcomes.append({**_file_of(movie), "state": "cancelled", "undecided": True})

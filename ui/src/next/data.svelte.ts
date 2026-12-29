@@ -16,8 +16,8 @@ import {
 import { deriveConnection, POLL_ACTIVE, POLL_HIDDEN, POLL_IDLE } from '../lib/connection'
 import { connectEvents, eventsConnected, fileProgressFor, resetEvents } from '../lib/progress.svelte'
 import { filmIndex } from './films'
-import { waitingFilms } from './library'
-import { stateOf } from './state'
+import { copyingMovie, waitingFilms } from './library'
+import { stateOf, watcherHold } from './state'
 
 /** How long "Connecting" may wait for a first answer (the specification's
  * "First load"). */
@@ -131,32 +131,81 @@ export class DashboardData {
   /** The newest open failure of each file that has one. */
   failureOf = $derived(new Map(this.failures.newest.map((f) => [f.path, f])))
 
-  /** The films by path. */
-  films = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
+  /** The files the watcher waits for because they are still being copied
+   * (issue #945), and the one at each path. */
+  copying = $derived(this.status?.copying ?? [])
+  copyingOf = $derived(new Map(this.copying.map((file) => [file.path, file])))
 
-  /** The Films list's index, made again only when the library or the failures
-   * change. */
-  filmIndex = $derived(filmIndex(this.library ?? [], this.failureOf))
+  /** The watcher look at which each copying film was last listed: path -> the
+   * `status.watcher_looked_at` of that status (issue #945). A film that left
+   * `copying` while the watcher has not finished another look keeps its "not
+   * listed" note instead of reading "moved, renamed or removed". */
+  private copiedAtLook = $state.raw<Map<string, string>>(new Map())
+
+  /** The catalogued films by path, as the server's library has them. */
+  libraryFilms = $derived(new Map((this.library ?? []).map((m) => [m.path, m])))
+
+  /** Every film the dashboard shows: the library plus a still-copied file
+   * that has no row yet (issue #945). */
+  displayFilms = $derived.by(() => {
+    const library = this.library ?? []
+    const known = new Set(library.map((movie) => movie.path))
+    return [
+      ...library,
+      ...this.copying.filter((file) => !known.has(file.path)).map(copyingMovie),
+    ]
+  })
+
+  /** The films by path, the still-copied ones included. */
+  films = $derived(new Map(this.displayFilms.map((m) => [m.path, m])))
+
+  /** The Films list's index, made again only when the library, the copying
+   * files or the failures change. */
+  filmIndex = $derived(filmIndex(this.displayFilms, this.failureOf, this.copyingOf))
 
   /** The path of the film at work; a path, so that a tick changes nothing. */
   atWork = $derived.by((): string | null => this.state.work?.path ?? null)
 
   /** The state in one sentence, on every page. */
-  state = $derived.by(() =>
-    stateOf({
+  state = $derived.by(() => {
+    const library = this.library ?? []
+    const waiting = waitingFilms(library, this.errorPaths, null, this.copyingOf)
+    return stateOf({
       trouble: this.trouble,
       status: this.status,
       jobs: this.jobs,
-      library: this.library ?? [],
+      library,
       config: this.config,
       view: fileProgressFor,
       eventsUp: eventsConnected(),
       errors: this.errorFilms + (this.connection === 'live' ? this.failedRuns.length : 0),
       failedRuns: this.failedRuns,
-      waiting: waitingFilms(this.library ?? [], this.errorPaths, null).length,
+      waiting: waiting.length,
+      waitingOutsideCopying: waiting.filter((movie) => !this.copyingOf.has(movie.path)).length,
       now: this.now,
-    }),
+    })
+  })
+
+  /** What a film's page says while the data is not current: there is no
+   * contact, or the server answered with an error (issue #945). */
+  unansweredFilm = $derived(
+    this.trouble === 'answer'
+      ? 'The film shows once the server answers again.'
+      : 'The film shows once there is contact with the server.',
   )
+
+  /** Why the film at `path`, named by the address but absent from the list, is
+   * not listed yet: no contact, the watcher is not looking, or its last look is
+   * still owed; null while it looks normally, so the film may have been moved,
+   * renamed or removed (issue #945). */
+  notListedFor(path: string): string | null {
+    if (this.trouble !== null) return this.unansweredFilm
+    const hold = watcherHold(this.status, this.state.kind)
+    if (hold !== null) return hold
+    if (this.copiedAtLook.has(path))
+      return 'ShrinkRay is looking through your folder again. It lists the film when it has finished.'
+    return null
+  }
 
   /** True when the server says it has nothing to list, and nothing that comes
    * first in the specification's order of states says otherwise. */
@@ -225,6 +274,20 @@ export class DashboardData {
     void this.loadConfig()
   }
 
+  /** Remembers the copying films of this status against its watcher look. */
+  private rememberCopying(status: Status): void {
+    const looked = status.watcher_looked_at ?? null
+    const listing = new Set((status.copying ?? []).map((file) => file.path))
+    const known = new Set((this.library ?? []).map((movie) => movie.path))
+    const next = new Map<string, string>()
+    for (const [path, stamp] of this.copiedAtLook) {
+      if (listing.has(path) || known.has(path)) continue
+      if (stamp === looked) next.set(path, stamp)
+    }
+    if (looked !== null) for (const path of listing) next.set(path, looked)
+    this.copiedAtLook = next
+  }
+
   /** A setting that cannot be read is left out of the sentences that name it;
    * the Settings page says that it could not be loaded. */
   private async loadConfig(): Promise<void> {
@@ -263,6 +326,7 @@ export class DashboardData {
       this.failure = null
       this.keyUnanswered = ''
       this.now = this.lastOkAt = Date.now()
+      this.rememberCopying(snap.status)
     } catch (error) {
       // the status alone: a parse error's text can hold "401" (a position)
       const status = /^API (\d+)/.exec((error as Error).message)?.[1] ?? null

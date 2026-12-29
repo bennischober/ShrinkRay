@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS files (
     audio_languages TEXT,
     missing_scans INTEGER NOT NULL DEFAULT 0,
     missing_since TEXT,
-    scanned_at TEXT NOT NULL DEFAULT (datetime('now'))
+    scanned_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- when the film was first seen: when it was catalogued, or earlier by the
+    -- watcher while its copy was still in progress; NULL for a row older than
+    -- the column (unknown, never guessed when it is next scanned, issue #945)
+    first_seen TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
@@ -581,6 +585,11 @@ MIGRATIONS = {
         "UPDATE encodes SET target_vmaf = CAST(substr(preset, 6) AS REAL) "
         "WHERE preset LIKE 'VMAF>%'",
     ],
+    27: [
+        # when a film was first seen (issue #945): scanned_at is the last scan,
+        # so it cannot say. Older rows keep NULL: unknown, never a guess.
+        "ALTER TABLE files ADD COLUMN first_seen TEXT",
+    ],
 }
 
 
@@ -697,6 +706,10 @@ class MovieRecord:
         other_codecs (str): Comma separated other codec names.
         audio_languages (str): Comma separated audio languages.
         scanned_at (str | None): ISO timestamp of the last scan.
+        first_seen (str | None): When the film was first seen; None on insert
+            means now. An update keeps the stored value, or takes an earlier
+            known stamp, never moves it later, and never fills a stored NULL
+            (unknown).
     """
 
     path: Path
@@ -718,6 +731,7 @@ class MovieRecord:
     other_codecs: str = ""
     audio_languages: str = ""
     scanned_at: str | None = None
+    first_seen: str | None = None
 
 
 @dataclass
@@ -813,6 +827,11 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
 def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     """Inserts or updates a movie record and returns the file id.
 
+    `first_seen` is written on insert (None means now); an update keeps the
+    stored value, takes an earlier one when both are known (a scan-written row
+    and the watcher's earlier sighting), never moves it later, and never fills
+    a stored NULL (unknown, issue #945).
+
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
@@ -825,8 +844,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
             codec, bitrate, aspect_ratio, width, height, crop, hdr,
-            other_codecs, audio_languages, scanned_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            other_codecs, audio_languages, scanned_at, first_seen
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), COALESCE(?, datetime('now')))
         ON CONFLICT(path) DO UPDATE SET
             mtime = excluded.mtime,
             size = excluded.size,
@@ -847,6 +866,11 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             audio_languages = excluded.audio_languages,
             missing_scans = 0,
             missing_since = NULL,
+            first_seen = CASE
+                WHEN first_seen IS NULL OR ? IS NULL THEN first_seen
+                WHEN ? < first_seen THEN ?
+                ELSE first_seen
+            END,
             scanned_at = datetime('now')
         """,
         (
@@ -868,6 +892,10 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.hdr,
             record.other_codecs,
             record.audio_languages,
+            record.first_seen,
+            record.first_seen,
+            record.first_seen,
+            record.first_seen,
         ),
     )
     connection.commit()
@@ -882,11 +910,15 @@ def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row 
         path (Path): The movie file path.
 
     Returns:
-        sqlite3.Row | None: The row, or None if not stored.
+        sqlite3.Row | None: The row, or None if not stored (including a name
+            sqlite cannot hold).
     """
+    stored = _storable(str(path))
+    if stored is None:
+        return None
     return cast(
         "sqlite3.Row | None",
-        connection.execute("SELECT * FROM files WHERE path = ?", (str(path),)).fetchone(),
+        connection.execute("SELECT * FROM files WHERE path = ?", (stored,)).fetchone(),
     )
 
 
@@ -1126,13 +1158,16 @@ def get_valid_plan(
     """
     if not path.is_file():
         return None
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return None
     row = connection.execute(
         """
         SELECT p.*, f.mtime AS files_mtime, f.size AS files_size
         FROM plans p JOIN files f ON f.id = p.file_id
         WHERE f.path = ?
         """,
-        (str(path.resolve()),),
+        (stored,),
     ).fetchone()
     if row is None:
         return None
@@ -1180,7 +1215,10 @@ def save_crop_summary(
         limit (int): The cropdetect threshold the summary was measured with
             (issue #637: part of the row's identity).
     """
-    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(movie),)).fetchone()
+    stored = _storable(str(movie))
+    if stored is None:
+        return
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (stored,)).fetchone()
     if row is None:
         # never scanned: the summary has no file to hang on (the scan owns
         # the file rows); compute-uncached callers lose the cache this run
@@ -1231,6 +1269,9 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
     """
     if not movie.is_file():
         return None
+    stored = _storable(str(movie))
+    if stored is None:
+        return None
     stat = movie.stat()
     row = connection.execute(
         """
@@ -1239,7 +1280,7 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
         FROM crops c JOIN files f ON f.id = c.file_id
         WHERE f.path = ? AND c.detect_limit = ?
         """,
-        (str(movie), limit),
+        (stored, limit),
     ).fetchone()
     if row is None:
         return None
@@ -1288,6 +1329,82 @@ def _storable(path: str) -> str | None:
     return path
 
 
+# what a run with a database reports for a file whose path sqlite cannot hold;
+# the odd bytes are escaped when the path is shown, and a one-shot run without
+# a database handles the file like any other
+UNSTORABLE_REASON = (
+    "the path is not valid UTF-8, so ShrinkRay cannot handle it; "
+    "rename the file or folder to a valid UTF-8 name and run again"
+)
+
+
+def escaped_text(value: str) -> str:
+    """Text safe to write as UTF-8 and print: unencodable and control characters escaped.
+
+    Lone surrogates (from file names that are not valid UTF-8), C0/C1 control
+    characters, DEL and the Unicode line/paragraph separators are written as
+    backslash escapes, so a name cannot forge a log line or send a terminal
+    sequence. Valid non-ASCII text is kept as it is.
+
+    Args:
+        value (str): The text, which may carry lone surrogates or control characters.
+
+    Returns:
+        str: Text that encodes as UTF-8 and is safe for a message, log line or
+            table cell.
+    """
+    escaped: list[str] = []
+    for char in value:
+        code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            escaped.append(f"\\u{code:04x}")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            escaped.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            escaped.append(f"\\u{code:04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def _bad_path(path: Path) -> Path | None:
+    """The path the database cannot hold: the file itself or what it resolves to.
+
+    A link is stored under its target (the scan resolves links), so a valid link
+    name can still name a target that sqlite cannot hold.
+    """
+    if _storable(str(path)) is None:
+        return path
+    real = Path(os.path.realpath(path))
+    return real if _storable(str(real)) is None else None
+
+
+def is_storable_path(path: Path | str) -> bool:
+    """Whether the database can hold this path: sqlite text is valid UTF-8.
+
+    Args:
+        path (Path | str): A file or folder path.
+
+    Returns:
+        bool: True when the path, and the file it resolves to, encodes as
+            UTF-8 text.
+    """
+    return _bad_path(Path(path)) is None
+
+
+def unstorable_message(path: Path) -> str:
+    """What a run reports for a file whose path sqlite cannot hold.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str: The message, naming the path with its odd bytes escaped.
+    """
+    bad = _bad_path(path) or path
+    return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"
+
+
 # what a failure is, as the dashboard words it (issue #923): too little disk
 # space, a folder that cannot be written to, a finished encode that was not
 # used, an interrupted swap that could not be undone, or anything else
@@ -1330,7 +1447,12 @@ def record_failure(
     # not Path.resolve: it raises for a link to itself before Python 3.13
     resolved = os.path.realpath(path)
     if _storable(resolved) is None:
-        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        shown = escaped_text(resolved)
+        message = escaped_text(error)
+        if shown in message:
+            log_error(f"{message} (not kept)")
+        else:
+            log_error(f"{message} (not kept: '{shown}' is not valid UTF-8)")
         return
     with shared_write(connection):
         connection.execute(
@@ -1340,8 +1462,10 @@ def record_failure(
             "?, ?, ?)",
             (
                 resolved,
-                # it can name another file, whose name is not valid UTF-8
-                error.encode("utf-8", "backslashreplace").decode(),
+                # it can name another file, whose name is not valid UTF-8;
+                # keep the prose (line breaks, tabs) for the dashboard, only
+                # backslash-replacing what UTF-8 cannot encode
+                error.encode("utf-8", "backslashreplace").decode("utf-8"),
                 encode_failed,
                 resolved,
                 path_empty,
@@ -1853,13 +1977,16 @@ def latest_ancestry(
     Returns:
         sqlite3.Row | None: The latest ancestry row, or None.
     """
+    stored = _storable(output_file)
+    if stored is None:
+        return None
     row = connection.execute(
         """
         SELECT * FROM encodes
         WHERE output_file = ? AND output_size = ? AND outcome = 'applied'
         ORDER BY id DESC LIMIT 1
         """,
-        (output_file, size),
+        (stored, size),
     ).fetchone()
     return cast("sqlite3.Row | None", row)
 

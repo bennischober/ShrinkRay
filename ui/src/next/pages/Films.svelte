@@ -99,6 +99,7 @@
             status={statusLine(movie, {
               failure: data.failureOf.get(movie.path),
               work: data.state.work,
+              copying: data.copyingOf.get(movie.path),
               config: data.config,
               now,
             })}

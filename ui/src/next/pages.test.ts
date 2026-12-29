@@ -13,6 +13,7 @@ vi.mock('../lib/progress.svelte', () => ({
 }))
 
 const status = (more: object = {}) => ({
+  copying: [],
   first_scan_done: true,
   watcher: 'running',
   worker: 'running',

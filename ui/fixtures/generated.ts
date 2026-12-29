@@ -213,6 +213,7 @@ function movie(index: number, finished: number, nasty: boolean): Row {
     hdr: state === 'hdr' || state === 'planned-hdr',
     missing: false,
     missing_since: null,
+    first_seen: minutesAgo(45 + index),
     encode: encodeRecord(index, finished),
   }
 }
@@ -614,9 +615,11 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
 
   return {
     status: {
+      copying: [],
       // the folder job's first title is the one at work
       run: { job_id: folderId, done: 0, total: files.filter((f) => f.category === 'Filme').length },
       first_scan_done: true,
+      watcher_looked_at: null,
       watcher: 'running',
       watcher_error: null,
       worker: 'running',
