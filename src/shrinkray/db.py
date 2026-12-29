@@ -832,6 +832,10 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     and the watcher's earlier sighting), never moves it later, and never fills
     a stored NULL (unknown, issue #945).
 
+    The row's own id is read back by path in the same transaction, before the
+    commit; `lastrowid` is the connection's last insert, which on a conflict
+    can be another table's row (issue #883).
+
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
@@ -839,7 +843,7 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     Returns:
         int: The file id.
     """
-    cursor = connection.execute(
+    connection.execute(
         """
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
@@ -898,8 +902,11 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.first_seen,
         ),
     )
+    # the upsert holds SQLite's write lock until commit, so the row read here
+    # is the one just written and no other connection can change it in between
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(record.path),)).fetchone()
     connection.commit()
-    return int(cursor.lastrowid or 0)
+    return int(row[0])
 
 
 def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
