@@ -34,7 +34,13 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
 from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
-from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
+from shrinkray.replace import (
+    SwapError,
+    retained_path_for,
+    staging_only_reason,
+    staging_path_for,
+    tidy_refused_stage,
+)
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
@@ -131,6 +137,37 @@ def _why_unfit(
     return None
 
 
+def _discard_refused_output(source: Path, output: Path, staged: Path | None) -> None:
+    """Releases a declined swap's encode so it does not hold space (issue #915).
+
+    While the source stands the refused encode has no value left: the staging
+    file `stage` made beside the source is discarded (or moved back to
+    `output` when the source vanished before the swap) and the encode is
+    removed from the run's working folder, so the films after it get the
+    space. The source is never touched; a restore that failed keeps its
+    staging file for recovery (`replace.tidy_refused_stage`), and an encode
+    whose source is gone stays, because it may be the last copy.
+
+    Args:
+        source (Path): The library file the swap was for.
+        output (Path): The verified encoded file.
+        staged (Path | None): The staging file `stage` returned, or None when
+            staging itself failed.
+    """
+    if staged is not None:
+        tidy_refused_stage(source, output, staged)
+    try:
+        present = source.exists()
+    except OSError:
+        return
+    if not present:
+        return  # the encode may be the last copy of a vanished source
+    try:
+        output.unlink(missing_ok=True)
+    except OSError as error:
+        log_error(f"Could not remove the refused encode '{output}': {error}")
+
+
 def swap_encode_into_place(
     connection: sqlite3.Connection | None,
     source: Path,
@@ -140,6 +177,7 @@ def swap_encode_into_place(
     input_size: int | None = None,
     input_mtime: float | None = None,
     on_placed: Callable[[], None] | None = None,
+    in_place: bool = True,
 ) -> SwapOutcome:
     """Swaps a verified encode into the source's path, retaining the original.
 
@@ -152,11 +190,14 @@ def swap_encode_into_place(
     A swap failure never loses the source: `replace.swap` renames the original
     back when the second rename fails, and recovery handles a crash. A DECLINED
     swap clears the encode row's output_file (issue #232): the encode is
-    discarded with its staging directory, so the row must not point at a path
-    that is about to vanish - that lie is what made `doctor` report every
-    in-place encode as vanished. A swap is also declined when the caller
-    reports a verification finding (the `error` argument): the artifact stays
-    whole and the source is never touched.
+    discarded, so the row must not point at a path that is about to vanish -
+    that lie is what made `doctor` report every in-place encode as vanished.
+    While the source stands the refused encode is also removed from the run's
+    working folder at once and a staging file is discarded (issue #915), so it
+    does not hold space back from the films after it; an encode whose source
+    vanished is kept, because it may be the last copy. A swap is also declined
+    when the caller reports a verification finding (the `error` argument): the
+    source is never touched.
 
     Args:
         connection: The database connection, or None for a stateless run (the
@@ -178,6 +219,12 @@ def swap_encode_into_place(
         on_placed: Called once the output stands in the source's path. What
             follows can still raise (the ledger write), which says nothing
             about the encode any more.
+        in_place: True when `output` lies in the in-place run's own working
+            folder inside the library (the usual case: `stage` may rename it
+            into place, and a refused output is removed at once while the
+            source stands, issue #915). False for the two-folder `--replace`
+            form, where the output folder keeps the encode until its own
+            per-file cleanup settles it.
 
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
@@ -188,6 +235,8 @@ def swap_encode_into_place(
         # artifact is discarded with its staging directory
         log_error(f"Not replacing '{source.name}': {unfit}")
         _encode_discarded(connection, encode_id, unfit)
+        if in_place:
+            _discard_refused_output(source, output, None)
         return SwapOutcome(replaced=False, reason=unfit)
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -195,13 +244,18 @@ def swap_encode_into_place(
         reason = f"the output is not smaller ({size_before} -> {size_after} bytes)"
         log_error(f"Not replacing '{source.name}': {reason}")
         _encode_discarded(connection, encode_id, reason)
+        if in_place:
+            _discard_refused_output(source, output, None)
         return SwapOutcome(replaced=False, reason=reason)
+    staged: Path | None = None
     try:
-        staged = stage_for_swap(output, source)
+        staged = stage_for_swap(output, source, move=in_place)
         retained = swap_into_library(source, staged)
     except SwapError as error:
         log_error(f"Not replacing '{source.name}': {error}")
         _encode_discarded(connection, encode_id, str(error))
+        if in_place:
+            _discard_refused_output(source, output, staged)
         return SwapOutcome(replaced=False, reason=str(error))
     if on_placed is not None:
         on_placed()

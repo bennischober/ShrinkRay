@@ -186,6 +186,69 @@ class TestEncodeJobInPlace(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["state"], "skipped")
         self.assertIn("declined", result["outcomes"][0]["error"])
 
+    def test_a_refused_output_is_gone_before_the_next_film_converts(self) -> None:
+        """Issue #915: the run's working folder lives for the whole job. A
+        refused encode of the first film must leave it before the second film
+        starts, or it takes the second film's space."""
+        second = self.root / "next.mkv"
+        second.write_bytes(b"x" * 16)
+        os.utime(second, (0, 0))  # old enough for the witness (#586)
+        outputs: dict[str, Path] = {}
+        seen_alive: list[bool] = []
+
+        def encode(movie: Path, output: Path, **kwargs: object) -> SimpleNamespace:
+            outputs[movie.name] = output
+            if movie.name == "next.mkv":
+                seen_alive.append(outputs["movie.mkv"].exists())
+            output.write_bytes(b"y" * 8)
+            return SimpleNamespace(
+                input_size=16,
+                output_size=8,
+                chosen_crf=20,
+                achieved_vmaf=95.0,
+                # the first film's encode lost a track, so its swap declines
+                # before any rename: its output sits in the working folder
+                error="output lost 1 audio track(s)" if movie.name == "movie.mkv" else None,
+                success=True,
+                skipped_reason=None,
+                probes=[],
+                probe_seconds=1.0,
+                encode_seconds=1.0,
+                target_vmaf=96.0,
+                hdr=False,
+                encoder="svt_av1",
+                encoder_preset="3",
+                probe_encoder_preset="5",
+                input_width=None,
+                input_height=None,
+                input_codec=None,
+                input_bit_depth=None,
+                input_duration=None,
+                input_bitrate=None,
+                output_bitrate=None,
+                crf_source="probe",
+                plan_created_at=None,
+            )
+
+        with (
+            patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=encode),
+            patch("shrinkray.service.record_quality_results") as fake_record,
+        ):
+            fake_record.return_value = SimpleNamespace(
+                encoded=True, skipped=False, error=None, encode_id=None
+            )
+            result = jobs.execute_encode(self._job(), self.connection, threading.Event())
+        outcomes = {entry["movie"]: entry for entry in result["outcomes"]}
+        self.assertEqual(outcomes["movie.mkv"]["state"], "skipped")
+        self.assertIn("declined", outcomes["movie.mkv"]["error"])
+        self.assertEqual(outcomes["next.mkv"]["state"], "encoded")
+        self.assertEqual(seen_alive, [False], "the refused output was still in the working folder")
+        self.assertFalse(outputs["movie.mkv"].exists())
+        self.assertFalse(replace.staging_path_for(self.movie).exists())
+        self.assertEqual(self.movie.read_bytes(), b"x" * 16)
+        self.assertEqual(second.read_bytes(), b"y" * 8)
+        self.assertEqual(replace.retained_path_for(second).read_bytes(), b"x" * 16)
+
     def test_the_staging_root_is_the_scanned_root_not_its_parent(self) -> None:
         """The boot backlog's payload names a DIRECTORY: staging happens inside it.
 

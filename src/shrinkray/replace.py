@@ -12,7 +12,9 @@ manually when they are satisfied. The one `unlink` in this module removes a
 
 The swap is deliberately small and serial:
 
-1. `stage` copies the encoded output next to the source, under a temp name.
+1. `stage` puts the encoded output next to the source, under a temp name: a
+   rename on the same filesystem in place, a copy across filesystems or for
+   the two-folder `--replace` form.
 2. `swap` renames the source aside (the retained name), then renames the
    staged file into the source's path.
 
@@ -142,35 +144,60 @@ def staging_path_for(source: Path) -> Path:
     return source.with_name(source.name + STAGING_SUFFIX)
 
 
-def stage(output: Path, source: Path) -> Path:
-    """Copies a verified output next to its source, under the staging name.
+def stage(output: Path, source: Path, *, move: bool = True) -> Path:
+    """Puts a verified output next to its source, under the staging name.
 
-    The copy, not a move: the caller's output file stays where it is until the
-    swap succeeds, so a failed copy cannot lose the encode. The copy is flushed
-    to disk before returning (`os.fsync`), because a swap must not proceed on a
-    file the kernel still holds in a write-back cache.
+    With `move` (the default, the in-place case: the working folder lies
+    inside the library) and on the same filesystem the output is renamed, so
+    the swap needs no second copy of the new version and cannot run out of
+    space after the encode (issue #915). Across filesystems a rename is
+    impossible (`EXDEV`) and the output is copied instead. `move=False` forces
+    the copy (the two-folder `--replace` form keeps the output in its folder as
+    the last copy while the swap runs). On the copy path the caller's output
+    file stays where it is until the swap succeeds, so a failed copy cannot
+    lose the encode. Either way the file is flushed to disk before the swap
+    proceeds (`os.fsync`): the kernel may still hold it in a write-back cache.
 
     Args:
         output (Path): The verified encoded file.
         source (Path): The library file the output will replace.
+        move (bool): Whether the output may be renamed into place (True) or
+            must be copied (False).
 
     Returns:
         Path: The staged copy's path.
 
     Raises:
-        SwapError: If the copy fails or the staged file is not the expected
+        SwapError: If staging fails or the staged file is not the expected
             size.
     """
     staged = staging_path_for(source)
     try:
-        with output.open("rb") as src, staged.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
-            dst.flush()
-            os.fsync(dst.fileno())
+        expected = output.stat().st_size
+    except OSError as error:
+        raise SwapError(f"could not stage the output next to the source: {error}") from error
+    moving = move
+    try:
+        if moving:
+            # flush the encode itself before its name can change: a rename
+            # does not write the data back, so a power loss must not leave a
+            # cut-off file
+            with output.open("r+b") as handle:
+                os.fsync(handle.fileno())
+            try:
+                os.replace(output, staged)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                moving = False
+        if not moving:
+            with output.open("rb") as src, staged.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
     except OSError as error:
         _discard(staged)
         raise SwapError(f"could not stage the output next to the source: {error}") from error
-    expected = output.stat().st_size
     actual = staged.stat().st_size if staged.exists() else -1
     if actual != expected:
         _discard(staged)
@@ -251,6 +278,49 @@ def _discard(path: Path) -> bool:
         log_error(f"could not remove the staging file '{path}': {error}")
         return False
     return True
+
+
+def tidy_refused_stage(source: Path, output: Path, staged: Path) -> None:
+    """Puts right the staging file a refused swap left behind (issue #915).
+
+    `stage` moves the output to the staging name when both live on one
+    filesystem (the usual in-place case); when `swap` then refuses - an
+    earlier retained original is in the way, or a rename the filesystem
+    refused - the staged file would keep the new version beside the film and
+    hold its space. While the source stands the refused staging file is
+    discarded. Across filesystems `stage` copied, so `output` is still the
+    encode and the staging file is only a duplicate. When the source vanished
+    before the swap the encode may be its last copy: a moved output goes back
+    to `output`, and a copy stays there. A restore that failed left the
+    original retained beside the empty place; the staging file is then left
+    for `recover` to restore the source with.
+
+    Args:
+        source (Path): The library file the swap was refused for.
+        output (Path): The verified encoded file handed to `stage`.
+        staged (Path): The staging path `stage` returned.
+    """
+    if staged == output or not os.path.lexists(staged):
+        return
+    try:
+        present = source.exists()
+    except OSError:
+        return
+    if present:
+        _discard(staged)
+        return
+    if os.path.lexists(retained_path_for(source)):
+        return  # a restore that failed: recovery needs the staging file
+    if os.path.lexists(output):
+        _discard(staged)
+        return
+    try:
+        os.replace(staged, output)
+    except OSError as error:
+        log_error(
+            f"could not put the encode of '{source.name}' back at '{output}' after "
+            f"the refused swap ({error}); it stays at '{staged}'"
+        )
 
 
 class StagingOnly(RuntimeError):

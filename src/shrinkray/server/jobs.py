@@ -2671,10 +2671,11 @@ def _encode_measured(
                     subtitle_languages=config.handbrake_subtitle_languages,
                 )
                 # the ledger write and the swap stay INSIDE the slot
-                # (issue #230): stage() copies into the deterministic
-                # '<source>.shrinkray-staging' and swap() renames it over
-                # the source - unguarded, a concurrent writer keyed on the
-                # same root could interleave both writers on one path
+                # (issue #230): stage() puts the output at the deterministic
+                # '<source>.shrinkray-staging' (a rename on the same
+                # filesystem, a copy across) and swap() renames it over the
+                # source - unguarded, a concurrent writer keyed on the same
+                # root could interleave both writers on one path
                 outcome = record_quality_results(
                     connection,
                     movie,

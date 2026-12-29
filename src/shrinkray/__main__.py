@@ -591,6 +591,7 @@ def _swap_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
+    in_place: bool = True,
 ) -> "service.SwapOutcome":
     """Swaps a verified encode into the source's path, reporting it to the console.
 
@@ -610,11 +611,13 @@ def _swap_into_place(
         input_size: The source's size in the run identity (issue #436), passed
             through to the swap gate (issue #585).
         input_mtime: The source's mtime in the run identity (issue #436).
+        in_place: True for the in-place form (no output folder); False for the
+            two-folder `--replace` form, which keeps its output until settled.
     """
     from shrinkray import service
 
     outcome = service.swap_encode_into_place(
-        connection, source, output, encode_id, error, input_size, input_mtime
+        connection, source, output, encode_id, error, input_size, input_mtime, in_place=in_place
     )
     if not outcome.replaced:
         return outcome
@@ -1073,6 +1076,7 @@ def _record_encodes(
                                         error=result.error,
                                         input_size=result.input_size,
                                         input_mtime=getattr(result, "input_mtime", None),
+                                        in_place=in_place,
                                     ).replaced
                                 bytes_before += result.input_size
                                 if swapped:

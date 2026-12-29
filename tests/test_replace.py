@@ -5,6 +5,7 @@ replaced original is renamed aside and recorded, and every crash state leaves
 the source path holding either the original or the new file, never neither.
 """
 
+import errno
 import os
 import tempfile
 import time
@@ -70,10 +71,11 @@ class TestSwap(unittest.TestCase):
         self.assertEqual(retained, replace.retained_path_for(self.source))
         self.assertEqual(retained.read_bytes(), b"ORIGINAL" * 100)
 
-    def test_the_staging_copy_is_flushed_and_complete(self) -> None:
+    def test_the_staged_file_is_complete_and_moved_on_one_filesystem(self) -> None:
         staged = replace.stage(self.output, self.source)
-        self.assertEqual(staged.stat().st_size, self.output.stat().st_size)
-        self.assertEqual(staged.read_bytes(), self.output.read_bytes())
+        self.assertEqual(staged.stat().st_size, len(b"NEW" * 10))
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertFalse(self.output.exists(), "a same-filesystem stage moves the output")
 
     def test_the_source_directory_holds_the_staging_file(self) -> None:
         """The staged copy must be a same-directory sibling: a cross-device
@@ -209,6 +211,87 @@ class TestSwap(unittest.TestCase):
         with self.assertRaises(replace.SwapError):
             replace.stage(missing, self.source)
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+
+
+class TestTheSwapNeedsNoSecondCopy(unittest.TestCase):
+    """Issue #915: on the film's own filesystem the swap renames the finished
+    output into the staging name instead of copying it, so the disk needs room
+    for the new version once; a refused swap leaves neither a staging copy nor
+    the refused output."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "films" / "movie.mkv"
+        self.source.parent.mkdir()
+        self.source.write_bytes(b"ORIGINAL" * 100)
+        self.output = self.root / "work" / "movie.mkv"
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"NEW" * 10)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_same_filesystem_swap_renames_and_never_copies(self) -> None:
+        from shrinkray import service
+
+        with mock.patch(
+            "shrinkray.replace.shutil.copyfileobj",
+            side_effect=AssertionError("the swap made a second copy"),
+        ):
+            outcome = service.swap_encode_into_place(None, self.source, self.output)
+        self.assertTrue(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"NEW" * 10)
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the moved output must not be left behind")
+
+    def test_across_filesystems_stage_copies_and_keeps_the_output(self) -> None:
+        real_replace = os.replace
+
+        def cross_device(src: object, dst: object) -> None:
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dst)
+
+        with mock.patch("shrinkray.replace.os.replace", side_effect=cross_device):
+            staged = replace.stage(self.output, self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertTrue(self.output.exists(), "a copy across filesystems keeps the caller's output")
+
+    def test_a_refused_swap_leaves_no_staging_copy_or_output(self) -> None:
+        from shrinkray import service
+
+        replace.retained_path_for(self.source).write_bytes(b"OLDER")
+        outcome = service.swap_encode_into_place(None, self.source, self.output)
+        self.assertFalse(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"OLDER")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the refused encode must not stay on disk")
+
+    def test_a_copy_across_filesystems_that_runs_out_of_space_leaves_nothing(self) -> None:
+        """The issue's reproduction across filesystems: the swap needs a copy
+        and the disk refuses it. The film is untouched, no partial staging file
+        stays, and the refused output is removed at once."""
+        from shrinkray import service
+
+        def cross_device(src: object, dst: object) -> None:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=cross_device),
+            mock.patch(
+                "shrinkray.replace.shutil.copyfileobj",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+        ):
+            outcome = service.swap_encode_into_place(None, self.source, self.output)
+        self.assertFalse(outcome.replaced)
+        self.assertIn("No space left on device", outcome.reason or "")
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the refused output must not stay on disk")
 
 
 class TestTheSwapRecordsTheNewFile(unittest.TestCase):
