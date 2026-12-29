@@ -2359,6 +2359,25 @@ class TestEncodeInPlace(unittest.TestCase):
         self.assertTrue((out / "one.mkv").exists(), "the output was not written")
         self.assertEqual(self.movie.read_bytes(), b"x" * 100, "the source was touched")
 
+    def test_a_source_that_vanishes_around_the_swap_leaves_the_staging_copy(self) -> None:
+        """Issue #915: when the source is removed after stage moved the encode
+        into the staging name, the staging copy survives the run's working
+        directory and waits for recovery."""
+        from shrinkray import replace
+
+        def vanishes(source: Path, staged: Path) -> Path:
+            source.unlink()
+            raise replace.SwapError("the source vanished")
+
+        with patch("shrinkray.service.swap_into_library", side_effect=vanishes):
+            result = self._encode("encode", str(self.library), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse(self.movie.exists())
+        staged = replace.staging_path_for(self.movie)
+        self.assertEqual(staged.read_bytes(), b"y" * 50)
+        with self.assertRaises(replace.StagingOnly):
+            replace.recover(self.movie)
+
 
 class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
     """Issue #837: the two-folder mode writes each encode at its

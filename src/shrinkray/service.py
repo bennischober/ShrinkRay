@@ -36,10 +36,10 @@ from shrinkray.engine.scan import human_size, movie_record_from_data, process_mo
 from shrinkray.logger import log, log_error
 from shrinkray.replace import (
     SwapError,
+    discard_refused_output,
     retained_path_for,
     staging_only_reason,
     staging_path_for,
-    tidy_refused_stage,
 )
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
@@ -137,37 +137,6 @@ def _why_unfit(
     return None
 
 
-def _discard_refused_output(source: Path, output: Path, staged: Path | None) -> None:
-    """Releases a declined swap's encode so it does not hold space (issue #915).
-
-    While the source stands the refused encode has no value left: the staging
-    file `stage` made beside the source is discarded (or moved back to
-    `output` when the source vanished before the swap) and the encode is
-    removed from the run's working folder, so the films after it get the
-    space. The source is never touched; a restore that failed keeps its
-    staging file for recovery (`replace.tidy_refused_stage`), and an encode
-    whose source is gone stays, because it may be the last copy.
-
-    Args:
-        source (Path): The library file the swap was for.
-        output (Path): The verified encoded file.
-        staged (Path | None): The staging file `stage` returned, or None when
-            staging itself failed.
-    """
-    if staged is not None:
-        tidy_refused_stage(source, output, staged)
-    try:
-        present = source.exists()
-    except OSError:
-        return
-    if not present:
-        return  # the encode may be the last copy of a vanished source
-    try:
-        output.unlink(missing_ok=True)
-    except OSError as error:
-        log_error(f"Could not remove the refused encode '{output}': {error}")
-
-
 def swap_encode_into_place(
     connection: sqlite3.Connection | None,
     source: Path,
@@ -177,7 +146,7 @@ def swap_encode_into_place(
     input_size: int | None = None,
     input_mtime: float | None = None,
     on_placed: Callable[[], None] | None = None,
-    in_place: bool = True,
+    in_place: bool = False,
 ) -> SwapOutcome:
     """Swaps a verified encode into the source's path, retaining the original.
 
@@ -195,8 +164,9 @@ def swap_encode_into_place(
     While the source stands the refused encode is also removed from the run's
     working folder at once and a staging file is discarded (issue #915), so it
     does not hold space back from the films after it; an encode whose source
-    vanished is kept, because it may be the last copy. A swap is also declined
-    when the caller reports a verification finding (the `error` argument): the
+    vanished is left alone, and a staging file stays beside the source for
+    `recover`, because it may be the last copy. A swap is also declined when
+    the caller reports a verification finding (the `error` argument): the
     source is never touched.
 
     Args:
@@ -207,8 +177,9 @@ def swap_encode_into_place(
         encode_id: The encode row the caller just wrote (None: stateless).
         error: A non-fatal verification finding from the encode (e.g. issue
             #240's 1:1 check, where the artifact itself is fine but tracks
-            were lost). A declined swap keeps the artifact, never touches
-            the source.
+            were lost). The swap is declined, the source is never touched,
+            and in place the refused artifact is discarded at once while the
+            source stands (issue #915).
         input_size: The source's size in the run identity (issue #436), when
             the caller carries one. A source whose size or mtime differs at
             swap time declines the swap (issue #585).
@@ -219,12 +190,13 @@ def swap_encode_into_place(
         on_placed: Called once the output stands in the source's path. What
             follows can still raise (the ledger write), which says nothing
             about the encode any more.
-        in_place: True when `output` lies in the in-place run's own working
-            folder inside the library (the usual case: `stage` may rename it
-            into place, and a refused output is removed at once while the
-            source stands, issue #915). False for the two-folder `--replace`
-            form, where the output folder keeps the encode until its own
-            per-file cleanup settles it.
+        in_place: False by default, the safe mode: `stage` copies the output
+            and a declined swap keeps it (the two-folder `--replace` form
+            relies on its own per-file cleanup to settle the encode). True
+            when `output` lies in the in-place run's own working folder
+            inside the library: `stage` may rename it into place, and a
+            refused output is removed at once while the source stands (issue
+            #915).
 
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
@@ -236,7 +208,7 @@ def swap_encode_into_place(
         log_error(f"Not replacing '{source.name}': {unfit}")
         _encode_discarded(connection, encode_id, unfit)
         if in_place:
-            _discard_refused_output(source, output, None)
+            discard_refused_output(source, output)
         return SwapOutcome(replaced=False, reason=unfit)
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -245,7 +217,7 @@ def swap_encode_into_place(
         log_error(f"Not replacing '{source.name}': {reason}")
         _encode_discarded(connection, encode_id, reason)
         if in_place:
-            _discard_refused_output(source, output, None)
+            discard_refused_output(source, output)
         return SwapOutcome(replaced=False, reason=reason)
     staged: Path | None = None
     try:
@@ -255,7 +227,7 @@ def swap_encode_into_place(
         log_error(f"Not replacing '{source.name}': {error}")
         _encode_discarded(connection, encode_id, str(error))
         if in_place:
-            _discard_refused_output(source, output, staged)
+            discard_refused_output(source, output, staged)
         return SwapOutcome(replaced=False, reason=str(error))
     if on_placed is not None:
         on_placed()
@@ -312,10 +284,12 @@ def _encode_discarded(
 ) -> None:
     """Records that a written encode's artifact was discarded (issue #232).
 
-    A declined swap leaves the encode in its staging directory, which the run
-    deletes on exit. The row written a moment earlier points at that staging
-    path; it must record the discard instead, or `doctor` reports a vanished
-    output for a swap that was REFUSED - the healthy case.
+    A declined swap discards the encode: in place, while the source stands,
+    it is removed from the run's working folder at once (issue #915), so the
+    row written a moment earlier must not point at that vanishing path. With
+    the source gone, a staged copy stays beside it for recovery, while the
+    row still records the discard. Either way, without the correction `doctor`
+    reports a vanished output for a swap that was REFUSED - the healthy case.
 
     The decline's reason rides the row's outcome (issue #625): a discarded
     encode is a measured attempt whose result was thrown away, and the operator
@@ -2172,10 +2146,12 @@ def file_state(path: str, size: int) -> FileState | None:
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     """Reports a dead staging copy beside a present source (issue #774).
 
-    A crash during `replace.stage` - the long copy of the verified output
-    next to the source - leaves a partial `<name>.shrinkray-staging` beside an
-    untouched source. A live copy writes continuously and the swap follows
-    it at once, so its mtime is a heartbeat: past the probe scratch's floor
+    A crash during `replace.stage` - which puts the verified output next to
+    the source, a rename on one filesystem and a copy across filesystems or
+    for the two-folder `--replace` form - leaves a partial
+    `<name>.shrinkray-staging` beside an untouched source. A live copy writes
+    continuously and the swap follows it at once, so its mtime is a heartbeat:
+    past the probe scratch's floor
     (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
     younger it may be a running encode's, which must not exit doctor 1.
 

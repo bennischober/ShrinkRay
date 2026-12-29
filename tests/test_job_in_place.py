@@ -249,6 +249,64 @@ class TestEncodeJobInPlace(unittest.TestCase):
         self.assertEqual(second.read_bytes(), b"y" * 8)
         self.assertEqual(replace.retained_path_for(second).read_bytes(), b"x" * 16)
 
+    def test_an_encode_stays_staged_when_the_source_vanishes_during_the_swap(self) -> None:
+        """Issue #915: the source removed after stage moved the encode into the
+        staging name leaves that copy as the last one; the job's working
+        directory goes at the end, and the staging copy must survive it."""
+        from shrinkray.replace import SwapError
+
+        def encode_and_write(movie: Path, output: Path, **kwargs: object) -> SimpleNamespace:
+            output.write_bytes(b"y" * 8)
+            return SimpleNamespace(
+                input_size=16,
+                output_size=8,
+                chosen_crf=20,
+                achieved_vmaf=95.0,
+                error=None,
+                success=True,
+                skipped_reason=None,
+                probes=[],
+                probe_seconds=1.0,
+                encode_seconds=1.0,
+                target_vmaf=96.0,
+                hdr=False,
+                encoder="svt_av1",
+                encoder_preset="3",
+                probe_encoder_preset="5",
+                input_width=None,
+                input_height=None,
+                input_codec=None,
+                input_bit_depth=None,
+                input_duration=None,
+                input_bitrate=None,
+                output_bitrate=None,
+                crf_source="probe",
+                plan_created_at=None,
+            )
+
+        def vanishes(movie: Path, staged: Path) -> Path:
+            movie.unlink()
+            raise SwapError("the source vanished")
+
+        with (
+            patch("shrinkray.engine.pipeline.encode_with_quality", side_effect=encode_and_write),
+            patch("shrinkray.service.record_quality_results") as fake_record,
+            patch("shrinkray.service.swap_into_library", side_effect=vanishes),
+        ):
+            fake_record.return_value = SimpleNamespace(
+                encoded=True, skipped=False, error=None, encode_id=None
+            )
+            result = jobs.execute_encode(self._job(), self.connection, threading.Event())
+        self.assertEqual(result["outcomes"][0]["state"], "skipped")
+        self.assertIn("declined", result["outcomes"][0]["error"])
+        self.assertFalse(self.movie.exists())
+        staged = replace.staging_path_for(self.movie)
+        self.assertEqual(
+            staged.read_bytes(), b"y" * 8, "the last copy was deleted with the job's working folder"
+        )
+        with self.assertRaises(replace.StagingOnly):
+            replace.recover(self.movie)
+
     def test_the_staging_root_is_the_scanned_root_not_its_parent(self) -> None:
         """The boot backlog's payload names a DIRECTORY: staging happens inside it.
 

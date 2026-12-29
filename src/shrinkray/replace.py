@@ -7,8 +7,9 @@ smaller when the verified output takes the original's place.
 
 The library is sacred, so this module has no code path that deletes a source.
 A swapped original is renamed aside and retained; the operator deletes it
-manually when they are satisfied. The one `unlink` in this module removes a
-*partial temp file this module itself created*, never a source.
+manually when they are satisfied. The one `unlink` in this module (`_discard`)
+removes a temporary file this module or its caller created for the swap (a
+staging copy or the run's refused in-place output), never a source.
 
 The swap is deliberately small and serial:
 
@@ -155,8 +156,12 @@ def stage(output: Path, source: Path, *, move: bool = True) -> Path:
     the copy (the two-folder `--replace` form keeps the output in its folder as
     the last copy while the swap runs). On the copy path the caller's output
     file stays where it is until the swap succeeds, so a failed copy cannot
-    lose the encode. Either way the file is flushed to disk before the swap
-    proceeds (`os.fsync`): the kernel may still hold it in a write-back cache.
+    lose the encode. On the rename path the inode keeps the group and default
+    ACL of the working folder it was created in, not those of the film's
+    folder. Either way the file is flushed to disk before the swap proceeds
+    (`os.fsync`): the kernel may still hold it in a write-back cache. The
+    output must be a regular file, never a symlink that a rename would place
+    into the library.
 
     Args:
         output (Path): The verified encoded file.
@@ -168,14 +173,19 @@ def stage(output: Path, source: Path, *, move: bool = True) -> Path:
         Path: The staged copy's path.
 
     Raises:
-        SwapError: If staging fails or the staged file is not the expected
-            size.
+        SwapError: If staging fails, the output is not a regular file, or the
+            staged file is not the expected size.
     """
     staged = staging_path_for(source)
     try:
-        expected = output.stat().st_size
+        info = output.lstat()
     except OSError as error:
         raise SwapError(f"could not stage the output next to the source: {error}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise SwapError(
+            f"could not stage the output next to the source: '{output}' is not a regular file"
+        )
+    expected = info.st_size
     moving = move
     try:
         if moving:
@@ -190,6 +200,15 @@ def stage(output: Path, source: Path, *, move: bool = True) -> Path:
                 if error.errno != errno.EXDEV:
                     raise
                 moving = False
+            else:
+                # the rename moves the directory entry itself: check what
+                # landed under the staging name, not only what was there before
+                if not stat.S_ISREG(os.lstat(staged).st_mode):
+                    _discard(staged)
+                    raise SwapError(
+                        "could not stage the output next to the source: "
+                        f"'{output}' is not a regular file"
+                    )
         if not moving:
             with output.open("rb") as src, staged.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
@@ -260,12 +279,13 @@ def swap(source: Path, staged: Path) -> Path:
 
 
 def _discard(path: Path) -> bool:
-    """Removes a partial staging file this module created.
+    """Removes a temporary output this module or its caller created for a swap.
 
-    Never a source: only ever called with a `staging_path_for` result.
+    Never a source: only a staging path or the run's own refused in-place
+    output.
 
     Args:
-        path (Path): The staging file to remove.
+        path (Path): The temporary file to remove.
 
     Returns:
         bool: True when the file is gone; False when it could not be removed
@@ -275,7 +295,7 @@ def _discard(path: Path) -> bool:
     try:
         path.unlink(missing_ok=True)
     except OSError as error:
-        log_error(f"could not remove the staging file '{path}': {error}")
+        log_error(f"could not remove the temporary file '{path}': {error}")
         return False
     return True
 
@@ -289,11 +309,14 @@ def tidy_refused_stage(source: Path, output: Path, staged: Path) -> None:
     refused - the staged file would keep the new version beside the film and
     hold its space. While the source stands the refused staging file is
     discarded. Across filesystems `stage` copied, so `output` is still the
-    encode and the staging file is only a duplicate. When the source vanished
-    before the swap the encode may be its last copy: a moved output goes back
-    to `output`, and a copy stays there. A restore that failed left the
-    original retained beside the empty place; the staging file is then left
-    for `recover` to restore the source with.
+    encode and the staging file is only a duplicate.
+
+    When the source vanished before the swap the encode may be its last copy:
+    the staging file is left beside the source for `recover` (which reports
+    `StagingOnly` and refuses to discard it, issue #774 round 7), whether
+    `stage` moved or copied it. A restore that failed left the original
+    retained beside the empty place; the staging file is then left for
+    `recover` to restore the source with.
 
     Args:
         source (Path): The library file the swap was refused for.
@@ -309,18 +332,37 @@ def tidy_refused_stage(source: Path, output: Path, staged: Path) -> None:
     if present:
         _discard(staged)
         return
-    if os.path.lexists(retained_path_for(source)):
-        return  # a restore that failed: recovery needs the staging file
-    if os.path.lexists(output):
-        _discard(staged)
-        return
+    # The source is gone: the staged file may be its last copy. Beside the
+    # empty path `recover` either restores the retained original (a restore
+    # failed) or refuses to discard a staging-only copy; either way the
+    # staging file must stay where `recover` can find it.
+
+
+def discard_refused_output(source: Path, output: Path, staged: Path | None = None) -> None:
+    """Releases a declined in-place swap's encode so it does not hold space (issue #915).
+
+    While the source stands the refused encode has no value left: the staging
+    file `stage` made beside the source is tidied (`tidy_refused_stage`) and
+    the encode is removed from the run's working folder, so the films after it
+    get the space. The source is never touched; an encode whose source is gone
+    is left alone, because it may be the last copy (a staging file stays beside
+    the source for `recover`).
+
+    Args:
+        source (Path): The library file the swap was for.
+        output (Path): The verified encoded file.
+        staged (Path | None): The staging file `stage` returned, or None when
+            staging itself failed.
+    """
+    if staged is not None:
+        tidy_refused_stage(source, output, staged)
     try:
-        os.replace(staged, output)
-    except OSError as error:
-        log_error(
-            f"could not put the encode of '{source.name}' back at '{output}' after "
-            f"the refused swap ({error}); it stays at '{staged}'"
-        )
+        present = source.exists()
+    except OSError:
+        return
+    if not present:
+        return  # the encode may be the last copy of a vanished source
+    _discard(output)
 
 
 class StagingOnly(RuntimeError):

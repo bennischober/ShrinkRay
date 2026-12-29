@@ -1715,25 +1715,10 @@ def _swap(
             finally:
                 connection.close()
 
-    def _discard_refused(staged: Path | None = None) -> None:
-        """Releases a declined swap's encode so it holds no space (issue #915)."""
-        if staged is not None:
-            replace.tidy_refused_stage(source, output, staged)
-        try:
-            present = source.exists()
-        except OSError:
-            return
-        if not present:
-            return  # the encode may be the last copy of a vanished source
-        try:
-            output.unlink(missing_ok=True)
-        except OSError as e:
-            log_error(f"Could not remove the refused encode '{output}': {e}")
-
     if error is not None:
         log_error(f"Not replacing '{source.name}': {error} => the original is kept.")
         _discard_row(error)
-        _discard_refused()
+        replace.discard_refused_output(source, output)
         return False
     if input_size is not None and input_mtime is not None:
         # the swap is the most consequential write (issue #585): a source that
@@ -1753,7 +1738,7 @@ def _swap(
                 "encode => the original is kept, the encode is discarded."
             )
             _discard_row("the source changed during the encode")
-            _discard_refused()
+            replace.discard_refused_output(source, output)
             return False
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -1761,7 +1746,7 @@ def _swap(
         reason = f"the output is not smaller ({size_before} -> {size_after} bytes)"
         log_error(f"Not replacing '{source.name}': {reason}")
         _discard_row(reason)
-        _discard_refused()
+        replace.discard_refused_output(source, output)
         return False
     staged: Path | None = None
     try:
@@ -1770,7 +1755,7 @@ def _swap(
     except replace.SwapError as swap_error:
         log_error(f"Not replacing '{source.name}': {swap_error}")
         _discard_row(str(swap_error))
-        _discard_refused(staged)
+        replace.discard_refused_output(source, output, staged)
         return False
     if db_file is not None:
         connection = db.connect(db_file)

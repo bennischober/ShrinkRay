@@ -2684,7 +2684,7 @@ def _encode_measured(
                     # in place the artifact's real location is the source's own
                     # path once the swap succeeds (issue #232); the row records it
                     # up front and a DECLINED swap clears it, because the encode is
-                    # then discarded with its staging directory
+                    # then discarded
                     final_output=movie if in_place else None,
                     unmoved=partial_output is not None,
                 )
@@ -2733,6 +2733,7 @@ def _encode_measured(
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
                         on_placed=at_work.place,
+                        in_place=True,
                     )
                     declined = not swap.replaced
                     if declined:

@@ -109,7 +109,7 @@ export function notUsedReason(error: string): string {
     return ' The new version did not pass the final check, for example because a sound or subtitle track is missing.'
   if (error.includes('the output is not smaller')) return ' The new version was not smaller.'
   if (noRoom(error))
-    return ' There was not enough free space to put it in the film’s place. ShrinkRay needs room for the new version twice until the film is replaced.'
+    return ' There was not enough free space to put it in the film’s place. ShrinkRay needs room for the new version twice only when it has to copy it across filesystems until the film is replaced.'
   if (olderOriginal(error))
     return ' An older original is still beside the film, and ShrinkRay never overwrites an original.'
   return ''
@@ -240,7 +240,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
           ...title,
           answers: answers(
             said,
-            'ShrinkRay did not touch the film. A copy of the new version, ending in .shrinkray-staging, can remain beside it; ShrinkRay removes it when it next converts a film in that folder.',
+            untouched,
             'Move the older original to another folder. Do not delete it before you have compared it with the film: it may be the only copy of the earlier version.',
           ),
           extras,

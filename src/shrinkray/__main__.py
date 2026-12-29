@@ -591,7 +591,7 @@ def _swap_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
-    in_place: bool = True,
+    in_place: bool = False,
 ) -> "service.SwapOutcome":
     """Swaps a verified encode into the source's path, reporting it to the console.
 
@@ -611,8 +611,10 @@ def _swap_into_place(
         input_size: The source's size in the run identity (issue #436), passed
             through to the swap gate (issue #585).
         input_mtime: The source's mtime in the run identity (issue #436).
-        in_place: True for the in-place form (no output folder); False for the
-            two-folder `--replace` form, which keeps its output until settled.
+        in_place: False by default, the safe mode, for the two-folder
+            `--replace` form which keeps its output until settled; True for
+            the in-place form (no output folder), where a refused encode is
+            removed at once while the source stands.
     """
     from shrinkray import service
 
@@ -1033,7 +1035,7 @@ def _record_encodes(
                                         # source's own path once the swap succeeds
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
-                                        # is then discarded with its staging directory
+                                        # is then discarded
                                         final_output=movie if replace else None,
                                         unmoved=layout is not None and not replace,
                                     )

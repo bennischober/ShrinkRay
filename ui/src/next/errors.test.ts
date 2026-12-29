@@ -60,7 +60,20 @@ describe('errors', () => {
   it('names the older original that stands in the way', () => {
     const text = only({ kind: 'not_used', error: 'x.shrinkray-original already exists; move or delete the retained original' })
     expect(text).toContain(`${path}.shrinkray-original`)
+    expect(text).toContain('ShrinkRay did not touch the film and does not keep the new version.')
+    expect(text).not.toContain('.shrinkray-staging')
     expect(text).not.toContain('tries again when the file changes')
+  })
+
+  it('asks for room for the new version twice only when it has to copy it', () => {
+    const text = only({
+      kind: 'not_used',
+      error: 'the swap was declined: could not stage the output next to the source: [Errno 28] No space left on device',
+    })
+    expect(text).toContain(
+      'ShrinkRay needs room for the new version twice only when it has to copy it across filesystems until the film is replaced.',
+    )
+    expect(text).toContain('ShrinkRay did not touch the film and does not keep the new version.')
   })
 
   it('never calls a film unchanged without the server saying so', () => {
