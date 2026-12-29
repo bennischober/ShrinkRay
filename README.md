@@ -330,8 +330,9 @@ recovered at the file the link leads to, under that target folder's encode lock;
 `--dry-run` names its swap without touching anything. When the link leads outside the
 folder or glob being recovered, only the linked source is restored, not another
 interrupted swap beside it — `shrinkray retained recover --dir <target folder>` recovers
-the rest. A link that cannot be inspected is reported as an error line and the run goes
-on with the other files. A folder another encoder is working
+the rest. A link that cannot be inspected is reported (a warning for a movie link the
+scan matches, an error line for a link the scan does not match) and the run goes on
+with the other files. A folder another encoder is working
 in is named and left alone, a source with only its staging copy left is named and never
 discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
 touching a file. A folder left alone or a recovery that failed does not change the exit

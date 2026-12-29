@@ -259,9 +259,10 @@ def interrupted_sources(
 
     Returns:
         tuple[list[Path], set[str]]: The sources (present or not), in their
-            resolved folders, and the real paths of the links whose swap could
-            not be checked (already warned about), so the recovery walk does
-            not report the same link a second time.
+            resolved folders, and the canonical link paths (resolved parent,
+            link name not followed) whose swap could not be checked (already
+            warned about), so the recovery walk does not report the same link
+            a second time.
     """
     sources: set[Path] = set()
     unchecked: set[str] = set()
@@ -291,7 +292,9 @@ def interrupted_sources(
             # a link that cannot be followed says nothing about a swap: it is
             # named once in a warning, and the other files go on
             log_warning(f"'{link}' {unchecked_link_reason(error)}")
-            unchecked.add(os.path.realpath(link))
+            # the recovery walk keys report.unchecked by the link path it
+            # walked to: resolve the parent but not the link itself
+            unchecked.add(str(Path(os.path.realpath(link.parent)) / link.name))
             continue
         if target is not None:
             sources.add(target)

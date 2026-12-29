@@ -1691,6 +1691,88 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 self.assertEqual(len(unchecked), 1, unchecked + captured + self.messages)
                 self.assertIn(str(loop), unchecked[0])
 
+    def test_a_link_into_an_unreadable_folder_warns_once_in_a_folder_or_glob_encode(self) -> None:
+        """Issue #896: the scan's warned-link key and the recovery walk's
+        unchecked key agree for a link whose target folder cannot be
+        inspected, so folder and glob encode still report it once."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        from loguru import logger
+
+        library = self.root / "library"
+        library.mkdir()
+        (library / "ok.mkv").write_bytes(b"x")
+        store = self.root / "store"
+        store.mkdir()
+        target = store / "film.mkv"
+        target.write_bytes(b"x")
+        shown = library / "shown.mkv"
+        try:
+            shown.symlink_to(target)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        store.chmod(0o000)
+        try:
+            for argument in (str(library), str(library / "*.mkv")):
+                with self.subTest(argument=argument):
+                    captured: list[str] = []
+                    sink_id = logger.add(
+                        lambda message, target=captured: target.append(str(message)), level="INFO"
+                    )
+                    try:
+                        self.messages.clear()
+                        result, _scanned = self._run("encode", "--dry-run", argument)
+                    finally:
+                        logger.remove(sink_id)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    unchecked = [
+                        line
+                        for line in captured + self.messages
+                        if "was not checked for an interrupted swap" in line
+                    ]
+                    self.assertEqual(len(unchecked), 1, unchecked + captured + self.messages)
+                    self.assertIn(str(shown), unchecked[0])
+        finally:
+            store.chmod(0o755)
+
+    def test_a_chained_link_loop_is_reported_once_per_link_in_a_folder_or_glob_encode(
+        self,
+    ) -> None:
+        """Issue #896: the scan dedupes each warned link under its own name,
+        not under the loop target it resolves to."""
+        from loguru import logger
+
+        library = self.root / "library"
+        library.mkdir()
+        (library / "ok.mkv").write_bytes(b"x")
+        first = library / "a.mkv"
+        second = library / "b.mkv"
+        try:
+            first.symlink_to(second)
+            second.symlink_to(second)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        for argument in (str(library), str(library / "*.mkv")):
+            with self.subTest(argument=argument):
+                captured: list[str] = []
+                sink_id = logger.add(
+                    lambda message, target=captured: target.append(str(message)), level="INFO"
+                )
+                try:
+                    self.messages.clear()
+                    result, _scanned = self._run("encode", "--dry-run", argument)
+                finally:
+                    logger.remove(sink_id)
+                self.assertEqual(result.exit_code, 0, result.output)
+                unchecked = [
+                    line
+                    for line in captured + self.messages
+                    if "was not checked for an interrupted swap" in line
+                ]
+                self.assertEqual(len(unchecked), 2, unchecked + captured + self.messages)
+                self.assertEqual(sum(str(first) in line for line in unchecked), 1, unchecked)
+                self.assertEqual(sum(str(second) in line for line in unchecked), 1, unchecked)
+
     def test_a_link_the_scan_does_not_match_is_still_reported_by_folder_encode(self) -> None:
         """Issue #896: the recovery walk checks every file link, so a
         non-movie loop the scan does not match is still reported."""

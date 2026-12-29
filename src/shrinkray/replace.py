@@ -30,7 +30,6 @@ import errno
 import os
 import shutil
 import stat
-import unicodedata
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -468,13 +467,35 @@ def unchecked_link_reason(error: OSError | RuntimeError) -> str:
         why = "the link leads to itself"
     elif isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM):
         why = "permission denied reaching its target"
-    elif isinstance(error, OSError):
-        why = error.strerror or "the link could not be inspected"
     else:
-        why = "the link could not be inspected"
+        why = (error.strerror if isinstance(error, OSError) else None) or (
+            "the link could not be inspected"
+        )
     return (
         f"was not checked for an interrupted swap: {why}; "
-        "fix or remove the link and run recovery again"
+        "fix the link or its target folder's permissions, or remove the link, "
+        "and run recovery again"
+    )
+
+
+def _unchecked_entry_reason(error: OSError) -> str:
+    """Words why an entry whose kind could not be read was not checked.
+
+    On a filesystem that does not report the entry kind, `DirEntry.is_dir`
+    and `DirEntry.is_symlink` stat, so a folder that can be listed but not
+    searched raises for every entry. The entry is not known to be a link, so
+    the reason does not call it one and points at the folder's permissions.
+
+    Args:
+        error (OSError): What reading the entry's kind raised.
+
+    Returns:
+        str: The reason after the entry path, ending with the manual step.
+    """
+    why = error.strerror or "could not inspect the entry"
+    return (
+        f"was not checked for an interrupted swap: could not inspect the entry ({why}); "
+        "check the folder's permissions and run recovery again"
     )
 
 
@@ -588,8 +609,10 @@ class RecoveryReport:
             that could not be inspected).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
-        unchecked: link path => why it could not be resolved and checked for
-            an interrupted swap; its target's state is unknown.
+        unchecked: entry path => why it could not be inspected or resolved and
+            checked for an interrupted swap (a link that cannot be followed,
+            or an entry whose kind could not be read); its target's state is
+            unknown.
         outside: source path => why it was left alone without being written (a
             linked target whose folder is outside the allowed roots the caller
             passed); the operator restores it by naming its folder.
@@ -768,54 +791,37 @@ def _can_walk(directory: Path, report: RecoveryReport) -> bool:
         return False
 
 
-def _filesystem_folds_case(folder: Path) -> bool:
-    """Tells whether the filesystem holding a folder ignores letter case.
+def _same_folder(left: Path, right: Path) -> bool:
+    """Tells whether two paths name the same folder by filesystem identity.
 
-    Windows compares names case-insensitively (`os.path.normcase` lower-cases
-    there). On macOS volumes are case- and normalisation-insensitive by
-    default while `os.path.normcase` is the identity, so an existing folder is
-    probed: its name with the case swapped resolves to the same folder on a
-    case-insensitive volume and to nothing (or a different file) elsewhere.
-
-    Args:
-        folder (Path): An existing folder, or a path within one.
-
-    Returns:
-        bool: True when names differing only in case name the same folder.
-    """
-    if os.path.normcase("A") == "a":
-        return True
-    for candidate in (folder, *folder.parents):
-        toggled = candidate.name.swapcase()
-        if not toggled or toggled == candidate.name:
-            continue
-        try:
-            return os.path.samefile(candidate, candidate.with_name(toggled))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-    return False
-
-
-def _folder_key(folder: Path) -> str:
-    """A folder's canonical identity for comparing walk paths with link targets.
+    `os.path.samefile` asks the filesystem, so two spellings match only when
+    this filesystem treats them as the same entry: case on Windows and default
+    macOS volumes, Unicode normalisation on default macOS volumes, and not
+    sibling names NTFS keeps apart (for example NFC and NFD spellings, or
+    `ß` and `ss`). When either path cannot be stat'ed, both real paths are
+    compared with `os.path.normcase` only, which folds case on Windows and
+    nothing else.
 
     Args:
-        folder (Path): The folder path.
+        left (Path): One path.
+        right (Path): The other path.
 
     Returns:
-        str: The real path, case- and Unicode-normalisation-folded when the
-        filesystem compares names that way (Windows; default macOS volumes).
+        bool: True when both name the same folder or file.
     """
-    real = os.path.realpath(folder)
-    if _filesystem_folds_case(folder):
-        return unicodedata.normalize("NFD", real).casefold()
-    return os.path.normcase(real)
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
 def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
     """Tells whether a folder lies inside one of the allowed roots.
+
+    The folder and each root are compared by filesystem identity
+    (`_same_folder`), on their real paths and the folder's ancestors, so the
+    answer matches how the filesystem itself folds names and does not depend
+    on which path happens to be probed.
 
     Args:
         folder (Path): The folder to test.
@@ -824,10 +830,10 @@ def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
     Returns:
         bool: True when the folder's real path is a root or lies below one.
     """
-    key = _folder_key(folder)
+    real = Path(os.path.realpath(folder))
     for root in roots:
-        root_key = _folder_key(root)
-        if key == root_key or key.startswith(root_key.rstrip(os.sep) + os.sep):
+        root_real = Path(os.path.realpath(root))
+        if any(_same_folder(candidate, root_real) for candidate in (real, *real.parents)):
             return True
     return False
 
@@ -835,11 +841,13 @@ def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
 def _match_staged_names(wanted: set[str], present: Sequence[str], folder: Path) -> set[str]:
     """Matches the linked sources' staging names to the names on disk.
 
-    A link's stored target spelling can differ in case (or Unicode
-    normalisation) from the name the swap siblings were created under on a
-    case-insensitive filesystem (Windows; default macOS volumes), so exact
-    names are matched first and the present names are then compared under the
-    folder's own name folding.
+    A link's stored target spelling can differ from the name the swap siblings
+    were created under in whatever way the filesystem folds names (case on
+    Windows and default macOS volumes, Unicode normalisation on default macOS
+    volumes), so exact names are matched first and the remaining wanted names
+    are compared with the present names by filesystem identity (`os.lstat`
+    and `os.path.samestat`). A filesystem that keeps sibling names apart
+    (NTFS with NFC and NFD spellings) matches only the entry it resolves to.
 
     Args:
         wanted (set[str]): Staging names built from the links' targets.
@@ -850,13 +858,24 @@ def _match_staged_names(wanted: set[str], present: Sequence[str], folder: Path) 
         set[str]: The present names that correspond to a wanted name.
     """
     found = wanted & set(present)
-    missing = wanted - found
-    if not missing or not _filesystem_folds_case(folder):
+    missing = sorted(wanted - found)
+    if not missing:
         return found
-    folded = {unicodedata.normalize("NFD", name).casefold(): name for name in missing}
+    present_stats: list[tuple[str, os.stat_result]] = []
     for name in present:
-        if unicodedata.normalize("NFD", name).casefold() in folded:
-            found.add(name)
+        try:
+            present_stats.append((name, os.lstat(folder / name)))
+        except OSError:
+            continue
+    for name in missing:
+        try:
+            wanted_stat = os.lstat(folder / name)
+        except OSError:
+            continue
+        for present_name, present_stat in present_stats:
+            if os.path.samestat(wanted_stat, present_stat):
+                found.add(present_name)
+                break
     return found
 
 
@@ -937,9 +956,9 @@ def _walk_recovery(
             try:
                 is_link = entry.is_symlink()
             except OSError as error:
-                # the entry might be a file link to a swap: never read the
-                # folder as clean
-                report.unchecked[str(candidate)] = unchecked_link_reason(error)
+                # the entry's kind cannot be read (d_type unknown and the
+                # folder not searchable): never read the folder as clean
+                report.unchecked[str(candidate)] = _unchecked_entry_reason(error)
                 continue
             if not is_link:
                 continue
@@ -959,12 +978,12 @@ def _walk_recovery(
     jobs: list[tuple[Path, list[str], bool]] = [
         (folder, staged_names, False) for folder, staged_names in staged_in.items()
     ]
-    covered = {_folder_key(folder) for folder, _, _ in jobs}
+    covered = [folder for folder, _, _ in jobs]
     extra: dict[Path, set[str]] = {}
     for linked in linked_in:
         for source in linked:
             folder = source.parent
-            if _folder_key(folder) in covered:
+            if any(_same_folder(folder, walked) for walked in covered):
                 continue
             if allowed_roots is not None and not _under_any_root(folder, allowed_roots):
                 report.outside[str(source)] = "outside the allowed roots"

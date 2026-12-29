@@ -1026,7 +1026,8 @@ class TestRecovery(unittest.TestCase):
         reason = report.unchecked[str(loop)]
         self.assertIn("was not checked for an interrupted swap", reason)
         self.assertNotIn(str(loop), reason)
-        self.assertIn("fix or remove the link", reason)
+        self.assertIn("remove the link", reason)
+        self.assertIn("target folder's permissions", reason)
         preview = replace.preview_recovery(library)
         self.assertIn(str(loop), preview.unchecked)
 
@@ -1129,9 +1130,20 @@ class TestRecovery(unittest.TestCase):
         replace.staging_path_for(actual).write_bytes(b"NEW")
         _symlink_or_skip(self, library / "shown.mkv", actual)
         spelled = store / "Film.mkv"
+        real_lstat = os.lstat
+
+        def lstat(path: object) -> os.stat_result:
+            # what a case-insensitive filesystem does for the link's stored
+            # target spelling: the wanted staging name resolves to the present
+            # staging file
+            proposed = Path(str(path))
+            if proposed.parent == store and proposed.name == "Film.mkv.shrinkray-staging":
+                return real_lstat(store / "film.mkv.shrinkray-staging")
+            return real_lstat(path)
+
         with (
             mock.patch.object(replace, "swap_behind_link", return_value=spelled),
-            mock.patch.object(replace, "_filesystem_folds_case", return_value=True),
+            mock.patch.object(replace.os, "lstat", side_effect=lstat),
         ):
             report = replace.recover_directory(library, claim_folder=_claim)
         self.assertEqual(report.resolved, {str(actual): "restored the original"})
@@ -1177,21 +1189,81 @@ class TestRecovery(unittest.TestCase):
             report = replace.recover_directory(library, claim_folder=_claim)
         self.assertEqual(report.resolved, {str(source): "restored the original"})
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
-        self.assertIn(str(library / (source.name + replace.RETAINED_SUFFIX)), report.unchecked)
+        retained = str(library / (source.name + replace.RETAINED_SUFFIX))
+        self.assertIn(retained, report.unchecked)
+        reason = report.unchecked[retained]
+        self.assertIn("was not checked for an interrupted swap", reason)
+        self.assertIn("Permission denied", reason)
+        self.assertNotIn("link", reason)
+        self.assertIn("folder's permissions", reason)
 
-    def test_allowed_roots_fold_case_on_a_case_insensitive_filesystem(self) -> None:
+    def test_allowed_roots_compare_by_filesystem_identity(self) -> None:
         """Issue #896: a linked target whose stored spelling differs only in
-        case from an allowed root is inside it on a case-insensitive
-        filesystem (macOS default volumes; Windows folds through normcase)."""
+        what the filesystem folds is inside an allowed root on that platform,
+        and a spelling the filesystem keeps apart is outside."""
         root = Path(self.tmp.name).resolve()
         library = root / "Library"
         store = library / "Store"
         store.mkdir(parents=True)
         spelled = root / "library" / "store"
-        self.assertFalse(replace._under_any_root(spelled, [library]))
-        with mock.patch.object(replace, "_filesystem_folds_case", return_value=True):
-            self.assertTrue(replace._under_any_root(spelled, [library]))
-            self.assertEqual(replace._folder_key(store), replace._folder_key(spelled))
+        self.assertTrue(replace._under_any_root(store, [library]))
+        # on a case-sensitive filesystem `spelled` is a different folder; on a
+        # case-insensitive one it resolves to the same Store
+        self.assertEqual(
+            replace._under_any_root(spelled, [library]),
+            spelled.exists() and os.path.samefile(store, spelled),
+        )
+        outside = root / "Elsewhere" / "Store"
+        outside.mkdir(parents=True)
+        self.assertFalse(replace._under_any_root(outside, [library]))
+
+    def test_linked_target_in_a_distinct_unicode_sibling_folder_stays_outside(self) -> None:
+        """Issue #896: NTFS keeps Straße and Strasse apart; the containment
+        check asks the filesystem instead of folding Unicode case."""
+        root = Path(self.tmp.name).resolve()
+        media = root / "Media"
+        allowed = media / "Straße"
+        allowed.mkdir(parents=True)
+        if (media / "Strasse").exists():
+            self.skipTest("this filesystem folds Straße and Strasse")
+        store = media / "Strasse" / "store"
+        source = _interrupt(store)
+        _symlink_or_skip(self, allowed / "shown.mkv", source)
+        with mock.patch.object(
+            replace.os.path, "normcase", side_effect=lambda path: os.fspath(path).lower()
+        ):
+            self.assertFalse(replace._under_any_root(store, [allowed]))
+            report = replace.recover_directory(
+                allowed, claim_folder=_claim, allowed_roots=[allowed]
+            )
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.outside, {str(source): "outside the allowed roots"})
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        self.assertEqual(list(store.glob(".shrinkray_encode.lock")), [])
+
+    def test_allowed_roots_match_inside_a_root_though_a_case_alias_sits_below_it(self) -> None:
+        """Issue #896: a case-variant symlink below an allowed root must not
+        make the root and its target use different folding; the walk recovers
+        the linked target as inside the allowed root."""
+        root = Path(self.tmp.name).resolve()
+        media = root / "Media"
+        hidden = media / ".hidden"
+        store = hidden / "Store"
+        source = _interrupt(store)
+        alias = hidden / "sTORE"
+        try:
+            alias.symlink_to(store, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"no symlinks here: {error}")
+        library = root / "library"
+        library.mkdir()
+        _symlink_or_skip(self, library / "shown.mkv", source)
+        report = replace.recover_directory(library, claim_folder=_claim, allowed_roots=[media])
+        self.assertEqual(report.outside, {})
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
 
 
 class TestLedger(unittest.TestCase):
