@@ -2725,10 +2725,10 @@ class TestDb(unittest.TestCase):
             row = db.get_file_by_path(self.connection, file)
             self.assertIsNotNone(row)
             self.assertEqual(row["name"], "test")
-            # a metadata-less row (this record carries no duration) is never a
+            # a metadata-less row (this record carries no codec) is never a
             # valid cache entry (issue #738): the stat-only row an unsettled
-            # file gets and a probe that found no duration must be re-probed,
-            # or their nulls would freeze behind the mtime+size match
+            # file gets has no codec and must be re-probed, or its nulls would
+            # freeze behind the mtime+size match (issue #897)
             self.assertFalse(db.is_unchanged(row, file))
             # changed size => invalid
             file.write_bytes(b"more bytes than before")
@@ -2747,8 +2747,33 @@ class TestDb(unittest.TestCase):
                 size=stat.st_size,
                 name="test",
                 category="Cat",
+                codec="h264",
                 duration="00:00:10",
                 duration_raw=10.0,
+            )
+            db.upsert_file(self.connection, record)
+            row = db.get_file_by_path(self.connection, file)
+            self.assertTrue(db.is_unchanged(row, file))
+
+    def test_a_probed_matroska_row_is_a_valid_cache_entry(self):
+        """Issue #897: a real probed Matroska file carries the duration tag
+        and no frame-count tags, so `get_raw_duration` returns None and the
+        row has `duration_raw` NULL although it was probed. The probe's
+        `codec` is the marker (as in the watcher's #780 rule): with it set,
+        the unchanged row is taken from the scan cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "real.mkv"
+            file.write_bytes(b"x")
+            stat = file.stat()
+            record = db.MovieRecord(
+                path=file,
+                mtime=stat.st_mtime,
+                size=stat.st_size,
+                name="real",
+                category="Cat",
+                codec="h264",
+                duration="00:01:10",
+                duration_raw=None,
             )
             db.upsert_file(self.connection, record)
             row = db.get_file_by_path(self.connection, file)

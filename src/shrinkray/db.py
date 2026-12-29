@@ -803,10 +803,12 @@ def connect(db_path: Path) -> SharedConnection:
 def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """Checks if a stored file entry is still valid (mtime and size match).
 
-    A row without probe metadata (duration_raw NULL) is never valid: the
-    stat-only row an unsettled file gets from the scan (issue #738) and a
-    probe that found no duration must both be re-probed on the next pass, or
-    their nulls would freeze behind a mtime+size match forever.
+    A row without probe metadata (`codec` NULL) is never valid: the stat-only
+    row an unsettled file gets from the scan (issue #738) has no codec and
+    must be re-probed on the next pass, or its nulls would freeze behind a
+    mtime+size match forever. `codec`, not `duration_raw`, is the marker: a
+    real probed Matroska file carries the duration tag and no frame-count
+    tags, so `get_raw_duration` returns None for it (issue #897).
 
     Args:
         row (sqlite3.Row): The stored file row.
@@ -818,9 +820,7 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """
     stat = path.stat()
     return bool(
-        row["mtime"] == stat.st_mtime
-        and row["size"] == stat.st_size
-        and row["duration_raw"] is not None
+        row["mtime"] == stat.st_mtime and row["size"] == stat.st_size and row["codec"] is not None
     )
 
 

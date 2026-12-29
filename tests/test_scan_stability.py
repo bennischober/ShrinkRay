@@ -3,8 +3,10 @@
 The scan is the FIRST probe every path runs: a file a copy is still writing
 was ffprobed torn on every pass - the exact cost #437's witness exists to
 prevent. An unsettled file is catalogued from the stat() alone; its row
-carries no duration, so `db.is_unchanged` treats it as changed and the next
-pass re-probes it - the nulls can never freeze behind a mtime+size match.
+carries no codec (no probe metadata), so `db.is_unchanged` treats it as
+changed and the next pass re-probes it - the nulls can never freeze behind a
+mtime+size match. A probed Matroska row also has no `duration_raw` (issue
+#897) but does carry a `codec`, so an unchanged probed file is cached.
 """
 
 import os
@@ -18,14 +20,14 @@ from shrinkray.config import Conf
 from shrinkray.engine.scan import scan_movies
 
 
-def _probe_data(name: str) -> dict:
+def _probe_data(name: str, duration_raw: float | None = 10.0) -> dict:
     """A real-ish get_data shape for the settled file's probe."""
     return {
         "codec": "h264",
         "other_codecs": [],
         "bitrate": 12345,
         "duration": "00:00:10",
-        "duration_raw": 10.0,
+        "duration_raw": duration_raw,
         "fps": 25,
         "aspect_ratio": "16x9",
         "dimensions": {"width": 1920, "height": 1080},
@@ -106,11 +108,15 @@ class TestScanAsksTheWitness(unittest.TestCase):
         probe.assert_not_called()
         row = db.get_file_by_path(self.connection, young)
         self.assertIsNone(row["duration_raw"])
-        os.utime(young, (0, 0))  # settle it
-        with patch(
-            "shrinkray.engine.scan.get_data",
-            side_effect=lambda p, c: _probe_data(p.name),
-        ) as probe:
+        # settle the file WITHOUT changing its mtime/size: only the codec
+        # marker keeps this codec-less row out of the cache on the next scan
+        with (
+            patch(
+                "shrinkray.engine.scan.get_data",
+                side_effect=lambda p, c: _probe_data(p.name),
+            ) as probe,
+            patch("shrinkray.engine.watch.time.time", return_value=young.stat().st_mtime + 3600.0),
+        ):
             scan_movies(
                 self.root,
                 Conf(),
@@ -146,6 +152,42 @@ class TestScanAsksTheWitness(unittest.TestCase):
         probe.assert_called_once()
         row = db.get_file_by_path(self.connection, settled)
         self.assertEqual(row["duration_raw"], 10.0)
+
+    def test_a_probed_matroska_file_is_taken_from_the_cache(self) -> None:
+        """Issue #897: a real probed Matroska file has duration set and
+        duration_raw NULL. A second scan of the unchanged file must take it
+        from the cache instead of probing it again."""
+        settled = self.root / "Movies" / "real.mkv"
+        settled.parent.mkdir()
+        settled.write_bytes(b"x" * 64)
+        os.utime(settled, (0, 0))
+        with patch(
+            "shrinkray.engine.scan.get_data",
+            side_effect=lambda p, c: _probe_data(p.name, duration_raw=None),
+        ) as probe:
+            scan_movies(
+                self.root,
+                Conf(),
+                workers=1,
+                connection=self.connection,
+                files=[settled],
+                walked=True,
+            )
+            first = db.get_file_by_path(self.connection, settled)
+            self.assertEqual(first["codec"], "h264")
+            self.assertIsNotNone(first["duration"])
+            self.assertIsNone(first["duration_raw"])
+            scan_movies(
+                self.root,
+                Conf(),
+                workers=1,
+                connection=self.connection,
+                files=[settled],
+                walked=True,
+            )
+        self.assertEqual(
+            probe.call_count, 1, "the second scan probed the unchanged Matroska file again"
+        )
 
 
 if __name__ == "__main__":
