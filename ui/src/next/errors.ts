@@ -105,6 +105,8 @@ const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
 export function notUsedReason(error: string): string {
   if (error.includes('the source changed during the encode'))
     return ' The film’s file changed while it was being converted.'
+  if (subtitleFlags(error))
+    return ' ShrinkRay could not keep the source’s subtitle default or forced flags.'
   if (error.includes('the encode failed verification'))
     return ' The new version did not pass the final check, for example because a sound or subtitle track is missing.'
   if (error.includes('the output is not smaller')) return ' The new version was not smaller.'
@@ -115,6 +117,9 @@ export function notUsedReason(error: string): string {
   return ''
 }
 
+const subtitleFlags = (error: string) => error.includes('output changed subtitle flags')
+const restoreNoRoom = (error: string) =>
+  subtitleFlags(error) && error.includes('not enough disk space')
 const noRoom = (error: string) =>
   error.includes('could not stage the output next to the source') &&
   error.includes('No space left on device')
@@ -224,9 +229,22 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
       const said = `The conversion finished, but ShrinkRay did not use the new version.${notUsedReason(failure.error)}`
       const untouched = 'ShrinkRay did not touch the film and does not keep the new version.'
       const title = titled('New version not used', name)
-      if (noRoom(failure.error)) {
+      if (noRoom(failure.error) || restoreNoRoom(failure.error)) {
         const { action, extras } = spaceExtras(input, container)
         return { ...entry, ...title, answers: answers(said, untouched, action), extras }
+      }
+      if (subtitleFlags(failure.error)) {
+        const extras: Extra[] = container ? [{ type: 'command', text: RESTART }] : []
+        return {
+          ...entry,
+          ...title,
+          answers: answers(
+            said,
+            untouched,
+            'Look at the cause under Technical details. Until that cause is fixed, every try converts this film again without a result; after fixing it, restart ShrinkRay.',
+          ),
+          extras,
+        }
       }
       if (olderOriginal(failure.error)) {
         const extras: Extra[] = [

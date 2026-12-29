@@ -281,14 +281,15 @@ the claim, because `--verify` arrived in v0.11.7.
   and has the right duration); ShrinkRay checks the same artifact properties and no longer re-measures the
   quality after the encode. HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a source
   forced flag, so before the 1:1 check a kept subtitle track whose default/forced flag differs from the source's
-  is rewritten by one ffmpeg stream-copy remux into a deterministic sibling temp file; the temp file's duration
-  and subtitle flags are verified and the output's mode preserved before an atomic replace of the output (issue
-  #889). The preflight before the final encode also checks that the drive can hold the remux copy plus the
-  free-space floor when a kept subtitle track carries a default or forced flag. `tracks_survived` then checks
-  the subtitle default/forced flags as well as every track, and a flag mismatch that could not be restored
-  declines the swap (the result also carries the restore problem). In ISOBFF containers (MP4/MOV/M4V) the muxer
-  always enables the first subtitle track when no source subtitle is default, and that container-required
-  default is accepted. What is verified is the artifact, and the sampling density is the quality lever.
+  is rewritten by one ffmpeg stream-copy remux; the remuxed file's duration, size and subtitle flags are verified
+  before it replaces the output (issue #889). When a kept subtitle track carries a default or forced flag, the
+  check before the final encode budgets one extra copy of the predicted output plus the free-space floor and
+  refuses a drive that cannot hold it. `tracks_survived` then checks the subtitle default/forced flags as well as
+  every track, and a flag mismatch that could not be restored declines the swap (the result also carries the
+  restore cause). In MP4/MOV-family containers the muxer always enables the first subtitle track when no source
+  subtitle is default, and that container-required default is accepted; a forced subtitle in a MOV output, which
+  ffmpeg's mov muxer cannot store, is refused before the final encode. What is verified is the artifact, and the
+  sampling density is the quality lever.
 
 **Search-side differences outside this milestone** (the measurement is not the search): #313 (the round
 structure of the CRF search), #314 (the size estimate), #315 (the CRF range), #316 (the minimum saving),

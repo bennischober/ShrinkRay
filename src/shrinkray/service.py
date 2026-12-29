@@ -1230,7 +1230,10 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
     """Removes the partial an interrupted run left for `target`, under the slot.
 
     The source can have gone since the run listed its files. Then the partial
-    can be a whole encode, and the last copy: it stays.
+    can be a whole encode, and the last copy: it stays. The deterministic
+    subtitle-flags temporary file beside it is only a remux copy of that
+    encode, never the last copy, so it is removed even when the source is gone
+    (and a flags-temp-only leftover never blocks the target).
 
     Args:
         movie (Path): The source file.
@@ -1241,17 +1244,23 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
         PartialStuck: The stale partial cannot be removed.
     """
     partial = partial_output_path(target)
+    flags_temp = flags_temp_path(partial)
     leftovers = (
         (partial, "partial output"),
-        (flags_temp_path(partial), "subtitle-flags temporary file"),
+        (flags_temp, "subtitle-flags temporary file"),
     )
     existing = [(path, label) for path, label in leftovers if os.path.lexists(path)]
     if not existing:
         return
-    if not os.path.exists(movie):
-        first = existing[0][0]
+    if os.path.lexists(partial) and not os.path.exists(movie):
+        if os.path.lexists(flags_temp):
+            try:
+                flags_temp.unlink()
+                log(f"Removed the interrupted subtitle-flags temporary file '{flags_temp}'")
+            except OSError as e:
+                log(f"Could not remove the subtitle-flags temporary file '{flags_temp}': {e}")
         raise TargetOccupied(
-            f"the source is gone or cannot be read any more, so '{first}', which an "
+            f"the source is gone or cannot be read any more, so '{partial}', which an "
             "interrupted run left, can be its last copy"
         )
     for path, label in existing:
@@ -1267,12 +1276,12 @@ def clear_interrupted(
 ) -> None:
     """Clears up after a run that was killed at the output of `movie`.
 
-    A kill can leave a whole encode under the partial name, or under the
-    staging name of `_replace_output`, or an output without its record
-    (_complete_killed_run). A file that is skipped before its encode never
-    reaches `claim_target`, so every run asks here first, for each file. Taking
-    the folder's slot resolves the staging name (`replace.recover`). An encode
-    that another run may be writing stays.
+    A kill can leave a whole encode under the partial name, its subtitle-flags
+    temporary file beside it, or the staging name of `_replace_output`, or an
+    output without its record (_complete_killed_run). A file that is skipped
+    before its encode never reaches `claim_target`, so every run asks here
+    first, for each file. Taking the folder's slot resolves the staging name
+    (`replace.recover`). An encode that another run may be writing stays.
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or

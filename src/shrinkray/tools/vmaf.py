@@ -19,7 +19,7 @@ from pathlib import Path
 from shrinkray.db import escaped_text
 from shrinkray.telemetry import save_failure
 from shrinkray.tools.ffprobe import FFPROBE_TIMEOUT
-from shrinkray.tools.handbrake import ISOBFF_SUFFIXES
+from shrinkray.tools.handbrake import output_muxer
 from shrinkray.tools.process import Cancelled, _run, cpu_count
 
 FFMPEG_BINARY = "ffmpeg"
@@ -580,13 +580,22 @@ def build_disposition_remux_command(
 
     HandBrake 1.11.2's muxer sets the forced disposition on every pass-through
     subtitle it marks default and never propagates a source forced flag (issue
-    #889), and no HandBrake option separates the two. This command copies every
-    stream, chapter and metadata item unchanged and sets only the subtitle
-    streams' default/forced disposition flags; the list index is the subtitle
-    stream's ordinal in the output file. ``-progress pipe:1`` gives the stream
-    copy a progress cadence so the stall watchdog protects it even under
-    ``-v error``; an ISOBFF target keeps HandBrake's ``--optimize`` layout
-    with ``-movflags +faststart`` (the Matroska muxer rejects movflags).
+    #889), and no HandBrake option separates the two. This command copies the
+    content streams (video, audio, subtitle, attachment), chapters and
+    metadata unchanged and sets only the subtitle streams' default/forced
+    disposition flags; the list index is the subtitle stream's ordinal in the
+    output file. The stream mapping names the content kinds instead of
+    ``-map 0`` so a container's own chapter data track is not copied as a
+    second, mislabelled data stream beside the one ``-map_chapters 0``
+    writes. ``-f`` pins the muxer to HandBrake's container for the extension
+    (ffmpeg's suffix-derived muxer disagrees for .m4v, .3gp, .ts and .avi),
+    and an MP4/MOV output gets HandBrake's muxer flags (``--optimize`` is
+    always passed) so its ``colr`` atom and single chapter list survive.
+    ``-progress pipe:1`` gives the copy loop a progress cadence so the stall
+    watchdog protects it even under ``-v error``; the muxer trailer (a
+    faststart moov relocation reads and rewrites the mdat) runs after the
+    last progress line and is silent, so a trailer that alone exceeds the
+    stall window is reported as stalled and leaves the output unchanged.
 
     Args:
         input_file (Path): The encoded file to rewrite.
@@ -597,6 +606,7 @@ def build_disposition_remux_command(
     Returns:
         list[str]: The command as an argument list.
     """
+    muxer = output_muxer(output_file)
     command = [
         FFMPEG_BINARY,
         "-y",
@@ -608,7 +618,13 @@ def build_disposition_remux_command(
         "-i",
         str(input_file),
         "-map",
-        "0",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-map",
+        "0:s?",
+        "-map",
+        "0:t?",
         "-map_chapters",
         "0",
         "-map_metadata",
@@ -623,9 +639,12 @@ def build_disposition_remux_command(
         if forced:
             flags.append("forced")
         command += [f"-disposition:s:{index}", "+".join(flags) if flags else "0"]
-    if output_file.suffix.lower() in ISOBFF_SUFFIXES:
-        command += ["-movflags", "+faststart"]
-    command.append(str(output_file))
+    if muxer in ("mp4", "mov"):
+        movflags = "+faststart+disable_chpl+write_colr"
+        if muxer == "mov":
+            movflags += "+negative_cts_offsets"
+        command += ["-movflags", movflags]
+    command += ["-f", muxer, str(output_file)]
     return command
 
 
@@ -635,11 +654,15 @@ def remux_subtitle_dispositions(
     subtitle_dispositions: list[tuple[bool, bool]],
     cancel: threading.Event | None = None,
 ) -> None:
-    """Copies every stream to a new file while setting subtitle dispositions.
+    """Copies the content streams to a new file while setting subtitle dispositions.
 
-    The command reports progress on stdout (``-progress pipe:1``) while
-    stderr stays at ``-v error``, so the stall watchdog stays enabled: a hung
-    copy is terminated and reported as a restore failure, not held forever.
+    The copy loop reports progress on stdout (``-progress pipe:1``) while
+    stderr stays at ``-v error``, so the stall watchdog stays enabled and a
+    hung copy is terminated and reported as a restore failure, not held
+    forever. The muxer trailer that runs after the last progress line is
+    silent (see build_disposition_remux_command): an MP4/MOV faststart shift
+    that alone takes longer than the stall window is reported as stalled and
+    leaves the output file untouched.
 
     Args:
         input_file (Path): The encoded file to rewrite.
@@ -656,17 +679,15 @@ def remux_subtitle_dispositions(
     try:
         code, err = _run(command, cancel=cancel)
     except OSError as e:
-        raise RuntimeError(f"cannot run '{command[0]}' to restore subtitle flags: {e}") from e
+        raise RuntimeError(f"cannot run '{command[0]}': {e}") from e
     if code == -1:
         raise Cancelled("cancelled while restoring subtitle flags")
     if code == -2:
-        raise RuntimeError(f"ffmpeg stalled while restoring subtitle flags: {escaped_text(err)}")
+        raise RuntimeError(f"ffmpeg stalled: {escaped_text(err)}")
     if code != 0:
-        raise RuntimeError(f"ffmpeg could not restore subtitle flags: {escaped_text(err[-400:])}")
+        raise RuntimeError(f"ffmpeg failed: {escaped_text(err[-400:])}")
     if not output_file.is_file() or output_file.stat().st_size == 0:
-        raise RuntimeError(
-            f"ffmpeg wrote no file to '{escaped_text(str(output_file))}' while restoring subtitle flags"
-        )
+        raise RuntimeError(f"ffmpeg wrote no file to '{escaped_text(str(output_file))}'")
 
 
 def _tool_versions(handbrake: str) -> str:

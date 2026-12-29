@@ -166,7 +166,13 @@ via config.json or `shrinkray setup` (editable there since issue #337). A langua
 outside an active filter is dropped before the lossless fallback can rescue it, and the
 track-count verification does not flag a track the configured filter removed on purpose.
 `--audio-lang-list` on its own also sets the selection behaviour to `first`; only
-`--all-audio` restores `all`, so the two flags must always travel together.
+`--all-audio` restores `all`, so the two flags must always travel together. Entries are
+resolved with HandBrake's language table (ISO 639-1, 639-2/T and /B codes, English and
+native names, obsolete aliases; surrounding whitespace is trimmed and blank entries are
+ignored) and passed to HandBrake as canonical ISO 639-2/T codes (or `any` for an unknown
+entry). HandBrake's scan reads a source stream tag of 2 letters or a BCP 47 tag as `und`,
+so a filter naming that language drops the track; the track-count check expects it and
+reports the dropped track with its tag rather than approving the drop.
 
 **Encoder tune.** `VideoTune: ssim` is a real encoder change (SVT `tune=2` instead of
 `0`). If it is adopted, the plan fingerprint (`db.get_valid_plan`) must gain the tune,

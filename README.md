@@ -64,8 +64,9 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
 > source is skipped. An encode that lost a track or changed a subtitle track's default or
-> forced flag never takes the place of a file that is there, and one whose source changed
-> while it ran is discarded. If something removed the source meanwhile, the encode can be
+> forced flag (apart from the first subtitle track's default that an MP4/MOV-family
+> container always enables) never takes the place of a file that is there, and one whose
+> source changed while it ran is discarded. If something removed the source meanwhile, the encode can be
 > the last copy: it is kept in the output directory as `<name>.shrinkray-kept`, for you to
 > rename or delete.
 > The output directory must lie outside the folder you encode: inside it, every file is
@@ -824,11 +825,15 @@ The behaviour, per file:
   `handbrake.audio_languages` / `handbrake.subtitle_languages` — and each subtitle track
   keeps its source's default and forced flags (restored from the source when HandBrake
   changes them, [#889](https://github.com/bennischober/ShrinkRay/issues/889)); in an
-  MP4/MOV container, whose muxer always enables the first subtitle track, a source with no
-  default subtitle keeps that container-required default. An encode whose flags could not
-  be restored is reported as a verification finding and never replaces an existing file (a
-  file at a free output path in two-folder mode still carries the finding). An audio codec
-  HandBrake cannot pass through is converted losslessly (FLAC) rather than copied.
+  MP4/MOV-family container (HandBrake writes MP4 or MOV for every extension except
+  `.mkv` and `.webm`), whose muxer always enables the first subtitle track, a source with
+  no default subtitle keeps that container-required default. A MOV output cannot carry a
+  forced subtitle flag; a source whose kept subtitle is forced is refused before the final
+  encode. An encode whose flags could not be restored is reported as a verification
+  finding: it never replaces an existing file, and at a free output path in two-folder mode
+  the file is placed there with HandBrake's changed flags while the run records the
+  finding. An audio codec HandBrake cannot pass through is converted losslessly (FLAC)
+  rather than copied.
 
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding

@@ -40,12 +40,35 @@ def find_handbrake() -> str | None:
     return None
 
 
-# containers of the ISO base media file format (QuickTime family): their
-# muxers require at least one enabled subtitle track (HandBrake's
-# HB_MUX_MASK_ISOBFF_FAMILY in libhb/muxavformat.c; ffmpeg's movenc.c
-# enable_tracks), so the first subtitle track reads default=1 when the source
-# has no default subtitle.
-ISOBFF_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".3gp", ".3g2"})
+def output_muxer(output: Path) -> str:
+    """Returns HandBrake's output container as an ffmpeg muxer name.
+
+    HandBrake 1.11.2 picks the muxer from the extension through
+    libhb/common.c's extension table (the generic m4v/mp4 rows resolve to
+    av_mp4, mkv to av_mkv, mov to av_mov, webm to av_webm) and falls back to
+    the CLI default preset's MP4 for every other extension (.ts, .m2ts,
+    .avi, .3gp, .3g2, ...). ffmpeg's own suffix-derived muxer disagrees for
+    several of them (.m4v -> ipod, .3gp -> 3gp, .ts -> mpegts, .avi -> avi)
+    and some reject AV1, so the disposition remux pins `-f` to this muxer
+    instead of letting ffmpeg guess from the temp name. Its MP4 and MOV
+    muxers are the ISO base media (ISOBFF) family whose muxer requires an
+    enabled first subtitle track.
+
+    Args:
+        output (Path): The encoded output path.
+
+    Returns:
+        str: The muxer name: "matroska", "mov", "webm" or "mp4".
+    """
+    suffix = output.suffix.lower()
+    if suffix == ".mkv":
+        return "matroska"
+    if suffix == ".mov":
+        return "mov"
+    if suffix == ".webm":
+        return "webm"
+    return "mp4"
+
 
 # HandBrake 1.11.2's libhb/lang.c table (languages[]), one row per line:
 # English name | native name | ISO 639-1 | ISO 639-2/T | ISO 639-2/B | obsolete
@@ -262,8 +285,9 @@ def canonical_language(tag: str) -> str:
 
     HandBrake lowercases the first three characters and matches only the ISO
     639-2/T and /B fields of its lang.c table; a 2-letter tag, a BCP 47 tag
-    such as 'en-US', an obsolete code or an unknown 3-letter code becomes
-    'und'. Deprecated 'scr' matches Croatian and resolves to 'hrv'.
+    such as 'en-US', an obsolete 2-letter code such as 'iw' or an unknown
+    3-letter code becomes 'und'. Deprecated 'scr' (an obsolete ISO 639-2/B
+    code in the table) matches Croatian and resolves to 'hrv'.
 
     Args:
         tag (str): The raw ffprobe language tag.
@@ -278,20 +302,77 @@ def canonical_language(tag: str) -> str:
 
 
 def lookup_language(entry: str) -> str:
-    """Resolves a language filter entry like HandBrake's lang_lookup.
+    """Resolves one language filter entry like HandBrake's lang_lookup.
 
-    HandBrake's CLI matches a filter entry case-insensitively against ISO
+    HandBrake's CLI matches a single entry case-insensitively against ISO
     639-1, ISO 639-2/T and /B codes, English and native names and the obsolete
     2-letter aliases, and stores the ISO 639-2/T code; an unknown entry
-    resolves to the pseudo-language 'any' (every track matches).
+    resolves to the pseudo-language 'any' (every track matches). Like the CLI
+    it does not trim: configured entries go through resolved_language_filter
+    first, which trims and resolves them once.
 
     Args:
-        entry (str): One entry of a language filter list.
+        entry (str): One entry as HandBrake's CLI receives it.
 
     Returns:
         str: The canonical ISO 639-2/T code, or 'any'.
     """
-    return _LANG_BY_ALIAS.get(entry.strip().lower(), "any")
+    return _LANG_BY_ALIAS.get(entry.lower(), "any")
+
+
+def resolved_language_filter(entries: list[str] | None) -> list[str]:
+    """Resolves a configured language filter to the codes HandBrake receives.
+
+    The configured list becomes one comma-joined --audio-lang-list or
+    --subtitle-lang-list argument that HandBrake splits on commas outside
+    quotes and resolves with lang_lookup. Resolving each entry here once
+    (surrounding whitespace trimmed, blank entries dropped, then
+    lookup_language) keeps a name with a comma ("Greek, Modern") from being
+    split and makes the canonical codes handed to HandBrake the same ones the
+    pipeline compares against; an unknown entry stays HandBrake's "any".
+
+    Args:
+        entries (list | None): The configured filter, or None/empty for all.
+
+    Returns:
+        list[str]: ISO 639-2/T codes (or "any") in configured order.
+    """
+    if not entries:
+        return []
+    resolved: list[str] = []
+    for entry in entries:
+        trimmed = entry.strip()
+        if trimmed:
+            resolved.append(lookup_language(trimmed))
+    return resolved
+
+
+def tag_lookup_language(tag: str) -> str:
+    """Resolves a source stream tag by name, including a BCP 47 prefix.
+
+    HandBrake scans source tags with lang_for_code2 (canonical_language), so
+    a 2-letter, BCP 47 or obsolete tag becomes "und" and a language filter
+    naming that language no longer matches it. This resolves the tag itself
+    through lang_lookup so the expectation can still see that the tag names
+    a filtered language: "en" and "en-US"/"en_US" (via their prefix) name
+    "eng"; an unknown tag stays "any".
+
+    Args:
+        tag (str): The raw ffprobe language tag.
+
+    Returns:
+        str: The ISO 639-2/T code the tag names, or "any" when it names none.
+    """
+    lowered = tag.strip().lower()
+    if not lowered:
+        return "any"
+    resolved = lookup_language(lowered)
+    if resolved != "any":
+        return resolved
+    prefix = lowered.replace("_", "-").split("-", 1)[0]
+    if prefix != lowered:
+        return lookup_language(prefix)
+    return "any"
 
 
 def build_encode_command(
@@ -321,9 +402,11 @@ def build_encode_command(
             baked-in black bars. None keeps the source resolution.
         encoder_threads (int | None): Thread limit for the encoder
             (None = no limit). Keeps cores free for other work.
-        audio_languages (list | None): ISO 639-2 codes to keep; None/empty
-            keeps every language (the default). The flag pair travels
-            together: --audio-lang-list alone sets selection to first.
+        audio_languages (list | None): Language filter entries (codes, names)
+            resolved to ISO 639-2/T codes with resolved_language_filter;
+            None/empty (or only blank entries) keeps every language (the
+            default). The flag pair travels together: --audio-lang-list alone
+            sets selection to first.
         subtitle_languages (list | None): Same, for subtitle tracks.
 
     The container follows the source's extension (an .mkv source pins
@@ -394,10 +477,12 @@ def build_encode_command(
     # config keys. The flags MUST travel together with --all-audio /
     # --all-subtitles: --audio-lang-list alone sets the selection
     # behaviour to 'first', which would drop every track after the first.
-    if audio_languages:
-        command += ["--audio-lang-list", ",".join(audio_languages)]
-    if subtitle_languages:
-        command += ["--subtitle-lang-list", ",".join(subtitle_languages)]
+    audio_filter = resolved_language_filter(audio_languages)
+    if audio_filter:
+        command += ["--audio-lang-list", ",".join(audio_filter)]
+    subtitle_filter = resolved_language_filter(subtitle_languages)
+    if subtitle_filter:
+        command += ["--subtitle-lang-list", ",".join(subtitle_filter)]
     return command
 
 
