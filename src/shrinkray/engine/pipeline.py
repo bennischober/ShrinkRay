@@ -1096,11 +1096,13 @@ def _probe_movie(
         # search (issue #778): an unmeasurable file is reported at once
         # instead of spending probes; a probe failure raises (never a stored
         # skip), so a transient error is reported and retried.
+        _check_cancel(cancel)
         split = source_stream_split(
             input_file,
             input_size,
             audio_languages=audio_languages,
             subtitle_languages=subtitle_languages,
+            cancel=cancel,
         )
         if split is None:
             if progress:
@@ -1126,6 +1128,7 @@ def _probe_movie(
                 achieved_vmaf=None,
                 probe_count=0,
             )
+        _check_cancel(cancel)
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         crf, achieved, probes, skip, chosen_factor = find_optimal_crf_and_skip(
             input_file,

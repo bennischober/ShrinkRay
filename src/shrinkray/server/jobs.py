@@ -1605,6 +1605,23 @@ def _failure_kind(error: BaseException) -> db.FailureKind:
     return "failed"
 
 
+def _raise_if_cancelled(cancel: threading.Event) -> None:
+    """Raises Cancelled when the job's cancel event fired before an error.
+
+    A probe that fails or times out after the operator asked to stop is a
+    cancellation, not a file failure: recording it would persist a failure
+    for a file the run never decided (failure-and-recovery review, #778).
+
+    Args:
+        cancel (threading.Event): The job's cancel event.
+
+    Raises:
+        Cancelled: When the event is set.
+    """
+    if cancel.is_set():
+        raise Cancelled("cancelled by user")
+
+
 def execute_plan(
     job: Job,
     connection: sqlite3.Connection,
@@ -1745,6 +1762,7 @@ def execute_plan(
                         sample_seconds=sample_seconds,
                     )
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(decision_row, str(e))
                 failed(movie, e)
                 continue
@@ -1771,6 +1789,7 @@ def execute_plan(
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     failed(movie, e)
                     continue
                 plans.append(
@@ -1833,6 +1852,7 @@ def execute_plan(
                 queue.mark_cancelled(search_row)
                 raise
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(search_row, str(e))
                 failed(movie, e)
                 continue
@@ -1890,7 +1910,10 @@ def execute_plan(
                         audio_languages=config.handbrake_audio_languages,
                         subtitle_languages=config.handbrake_subtitle_languages,
                     )
+            except Cancelled:
+                raise
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 failed(movie, e)
                 continue
         # persist the decision for later encodes ("quicksave"): chosen CRF
@@ -1906,6 +1929,7 @@ def execute_plan(
         try:
             record_plan(connection, movie, result, config)
         except (RuntimeError, FileNotFoundError) as e:
+            _raise_if_cancelled(cancel)
             failed(movie, e)
             continue
         entry = {
@@ -2452,6 +2476,7 @@ def _encode_measured(
             try:
                 decision = _decide(movie, config)
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(decision_row, str(e))
                 db.record_failure(connection, movie, str(e))
                 outcomes.append(
@@ -2482,6 +2507,7 @@ def _encode_measured(
                 try:
                     record_plan(connection, movie, verdict, config)
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     log(f"could not record the plan for '{movie.name}': {e}")
                 outcomes.append({**_file_of(movie), "state": "skipped", "error": skipped.error})
                 continue
@@ -2529,6 +2555,7 @@ def _encode_measured(
                     queue.mark_cancelled(search_row)
                     raise
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     queue.fail_stage(search_row, str(e))
                     db.record_failure(connection, movie, str(e))
                     outcomes.append(
@@ -2562,6 +2589,7 @@ def _encode_measured(
                 try:
                     record_plan(connection, movie, prediction, config)
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     # best-effort exactly as before the split: a failed plan write
                     # must never stop the encode (the boundary re-plans when no
                     # plan is stored), so the search row stays done and the

@@ -22,8 +22,11 @@
 #                     1080p class floor: plan must skip on resolution
 #   old-codec.mkv     mpeg2video 1080p -> OUTSIDE the codec whitelist:
 #                     plan must skip on codec
-#   tiny-size.mkv     1080p h264, 3 min of near-black -> a few MB, for
-#                     testing an explicit min_source_size_gb floor
+#   tiny-size.mkv     1080p h264, 2 min of near-black, video only -> a
+#                     few hundred KB, for testing an explicit
+#                     min_source_size_gb floor (video only, so the
+#                     corrected whole-file size gate counts its video's own
+#                     saving; issue #778)
 #
 # Usage:  tools/generate-test-media.sh [target-dir]
 #         (default: test_media/synthetic, created if missing)
@@ -97,14 +100,15 @@ gen "old-codec.mkv" \
   -c:v mpeg2video -b:v 1200k -pix_fmt yuv420p \
   -c:a mp2 -b:a 96k
 
-# 5. tiny-size.mkv — 1080p but nearly empty (near-black): a few MB, for
-#    exercising an explicit min_source_size_gb floor.
+# 5. tiny-size.mkv — 1080p but nearly empty (near-black): a few hundred KB,
+#    for exercising an explicit min_source_size_gb floor. No audio track
+#    (issue #778): the 64 kbit/s tone was 76 % of this tiny file's bytes
+#    (measured split: 309,916 video + 968,305 copied of 1,278,221), which put
+#    the corrected whole-file size gate under the default 15 % minimum.
 gen "tiny-size.mkv" \
   -f lavfi -i "color=c=black:s=1920x1080:rate=30:duration=120" \
-  -f lavfi -i "sine=frequency=440:duration=120" \
-  -map 0:v -map 1:a \
   -c:v libx264 -preset medium -crf 34 -pix_fmt yuv420p \
-  -c:a aac -b:a 64k
+  -an
 
 echo "done: $TARGET"
 ls -la "$TARGET"

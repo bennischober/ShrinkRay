@@ -63,7 +63,7 @@ export function reasonWords(
     ],
     'size unmeasured': [
       'ShrinkRay could not measure how much of it is audio and subtitles',
-      'Without that it cannot tell how much space a conversion would save, so it leaves the film alone.',
+      'Without that it cannot tell how much space a conversion would save, so it leaves the film alone. If another tool wrote stale size tags into the file, remuxing it (for example with mkvmerge) rewrites them.',
     ],
     'no size gain': smaller,
     'output not smaller': smaller,

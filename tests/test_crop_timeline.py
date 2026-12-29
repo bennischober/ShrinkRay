@@ -30,7 +30,13 @@ from shrinkray.engine.crop import (
     detect_crop_summary_cached,
     sustained_runs,
 )
+from shrinkray.tools.ffprobe import StreamSizeBreakdown
 from shrinkray.tools.process import _run
+
+
+def _whole_file_streams(path: Path, **_kwargs: object) -> StreamSizeBreakdown:
+    """The old whole-file split for tests that fake the search without audio."""
+    return StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
 
 
 def _reading(timestamp: float, w: int, h: int, x: int = 0, y: int = 0) -> CropReading:
@@ -713,9 +719,7 @@ class TestCropLimitFollowsBitDepth(unittest.TestCase):
             ),
             patch(
                 "shrinkray.engine.plan.stream_size_breakdown",
-                side_effect=lambda path, **kwargs: __import__(
-                    "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
-                ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+                side_effect=_whole_file_streams,
             ),
             self.assertRaises(_ReachedFallback),
         ):
@@ -945,9 +949,7 @@ class TestPlanUsesTheTimelineDetector(unittest.TestCase):
                 patch("shrinkray.engine.plan.get_data", return_value={"hdr": False}),
                 patch(
                     "shrinkray.engine.plan.stream_size_breakdown",
-                    side_effect=lambda path, **kwargs: __import__(
-                        "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
-                    ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+                    side_effect=_whole_file_streams,
                 ),
             ):
                 result = plan_module.plan_quality(movie, db_file=db_file)
@@ -1051,9 +1053,7 @@ class TestCropBarsOrFallback(unittest.TestCase):
                 patch("shrinkray.engine.plan.extract_samples", return_value=[]),
                 patch(
                     "shrinkray.engine.plan.stream_size_breakdown",
-                    side_effect=lambda path, **kwargs: __import__(
-                        "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
-                    ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+                    side_effect=_whole_file_streams,
                 ),
             ):
                 result = plan_quality(movie, target_vmaf=95.0, db_file=None)
@@ -1070,7 +1070,6 @@ class TestCropBarsOrFallback(unittest.TestCase):
         from unittest.mock import Mock, patch
 
         from shrinkray.engine import pipeline as engine_pipeline
-        from shrinkray.tools import ffprobe as tools_ffprobe
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "movie.mkv"
@@ -1121,9 +1120,7 @@ class TestCropBarsOrFallback(unittest.TestCase):
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
                 patch(
                     "shrinkray.engine.plan.stream_size_breakdown",
-                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
-                        video_bytes=path.stat().st_size, copied_bytes=0
-                    ),
+                    side_effect=_whole_file_streams,
                 ),
                 patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode),
             ):

@@ -15,6 +15,11 @@ from shrinkray.tools import ffprobe as tools_ffprobe
 from shrinkray.tools import vmaf as tools_vmaf
 
 
+def _whole_file_streams(path: Path, **_kwargs: object) -> tools_ffprobe.StreamSizeBreakdown:
+    """The old whole-file split for tests that fake the search without audio."""
+    return tools_ffprobe.StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
+
+
 class TestProbeProgress(unittest.TestCase):
     """Step events flow from the probing pipeline to the progress callback."""
 
@@ -501,9 +506,7 @@ class TestProbeProgress(unittest.TestCase):
                 patch.object(
                     engine_plan,
                     "stream_size_breakdown",
-                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
-                        video_bytes=path.stat().st_size, copied_bytes=0
-                    ),
+                    side_effect=_whole_file_streams,
                 ),
             ):
                 engine_plan.plan_quality(src)
@@ -530,9 +533,7 @@ class TestProbeProgress(unittest.TestCase):
                 patch.object(
                     engine_plan,
                     "stream_size_breakdown",
-                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
-                        video_bytes=path.stat().st_size, copied_bytes=0
-                    ),
+                    side_effect=_whole_file_streams,
                 ),
             ):
                 result = engine_plan.plan_quality(src, progress=events.append)
@@ -607,9 +608,7 @@ class TestProbeProgress(unittest.TestCase):
             patch.object(
                 engine_plan,
                 "stream_size_breakdown",
-                side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
-                    video_bytes=path.stat().st_size, copied_bytes=0
-                ),
+                side_effect=_whole_file_streams,
             ),
             tempfile.TemporaryDirectory() as tmp,
         ):

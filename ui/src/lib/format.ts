@@ -279,7 +279,7 @@ const GATE_EXPLANATIONS: Record<string, string> = {
   'target unreachable': 'No setting reached the VMAF quality target.',
   'saving below minimum': 'The predicted saving is below the minimum worth an encode.',
   'size unmeasured':
-    'The audio and subtitle bytes could not be measured, so ShrinkRay left the file alone.',
+    'The audio and subtitle bytes could not be measured, so ShrinkRay left the file alone. If another tool wrote stale size tags into the file, remuxing it rewrites them.',
   'output not smaller': 'The encode did not produce a smaller file, so nothing was swapped.',
 }
 

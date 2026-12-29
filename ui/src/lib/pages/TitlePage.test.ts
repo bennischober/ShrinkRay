@@ -370,6 +370,23 @@ describe('TitlePage decision gates (issue #635)', () => {
     await waitFor(() => expect(timelineSection(container).querySelectorAll('.entry').length).toBeGreaterThan(0))
     expect(timelineSection(container).textContent).toContain('No CRF saves space at this quality')
   })
+
+  it('shows a size unmeasured skip as a decision gate, never as a CRF search', async () => {
+    // issue #778: the split is measured before sample extraction and the
+    // search, so a `size unmeasured` plan has no CRF search to tell
+    vi.mocked(api.movie).mockResolvedValue({
+      file: movie(),
+      history: [],
+      plan: plan({ crf: null, achieved_vmaf: null, skipped_reason: 'size unmeasured' }),
+    })
+    const { container } = renderPage()
+    await waitFor(() => expect(timelineSection(container).querySelectorAll('.entry').length).toBeGreaterThan(0))
+    const tl = timelineSection(container).textContent ?? ''
+    expect(tl).toContain('Skipped — Size unmeasured')
+    expect(tl).toContain('could not be measured')
+    expect(tl).not.toContain('CRF search')
+    expect(tl).not.toContain('Will not encode')
+  })
 })
 
 describe('TitlePage VMAF-vs-CRF chart (issue #635)', () => {

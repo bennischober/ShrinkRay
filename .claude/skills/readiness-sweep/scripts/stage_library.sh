@@ -149,10 +149,14 @@ ff -f lavfi -i "color=c=teal:size=600x900" -frames:v 1 "$parts/cover.png"
 
 # 1. The file that gets encoded: letterboxed, two audio languages, two
 #    subtitles, chapters and an attachment - everything a re-encode must keep.
+#    The audio bitrates are kept modest because the size gate judges the whole
+#    file (issue #778): at 384k + 128k the copied streams were 77 % of the
+#    bytes and the corrected prediction fell below the default 15 % saving;
+#    at 192k + 64k the video is 37 % of the file, so its saving clears the gate.
 # shellcheck disable=SC2046
 make "encodes/tracks/tracks.mkv" -f lavfi -i "$BARS" $(tone 440) $(tone 660) -i "$parts/de.srt" -i "$parts/en.srt" -i "$parts/chapters.txt" \
     -t 100 -map 0:v -map 1:a -map 2:a -map 3:s -map 4:s -map_chapters 5 \
-    -c:v libx264 -preset medium -crf 14 -pix_fmt yuv420p -c:a:0 ac3 -b:a:0 384k -c:a:1 aac -b:a:1 128k -c:s srt \
+    -c:v libx264 -preset medium -crf 14 -pix_fmt yuv420p -c:a:0 ac3 -b:a:0 192k -c:a:1 aac -b:a:1 64k -c:s srt \
     -metadata:s:a:0 language=deu -metadata:s:a:1 language=eng -metadata:s:s:0 language=deu -metadata:s:s:1 language=eng \
     -attach "$parts/cover.png" -metadata:s:t:0 mimetype=image/png -metadata:s:t:0 filename=cover.png
 
@@ -246,7 +250,7 @@ find out which of the two is wrong before filing.
 | gates/small-720p.mkv | skip | below the 1080p class |
 | gates/old-codec.mkv | skip | codec outside the source list |
 | gates/tiny-size.mkv | skip only with a size floor configured | for testing eligibility.min_source_size_gb |
-| encodes/tracks/tracks.mkv | encode, bars cropped to 1920x800 | 2 audio (deu ac3, eng aac), 2 subtitles, 2 chapters, 1 attachment must all survive |
+| encodes/tracks/tracks.mkv | encode, bars cropped to 1920x800 | 2 audio (deu ac3 192k, eng aac 64k), 2 subtitles, 2 chapters, 1 attachment must all survive |
 $([ "$long_minutes" -gt 0 ] && echo "| encodes/long/long.mkv | encode, slowly ($long_minutes min of video) | the fixture for mid-encode captures and interruption probes |")
 | encodes/ten-bit/ten-bit.mkv | encode, output still 10-bit | 10-bit SDR hevc |
 | skips/hdr/hdr-tagged.mkv | skip: hdr not supported | PQ transfer tag |
@@ -263,9 +267,12 @@ Names the filesystem refused to create: ${refused[*]:-none}
 Verdicts no fixture here produces (the inventory lists every verdict string):
 "output not smaller", "saving below minimum" and "below min size" need a
 configuration change (a high minimum saving, a size floor above tiny-size.mkv);
-"no size gain" needs content that is already efficient at the chosen CRF. A
-verdict that cannot be produced at all is either dead code or a missing
-fixture - say which in the report.
+"no size gain" needs content that is already efficient at the chosen CRF. The
+encode fixtures keep their copied audio small because the size gate judges the
+whole file (issue #778): a track-heavy file whose audio share is large can skip
+as "saving below minimum" at the default 15 % even when its video alone would
+save enough. A verdict that cannot be produced at all is either dead code or a
+missing fixture - say which in the report.
 
 ## Working copies
 

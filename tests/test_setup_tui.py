@@ -199,6 +199,14 @@ class TestSetupApp(unittest.TestCase):
             await pilot.pause()
             self.assertIn("re-measures the whole library", str(warning.render()))
             self.assertIn("Required VMAF", str(warning.render()))
+            # the language filters are part of the plan fingerprint too
+            # (issue #778): changing either must announce the re-measure
+            self._set(app, "f-handbrake-audio_languages", "eng")
+            await pilot.pause()
+            self.assertIn("Audio languages kept", str(warning.render()))
+            self._set(app, "f-handbrake-subtitle_languages", "eng")
+            await pilot.pause()
+            self.assertIn("Subtitle languages kept", str(warning.render()))
 
         run(app, steps)
 

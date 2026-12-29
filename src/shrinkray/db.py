@@ -161,8 +161,8 @@ CREATE TABLE IF NOT EXISTS plans (
     vmaf_statistic TEXT NOT NULL DEFAULT 'min',
     vmaf_recipe TEXT NOT NULL DEFAULT '',
     min_saving_percent INTEGER NOT NULL DEFAULT 0,
-    audio_languages TEXT NOT NULL DEFAULT '',
-    subtitle_languages TEXT NOT NULL DEFAULT '',
+    audio_languages TEXT NOT NULL DEFAULT '*',
+    subtitle_languages TEXT NOT NULL DEFAULT '*',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -594,10 +594,12 @@ MIGRATIONS = {
     ],
     28: [
         # the language filters decide which copied tracks the encode keeps, so
-        # they are part of the plan fingerprint (issue #778). Empty = no
-        # filter = every track.
-        "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT ''",
+        # they are part of the plan fingerprint (issue #778). The default '*'
+        # is never a valid filter key (empty string means no filter), so a
+        # row an older binary writes without the columns at all misses the
+        # lookup instead of matching the unfiltered fingerprint.
+        "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '*'",
+        "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '*'",
         # a plan stored before #778 predicted the output size as the WHOLE
         # file times the video-only factor, and its gate-8 verdict was
         # decided under that optimistic number: an old encode verdict can
@@ -606,6 +608,12 @@ MIGRATIONS = {
         # the rows re-plans them, as v15 and v21 did for earlier changes to
         # the plan's meaning; the next plan run rewrites them.
         "DELETE FROM plans",
+        # a finished plan job's result is the Overview's RECLAIMABLE and
+        # last-plan source: its pre-#778 whole-file predictions would outlive
+        # the dropped plans rows and show an optimistic figure until a new
+        # plan run (issue #778 review). The job row stays; only its result is
+        # cleared, because nothing about the old figures is trustworthy.
+        "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
     ],
 }
 
@@ -961,7 +969,8 @@ def _language_filter_key(languages: list[str] | None) -> str:
 
     Order, case and surrounding whitespace do not change which tracks
     HandBrake keeps, so the fingerprint compares the sorted lower-case set;
-    empty means no filter (every track is copied).
+    empty means no filter (every track is copied). The column default '*'
+    (migration 28) is deliberately not producible here.
 
     Args:
         languages (list[str] | None): The configured ISO 639-2 codes.

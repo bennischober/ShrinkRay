@@ -266,7 +266,7 @@ The stage is `event.stage`, and it counts only while `jobs` holds that job as ru
 | Bar and percent | 7% done | `event.encode.percent` | sent |
 | Time left, end | About 7 hours left, until around 17:00 | `event.encode.eta_seconds`, or the measured pace (`encodeEta`) | computed; left out while unknown |
 | Position in the film | 8 min 16 s of 1 h 58 min of film converted. | `event.encode.percent` × `library[].duration` | computed |
-| Size | File size: 42 GB now, about 6 GB after conversion (estimate) | `library[].size`, `event.chosen.predicted_bytes` | sent; the estimate leaves out audio and subtitles ([#778](https://github.com/bennischober/ShrinkRay/issues/778)) |
+| Size | File size: 42 GB now, about 6 GB after conversion (estimate) | `library[].size`, `event.chosen.predicted_bytes` | sent; the whole-file estimate includes the copied audio and subtitles ([#778](https://github.com/bennischober/ShrinkRay/issues/778)) |
 | Testing: one field per piece, "Test 3, piece 4 of 5" | | `event.probe.index`, `event.probe.sample`, `event.probe.samples` | sent while a test runs; how many tests there will be is not known |
 | Testing: sign of life | Last sign of progress a few seconds ago. | the browser's time of the last event | computed |
 | Testing: note | If the test saves less than 15%, the film is left alone. | `config.quality.min_saving_percent` | sent |
@@ -420,12 +420,12 @@ When several lines fit, the first of these wins, in the list and on the film's p
 
 Between `encode` and a `plan` that is not `stale`, as `recordStands` in `ui/src/lib/format.ts` decides it: a `discarded` record counts. An `applied` record counts while `size` is its `input_size` or `output_size`. A `skipped` record counts when it is as new as the plan (`encoded_at` against `created_at`), names the plan's `skipped_reason`, or is `output not smaller` at the plan's `crf`. Otherwise the plan counts: with a `skipped_reason` the film is Left alone, without one it is waiting to be tested. Without a record the plan counts in the same way.
 
-The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do."
+The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do." (`size unmeasured` follows with "The film is unchanged." instead, because its second sentence names remuxing stale size tags as something to try).
 
 | Reason from the server | Line | On its page |
 |---|---|---|
 | `saving below minimum` | It would not get enough smaller | ShrinkRay replaces a film only when that saves at least 15%. |
-| `size unmeasured` | ShrinkRay could not measure how much of it is audio and subtitles | Without that it cannot tell how much space a conversion would save, so it leaves the film alone. |
+| `size unmeasured` | ShrinkRay could not measure how much of it is audio and subtitles | Without that it cannot tell how much space a conversion would save, so it leaves the film alone. If another tool wrote stale size tags into the file, remuxing it (for example with mkvmerge) rewrites them. |
 | `no size gain`, `output not smaller` | It would not get smaller | A new version would be at least as big as this one. |
 | `target unreachable` | It can’t get smaller without visibly losing quality | No setting reached the required quality of 96. |
 | `hdr not supported` | It is an HDR film, which ShrinkRay can’t handle yet | ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone. |

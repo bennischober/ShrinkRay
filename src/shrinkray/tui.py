@@ -201,6 +201,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "list",
             list(defaults.handbrake_audio_languages),
             "empty = keep every track; ISO 639-2 codes (issue #330/#297)",
+            remeasures=True,
         ),
         Field(
             "Quality",
@@ -209,6 +210,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "list",
             list(defaults.handbrake_subtitle_languages),
             "empty = keep every track; ISO 639-2 codes",
+            remeasures=True,
         ),
         Field(
             "Quality",

@@ -63,6 +63,7 @@ from shrinkray.tools.ffprobe import (
     stream_size_breakdown,
 )
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
+from shrinkray.tools.process import Cancelled
 from shrinkray.tools.vmaf import vmaf_recipe
 
 # the codec gate: which source codecs are candidates at all (issue #21).
@@ -853,11 +854,13 @@ def source_stream_split(
     *,
     audio_languages: list[str] | None = None,
     subtitle_languages: list[str] | None = None,
+    cancel: threading.Event | None = None,
 ) -> StreamSizeBreakdown | None:
     """Measures the source's video and copied-stream bytes (issue #778).
 
-    The run-start size is handed to the split so the video fallback and the
-    copied-bytes guard use the same bytes the decision was made about.
+    The one gate-8 split call: the run-start size is handed to the split so
+    the video fallback and the copied-bytes guard use the same bytes the
+    decision was made about, and the cancel event interrupts the packet read.
 
     Args:
         input_file (Path): The source movie file.
@@ -865,11 +868,13 @@ def source_stream_split(
             identity's size).
         audio_languages (list[str] | None): The configured audio filter.
         subtitle_languages (list[str] | None): The configured subtitle filter.
+        cancel (threading.Event | None): Cooperative cancellation.
 
     Returns:
         StreamSizeBreakdown | None: The split, or None when unmeasurable.
 
     Raises:
+        Cancelled: When the cancel event fires.
         RuntimeError: If an ffprobe read fails.
         OSError: If the file cannot be stat'ed.
     """
@@ -878,6 +883,7 @@ def source_stream_split(
         total_size=input_size,
         audio_languages=audio_languages,
         subtitle_languages=subtitle_languages,
+        cancel=cancel,
     )
 
 
@@ -892,47 +898,6 @@ def predicted_size_from_split(split: StreamSizeBreakdown, factor: float) -> int:
         int: The predicted whole-file size in bytes.
     """
     return int(split.video_bytes * factor + split.copied_bytes)
-
-
-def predicted_output_size(
-    input_file: Path,
-    input_size: int,
-    factor: float,
-    *,
-    audio_languages: list[str] | None = None,
-    subtitle_languages: list[str] | None = None,
-    split: StreamSizeBreakdown | None = None,
-) -> int | None:
-    """Predicts the output file's whole size from the video-only factor (issue #778).
-
-    The CRF search's factor is measured on video-only sample windows, while the
-    final encode copies every audio and subtitle stream the language filters
-    keep unchanged. The prediction therefore applies the factor to the video
-    stream's bytes only and adds the kept copied streams' bytes.
-
-    Args:
-        input_file (Path): The source movie file.
-        input_size (int): The source file's total size in bytes.
-        factor (float): The video-only size factor at the chosen CRF.
-        audio_languages (list[str] | None): The configured audio filter.
-        subtitle_languages (list[str] | None): The configured subtitle filter.
-        split (StreamSizeBreakdown | None): An already-measured split; None
-            measures it (the one ffprobe split in `source_stream_split`).
-
-    Returns:
-        int | None: The predicted whole-file size in bytes, or None when the
-            video/copied-stream split cannot be measured.
-    """
-    if split is None:
-        split = source_stream_split(
-            input_file,
-            input_size,
-            audio_languages=audio_languages,
-            subtitle_languages=subtitle_languages,
-        )
-    if split is None:
-        return None
-    return predicted_size_from_split(split, factor)
 
 
 def search_quality(
@@ -1067,11 +1032,14 @@ def search_quality(
         # is reported at once instead of spending minutes of probe encodes
         # only to be left alone. A probe failure raises (never a stored skip):
         # a transient error is reported as a failure and retried.
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled by user")
         split = source_stream_split(
             input_file,
             identity.size,
             audio_languages=audio_languages,
             subtitle_languages=subtitle_languages,
+            cancel=cancel,
         )
         if split is None:
             if progress:
@@ -1214,12 +1182,12 @@ def search_quality(
         # the old rule. The search's own would-not-shrink skip (factor >= 1.0)
         # needs no threshold. Gate 8 judges the WHOLE-file prediction (issue
         # #778): the factor applies to the video stream's bytes only, copied
-        # audio and subtitle streams keep their bytes.
-        saving_percent = (1.0 - factor) * 100.0
-        predicted_size: int | None = None
-        if not skip:
-            predicted_size = predicted_size_from_split(split, factor)
-            saving_percent = (1.0 - predicted_size / identity.size) * 100.0
+        # audio and subtitle streams keep their bytes. `split` is non-None
+        # here (the unmeasured case returned above) and the prediction is a
+        # pure multiplication, so it is computed once for both the gate and
+        # the success result.
+        predicted_size = predicted_size_from_split(split, factor)
+        saving_percent = (1.0 - predicted_size / identity.size) * 100.0
         if not skip and saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1330,7 +1298,6 @@ def search_quality(
         ensure_unchanged(input_file, identity, "plan")
         # worded as a prediction, never a promise (issue #471): the swap is
         # a later, separately-reported step
-        assert predicted_size is not None  # only a non-skip plan reaches here
         log(
             f"Plan for '{input_file.name}': encode at CRF {crf} "
             f"(predicted {predicted_size / identity.size:.2f}x of source)"

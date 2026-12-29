@@ -110,13 +110,24 @@ approximation.
   whole file × the video-only factor and decided gate 8 under that too
   optimistic saving, so reusing one could still encode below
   `min_saving_percent` and every dashboard surface showed the old figure.
-  The next plan run re-plans and rewrites them; old gate skips with an empty
-  recipe could never be hit anyway (`get_valid_plan` requires one).
+  It also cleared the stored results of finished plan jobs (the Overview's
+  RECLAIMABLE and last-plan figures) for the same reason, and the new
+  filter columns default to `'*'` — never a valid filter key — so a row an
+  older binary writes without them misses the lookup. The next plan run
+  re-plans and rewrites them; old gate skips with an empty recipe could
+  never be hit anyway (`get_valid_plan` requires one).
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
-  HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`.
-  Its failure raises and is reported as a failure, never stored as a
-  `size unmeasured` skip; only a genuinely unmeasurable split is a skip.
+  HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`, up
+  to five reads per split — 30 s from the start, then four 15 s windows when
+  a copied stream has no packet there — each its own call with its own
+  timeout (`FFPROBE_PACKET_TIMEOUT`), cancel event and captured-output
+  ceiling (`FFPROBE_PACKET_MAX_BYTES`). Intervals are shifted by the
+  container's `start_time` to the absolute timestamps ffprobe seeks to, and
+  packets outside a window are ignored. A stream with no packet in any
+  window is unmeasured (never counted as zero). A failed read raises and is
+  reported as a failure, never stored as a `size unmeasured` skip; only a
+  genuinely unmeasurable split is a skip.
 - Plans for soft-missing files are ignored (mtime+size guard covers a
   rescanned file; no lookup when the file no longer exists).
 - A database the lookup cannot open or read (damaged, foreign, out of file

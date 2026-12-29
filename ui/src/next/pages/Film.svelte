@@ -233,9 +233,15 @@
     }
     if (result!.result === 'left') {
       const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
+      // `size unmeasured` already names what can be done (remux stale tags), so
+      // the generic "nothing to do" tail would contradict it
+      const tail =
+        result!.reason === 'size unmeasured'
+          ? 'The film is unchanged.'
+          : 'The film is unchanged and there is nothing to do.'
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
-        text: [`${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`],
+        text: [`${words ? `${words.sentence} ` : ''}${tail}`],
       }
     }
     return {
