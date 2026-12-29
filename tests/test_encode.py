@@ -22,6 +22,11 @@ from shrinkray.tools import process as tools_process
 from shrinkray.tools import vmaf as tools_vmaf
 
 
+def _track(kind: str, language: str, default: bool = False, forced: bool = False):
+    """Builds one pipeline track record for the mocked ffprobe seam."""
+    return engine_pipeline._TrackInfo(kind=kind, language=language, default=default, forced=forced)
+
+
 class TestEncode(unittest.TestCase):
     def test_tracks_survived_reports_a_lost_track(self):
         """Issue #240's verification: an output with fewer audio/subtitle
@@ -34,12 +39,16 @@ class TestEncode(unittest.TestCase):
             src.write_bytes(b"x")
             out.write_bytes(b"x")
 
-            def fake_counts(file: Path):
+            def fake_tracks(file: Path):
                 if file == src:
-                    return {("audio", "deu"): 2, ("subtitle", "eng"): 1}
-                return {("audio", "deu"): 1}
+                    return [
+                        _track("audio", "deu"),
+                        _track("audio", "deu"),
+                        _track("subtitle", "eng"),
+                    ]
+                return [_track("audio", "deu")]
 
-            with mock.patch("shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts):
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
                 ok, detail = tracks_survived(src, out)
         self.assertFalse(ok)
         self.assertIn("1 audio track(s)", detail)
@@ -54,10 +63,14 @@ class TestEncode(unittest.TestCase):
             src.write_bytes(b"x")
             out.write_bytes(b"x")
 
-            def fake_counts(file: Path):
-                return {("audio", "deu"): 2, ("subtitle", "eng"): 1}
+            def fake_tracks(file: Path):
+                return [
+                    _track("audio", "deu"),
+                    _track("audio", "deu"),
+                    _track("subtitle", "eng"),
+                ]
 
-            with mock.patch("shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts):
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
                 ok, detail = tracks_survived(src, out)
         self.assertTrue(ok)
         self.assertEqual(detail, "")
@@ -75,12 +88,16 @@ class TestEncode(unittest.TestCase):
             out.write_bytes(b"x")
 
             # source: deu + fra audio, eng subtitles; output: only deu audio
-            def fake_counts(file: Path):
+            def fake_tracks(file: Path):
                 if file == src:
-                    return {("audio", "deu"): 1, ("audio", "fra"): 1, ("subtitle", "eng"): 1}
-                return {("audio", "deu"): 1}
+                    return [
+                        _track("audio", "deu"),
+                        _track("audio", "fra"),
+                        _track("subtitle", "eng"),
+                    ]
+                return [_track("audio", "deu")]
 
-            with mock.patch("shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts):
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
                 # the defaults: fra audio is outside the filter (expected
                 # missing, NOT a failure) and eng subtitles are inside it
                 ok, detail = tracks_survived(
@@ -95,13 +112,17 @@ class TestEncode(unittest.TestCase):
 
                 # the eng subtitle SURVIVES: only the fra loss remains, and
                 # the filter covers it => the check passes
-                def fake_counts_ok(file: Path):
+                def fake_tracks_ok(file: Path):
                     if file == src:
-                        return {("audio", "deu"): 1, ("audio", "fra"): 1, ("subtitle", "eng"): 1}
-                    return {("audio", "deu"): 1, ("subtitle", "eng"): 1}
+                        return [
+                            _track("audio", "deu"),
+                            _track("audio", "fra"),
+                            _track("subtitle", "eng"),
+                        ]
+                    return [_track("audio", "deu"), _track("subtitle", "eng")]
 
                 with mock.patch(
-                    "shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts_ok
+                    "shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks_ok
                 ):
                     ok, detail = tracks_survived(
                         src,
@@ -130,11 +151,11 @@ class TestEncode(unittest.TestCase):
             out.write_bytes(b"x")
             for b_code, t_code in (("chi", "zho"), ("cze", "ces"), ("dut", "nld"), ("wel", "cym")):
 
-                def fake_counts(file: Path, b=b_code, t=t_code):
-                    return {("audio", b): 1} if file == src else {("audio", t): 1}
+                def fake_tracks(file: Path, b=b_code, t=t_code):
+                    return [_track("audio", b)] if file == src else [_track("audio", t)]
 
                 with mock.patch(
-                    "shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts
+                    "shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks
                 ):
                     ok, detail = tracks_survived(src, out, audio_languages=[b_code])
                 self.assertTrue(ok, f"{b_code}/{t_code}: {detail}")
@@ -151,13 +172,13 @@ class TestEncode(unittest.TestCase):
             src.write_bytes(b"x")
             out.write_bytes(b"x")
 
-            def fake_counts(file: Path):
+            def fake_tracks(file: Path):
                 if file == src:
-                    return {("audio", "deu"): 1, ("audio", "fra"): 1}
+                    return [_track("audio", "deu"), _track("audio", "fra")]
                 # the muxer wrote B-code tags
-                return {("audio", "ger"): 1, ("audio", "fre"): 1}
+                return [_track("audio", "ger"), _track("audio", "fre")]
 
-            with mock.patch("shrinkray.engine.pipeline._stream_counts", side_effect=fake_counts):
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
                 ok, detail = tracks_survived(src, out, audio_languages=["deu", "fre"])
         self.assertTrue(ok)
         self.assertEqual(detail, "")
@@ -174,7 +195,7 @@ class TestEncode(unittest.TestCase):
             src.write_bytes(b"x")
             out.write_bytes(b"x")
             with mock.patch(
-                "shrinkray.engine.pipeline._stream_counts",
+                "shrinkray.engine.pipeline._stream_tracks",
                 side_effect=RuntimeError("ffprobe not found"),
             ):
                 ok, detail = tracks_survived(src, out)
@@ -2198,6 +2219,586 @@ class TestSubprocessTimeouts(unittest.TestCase):
             self.assertTrue(logged.called)
             self.assertIn("movie.mkv", logged.call_args.args[0])
             self.assertIn("60", logged.call_args.args[0])
+
+
+class TestSubtitleFlags(unittest.TestCase):
+    """Issue #889: HandBrake 1.11.2 sets the forced disposition on a default
+    subtitle and drops a source forced flag; ShrinkRay restores the source's
+    default/forced flags and the 1:1 check reports any changed flag."""
+
+    def test_tracks_survived_reports_a_default_subtitle_given_forced(self):
+        from shrinkray.engine.pipeline import tracks_survived
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"x")
+            out.write_bytes(b"x")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=False),
+                    ]
+                return [
+                    _track("subtitle", "eng", default=True, forced=True),
+                    _track("subtitle", "ger", default=False, forced=False),
+                ]
+
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
+                ok, detail = tracks_survived(src, out)
+        self.assertFalse(ok)
+        self.assertIn("subtitle flags", detail)
+        self.assertIn("track 1 (eng)", detail)
+        self.assertIn("forced 0->1", detail)
+        self.assertNotIn("track 2", detail)
+
+    def test_tracks_survived_reports_a_lost_forced_flag(self):
+        from shrinkray.engine.pipeline import tracks_survived
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"x")
+            out.write_bytes(b"x")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=False, forced=True)]
+                return [_track("subtitle", "eng", default=False, forced=False)]
+
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
+                ok, detail = tracks_survived(src, out)
+        self.assertFalse(ok)
+        self.assertIn("forced 1->0", detail)
+
+    def test_tracks_survived_reports_a_changed_default_flag(self):
+        from shrinkray.engine.pipeline import tracks_survived
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"x")
+            out.write_bytes(b"x")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                return [_track("subtitle", "eng", default=False, forced=False)]
+
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
+                ok, detail = tracks_survived(src, out)
+        self.assertFalse(ok)
+        self.assertIn("default 1->0", detail)
+
+    def test_tracks_survived_passes_when_subtitle_flags_match(self):
+        from shrinkray.engine.pipeline import tracks_survived
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"x")
+            out.write_bytes(b"x")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=True),
+                    ]
+                return [
+                    _track("subtitle", "eng", default=True, forced=False),
+                    _track("subtitle", "ger", default=False, forced=True),
+                ]
+
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
+                ok, detail = tracks_survived(src, out)
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "")
+
+    def test_tracks_survived_compares_flags_in_handbrake_language_order(self):
+        """HandBrake's --subtitle-lang-list --all-subtitles emits matching
+        tracks grouped by the filter's language order, not source order; the
+        flag comparison must follow that order."""
+        from shrinkray.engine.pipeline import tracks_survived
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"x")
+            out.write_bytes(b"x")
+
+            # source interleaves the languages: ger is in the middle
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "ger", default=False, forced=True),
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=False),
+                    ]
+                # filter order eng,ger: output eng comes first, then ger tracks
+                return [
+                    _track("subtitle", "eng", default=True, forced=False),
+                    _track("subtitle", "ger", default=False, forced=True),
+                    _track("subtitle", "ger", default=False, forced=False),
+                ]
+
+            with mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks):
+                ok, detail = tracks_survived(src, out, subtitle_languages=["eng", "ger"])
+                self.assertTrue(ok, detail)
+
+                def fake_tracks_wrong_flag(file: Path):
+                    if file == src:
+                        return [
+                            _track("subtitle", "ger", default=False, forced=True),
+                            _track("subtitle", "eng", default=True, forced=False),
+                            _track("subtitle", "ger", default=False, forced=False),
+                        ]
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=False),
+                        _track("subtitle", "ger", default=False, forced=False),
+                    ]
+
+                with mock.patch(
+                    "shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks_wrong_flag
+                ):
+                    ok, detail = tracks_survived(src, out, subtitle_languages=["eng", "ger"])
+                    self.assertFalse(ok)
+                    self.assertIn("track 2 (ger)", detail)
+                    self.assertIn("forced 1->0", detail)
+
+    def test_remux_command_sets_each_subtitle_disposition(self):
+        command = tools_vmaf.build_disposition_remux_command(
+            Path("in.mkv"),
+            Path("out.mkv"),
+            [(True, False), (False, True), (False, False)],
+        )
+        self.assertEqual(command[0], tools_vmaf.FFMPEG_BINARY)
+        for token in ("-y", "-nostdin", "-c", "copy", "-map", "0", "-map_chapters", "0"):
+            self.assertIn(token, command)
+        self.assertEqual(command[command.index("-c") + 1], "copy")
+        self.assertEqual(command[command.index("-i") + 1], "in.mkv")
+        self.assertEqual(command[-1], "out.mkv")
+        self.assertEqual(command[command.index("-disposition:s:0") + 1], "default")
+        self.assertEqual(command[command.index("-disposition:s:1") + 1], "forced")
+        self.assertEqual(command[command.index("-disposition:s:2") + 1], "0")
+
+    def test_remux_subtitle_dispositions_runs_ffmpeg_without_watchdog(self):
+        cancel = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.mkv"
+            out.write_bytes(b"remuxed")
+            with mock.patch("shrinkray.tools.vmaf._run", return_value=(0, "")) as run:
+                tools_vmaf.remux_subtitle_dispositions(
+                    Path("in.mkv"), out, [(True, False)], cancel=cancel
+                )
+            self.assertEqual(run.call_args.kwargs.get("cancel"), cancel)
+            self.assertFalse(run.call_args.kwargs.get("watchdog"))
+            self.assertIn("-disposition:s:0", run.call_args.args[0])
+
+            with (
+                mock.patch("shrinkray.tools.vmaf._run", return_value=(1, "ffmpeg broke")),
+                self.assertRaisesRegex(RuntimeError, "ffmpeg broke"),
+            ):
+                tools_vmaf.remux_subtitle_dispositions(Path("in.mkv"), out, [(True, False)])
+            with (
+                mock.patch("shrinkray.tools.vmaf._run", return_value=(-1, "cancelled by user")),
+                self.assertRaises(tools_process.Cancelled),
+            ):
+                tools_vmaf.remux_subtitle_dispositions(Path("in.mkv"), out, [(True, False)])
+            with (
+                mock.patch("shrinkray.tools.vmaf._run", side_effect=OSError("no ffmpeg")),
+                self.assertRaisesRegex(RuntimeError, "no ffmpeg"),
+            ):
+                tools_vmaf.remux_subtitle_dispositions(Path("in.mkv"), out, [(True, False)])
+            out.unlink()
+            with (
+                mock.patch("shrinkray.tools.vmaf._run", return_value=(0, "")),
+                self.assertRaisesRegex(RuntimeError, "wrote no file"),
+            ):
+                tools_vmaf.remux_subtitle_dispositions(Path("in.mkv"), out, [(True, False)])
+
+    def test_restore_subtitle_flags_remuxes_a_default_track_and_replaces_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                return [_track("subtitle", "eng", default=True, forced=True)]
+
+            seen = {}
+
+            def fake_remux(input_file, output_file, dispositions, cancel=None):
+                seen["args"] = (input_file, output_file, dispositions, cancel)
+                self.assertTrue(output_file.exists(), "temp file is created before ffmpeg")
+                self.assertEqual(output_file.parent, out.parent)
+                self.assertEqual(output_file.suffix, ".mkv")
+                self.assertTrue(output_file.name.startswith(".shrinkray-flags-"))
+                output_file.write_bytes(b"fixed")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            self.assertEqual(seen["args"][0], out)
+            self.assertEqual(seen["args"][2], [(True, False)])
+            self.assertIsNone(seen["args"][3])
+            self.assertEqual(out.read_bytes(), b"fixed")
+            self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
+
+    def test_restore_subtitle_flags_restores_a_forced_track_from_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=False, forced=False),
+                        _track("subtitle", "ger", default=False, forced=True),
+                    ]
+                return [
+                    _track("subtitle", "eng", default=False, forced=False),
+                    _track("subtitle", "ger", default=False, forced=False),
+                ]
+
+            dispositions = []
+
+            def fake_remux(input_file, output_file, wanted, cancel=None):
+                dispositions.append(wanted)
+                output_file.write_bytes(b"fixed")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            self.assertEqual(dispositions, [[(False, False), (False, True)]])
+            self.assertEqual(out.read_bytes(), b"fixed")
+
+    def test_restore_subtitle_flags_skips_when_flags_already_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                return [
+                    _track("subtitle", "eng", default=True, forced=False),
+                    _track("subtitle", "ger", default=False, forced=True),
+                ]
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch("shrinkray.engine.pipeline.remux_subtitle_dispositions") as remux,
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            remux.assert_not_called()
+            self.assertEqual(out.read_bytes(), b"encoded")
+
+    def test_restore_subtitle_flags_honours_the_language_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=True),
+                    ]
+                return [_track("subtitle", "eng", default=True, forced=True)]
+
+            dispositions = []
+
+            def fake_remux(input_file, output_file, wanted, cancel=None):
+                dispositions.append(wanted)
+                output_file.write_bytes(b"fixed")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(
+                    src, out, subtitle_languages=["eng"]
+                )
+            self.assertIsNone(problem)
+            self.assertEqual(dispositions, [[(True, False)]])
+            self.assertEqual(out.read_bytes(), b"fixed")
+
+    def test_restore_subtitle_flags_leaves_output_when_ffmpeg_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                return [_track("subtitle", "eng", default=False, forced=False)]
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions",
+                    side_effect=RuntimeError("ffmpeg broke"),
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNotNone(problem)
+            self.assertIn("could not be restored", problem)
+            self.assertIn("ffmpeg broke", problem)
+            self.assertEqual(out.read_bytes(), b"encoded")
+            self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
+
+    def test_restore_subtitle_flags_removes_output_on_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                return [_track("subtitle", "eng", default=True, forced=True)]
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions",
+                    side_effect=tools_process.Cancelled("cancelled"),
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                self.assertRaises(tools_process.Cancelled),
+            ):
+                engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertFalse(out.exists())
+            self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
+
+    def test_restore_subtitle_flags_skips_when_a_track_was_lost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [
+                        _track("subtitle", "eng", default=True, forced=False),
+                        _track("subtitle", "ger", default=False, forced=False),
+                    ]
+                return [_track("subtitle", "eng", default=True, forced=True)]
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch("shrinkray.engine.pipeline.remux_subtitle_dispositions") as remux,
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            remux.assert_not_called()
+            self.assertEqual(out.read_bytes(), b"encoded")
+
+    def test_restore_subtitle_flags_refuses_without_disk_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mkv"
+            out = Path(tmp) / "out.mkv"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                return [_track("subtitle", "eng", default=True, forced=True)]
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch("shrinkray.engine.pipeline.remux_subtitle_dispositions") as remux,
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=1),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNotNone(problem)
+            self.assertIn("disk space", problem)
+            remux.assert_not_called()
+            self.assertEqual(out.read_bytes(), b"encoded")
+
+    def test_encode_restores_subtitle_flags_before_the_1to1_check(self):
+        from shrinkray.engine.pipeline import encode_with_quality
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "in.mkv"
+            out_dir = root / "enc"
+            out_dir.mkdir()
+            out = out_dir / "in.mkv"
+            src.write_bytes(b"x" * 64)
+            order: list[str] = []
+            restore_kwargs: dict = {}
+
+            def fake_encode(input_file, output_file, command, progress=None, **kwargs):
+                output_file.write_bytes(b"x" * 32)
+                return engine_pipeline.EncodeResult(
+                    input=input_file, output=output_file, success=True
+                )
+
+            def fake_restore(input_file, output_file, subtitle_languages=None, cancel=None):
+                order.append("restore")
+                restore_kwargs.update(
+                    input_file=input_file,
+                    output_file=output_file,
+                    subtitle_languages=subtitle_languages,
+                    cancel=cancel,
+                )
+                return None
+
+            def fake_tracks(input_file, output_file, audio_languages=None, subtitle_languages=None):
+                order.append("tracks")
+                return True, ""
+
+            with (
+                mock.patch(
+                    "shrinkray.engine.pipeline._source_snapshot",
+                    return_value={
+                        "width": 1920,
+                        "height": 1080,
+                        "codec": "h264",
+                        "duration": 6000.0,
+                        "bit_depth": 8,
+                        "bitrate": None,
+                    },
+                ),
+                mock.patch("shrinkray.tools.ffprobe.probe_duration_seconds", return_value=6000.0),
+                mock.patch.object(engine_pipeline, "source_codec", return_value="h264"),
+                mock.patch.object(
+                    engine_pipeline, "_probe_movie", return_value=(20, 96.0, [], None)
+                ),
+                mock.patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode),
+                mock.patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
+                mock.patch.object(
+                    engine_pipeline, "check_disk_space", return_value=(True, "", None)
+                ),
+                mock.patch.object(engine_pipeline, "durations_match", return_value=True),
+                mock.patch.object(
+                    engine_pipeline, "restore_subtitle_flags", side_effect=fake_restore
+                ),
+                mock.patch.object(engine_pipeline, "tracks_survived", side_effect=fake_tracks),
+                mock.patch.object(engine_pipeline, "_output_bitrate", return_value=None),
+            ):
+                result = encode_with_quality(src, out, target_vmaf=95.0, subtitle_languages=["eng"])
+            self.assertTrue(result.success, result.error)
+            self.assertIsNone(result.error)
+            self.assertEqual(order, ["restore", "tracks"])
+            self.assertEqual(restore_kwargs["input_file"], src)
+            self.assertEqual(restore_kwargs["output_file"], out)
+            self.assertEqual(restore_kwargs["subtitle_languages"], ["eng"])
+
+    def test_encode_keeps_the_size_gate_after_restoring_flags(self):
+        from shrinkray.engine.pipeline import encode_with_quality
+
+        for encode_size, restore_called, restored_size in (
+            (100, False, None),  # grown output is discarded before any remux
+            (32, True, 100),  # a remux that makes the output grow is discarded too
+        ):
+            with (
+                self.subTest(encode_size=encode_size, restored_size=restored_size),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp).resolve()
+                src = root / "in.mkv"
+                out_dir = root / "enc"
+                out_dir.mkdir()
+                out = out_dir / "in.mkv"
+                src.write_bytes(b"x" * 64)
+
+                def fake_encode(
+                    input_file,
+                    output_file,
+                    command,
+                    progress=None,
+                    _encode_size=encode_size,
+                    **kwargs,
+                ):
+                    output_file.write_bytes(b"x" * _encode_size)
+                    return engine_pipeline.EncodeResult(
+                        input=input_file, output=output_file, success=True
+                    )
+
+                def fake_restore(
+                    input_file,
+                    output_file,
+                    subtitle_languages=None,
+                    cancel=None,
+                    _restored_size=restored_size,
+                ):
+                    if _restored_size is not None:
+                        output_file.write_bytes(b"x" * _restored_size)
+                    return None
+
+                with (
+                    mock.patch(
+                        "shrinkray.engine.pipeline._source_snapshot",
+                        return_value={
+                            "width": 1920,
+                            "height": 1080,
+                            "codec": "h264",
+                            "duration": 6000.0,
+                            "bit_depth": 8,
+                            "bitrate": None,
+                        },
+                    ),
+                    mock.patch(
+                        "shrinkray.tools.ffprobe.probe_duration_seconds", return_value=6000.0
+                    ),
+                    mock.patch.object(engine_pipeline, "source_codec", return_value="h264"),
+                    mock.patch.object(
+                        engine_pipeline, "_probe_movie", return_value=(20, 96.0, [], None)
+                    ),
+                    mock.patch.object(
+                        engine_pipeline, "_encode_with_command", side_effect=fake_encode
+                    ),
+                    mock.patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
+                    mock.patch.object(
+                        engine_pipeline, "check_disk_space", return_value=(True, "", None)
+                    ),
+                    mock.patch.object(engine_pipeline, "durations_match", return_value=True),
+                    mock.patch.object(
+                        engine_pipeline, "restore_subtitle_flags", side_effect=fake_restore
+                    ) as restore,
+                    mock.patch.object(engine_pipeline, "tracks_survived") as tracks,
+                ):
+                    result = encode_with_quality(src, out, target_vmaf=95.0)
+                self.assertEqual(restore.called, restore_called)
+                tracks.assert_not_called()
+                self.assertFalse(result.success)
+                self.assertEqual(result.skipped_reason, db.OUTPUT_NOT_SMALLER)
+                self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

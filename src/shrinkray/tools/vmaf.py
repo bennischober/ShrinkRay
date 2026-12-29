@@ -569,6 +569,95 @@ def measure_vmaf(
         raise RuntimeError(f"libvmaf log could not be parsed: {e}") from e
 
 
+def build_disposition_remux_command(
+    input_file: Path,
+    output_file: Path,
+    subtitle_dispositions: list[tuple[bool, bool]],
+) -> list[str]:
+    """Builds the ffmpeg stream-copy command that rewrites subtitle dispositions.
+
+    HandBrake 1.11.2's muxer sets the forced disposition on every pass-through
+    subtitle it marks default and never propagates a source forced flag (issue
+    #889), and no HandBrake option separates the two. This command copies every
+    stream, chapter and metadata item unchanged and sets only the subtitle
+    streams' default/forced disposition flags; the list index is the subtitle
+    stream's ordinal in the output file.
+
+    Args:
+        input_file (Path): The encoded file to rewrite.
+        output_file (Path): The file to write (must differ from input_file).
+        subtitle_dispositions (list[tuple[bool, bool]]): (default, forced)
+            for each subtitle stream, in stream order.
+
+    Returns:
+        list[str]: The command as an argument list.
+    """
+    command = [
+        FFMPEG_BINARY,
+        "-y",
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(input_file),
+        "-map",
+        "0",
+        "-map_chapters",
+        "0",
+        "-map_metadata",
+        "0",
+        "-c",
+        "copy",
+    ]
+    for index, (default, forced) in enumerate(subtitle_dispositions):
+        flags: list[str] = []
+        if default:
+            flags.append("default")
+        if forced:
+            flags.append("forced")
+        command += [f"-disposition:s:{index}", "+".join(flags) if flags else "0"]
+    command.append(str(output_file))
+    return command
+
+
+def remux_subtitle_dispositions(
+    input_file: Path,
+    output_file: Path,
+    subtitle_dispositions: list[tuple[bool, bool]],
+    cancel: threading.Event | None = None,
+) -> None:
+    """Copies every stream to a new file while setting subtitle dispositions.
+
+    ffmpeg with ``-v error`` is silent for the whole copy, so the stall
+    watchdog is opted out (like libvmaf, issue #431); the cancel event stays
+    the kill path.
+
+    Args:
+        input_file (Path): The encoded file to rewrite.
+        output_file (Path): The new file to write.
+        subtitle_dispositions (list[tuple[bool, bool]]): (default, forced)
+            for each subtitle stream, in stream order.
+        cancel (threading.Event | None): Cooperative cancellation.
+
+    Raises:
+        RuntimeError: If ffmpeg cannot spawn or fails.
+        Cancelled: When the cancel event fires.
+    """
+    command = build_disposition_remux_command(input_file, output_file, subtitle_dispositions)
+    try:
+        code, err = _run(command, cancel=cancel, watchdog=False)
+    except OSError as e:
+        raise RuntimeError(f"cannot run '{command[0]}' to restore subtitle flags: {e}") from e
+    if code == -1:
+        raise Cancelled("cancelled while restoring subtitle flags")
+    if code != 0:
+        raise RuntimeError(f"ffmpeg could not restore subtitle flags: {err[-400:]}")
+    if not output_file.is_file() or output_file.stat().st_size == 0:
+        raise RuntimeError(
+            f"ffmpeg wrote no file to '{output_file}' while restoring subtitle flags"
+        )
+
+
 def _tool_versions(handbrake: str) -> str:
     """Reads the tool versions relevant for benchmark records.
 

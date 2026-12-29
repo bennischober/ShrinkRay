@@ -12,6 +12,7 @@ The fixed-preset batch encoders were deleted with the fixed path itself
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import shutil
@@ -196,6 +197,9 @@ from shrinkray.tools.vmaf import (
     _tool_versions as _tool_versions,
 )
 from shrinkray.tools.vmaf import (
+    remux_subtitle_dispositions as remux_subtitle_dispositions,
+)
+from shrinkray.tools.vmaf import (
     vmaf_recipe as vmaf_recipe,
 )
 
@@ -332,6 +336,234 @@ class EncodeResult:
         return round((1 - self.output_size / self.input_size) * 100, 2)
 
 
+@dataclass(frozen=True)
+class _TrackInfo:
+    """One audio or subtitle stream's kind, language and disposition flags."""
+
+    kind: str
+    language: str
+    default: bool
+    forced: bool
+
+
+def _same_language(first: str, second: str) -> bool:
+    """Whether two ffprobe language tags name the same language (B/T spellings)."""
+    return second in _639_2_variants({first})
+
+
+def _kept_tracks(
+    tracks: list[_TrackInfo], kind: str, languages: list[str] | None
+) -> list[_TrackInfo]:
+    """Returns the tracks of one kind the configured language filter keeps.
+
+    With no filter every track of that kind is kept; with a filter, a track
+    whose language (any ISO 639-2/B/T spelling) is listed is kept, in the
+    file's own order. A filter whose entries are all blank keeps none, the
+    same rule the count check has always applied. Tracks without a language
+    tag count as "und" and a filter that does not list "und" may drop them.
+
+    Args:
+        tracks (list): The probed tracks.
+        kind (str): 'audio' or 'subtitle'.
+        languages (list | None): The configured filter, None/empty for all.
+
+    Returns:
+        list[_TrackInfo]: The kept tracks in file order.
+    """
+    selected = [track for track in tracks if track.kind == kind]
+    if not languages:
+        return selected
+    wanted: set[str] = set()
+    for language in languages:
+        stripped = language.strip().lower()
+        if stripped:
+            wanted |= _639_2_variants({stripped})
+    return [track for track in selected if track.language in wanted]
+
+
+def _selected_subtitle_tracks(
+    tracks: list[_TrackInfo], languages: list[str] | None
+) -> list[_TrackInfo]:
+    """Returns the source subtitle tracks in HandBrake's --all-subtitles order.
+
+    With no language filter HandBrake walks the source subtitle streams in
+    source order. With --subtitle-lang-list it walks the filter's languages in
+    list order and appends each language's matching source tracks in source
+    order (preset.c's add_subtitle_for_lang), so a filter of eng,ger emits all
+    eng tracks before all ger tracks even when the source interleaves them.
+
+    Args:
+        tracks (list): The probed tracks.
+        languages (list | None): The configured subtitle language filter.
+
+    Returns:
+        list[_TrackInfo]: The subtitle tracks the output is expected to carry.
+    """
+    subtitles = [track for track in tracks if track.kind == "subtitle"]
+    if not languages:
+        return subtitles
+    selected: list[_TrackInfo] = []
+    used: set[int] = set()
+    for language in languages:
+        stripped = language.strip().lower()
+        if not stripped:
+            continue
+        variants = _639_2_variants({stripped})
+        for index, track in enumerate(subtitles):
+            if index not in used and track.language in variants:
+                used.add(index)
+                selected.append(track)
+    return selected
+
+
+def _stream_tracks(file: Path) -> list[_TrackInfo]:
+    """Reads audio/subtitle stream languages and default/forced flags via ffprobe.
+
+    tools.ffprobe.run_ffprobe is the one ffprobe implementation (review
+    finding 5: no second subprocess copy in the engine); its RuntimeError
+    (missing binary, timeout, bad json) is the caller's unverifiable case.
+    The language is the normalized ISO 639-2 code (uppercase -> lowercase, a
+    "und" default for a stream ffprobe tags no language). The disposition
+    flags come from the same probe, so track counts and the issue #889 flag
+    check read one external fact.
+
+    Args:
+        file (Path): The media file to probe.
+
+    Returns:
+        list[_TrackInfo]: The audio and subtitle tracks in stream order.
+    """
+    streams = run_ffprobe(file).get("streams", [])
+    tracks: list[_TrackInfo] = []
+    for stream in streams:
+        kind = stream.get("codec_type")
+        if kind not in ("audio", "subtitle"):
+            continue
+        language = ((stream.get("tags") or {}).get("language") or "und").strip().lower()
+        disposition = stream.get("disposition") or {}
+        tracks.append(
+            _TrackInfo(
+                kind=kind,
+                language=language,
+                default=bool(disposition.get("default")),
+                forced=bool(disposition.get("forced")),
+            )
+        )
+    return tracks
+
+
+def _desired_output_subtitle_flags(
+    tracks_in: list[_TrackInfo],
+    tracks_out: list[_TrackInfo],
+    subtitle_languages: list[str] | None,
+) -> list[tuple[bool, bool]] | None:
+    """Returns the source's (default, forced) per output subtitle stream.
+
+    Returns None when the output's subtitle tracks cannot be paired with the
+    source's kept tracks (a lost track, an extra track, or languages that do
+    not line up), so the caller leaves the flags alone and the 1:1 check
+    reports the lost track separately.
+
+    Args:
+        tracks_in (list): Tracks probed from the source.
+        tracks_out (list): Tracks probed from the output.
+        subtitle_languages (list | None): The configured subtitle filter.
+
+    Returns:
+        list[tuple[bool, bool]] | None: Desired (default, forced) flags in
+            output subtitle-stream order, or None when unmappable.
+    """
+    expected = _selected_subtitle_tracks(tracks_in, subtitle_languages)
+    output_subs = [track for track in tracks_out if track.kind == "subtitle"]
+    if len(expected) != len(output_subs):
+        return None
+    if any(
+        not _same_language(source.language, output.language)
+        for source, output in zip(expected, output_subs, strict=True)
+    ):
+        return None
+    return [(source.default, source.forced) for source in expected]
+
+
+def restore_subtitle_flags(
+    input_file: Path,
+    output_file: Path,
+    subtitle_languages: list[str] | None = None,
+    cancel: threading.Event | None = None,
+) -> str | None:
+    """Restores the source's subtitle default/forced flags on an encoded output.
+
+    HandBrake 1.11.2's muxer sets AV_DISPOSITION_FORCED on every pass-through
+    subtitle whose output config is marked default and never writes a source
+    forced flag as a disposition (libhb/muxavformat.c and libhb/stream.c,
+    issue #889), and no CLI option separates the two. When the output's kept
+    subtitle tracks differ from the source's flags, one ffmpeg stream-copy
+    remux writes the source flags into a sibling temporary file and atomically
+    replaces the output. The 1:1 check that follows verifies the result; a
+    restore that cannot run leaves the output as HandBrake wrote it and that
+    check reports the changed flags (which declines the swap).
+
+    Args:
+        input_file (Path): The source file (the flags to restore).
+        output_file (Path): The encoded output to rewrite in place.
+        subtitle_languages (list | None): The configured subtitle language
+            filter (same meaning as tracks_survived).
+        cancel (threading.Event | None): Cooperative cancellation.
+
+    Returns:
+        str | None: None when the flags already match or were restored; a
+            problem description when the restore could not run.
+
+    Raises:
+        Cancelled: When the cancel event fires during the remux; the partial
+            temp file and the unverified output are removed first.
+    """
+    try:
+        tracks_in = _stream_tracks(input_file)
+        tracks_out = _stream_tracks(output_file)
+    except (RuntimeError, OSError, ValueError):
+        # tracks_survived probes again and reports the unverifiable artifact
+        return None
+    desired = _desired_output_subtitle_flags(tracks_in, tracks_out, subtitle_languages)
+    if desired is None:
+        return None
+    output_subs = [track for track in tracks_out if track.kind == "subtitle"]
+    if desired == [(track.default, track.forced) for track in output_subs]:
+        return None
+    try:
+        size = output_file.stat().st_size
+    except OSError as e:
+        return f"subtitle flags could not be restored: {e}"
+    free = disk_free_bytes(output_file.parent)
+    if free is not None and free < size + DISK_FREE_FLOOR_BYTES:
+        return (
+            "subtitle flags could not be restored: not enough disk space "
+            f"({size} bytes needed plus the {DISK_FREE_FLOOR_BYTES} byte floor, {free} free)"
+        )
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".shrinkray-flags-", suffix=output_file.suffix, dir=output_file.parent
+        )
+        os.close(fd)
+    except OSError as e:
+        return f"subtitle flags could not be restored: {e}"
+    temp_path = Path(temp_name)
+    try:
+        remux_subtitle_dispositions(output_file, temp_path, desired, cancel=cancel)
+        with temp_path.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temp_path, output_file)
+    except Cancelled:
+        temp_path.unlink(missing_ok=True)
+        output_file.unlink(missing_ok=True)
+        raise
+    except (RuntimeError, OSError) as e:
+        temp_path.unlink(missing_ok=True)
+        return f"subtitle flags could not be restored: {e}"
+    log(f"Restored the source subtitle default/forced flags on '{input_file.name}'")
+    return None
+
+
 def tracks_survived(
     input_file: Path,
     output_file: Path,
@@ -344,6 +576,10 @@ def tracks_survived(
     testable (issue #240): HandBrake drops tracks silently when the muxer
     cannot carry them (PGS/DVB subtitles on MP4) or a filter removes them.
     A mismatch is a FAILURE of the 1:1 promise, reported per track kind.
+    Subtitle default and forced flags are part of that promise (issue #889):
+    HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a
+    source forced flag on a non-default track, so a changed flag is reported
+    as a verification finding too.
 
     The configured language filters (issue #240) set what the encode is
     ALLOWED to drop: a track whose language is outside an active filter is
@@ -359,15 +595,15 @@ def tracks_survived(
         subtitle_languages (list | None): Same, for subtitle tracks.
 
     Returns:
-        tuple: (True, "") when every track survived; (False, detail) naming
-            the missing tracks; (False, "unverifiable: ...") when the
-            streams could not be counted (a swap caller must treat that
-            like a failure - an unverified artifact does not enter the
-            library).
+        tuple: (True, "") when every track survived with its subtitle
+            default/forced flags; (False, detail) naming the missing tracks
+            or changed subtitle flags; (False, "unverifiable: ...") when the
+            streams could not be read (a swap caller must treat that like a
+            failure - an unverified artifact does not enter the library).
     """
     try:
-        counts_in = _stream_counts(input_file)
-        counts_out = _stream_counts(output_file)
+        tracks_in = _stream_tracks(input_file)
+        tracks_out = _stream_tracks(output_file)
     except (RuntimeError, OSError, ValueError) as e:
         # ffprobe missing/timed out/failed: unmeasured, not "passed" (review
         # finding 4) - and never a crash after the encode completed
@@ -377,29 +613,35 @@ def tracks_survived(
         ("audio", audio_languages),
         ("subtitle", subtitle_languages),
     ):
-        if kept_languages:
-            # the filter narrows the promise: a language outside it may be
-            # dropped; a language inside it (B/T code spellings both) must
-            # survive. Tracks without a language tag count as "und" and a
-            # filter that does not list "und" may drop them.
-            wanted = {lang.strip().lower() for lang in kept_languages if lang.strip()}
-            wanted |= _639_2_variants(wanted)
-        else:
-            wanted = None
-        expected_in = sum(
-            n
-            for (k, lang), n in counts_in.items()
-            if k == kind and (wanted is None or lang in wanted)
-        )
-        got_out = sum(
-            n
-            for (k, lang), n in counts_out.items()
-            if k == kind and (wanted is None or lang in wanted)
-        )
+        # the filter narrows the promise: a language outside it may be
+        # dropped; a language inside it (B/T code spellings both) must
+        # survive. Tracks without a language tag count as "und" and a
+        # filter that does not list "und" may drop them.
+        expected_in = len(_kept_tracks(tracks_in, kind, kept_languages))
+        got_out = len(_kept_tracks(tracks_out, kind, kept_languages))
         if got_out < expected_in:
             missing.append(f"{expected_in - got_out} {kind} track(s)")
     if missing:
         return False, "output lost " + " and ".join(missing)
+    expected_subs = _selected_subtitle_tracks(tracks_in, subtitle_languages)
+    got_subs = _kept_tracks(tracks_out, "subtitle", subtitle_languages)
+    if len(expected_subs) != len(got_subs) or any(
+        not _same_language(source.language, output.language)
+        for source, output in zip(expected_subs, got_subs, strict=True)
+    ):
+        return False, "unverifiable: subtitle tracks could not be matched for the flag check"
+    changes: list[str] = []
+    for index, (source, output) in enumerate(zip(expected_subs, got_subs, strict=True), 1):
+        if (source.default, source.forced) == (output.default, output.forced):
+            continue
+        changed: list[str] = []
+        if source.default != output.default:
+            changed.append(f"default {int(source.default)}->{int(output.default)}")
+        if source.forced != output.forced:
+            changed.append(f"forced {int(source.forced)}->{int(output.forced)}")
+        changes.append(f"track {index} ({source.language}): {', '.join(changed)}")
+    if changes:
+        return False, "output changed subtitle flags: " + "; ".join(changes)
     return True, ""
 
 
@@ -448,27 +690,6 @@ def _639_2_variants(codes: set[str]) -> set[str]:
         elif code in bib.values():
             variants.add(next(k for k, v in bib.items() if v == code))
     return variants
-
-
-def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
-    """Counts audio/subtitle streams per (kind, language) via ffprobe.
-
-    tools.ffprobe.run_ffprobe is the one ffprobe implementation (review
-    finding 5: no second subprocess copy in the engine); its RuntimeError
-    (missing binary, timeout, bad json) is the caller's unverifiable case.
-    The language is the normalized ISO 639-2 code (uppercase -> lowercase,
-    a "und" default for a stream ffprobe tags no language); the per-language
-    shape is what lets the 1:1 check tell a muxer's drop from a track the
-    configured language filter removed on purpose (review finding 2).
-    """
-    streams = run_ffprobe(file).get("streams", [])
-    counts: dict[tuple[str, str], int] = {}
-    for s in streams:
-        kind = s.get("codec_type")
-        if kind in ("audio", "subtitle"):
-            lang = (s.get("tags") or {}).get("language", "und") or "und"
-            counts[(kind, lang.strip().lower())] = counts.get((kind, lang.strip().lower()), 0) + 1
-    return counts
 
 
 def durations_match(input_file: Path, output_file: Path) -> bool:
@@ -1783,6 +2004,22 @@ def encode_with_quality(
         )
     final_input_size = input_file.stat().st_size
     final_output_size = output_file.stat().st_size
+    if final_output_size < final_input_size:
+        # restore the source's subtitle default/forced flags before
+        # verification (issue #889): HandBrake 1.11.2 marks a pass-through
+        # default subtitle forced and drops a source forced flag; an unrestored
+        # mismatch fails the 1:1 check below and declines the swap. Only an
+        # output that would be kept is remuxed; the size gate below re-checks
+        # the remuxed size.
+        flag_problem = restore_subtitle_flags(
+            input_file,
+            output_file,
+            subtitle_languages=subtitle_languages,
+            cancel=cancel,
+        )
+        if flag_problem is not None:
+            log_error(f"'{input_file.name}': {flag_problem}")
+        final_output_size = output_file.stat().st_size
     if final_output_size >= final_input_size:
         output_file.unlink(missing_ok=True)
         log(f"Encode for '{input_file.name}': skip (output not smaller)")
@@ -1826,7 +2063,8 @@ def encode_with_quality(
     # result's error (and the record) - the artifact is NOT deleted: the
     # picture is fine, but the operator must see the muxer's silent drop
     # instead of discovering it at playback time. The configured language
-    # filters set what the encode may drop (review finding 2).
+    # filters set what the encode may drop (review finding 2). The subtitle
+    # default/forced flags are checked too (issue #889).
     tracks_ok, tracks_detail = tracks_survived(
         input_file,
         output_file,

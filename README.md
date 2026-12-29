@@ -63,10 +63,11 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > file is replaced then. An AV1 file with the source's running time is most likely an earlier
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
-> source is skipped. An encode that lost a track never takes the place of a file that is
-> there, and one whose source changed while it ran is discarded. If something removed the
-> source meanwhile, the encode can be the last copy: it is kept in the output directory as
-> `<name>.shrinkray-kept`, for you to rename or delete.
+> source is skipped. An encode that lost a track or changed a subtitle track's default or
+> forced flag never takes the place of a file that is there, and one whose source changed
+> while it ran is discarded. If something removed the source meanwhile, the encode can be
+> the last copy: it is kept in the output directory as `<name>.shrinkray-kept`, for you to
+> rename or delete.
 > The output directory must lie outside the folder you encode: inside it, every file is
 > refused, because an output could land on another source. For a pattern, that folder is the
 > part before the first wildcard: `lib` for `lib/*/x.mkv`, and `/mnt` for `/mnt/Mov*/*.mkv`.
@@ -820,8 +821,10 @@ The behaviour, per file:
 - **Output.** AV1 only, encoded on the CPU. 8-bit and 10-bit sources are both
   supported. Only the video stream is re-encoded; audio and subtitle tracks are carried
   over from the source — all of them by default, or only the languages set in
-  `handbrake.audio_languages` / `handbrake.subtitle_languages`. An audio codec HandBrake
-  cannot pass through is converted losslessly (FLAC) rather than copied.
+  `handbrake.audio_languages` / `handbrake.subtitle_languages` — and each subtitle track
+  keeps its source's default and forced flags (restored from the source when HandBrake
+  changes them, [#889](https://github.com/bennischober/ShrinkRay/issues/889)). An audio
+  codec HandBrake cannot pass through is converted losslessly (FLAC) rather than copied.
 
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding

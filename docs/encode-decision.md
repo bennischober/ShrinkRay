@@ -275,11 +275,15 @@ the claim, because `--verify` arrived in v0.11.7.
   the #306 harness uses it. The deviation is narrower: ab-av1 has no BAR DETECTION — the operator
   supplies the rectangle, ShrinkRay measures it.
 - **The post-encode verification is an ARTIFACT check, not a quality re-measurement** (`engine/pipeline.py`,
-  `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
+  `restore_subtitle_flags` + `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
   is the probe search itself (the full-file VMAF re-measurement was removed in v0.8.0, issue #605). ab-av1
   v0.11.7 verifies DECODEABILITY (`--verify`/`--verify-decode`/`--verify-duration`: the artifact decodes
   and has the right duration); ShrinkRay checks the same artifact properties and no longer re-measures the
-  quality after the encode. What is verified is the artifact, and the sampling density is the quality lever.
+  quality after the encode. HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a source
+  forced flag, so before the 1:1 check a kept subtitle track whose default/forced flag differs from the source's
+  is rewritten by one ffmpeg stream-copy remux into a sibling temp file and swapped over the output (issue #889);
+  `tracks_survived` then checks the subtitle default/forced flags as well as every track, and a flag mismatch
+  that could not be restored declines the swap. What is verified is the artifact, and the sampling density is the quality lever.
 
 **Search-side differences outside this milestone** (the measurement is not the search): #313 (the round
 structure of the CRF search), #314 (the size estimate), #315 (the CRF range), #316 (the minimum saving),
