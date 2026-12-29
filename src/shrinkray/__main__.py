@@ -476,20 +476,32 @@ def encode(
         # a dot-directory the folder walk skips (round 5, finding 1).
         if not any(char in path for char in "*?"):
             named = Path(path)
-            if dry_run and swap_interrupted(named):
-                log_warning(
-                    f"'{path}' has an interrupted swap (its original is retained beside "
-                    "the empty path); a real run restores it first - this dry run "
-                    "leaves it untouched"
-                )
-                raise typer.Exit(0)
-            if dry_run and staging_only(named):
-                log_error(f"'{path}': {staging_only_reason(named)}")
-                raise typer.Exit(1)
-            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
-            if refused is not None:
-                log_error(f"'{path}': interrupted swap not recovered: {refused}")
-                raise typer.Exit(1)
+            # a path below a folder that may not be entered (or a link loop)
+            # cannot be inspected: up to Python 3.13 the swap helpers raise
+            # PermissionError for it, so leave it to the resolution below,
+            # which names it and exits 1 (#898)
+            try:
+                named.stat()
+                inspectable = True
+            except (FileNotFoundError, NotADirectoryError):
+                inspectable = True  # an empty source path may still have swap siblings
+            except OSError:
+                inspectable = False
+            if inspectable:
+                if dry_run and swap_interrupted(named):
+                    log_warning(
+                        f"'{path}' has an interrupted swap (its original is retained beside "
+                        "the empty path); a real run restores it first - this dry run "
+                        "leaves it untouched"
+                    )
+                    raise typer.Exit(0)
+                if dry_run and staging_only(named):
+                    log_error(f"'{path}': {staging_only_reason(named)}")
+                    raise typer.Exit(1)
+                refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
+                if refused is not None:
+                    log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                    raise typer.Exit(1)
         # a folder or glob gets the recovery `retained recover --dir` and the
         # boot walk run (issue #839). It runs BEFORE resolve_input_paths: an
         # interrupted source is not a file discovery finds, so it would be
@@ -521,7 +533,7 @@ def encode(
         # would make the layout's inside-library guard refuse an output folder
         # beside the source. library_root_of treats an existing file as its
         # own folder, so the single-file target stays `output_dir / name`.
-        named_file = not is_glob_argument(path) and Path(path).is_file()
+        named_file = not is_glob_argument(path) and os.path.isfile(path)
         layout: MirroredLayout | None = None
         if output_dir is not None:
             layout = MirroredLayout.of(
@@ -1638,7 +1650,7 @@ def _recover_covered_swaps(
     """
     recovery = _CoveredRecovery()
     is_glob = is_glob_argument(path)
-    if not is_glob and not Path(path).is_dir():
+    if not is_glob and not os.path.isdir(path):
         return recovery
     # looked up before the recovery, which removes the staging copies
     matched = interrupted_sources(path, extensions, exclude)

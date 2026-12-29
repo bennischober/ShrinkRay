@@ -12,6 +12,7 @@ import contextlib
 import glob
 import os
 import sqlite3
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
@@ -160,34 +161,56 @@ def resolve_input_paths(
             exactly its files and reconciles only those rows.
 
     Raises:
-        FileNotFoundError: If the path does not exist, or the glob matches
-            no movie file.
+        FileNotFoundError: If the path does not exist, cannot be inspected,
+            or the glob matches no movie file.
     """
     if not any(char in argument for char in "*?"):
         path = Path(argument)
-        if path.is_file():
+        # explicit stat, not Path.is_file/is_dir: up to Python 3.13 pathlib
+        # raises PermissionError for a path below a folder that may not be
+        # entered, from 3.14 it says False without naming the reason (#898)
+        error: OSError | None = None
+        mode: int | None = None
+        try:
+            mode = path.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as stat_error:
+            error = stat_error
+        if mode is not None and stat.S_ISREG(mode):
             # a single movie is one item: no walk, and no extension check -
-            # the operator named the file explicitly
-            return path.parent.resolve(), [path.resolve()], False
-        if not path.is_dir():
-            # a literal path that does not exist, OR a bracketed glob that
-            # happens to contain no * or ? (e.g. 'movies/[2024] film.mkv'):
-            # only treat it as a pattern when it has one to expand, else the
-            # error is the honest one (issue #200: '[' is legal in a name)
+            # the operator named the file explicitly; realpath: resolve()
+            # raises on a link loop on older Python versions
+            return Path(os.path.realpath(path.parent)), [Path(os.path.realpath(path))], False
+        if mode is None or not stat.S_ISDIR(mode):
+            # a literal path that does not exist or cannot be inspected, OR
+            # a bracketed glob that happens to contain no * or ? (e.g.
+            # 'movies/[2024] film.mkv'): only treat it as a pattern when it
+            # has one to expand, else the error is the honest one (issue
+            # #200: '[' is legal in a name)
             if not is_glob_argument(argument):
+                if error is not None:
+                    raise FileNotFoundError(f"'{argument}' could not be inspected: {error}")
                 raise FileNotFoundError(f"'{argument}' does not exist")
-            bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+            bracketed = [
+                Path(os.path.realpath(file))
+                for file in _pattern_files(argument, extensions, exclude)
+            ]
             if bracketed:
                 return (
-                    literal_folder(argument).resolve(),
+                    Path(os.path.realpath(literal_folder(argument))),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
+            if error is not None:
+                raise FileNotFoundError(f"'{argument}' could not be inspected: {error}")
             raise FileNotFoundError(f"'{argument}' does not exist")
-        return path.resolve(), find_movies(path, extensions, exclude=exclude), True
+        return Path(os.path.realpath(path)), find_movies(path, extensions, exclude=exclude), True
 
     # a glob: expand it here, because a quoted pattern arrives unexpanded
-    matches = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+    matches = [
+        Path(os.path.realpath(file)) for file in _pattern_files(argument, extensions, exclude)
+    ]
     if not matches:
         suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
         raise FileNotFoundError(
@@ -195,7 +218,7 @@ def resolve_input_paths(
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    return literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+    return Path(os.path.realpath(literal_folder(argument))), sorted(dict.fromkeys(matches)), False
 
 
 def is_glob_argument(argument: str) -> bool:
@@ -204,7 +227,9 @@ def is_glob_argument(argument: str) -> bool:
     The shape rule `resolve_input_paths` applies (issue #839): an argument
     holding `*` or `?` is a pattern; one holding `[` is one only when it does
     not name an existing file or directory - a literal `[2024] film.mkv` is a
-    file name (issue #200).
+    file name (issue #200). os.path.isfile/isdir, not Path.is_file/is_dir: the
+    latter raises for a path below a folder that may not be entered up to
+    Python 3.13 (#898).
 
     Args:
         argument (str): The path or pattern from the CLI.
@@ -217,8 +242,7 @@ def is_glob_argument(argument: str) -> bool:
         return True
     if "[" not in argument:
         return False
-    path = Path(argument)
-    return not path.is_file() and not path.is_dir()
+    return not os.path.isfile(argument) and not os.path.isdir(argument)
 
 
 def literal_folder(pattern: str) -> Path:
@@ -276,7 +300,7 @@ def interrupted_sources(
             suffix=STAGING_SUFFIX,
             wanted=lambda path: not os.path.isdir(path),
         )
-        sources.update(source.parent.resolve() / source.name for source in staged)
+        sources.update(Path(os.path.realpath(source.parent)) / source.name for source in staged)
     else:
         found = _walk_movies(Path(argument), extensions, exclude)
         links = [path for path in found if _is_dangling_link(path)]
@@ -288,7 +312,8 @@ def _swap_behind_link(link: Path) -> Path | None:
     """Finds the interrupted swap a dangling link leads to.
 
     A link that cannot be followed (no permission, a loop) says nothing about
-    a swap: it is named in a warning, and the other files go on.
+    a swap: the resolution passes it over and names it in a warning (#898),
+    and the other files go on.
 
     Args:
         link (Path): A link that leads to no file (`_is_dangling_link`).
@@ -304,8 +329,7 @@ def _swap_behind_link(link: Path) -> Path | None:
             link.stat()
         target = link.resolve()
         interrupted = swap_interrupted(target) or staging_only(target)
-    except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
-        log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
+    except (OSError, RuntimeError):  # resolve: RuntimeError on a loop
         return None
     return target if interrupted else None
 
@@ -315,12 +339,36 @@ def _is_dangling_link(path: Path) -> bool:
     return os.path.islink(path) and not os.path.exists(path)
 
 
+def _is_file(path: Path) -> bool:
+    """Tells whether a glob match is a file, naming one it cannot inspect.
+
+    Path.is_file raises for a link into a folder that may not be entered up to
+    Python 3.13 and skips it silently on newer versions; stat is asked here on
+    every version, and a link that cannot be followed (no permission, a loop)
+    is named in a warning and passed over so the other matches go on (#898).
+
+    Args:
+        path (Path): The matched path.
+
+    Returns:
+        bool: True for a regular file; False when it is missing, a directory,
+            a dangling link, or cannot be inspected (warned).
+    """
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        log_warning(f"skipped '{path}': could not be inspected: {error}")
+        return False
+
+
 def _pattern_files(
     pattern: str,
     extensions: list[str],
     exclude: Path | None,
     suffix: str = "",
-    wanted: Callable[[Path], bool] = Path.is_file,
+    wanted: Callable[[Path], bool] | None = None,
 ) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
@@ -333,26 +381,32 @@ def _pattern_files(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
         suffix (str): Match the files that carry this suffix after the movie's
             name instead, and return the movie paths without it.
-        wanted (Callable[[Path], bool]): Which of the matched paths count.
+        wanted (Callable[[Path], bool] | None): Which of the matched paths
+            count; None checks for a regular file and warns about one it
+            cannot inspect (#898).
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
     """
-    files = [
-        Path(match.removesuffix(suffix))
-        for match in glob.glob(pattern + suffix, recursive=True)
-        if wanted(Path(match))
-    ]
-    if not any(char in pattern for char in "*?"):
+    wildcards = any(char in pattern for char in "*?")
+    raw = glob.glob(pattern + suffix, recursive=True)
+    if wildcards:
+        # the extension filter runs before `wanted`, so a non-movie match is
+        # never reported as one the scan could not inspect
+        suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
+        raw = [
+            match for match in raw if Path(match.removesuffix(suffix)).suffix.lower() in suffixes
+        ]
+    check = wanted if wanted is not None else _is_file
+    files = [Path(match.removesuffix(suffix)) for match in raw if check(Path(match))]
+    if not wildcards:
         return files
-    suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
-    excluded = exclude.resolve() if exclude is not None else None
+    # realpath: resolve() raises on a link loop on older Python versions
+    excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
     return [
         file
         for file in files
-        if file.suffix.lower() in suffixes
-        # realpath: resolve() raises on a link loop on older Python versions
-        and not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
+        if not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
     ]
 
 
@@ -385,20 +439,25 @@ def linked_sources(
             becomes `film.mkv.mp4`, not the `film.mp4` another file may have.
     """
     named = None if any(char in argument for char in "*?") else Path(argument)
-    if named is not None and named.is_dir():
+    if named is not None and os.path.isdir(named):
         base = named
-        found = _walk_movies(base, extensions, exclude)
-    elif named is not None and named.is_file():
+        found = [
+            path
+            for path in _walk_movies(base, extensions, exclude)
+            if _resolved_movie(path, warn=False) is not None
+        ]
+    elif named is not None and os.path.isfile(named):
         base, found = named.parent, [named]
     else:
         base = literal_folder(argument)
-        found = _pattern_files(argument, extensions, exclude)
+        # quiet: resolve_input_paths has already named an un-followable link
+        found = _pattern_files(argument, extensions, exclude, wanted=os.path.isfile)
     shown = sorted(path.relative_to(base) for path in found)
     linked = set(movies) - {root / place for place in shown}
     places: dict[Path, Path] = {}
     for place in shown:
-        real = (base / place).resolve()
-        if real in linked:
+        real = _resolved_movie(base / place, warn=False)
+        if real is not None and real in linked:
             same = place.suffix.lower() == real.suffix.lower()
             places.setdefault(real, place if same else place.with_name(place.name + real.suffix))
     return places
@@ -439,7 +498,52 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
     # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
     # hash order on ext4) => sort for deterministic output on every platform
     found = _walk_movies(root, extensions, exclude)
-    return sorted(dict.fromkeys(movie.resolve() for movie in found))
+    resolved = (_resolved_movie(movie, warn=True) for movie in found)
+    return sorted(dict.fromkeys(movie for movie in resolved if movie is not None))
+
+
+def _is_dir(path: Path) -> bool:
+    """Tells whether a path is a directory without raising for one unreadable.
+
+    Args:
+        path (Path): The path to test.
+
+    Returns:
+        bool: True for a directory the process can inspect; False otherwise.
+    """
+    try:
+        return stat.S_ISDIR(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+def _resolved_movie(path: Path, *, warn: bool) -> Path | None:
+    """Resolves one library candidate through its links, passing over a bad one.
+
+    A link that cannot be followed (a folder that may not be entered, a link
+    that points at itself) raises from Path.resolve on older Python versions
+    and resolves to itself on newer ones; stat is asked here on every version
+    so all of them pass the link over the same way (#898). A dangling link
+    still resolves to where it leads, as the swap recovery needs its target.
+
+    Args:
+        path (Path): The candidate as the library shows it.
+        warn (bool): Name a path that cannot be inspected in a warning; False
+            when another pass over the same path has already named it.
+
+    Returns:
+        Path | None: The real path, or None when the path cannot be inspected.
+    """
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        pass  # a dangling link: resolve to the target it names
+    except OSError as error:
+        if warn:
+            log_warning(f"skipped '{path}': could not be inspected: {error}")
+        return None
+    # realpath: resolve() raises on a link loop on older Python versions
+    return Path(os.path.realpath(path))
 
 
 def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> list[Path]:
@@ -454,7 +558,7 @@ def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> lis
         list[Path]: Paths below `root` as given; links in them are not
             followed, and a file may be listed twice.
     """
-    excluded = exclude.resolve() if exclude is not None else None
+    excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
     movies: list[Path] = []
     for extension in extensions:
         extension = extension.lower().lstrip(".")
@@ -464,7 +568,8 @@ def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> lis
         for candidate in candidates:
             if excluded is not None:
                 try:
-                    candidate.resolve().relative_to(excluded)
+                    # realpath: resolve() raises on a link loop on older versions
+                    Path(os.path.realpath(candidate)).relative_to(excluded)
                     continue  # inside the excluded directory
                 except ValueError:
                     pass
@@ -794,13 +899,14 @@ def scan_movies(
     # hidden rows are bumped then hard-deleted after the grace).
     excluded_dirs: set[str] = set()
     if connection is not None and not (files is not None and not walked):
+        resolved_root = Path(os.path.realpath(root))
         excluded_dirs = {
             str(candidate)
-            for candidate in root.resolve().rglob("*")
-            if candidate.is_dir()
-            and candidate.name.startswith(".")
-            and candidate != root.resolve()
-            and not is_staging_path(candidate, root.resolve())
+            for candidate in resolved_root.rglob("*")
+            if candidate.name.startswith(".")
+            and _is_dir(candidate)
+            and candidate != resolved_root
+            and not is_staging_path(candidate, resolved_root)
         }
     if not movies:
         # nothing found: the folder may have been emptied or renamed — the
@@ -921,7 +1027,10 @@ def scan_movies(
         # probes ran, so a file removed DURING the scan would otherwise stay
         # in existing_paths and the reconcile would RESET its grace counter
         # instead of flagging the deletion.
-        existing = {str(m.resolve()) for m in movies if m.exists()}
+        # os.path.exists and realpath: a file that cannot be inspected (a
+        # folder may not be entered, a link loop) must not end the scan on
+        # older Python versions (#898)
+        existing = {os.path.realpath(m) for m in movies if os.path.exists(m)}
         if files is not None and not walked:
             prune = db.prune_missing(
                 connection,

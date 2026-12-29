@@ -1962,7 +1962,8 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         with patch("shrinkray.engine.scan.log_warning") as warning:
             result, scanned = self._run("encode", str(library))
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(scanned, [[self.other, movie]])
+        # the link is passed over on every Python version and named (#898)
+        self.assertEqual(scanned, [[movie]])
         warning.assert_called_once()
         self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
@@ -2053,6 +2054,152 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.assertEqual(len(self.messages), 1, self.messages)
                     self.assertIn(f"'{source}' left alone:", self.messages[0])
                     self.assertEqual(replace.staging_path_for(source).read_bytes(), b"NEW")
+
+
+class TestUnfollowableLinkResolution(unittest.TestCase):
+    """Issue #898: one link that cannot be followed is named and passed over.
+
+    A link into a folder that may not be entered raises from Path.is_file on
+    Python 3.13 and older; a link that points at itself raises from
+    Path.resolve on 3.12. On every supported version the scan asks stat,
+    warns with the link's path, and keeps the other movie.
+    """
+
+    def setUp(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX permission bits, and root ignores them")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.extensions = [".mkv"]
+        self.library = self.root / "library"
+        self.library.mkdir()
+        self.ok = self.library / "ok.mkv"
+        self.ok.write_bytes(b"x")
+        self.store = self.root / "store"
+        (self.store / "in").mkdir(parents=True)
+        self.hidden = self.store / "in" / "film.mkv"
+        self.hidden.write_bytes(b"y")
+        self.locked_link = self.library / "locked.mkv"
+        self.loop = self.root / "loop"
+        self.loop.mkdir()
+        self.loop_ok = self.loop / "ok.mkv"
+        self.loop_ok.write_bytes(b"z")
+        self.loop_link = self.loop / "loop.mkv"
+        try:
+            self.locked_link.symlink_to(self.hidden)
+            self.loop_link.symlink_to(self.loop_link)
+        except OSError as error:
+            self.tmp.cleanup()
+            self.skipTest(f"no symlinks here: {error}")
+        self.locked = self.root / "lock"
+        (self.locked / "sub").mkdir(parents=True)
+        (self.locked / "sub" / "film.mkv").write_bytes(b"a")
+        self.messages: list[str] = []
+
+    def tearDown(self) -> None:
+        for folder in (self.store / "in", self.locked):
+            with contextlib.suppress(OSError):
+                folder.chmod(0o755)
+        self.tmp.cleanup()
+
+    def _run(self, *argv: str) -> tuple["object", list[list[Path]]]:
+        scanned: list[list[Path]] = []
+
+        def fake_scan(root, config, **kwargs):
+            scanned.append(list(kwargs.get("files") or []))
+            return {}, [], True
+
+        def record(message, *args, **kwargs):
+            self.messages.append(str(message))
+
+        with (
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
+            patch("shrinkray.__main__.log_error", side_effect=record),
+            patch("shrinkray.__main__.log_warning", side_effect=record),
+            patch("shrinkray.engine.scan.log_warning", side_effect=record),
+        ):
+            result = CliRunner().invoke(app, list(argv))
+        return result, scanned
+
+    def _assert_link_passed_over(self, link: Path, folder: Path, movie: Path) -> None:
+        pattern = str(folder / "*.mkv")
+        out = str(self.root / "out")
+        for argv in (
+            ("encode", str(folder)),
+            ("encode", pattern),
+            ("plan", str(folder)),
+            ("plan", pattern),
+            ("encode", str(folder), out),
+            ("encode", pattern, out),
+        ):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                result, scanned = self._run(*argv)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(scanned, [[movie]])
+                self.assertEqual(len(self.messages), 1, self.messages)
+                self.assertIn(str(link), self.messages[0])
+                self.assertIn("could not be inspected", self.messages[0])
+
+    def test_a_link_into_an_unreadable_folder_is_named_and_passed_over(self) -> None:
+        (self.store / "in").chmod(0)
+        self._assert_link_passed_over(self.locked_link, self.library, self.ok)
+
+    def test_a_link_to_itself_is_named_and_passed_over(self) -> None:
+        self._assert_link_passed_over(self.loop_link, self.loop, self.loop_ok)
+
+    def test_resolve_input_paths_passes_over_a_link_it_cannot_follow(self) -> None:
+        (self.store / "in").chmod(0)
+        for folder, link, movie in (
+            (self.library, self.locked_link, self.ok),
+            (self.loop, self.loop_link, self.loop_ok),
+        ):
+            for argument in (str(folder), str(folder / "*.mkv")):
+                with (
+                    self.subTest(argument=argument),
+                    patch("shrinkray.engine.scan.log_warning") as warning,
+                ):
+                    root, found, _walked = scan.resolve_input_paths(argument, self.extensions)
+                    self.assertEqual(root, folder)
+                    self.assertEqual(found, [movie])
+                    warning.assert_called_once()
+                    self.assertIn(str(link), warning.call_args.args[0])
+
+    def test_linked_sources_passes_over_a_link_it_cannot_follow(self) -> None:
+        (self.store / "in").chmod(0)
+        for argument, folder, movie in (
+            (str(self.library), self.library, self.ok),
+            (str(self.library / "*.mkv"), self.library, self.ok),
+            (str(self.loop), self.loop, self.loop_ok),
+            (str(self.loop / "*.mkv"), self.loop, self.loop_ok),
+        ):
+            with self.subTest(argument=argument):
+                self.assertEqual(
+                    scan.linked_sources(argument, folder, [movie], self.extensions), {}
+                )
+
+    def test_an_argument_below_an_unreadable_folder_is_reported(self) -> None:
+        self.locked.chmod(0)
+        for argument in (
+            str(self.locked / "sub"),
+            str(self.locked / "sub" / "[a].mkv"),
+        ):
+            for command in (("encode", "--dry-run"), ("encode",), ("plan",)):
+                argv = (*command, argument)
+                with self.subTest(argv=argv):
+                    self.messages.clear()
+                    result, scanned = self._run(*argv)
+                    self.assertIsInstance(result.exception, SystemExit, result.output)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertEqual(scanned, [])
+                    self.assertTrue(
+                        any(
+                            argument in message and "could not be inspected" in message
+                            for message in self.messages
+                        ),
+                        self.messages,
+                    )
 
 
 if __name__ == "__main__":
