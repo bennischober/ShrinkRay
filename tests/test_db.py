@@ -2763,6 +2763,22 @@ class TestDb(unittest.TestCase):
         row = db.get_file_by_path(self.connection, Path("D:/Movies/test.mkv"))
         self.assertEqual(row["name"], "updated")
 
+    def test_upsert_returns_own_id_after_another_tables_insert(self):
+        """Issue #883: on a known path the upsert updates without inserting, so
+        sqlite's lastrowid is whatever row another table inserted last - here an
+        encode."""
+        record = self._record("D:/Movies/test.mkv")
+        file_id = db.upsert_file(self.connection, record)
+        for _ in range(3):
+            encode_id = db.add_encode(
+                self.connection, file_id, "VMAF>96", "svt_av1", 1000, 400, 60.0
+            )
+        self.assertNotEqual(encode_id, file_id)
+        self.assertEqual(db.upsert_file(self.connection, record), file_id)
+        other = self._record("D:/Movies/other.mkv")
+        other_id = db.upsert_file(self.connection, other)
+        self.assertEqual(other_id, db.get_file_by_path(self.connection, other.path)["id"])
+
     def test_compute_hash(self):
 
         with tempfile.TemporaryDirectory() as tmp:

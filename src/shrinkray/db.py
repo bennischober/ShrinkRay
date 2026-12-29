@@ -832,6 +832,10 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     and the watcher's earlier sighting), never moves it later, and never fills
     a stored NULL (unknown, issue #945).
 
+    `RETURNING id` reads the row's own id for an insert and an update alike;
+    `lastrowid` is the connection's last insert, which on a conflict can be
+    another table's row (issue #883).
+
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
@@ -872,6 +876,7 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
                 ELSE first_seen
             END,
             scanned_at = datetime('now')
+        RETURNING id
         """,
         (
             str(record.path),
@@ -898,8 +903,9 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.first_seen,
         ),
     )
+    row = cursor.fetchone()
     connection.commit()
-    return int(cursor.lastrowid or 0)
+    return int(row[0])
 
 
 def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
