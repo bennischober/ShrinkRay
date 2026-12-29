@@ -984,6 +984,95 @@ class TestRecovery(unittest.TestCase):
         self.assertTrue(replace.staging_path_for(target).exists())
         self.assertFalse((link.parent / ".shrinkray_encode.lock").exists())
 
+    def test_recover_directory_keeps_a_linked_target_inside_allowed_roots_only(self) -> None:
+        """Issue #896: the boot walk's containment boundary - a link whose
+        target folder is outside the allowed roots is named, not written to;
+        a target in another allowed root is recovered."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim, allowed_roots=[library])
+        self.assertEqual(claimed, [])
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(report.outside, {str(target): "outside the allowed roots"})
+
+        report = replace.recover_directory(
+            library, claim_folder=claim, allowed_roots=[library, store]
+        )
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.outside, {})
+        self.assertEqual(claimed, [store])
+
+    def test_recover_directory_reports_a_link_it_cannot_inspect(self) -> None:
+        """Issue #896: a link whose target cannot be inspected is recorded,
+        so `retained recover --dir` fails instead of reporting a clean tree."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        loop = library / "loop.mkv"
+        _symlink_or_skip(self, loop, loop)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertIn(str(loop), report.unchecked)
+        self.assertIn("was not checked for an interrupted swap", report.unchecked[str(loop)])
+        preview = replace.preview_recovery(library)
+        self.assertIn(str(loop), preview.unchecked)
+
+    def test_recover_directory_discards_an_orphaned_staging_copy_behind_a_link(self) -> None:
+        """Issue #896: a linked target left present with its staging copy
+        beside it (a recovery killed between its rename and unlink, or a
+        crash during staging) is cleaned through the live link."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        target.write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        preview = replace.preview_recovery(library)
+        self.assertEqual(preview.resolved, {str(target): "would discard an orphaned staging copy"})
+        self.assertTrue(replace.staging_path_for(target).exists())
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {str(target): "discarded an orphaned staging copy"})
+
+    def test_a_held_linked_target_retries_only_the_linked_source(self) -> None:
+        """Issue #896: a target outside the walk listed for one link keeps
+        that restriction when its folder is held and retried after release."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        held = lock_mod.acquire_encode_slot(store, holder="rival-encode")
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertIn("rival-encode", report.held[str(store)])
+        self.assertEqual(report.held_staged[str(store)], [replace.staging_path_for(target).name])
+        lock_mod.release_encode_slot(held)
+        retried = replace.recover_claimed_folder(
+            store,
+            claim_folder=_claim,
+            staged_names=report.held_staged[str(store)],
+        )
+        self.assertEqual(retried.resolved, {str(target): "restored the original"})
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertTrue(replace.swap_interrupted(other))
+
 
 class TestLedger(unittest.TestCase):
     def setUp(self) -> None:

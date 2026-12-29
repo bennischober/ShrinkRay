@@ -30,12 +30,12 @@ import errno
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from shrinkray.logger import log_error, log_warning
+from shrinkray.logger import log_error
 
 # the suffix of a retained original. Fixed, not configurable: it works on any
 # mount, needs no configuration and is impossible to get wrong. The leading dot
@@ -418,14 +418,16 @@ def staging_only_reason(source: Path) -> str:
 
 
 def swap_behind_link(link: Path) -> Path | None:
-    """Finds the interrupted swap a symbolic link leads to.
+    """Finds the swap state a symbolic link leads to.
 
     Args:
-        link (Path): A symbolic link that leads to no file it can see.
+        link (Path): A symbolic link to a file.
 
     Returns:
-        Path | None: The source with an empty path, or None when no
-            interrupted swap is known there.
+        Path | None: The source whose folder holds a staging copy - an
+            interrupted swap, a staging-only state, or an orphaned staging
+            copy beside a present source - or None when no swap state is
+            known there.
 
     Raises:
         OSError: The link or its target could not be inspected.
@@ -436,7 +438,7 @@ def swap_behind_link(link: Path) -> Path | None:
     with contextlib.suppress(FileNotFoundError):
         link.stat()
     target = link.resolve()
-    return target if (swap_interrupted(target) or staging_only(target)) else None
+    return target if staging_path_for(target).exists() else None
 
 
 def recover(source: Path) -> str:
@@ -540,12 +542,20 @@ class RecoveryReport:
         held: folder path => the live encoder holding its slot; its swaps
             were left untouched, and that holder recovers them when it takes
             the slot next (`engine.lock.guard_encodes`).
+        held_staged: folder path => the staging file names a retry is limited
+            to when the folder was listed for a file link outside the walked
+            tree only; a held folder absent here is retried as a whole.
         failed: source path => what stopped its recovery (a refused rename,
             named as the step to do by hand; a staging copy that could not be
             removed; a folder whose slot cannot be taken at all; a file
             that could not be inspected).
         unreadable: folder path => why it could not be listed; the walk went
             on past it, and a swap inside it was not seen.
+        unchecked: link path => why it could not be resolved and checked for
+            an interrupted swap; its target's state is unknown.
+        outside: source path => why it was left alone without being written (a
+            linked target whose folder is outside the allowed roots the caller
+            passed); the operator restores it by naming its folder.
         restored: the sources whose path was empty before the recovery and
             holds a file after it.
         left_empty: the sources whose path is still empty after the pass,
@@ -555,8 +565,11 @@ class RecoveryReport:
 
     resolved: dict[str, str] = field(default_factory=dict)
     held: dict[str, str] = field(default_factory=dict)
+    held_staged: dict[str, list[str]] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
     unreadable: dict[str, str] = field(default_factory=dict)
+    unchecked: dict[str, str] = field(default_factory=dict)
+    outside: dict[str, str] = field(default_factory=dict)
     restored: list[Path] = field(default_factory=list)
     left_empty: list[Path] = field(default_factory=list)
 
@@ -628,7 +641,12 @@ def recover_folder(folder: Path) -> RecoveryReport:
     return report
 
 
-def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
+def recover_directory(
+    directory: Path,
+    *,
+    claim_folder: FolderClaim,
+    allowed_roots: Sequence[Path] | None = None,
+) -> RecoveryReport:
     """Resolves every interrupted swap under one directory.
 
     Walks the tree recursively (issue #774): a library is one folder per
@@ -645,7 +663,16 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     #896): the swap's siblings are beside the target, so the target's folder
     is claimed and the linked source recovered there, even when the target
     lies outside the walk or in a dot-directory the walk skips. A folder the
-    walk itself covers is recovered once.
+    walk itself covers is recovered once, and a target folder outside the walk
+    is recovered for the linked source only - also when its folder is held and
+    listed for the boot retry (`held_staged`).
+
+    When `allowed_roots` is given (the resident app's boot walk passes the
+    roots it was given), a link whose target folder lies outside all of them
+    is not followed for writing: its source is recorded in `outside` instead,
+    for the operator to restore with `shrinkray retained recover --dir`.
+    Without it - an operator-named CLI folder - the link is followed wherever
+    it leads.
 
     Each folder is recovered under its encode slot (`claim_folder`): the
     swap's siblings belong to a running stage or swap while one holds the
@@ -667,16 +694,18 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
         directory (Path): The directory to inspect.
         claim_folder (FolderClaim): Holds a folder's encode slot for the
             recovery of its swaps (`engine.lock.try_encode_slot`).
+        allowed_roots (Sequence[Path] | None): When given, the roots a linked
+            target folder must lie inside to be recovered (the boot walk).
 
     Returns:
-        RecoveryReport: What was resolved, held, failed and unreadable, by
-        full path.
+        RecoveryReport: What was resolved, held, failed, unchecked, outside
+        and unreadable, by full path.
     """
     report = RecoveryReport()
     if not _can_walk(directory, report):
         return report
-    for folder, staged_names in _walk_recovery(directory, report):
-        _recover_under_claim(folder, staged_names, claim_folder, report)
+    for folder, staged_names, linked_only in _walk_recovery(directory, report, allowed_roots):
+        _recover_under_claim(folder, staged_names, claim_folder, report, linked_only=linked_only)
     return report
 
 
@@ -714,6 +743,24 @@ def _folder_key(folder: Path) -> str:
     return os.path.normcase(os.path.realpath(folder))
 
 
+def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
+    """Tells whether a folder lies inside one of the allowed roots.
+
+    Args:
+        folder (Path): The folder to test.
+        roots (Sequence[Path]): The allowed roots.
+
+    Returns:
+        bool: True when the folder's real path is a root or lies below one.
+    """
+    key = _folder_key(folder)
+    for root in roots:
+        root_key = _folder_key(root)
+        if key == root_key or key.startswith(root_key.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
 def _walk_staged(
     directory: Path, report: RecoveryReport
 ) -> Iterator[tuple[Path, list[str], list[Path]]]:
@@ -723,70 +770,112 @@ def _walk_staged(
     a dot-directory (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
     working directory) is never entered. A folder that cannot be listed is
     recorded in `report.unreadable` and the walk goes on. A symbolic link to a
-    file whose target holds an interrupted or staging-only swap is listed too
-    (issue #896).
+    file whose target holds a swap state - an interrupted swap, a staging-only
+    state, or an orphaned staging copy beside a present source - is listed too
+    (issue #896). A link whose target cannot be inspected is recorded in
+    `report.unchecked`.
+
+    Scans each folder once with `os.scandir`, reading the link kind from the
+    directory entry rather than calling `os.path.islink` on every file name.
 
     Args:
         directory (Path): The directory to walk.
-        report (RecoveryReport): Where unreadable folders are recorded.
+        report (RecoveryReport): Where unreadable folders and unchecked links
+            are recorded.
 
     Yields:
         tuple[Path, list[str], list[Path]]: The folder, its sorted staging
             file names, and the targets of its file links that hold a swap.
     """
-
-    def unreadable(error: OSError) -> None:
-        report.unreadable[str(error.filename or directory)] = f"could not be read: {error}"
-
-    for folder, subfolders, files in os.walk(directory, onerror=unreadable):
-        subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
-        folder_path = Path(folder)
-        staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
+    stack = [directory]
+    while stack:
+        folder_path = stack.pop()
+        try:
+            with os.scandir(folder_path) as scanner:
+                entries = list(scanner)
+        except OSError as error:
+            report.unreadable[str(error.filename or folder_path)] = f"could not be read: {error}"
+            continue
+        subfolders: list[str] = []
+        staged_names: list[str] = []
         linked: set[Path] = set()
-        for name in files:
-            if name.endswith(STAGING_SUFFIX):
+        for entry in entries:
+            try:
+                is_link = entry.is_symlink()
+            except OSError:
                 continue
-            candidate = folder_path / name
-            # only a link with no target it can see can lead to a swap
-            if os.path.islink(candidate) and not os.path.exists(candidate):
-                try:
-                    target = swap_behind_link(candidate)
-                except (OSError, RuntimeError) as error:
-                    log_warning(f"'{candidate}' was not checked for an interrupted swap: {error}")
-                    continue
-                if target is not None:
-                    linked.add(target)
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                # a link loop cannot be inspected by following it
+                is_dir = False
+            if is_dir:
+                # a directory link is not descended into and is not a file link
+                if not is_link and not entry.name.startswith("."):
+                    subfolders.append(entry.name)
+                continue
+            if entry.name.endswith(STAGING_SUFFIX):
+                staged_names.append(entry.name)
+                continue
+            if not is_link:
+                continue
+            candidate = folder_path / entry.name
+            try:
+                target = swap_behind_link(candidate)
+            except (OSError, RuntimeError) as error:
+                report.unchecked[str(candidate)] = (
+                    f"was not checked for an interrupted swap: {error}"
+                )
+                continue
+            if target is not None:
+                linked.add(target)
+        for name in sorted(subfolders, reverse=True):
+            stack.append(folder_path / name)
         if staged_names or linked:
-            yield folder_path, staged_names, sorted(linked)
+            yield folder_path, sorted(staged_names), sorted(linked)
 
 
-def _walk_recovery(directory: Path, report: RecoveryReport) -> list[tuple[Path, list[str]]]:
+def _walk_recovery(
+    directory: Path,
+    report: RecoveryReport,
+    allowed_roots: Sequence[Path] | None = None,
+) -> list[tuple[Path, list[str], bool]]:
     """Lists the folder recoveries a walk of one directory calls for.
 
     A folder that holds staging files is recovered with all of them. A file
     link in a walked folder can lead to a swap outside what the walk covers
     (another tree, a dot-directory): its target folder is listed for that
     source only, unless the walk covers the folder already (issue #896).
+    When `allowed_roots` is given, a target folder outside all of them is not
+    listed for recovery; its source is recorded in `report.outside`.
 
     Args:
         directory (Path): The directory to walk.
-        report (RecoveryReport): Where unreadable folders are recorded.
+        report (RecoveryReport): Where unreadable folders, unchecked links and
+            out-of-root targets are recorded.
+        allowed_roots (Sequence[Path] | None): When given, the roots a linked
+            target folder must lie inside to be recovered.
 
     Returns:
-        list[tuple[Path, list[str]]]: Each folder to recover and its staging
-            file names.
+        list[tuple[Path, list[str], bool]]: Each folder to recover, its
+            staging file names, and whether it is limited to the linked
+            source (`True` only for a target folder the walk does not cover).
     """
     entries = list(_walk_staged(directory, report))
-    jobs: list[tuple[Path, list[str]]] = [
-        (folder, staged_names) for folder, staged_names, _ in entries if staged_names
+    jobs: list[tuple[Path, list[str], bool]] = [
+        (folder, staged_names, False) for folder, staged_names, _ in entries if staged_names
     ]
-    covered = {_folder_key(folder) for folder, _ in jobs}
+    covered = {_folder_key(folder) for folder, _, _ in jobs}
     extra: dict[Path, set[str]] = {}
     for _, _, linked in entries:
         for source in linked:
-            if _folder_key(source.parent) in covered:
+            folder = source.parent
+            if _folder_key(folder) in covered:
                 continue
-            extra.setdefault(source.parent, set()).add(source.name + STAGING_SUFFIX)
+            if allowed_roots is not None and not _under_any_root(folder, allowed_roots):
+                report.outside[str(source)] = "outside the allowed roots"
+                continue
+            extra.setdefault(folder, set()).add(source.name + STAGING_SUFFIX)
     for folder, names in sorted(extra.items()):
         try:
             present = _staged_names_in(folder)
@@ -795,7 +884,7 @@ def _walk_recovery(directory: Path, report: RecoveryReport) -> list[tuple[Path, 
             continue
         names &= set(present)
         if names:
-            jobs.append((folder, sorted(names)))
+            jobs.append((folder, sorted(names), True))
     return jobs
 
 
@@ -828,8 +917,8 @@ def preview_recovery(
     report = RecoveryReport()
     if not _can_walk(directory, report):
         return report
-    for folder, staged_names in _walk_recovery(directory, report):
-        _preview_staged(folder, staged_names, folder_held, report)
+    for folder, staged_names, linked_only in _walk_recovery(directory, report):
+        _preview_staged(folder, staged_names, folder_held, report, linked_only=linked_only)
     return report
 
 
@@ -862,6 +951,8 @@ def _preview_staged(
     staged_names: list[str],
     folder_held: Callable[[Path], str | None] | None,
     report: RecoveryReport,
+    *,
+    linked_only: bool = False,
 ) -> None:
     """Classifies one folder's staged sources from the disk alone.
 
@@ -871,6 +962,8 @@ def _preview_staged(
         folder_held (Callable[[Path], str | None] | None): As in
             `preview_recovery`.
         report (RecoveryReport): Collects the outcomes.
+        linked_only (bool): Whether the folder was listed for a linked source
+            outside the walk only.
     """
     sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
     presence = _presence(sources)
@@ -882,6 +975,8 @@ def _preview_staged(
     reason = folder_held(folder) if folder_held is not None else None
     if reason is not None:
         report.held[str(folder)] = reason
+        if linked_only:
+            report.held_staged[str(folder)] = list(staged_names)
         return
     for source, present in presence.items():
         if isinstance(present, OSError):
@@ -898,7 +993,12 @@ def _preview_staged(
             report.failed[str(source)] = f"could not be inspected: {error}"
 
 
-def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> RecoveryReport:
+def recover_claimed_folder(
+    folder: Path,
+    *,
+    claim_folder: FolderClaim,
+    staged_names: Sequence[str] | None = None,
+) -> RecoveryReport:
     """Resolves the interrupted swaps directly in one folder, under its slot.
 
     The per-folder step of `recover_directory`, for a folder named on its
@@ -910,6 +1010,10 @@ def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> Recove
         folder (Path): The folder (not walked below).
         claim_folder (FolderClaim): Holds the folder's encode slot for the
             recovery (`engine.lock.try_encode_slot`).
+        staged_names (Sequence[str] | None): When given, only these staging
+            file names are recovered if present (the retry of a target folder
+            listed for one linked source); None recovers every staging file
+            directly in the folder.
 
     Returns:
         RecoveryReport: What was resolved, held, failed and unreadable, by
@@ -917,17 +1021,25 @@ def recover_claimed_folder(folder: Path, *, claim_folder: FolderClaim) -> Recove
     """
     report = RecoveryReport()
     try:
-        staged_names = _staged_names_in(folder)
+        present = _staged_names_in(folder)
     except OSError as error:
         report.unreadable[str(folder)] = f"could not be read: {error}"
         return report
-    if staged_names:
-        _recover_under_claim(folder, staged_names, claim_folder, report)
+    names = (
+        present if staged_names is None else [name for name in present if name in set(staged_names)]
+    )
+    if names:
+        _recover_under_claim(folder, names, claim_folder, report)
     return report
 
 
 def _recover_under_claim(
-    folder: Path, staged_names: list[str], claim_folder: FolderClaim, report: RecoveryReport
+    folder: Path,
+    staged_names: list[str],
+    claim_folder: FolderClaim,
+    report: RecoveryReport,
+    *,
+    linked_only: bool = False,
 ) -> None:
     """Recovers one folder's staged sources while holding its slot.
 
@@ -936,6 +1048,9 @@ def _recover_under_claim(
         staged_names (list[str]): Its staging file names.
         claim_folder (FolderClaim): Holds the folder's encode slot.
         report (RecoveryReport): Collects the outcomes.
+        linked_only (bool): Whether the folder was listed for a linked source
+            outside the walk only; a held folder then keeps that restriction
+            for the retry.
     """
     sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
     with claim_folder(folder) as refused:
@@ -944,6 +1059,8 @@ def _recover_under_claim(
             _recover_staged(folder, staged_names, report)
         elif refused.live_holder:
             report.held[str(folder)] = refused.reason
+            if linked_only:
+                report.held_staged[str(folder)] = list(staged_names)
         else:
             # nobody holds the slot and nobody can: every source here is
             # named as a failure now, never left to a retry that cannot

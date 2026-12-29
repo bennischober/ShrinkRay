@@ -1627,9 +1627,9 @@ def _recover_covered_swaps(
     """Resolves the interrupted swaps in the folders an `encode` argument covers.
 
     A folder is walked as `retained recover --dir` walks it, a glob from its
-    leading literal folder. That walk follows no links and enters no
-    dot-directory, but a glob can match a file in either and a folder can hold
-    a movie as a link, so the folders of the swaps reached that way
+    leading literal folder. That walk follows file links to a swap but does not
+    follow directory links and enters no dot-directory, but a glob can match a
+    file in either, so the folders of the swaps reached that way
     (`interrupted_sources`) are recovered as well, each without its subfolders.
     A named file is not handled here.
 
@@ -1657,7 +1657,9 @@ def _recover_covered_swaps(
         return try_encode_slot(folder, "encode-cli")
 
     def take_over(report: RecoveryReport) -> None:
-        _print_recovery_report(report)
+        # an uninspectable link is already named by `interrupted_sources`'s
+        # lookup when it is a movie link; the recovery report would repeat it
+        _print_recovery_report(report, show_unchecked=False)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
         unlisted.update(report.unreadable)
@@ -1691,14 +1693,16 @@ def _recover_covered_swaps(
     return recovery
 
 
-def _print_recovery_report(report: RecoveryReport) -> None:
+def _print_recovery_report(report: RecoveryReport, *, show_unchecked: bool = True) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
     The one wording for both commands (issue #839).
 
     Args:
-        report (RecoveryReport): What the walk resolved, held, failed or
-            could not read.
+        report (RecoveryReport): What the walk resolved, held, failed,
+            could not read or could not check.
+        show_unchecked (bool): Whether uninspectable links are printed; the
+            encode folder/glob recovery leaves them to the scan's own warning.
     """
     for source, outcome in report.resolved.items():
         # a library path is data, not markup: "[director cut]" in a
@@ -1712,6 +1716,9 @@ def _print_recovery_report(report: RecoveryReport) -> None:
         log_error(f"'{path}' {reason}")
     for path, reason in report.unreadable.items():
         log_warning(f"skipped '{path}': {reason}")
+    if show_unchecked:
+        for path, reason in report.unchecked.items():
+            log_error(f"'{path}' {reason}")
 
 
 @app.command("retained")
@@ -1753,7 +1760,7 @@ def retained(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         _print_recovery_report(report)
-        if report.held or report.failed or report.unreadable:
+        if report.held or report.failed or report.unreadable or report.unchecked:
             # a folder left unrecovered, or not even inspected, is not success
             # for a command asked to inspect exactly this tree
             raise typer.Exit(1)

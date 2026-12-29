@@ -435,15 +435,18 @@ that are still on disk; it says separately how many recorded swaps have no origi
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
 swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
-file the link leads to, under that target folder's encode lock; a folder another encoder
-is working in is left alone and named, and the command then exits 1 (as it does when a
-folder could not be read or locked, or a file could not be moved). The resident app runs
-the same walk over its folders in the background at every start, and every encode first
-resolves an interrupted swap in the folder it works in; a one-shot `encode` of a folder or
-glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)). Resolving
-means: an original whose swap stopped between its two renames is renamed back, and the
-unfinished copy of an interrupted staging step beside a present file is removed. Each
-folder is resolved while holding its encode lock; on a full
+file the link leads to, under that target folder's encode lock, and a link that cannot be
+inspected is reported (the command exits 1); a folder another encoder is working in is
+left alone and named, and the command then exits 1 (as it does when a folder could not be
+read or locked, or a file could not be moved). The resident app runs the same walk over
+its allowed roots in the background at every start, staying inside those roots: a link
+whose target folder lies outside them is not written to, and the log names the
+`shrinkray retained recover --dir <target folder>` command that restores it. Every encode
+first resolves an interrupted swap in the folder it works in; a one-shot `encode` of a
+folder or glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)).
+Resolving means: an original whose swap stopped between its two renames is renamed back,
+and the unfinished copy of an interrupted staging step beside a present file is removed.
+Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to

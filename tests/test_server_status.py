@@ -485,13 +485,44 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertFalse(replace.staging_path_for(source).exists())
         stop.wait.assert_not_called()  # nothing held: no retry is armed
 
-    def test_a_linked_file_leads_the_boot_walk_to_its_target_outside_the_root(self) -> None:
-        """Issue #896: the boot walk is the same `recover_directory` as
-        `retained recover --dir`; a library file held as a link is restored
-        at the target, in the folder the link leads to."""
+    def test_a_linked_target_outside_the_allowed_roots_is_named_not_restored(self) -> None:
+        """Issue #896: the boot walk stays inside the allowed roots - a file
+        link to an interrupted swap outside them is reported with the command
+        that restores it, and nothing outside is locked or renamed."""
+        from shrinkray.service import retained_recover_command
+
         library = self.root / "library"
         library.mkdir()
-        source = self._interrupt(self.root / "store")
+        store = self.root / "store"
+        source = self._interrupt(store)
+        try:
+            (library / "shown.mkv").symlink_to(source)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        app_module.allow_roots([library])
+        stop = _running()
+        with mock.patch.object(app_module, "log_warning") as log_warning:
+            _recover(stop, mock.Mock())
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        self.assertEqual(list(store.glob(".shrinkray_encode.lock")), [])
+        warnings = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn(f"'{source.resolve()}'", warnings)
+        self.assertIn("outside the allowed roots", warnings)
+        self.assertIn(retained_recover_command(store), warnings)
+        stop.wait.assert_not_called()
+
+    def test_a_linked_target_inside_a_skipped_dot_folder_is_recovered(self) -> None:
+        """Issue #896: a target folder inside an allowed root is recovered
+        even when the walk skips it (a dot-directory), for the linked source
+        only."""
+        library = self.root / "library"
+        library.mkdir()
+        store = library / ".hidden" / "store"
+        source = self._interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
         try:
             (library / "shown.mkv").symlink_to(source)
         except OSError as error:  # Windows without the symlink privilege
@@ -502,9 +533,60 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
             _recover(stop, mock.Mock())
         self.assertEqual(source.read_bytes(), b"ORIGINAL")
         self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertTrue(replace.swap_interrupted(other))
         lines = [call.args[0] for call in log.call_args_list]
         self.assertIn(f"swap recovery: '{source.resolve()}' restored the original", lines)
         stop.wait.assert_not_called()
+
+    def test_a_held_linked_target_retries_only_the_linked_source(self) -> None:
+        """Issue #896: a linked-only target folder held at the walk is retried
+        for the linked source only, not for an unrelated swap beside it."""
+        library = self.root / "library"
+        library.mkdir()
+        store = library / ".hidden" / "store"
+        source = self._interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        try:
+            (library / "shown.mkv").symlink_to(source)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        dead = store / ".shrinkray_encode.lock"
+        dead.write_text("999999 encode-job deadbeef0000", encoding="ascii")
+
+        def window_passes(seconds: float) -> bool:
+            long_ago = time.time() - lock_mod.stale_window_seconds() - 60
+            os.utime(dead, (long_ago, long_ago))
+            return False
+
+        app_module.allow_roots([library])
+        stop = _running()
+        stop.wait.side_effect = window_passes
+        with mock.patch.object(app_module, "log"):
+            _recover(stop, mock.Mock())
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertTrue(replace.swap_interrupted(other))
+        stop.wait.assert_called_once()
+
+    def test_an_uninspectable_link_is_logged_as_an_error_at_boot(self) -> None:
+        """Issue #896: a link whose target cannot be inspected is reported at
+        boot, not silently skipped."""
+        library = self.root / "library"
+        library.mkdir()
+        loop = library / "loop.mkv"
+        try:
+            loop.symlink_to(loop)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        app_module.allow_roots([library])
+        stop = _running()
+        with mock.patch.object(app_module, "log_error") as log_error:
+            _recover(stop, mock.Mock())
+        errors = " ".join(call.args[0] for call in log_error.call_args_list)
+        self.assertIn(str(loop), errors)
+        self.assertIn("was not checked for an interrupted swap", errors)
 
     def test_boot_runs_the_recovery_off_the_boot_path(self) -> None:
         """Round 4, finding 2: the walk can take minutes on a large library,
