@@ -2140,6 +2140,7 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                 self.assertEqual(scanned, [[movie]])
                 self.assertEqual(len(self.messages), 1, self.messages)
                 self.assertIn(str(link), self.messages[0])
+                self.assertIn(f"(target '{os.path.realpath(link)}')", self.messages[0])
                 self.assertIn("could not be inspected", self.messages[0])
 
     def test_a_link_into_an_unreadable_folder_is_named_and_passed_over(self) -> None:
@@ -2165,6 +2166,7 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                     self.assertEqual(found, [movie])
                     warning.assert_called_once()
                     self.assertIn(str(link), warning.call_args.args[0])
+                    self.assertIn(f"target '{os.path.realpath(link)}'", warning.call_args.args[0])
 
     def test_linked_sources_passes_over_a_link_it_cannot_follow(self) -> None:
         (self.store / "in").chmod(0)
@@ -2200,6 +2202,103 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                         ),
                         self.messages,
                     )
+
+    def test_a_bracket_glob_matching_only_an_uninspectable_link_says_so(self) -> None:
+        (self.store / "in").chmod(0)
+        for pattern, link in (
+            (str(self.library / "[l]ocked.mkv"), self.locked_link),
+            (str(self.loop / "[l]oop.mkv"), self.loop_link),
+        ):
+            for command in (("plan",), ("encode", "--dry-run")):
+                argv = (*command, pattern)
+                with self.subTest(argv=argv):
+                    self.messages.clear()
+                    result, scanned = self._run(*argv)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertEqual(scanned, [])
+                    said = " ".join(self.messages)
+                    self.assertIn("could not be inspected", said)
+                    self.assertNotIn("does not exist", said)
+                    self.assertIn(str(link), said)
+
+    def test_scan_movies_reaches_the_database_with_an_unfollowable_link(self) -> None:
+        (self.store / "in").chmod(0)
+        connection = db.connect(self.root / "scan.db")
+        try:
+            with (
+                patch.object(scan, "process_movie", return_value=(None, "unreadable")),
+                patch("shrinkray.engine.scan.log_warning"),
+            ):
+                # the walk's reconcile inspects dot-directories under the root
+                scan.scan_movies(
+                    self.library,
+                    config_helper.Conf(),
+                    connection=connection,
+                    files=[],
+                    walked=True,
+                    workers=1,
+                )
+                # the explicit file's reconcile checks whether it still exists
+                scan.scan_movies(
+                    self.library,
+                    config_helper.Conf(),
+                    connection=connection,
+                    files=[self.locked_link],
+                    walked=False,
+                    workers=1,
+                )
+        finally:
+            connection.close()
+
+    def test_find_movies_names_a_bad_link_once_when_the_walk_lists_it_twice(self) -> None:
+        (self.store / "in").chmod(0)
+        with (
+            patch.object(scan, "_walk_movies", return_value=[self.locked_link, self.locked_link]),
+            patch("shrinkray.engine.scan.log_warning") as warning,
+        ):
+            self.assertEqual(scan.find_movies(self.library, self.extensions), [])
+        warning.assert_called_once()
+
+    def test_control_characters_in_names_are_escaped(self) -> None:
+        folder = self.root / "odd"
+        folder.mkdir()
+        ok = folder / "ok.mkv"
+        ok.write_bytes(b"x")
+        link = folder / "evil\nINJECTED\x1b[31m.mkv"
+        try:
+            link.symlink_to(link)
+        except (OSError, UnicodeError):
+            self.skipTest("the filesystem takes no such name")
+        for argv, code, scanned in (
+            (("encode", str(folder)), 0, [[ok]]),
+            (("plan", str(folder)), 0, [[ok]]),
+            (("plan", str(link)), 1, []),
+        ):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                result, got = self._run(*argv)
+                self.assertEqual(result.exit_code, code, result.output)
+                self.assertEqual(got, scanned)
+                self.assertTrue(self.messages, result.output)
+                for message in self.messages:
+                    self.assertNotIn("\n", message)
+                    self.assertNotIn("\x1b", message)
+                self.assertTrue(
+                    any("\\x0a" in message and "\\x1b" in message for message in self.messages),
+                    self.messages,
+                )
+        (self.store / "in").chmod(0)
+        argument = str(self.store / "in" / "evil\nINJECTED\x1b32m.mkv")
+        with (
+            patch("shrinkray.engine.scan.log_warning") as warning,
+            self.assertRaises(FileNotFoundError) as raised,
+        ):
+            scan.resolve_input_paths(argument, self.extensions)
+        self.assertNotIn("\n", str(raised.exception))
+        self.assertNotIn("\x1b", str(raised.exception))
+        self.assertIn("\\x0a", str(raised.exception))
+        self.assertIn("\\x1b", str(raised.exception))
+        warning.assert_not_called()
 
 
 if __name__ == "__main__":

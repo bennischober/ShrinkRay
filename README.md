@@ -321,10 +321,12 @@ Any other source that is missing or unreadable at the end of the run, tried or n
 is named in an error line and counted in the summary.
 
 **Links that cannot be followed:** a movie held as a symbolic link whose target lies in a folder
-you may not enter, or whose link points at itself, is named in a warning and passed over — a
-folder, a glob, `encode` and `plan` behave the same on every supported Python version, and the
-other files are processed. A literal path or bracket pattern below a folder you may not enter is
-reported as unreadable and exits 1 instead of ending in a traceback.
+you may not enter, or whose link points at itself, is named in a warning (with the link's target)
+and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
+supported Python version, and the other files are processed. A literal file path naming such a
+link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
+a folder you may not enter, is reported as unreadable and exits 1 instead of ending in a
+traceback.
 
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and

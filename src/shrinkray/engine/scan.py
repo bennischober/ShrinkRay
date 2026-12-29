@@ -190,11 +190,15 @@ def resolve_input_paths(
             # #200: '[' is legal in a name)
             if not is_glob_argument(argument):
                 if error is not None:
-                    raise FileNotFoundError(f"'{argument}' could not be inspected: {error}")
+                    raise FileNotFoundError(
+                        f"'{db.escaped_text(argument)}' could not be inspected: "
+                        f"{db.escaped_text(str(error))}"
+                    )
                 raise FileNotFoundError(f"'{argument}' does not exist")
+            skipped: list[OSError] = []
             bracketed = [
                 Path(os.path.realpath(file))
-                for file in _pattern_files(argument, extensions, exclude)
+                for file in _pattern_files(argument, extensions, exclude, skipped=skipped)
             ]
             if bracketed:
                 return (
@@ -202,8 +206,12 @@ def resolve_input_paths(
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
-            if error is not None:
-                raise FileNotFoundError(f"'{argument}' could not be inspected: {error}")
+            reason = error if error is not None else (skipped[0] if skipped else None)
+            if reason is not None:
+                raise FileNotFoundError(
+                    f"'{db.escaped_text(argument)}' could not be inspected: "
+                    f"{db.escaped_text(str(reason))}"
+                )
             raise FileNotFoundError(f"'{argument}' does not exist")
         return Path(os.path.realpath(path)), find_movies(path, extensions, exclude=exclude), True
 
@@ -339,7 +347,27 @@ def _is_dangling_link(path: Path) -> bool:
     return os.path.islink(path) and not os.path.exists(path)
 
 
-def _is_file(path: Path) -> bool:
+def _warn_uninspectable(path: Path, error: OSError) -> None:
+    """Names a path that could not be inspected, with its link's target (#898).
+
+    The path and target are escaped so a name cannot forge a log line or
+    send a terminal sequence; the target tells the user which folder to check
+    when the link sits in a readable library.
+
+    Args:
+        path (Path): The path that could not be inspected.
+        error (OSError): The error raised while inspecting it.
+    """
+    target = ""
+    if os.path.islink(path):
+        target = f" (target '{db.escaped_text(os.path.realpath(path))}')"
+    log_warning(
+        f"skipped '{db.escaped_text(str(path))}'{target}: could not be inspected: "
+        f"{db.escaped_text(str(error))}"
+    )
+
+
+def _is_file(path: Path, skipped: list[OSError] | None = None) -> bool:
     """Tells whether a glob match is a file, naming one it cannot inspect.
 
     Path.is_file raises for a link into a folder that may not be entered up to
@@ -349,6 +377,9 @@ def _is_file(path: Path) -> bool:
 
     Args:
         path (Path): The matched path.
+        skipped (list[OSError] | None): Collects the error of a match that
+            could not be inspected, so the caller can tell an unreadable match
+            from a missing one (#898).
 
     Returns:
         bool: True for a regular file; False when it is missing, a directory,
@@ -359,7 +390,9 @@ def _is_file(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as error:
-        log_warning(f"skipped '{path}': could not be inspected: {error}")
+        _warn_uninspectable(path, error)
+        if skipped is not None:
+            skipped.append(error)
         return False
 
 
@@ -369,6 +402,7 @@ def _pattern_files(
     exclude: Path | None,
     suffix: str = "",
     wanted: Callable[[Path], bool] | None = None,
+    skipped: list[OSError] | None = None,
 ) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
@@ -384,6 +418,9 @@ def _pattern_files(
         wanted (Callable[[Path], bool] | None): Which of the matched paths
             count; None checks for a regular file and warns about one it
             cannot inspect (#898).
+        skipped (list[OSError] | None): Collects the errors of matches the
+            default check could not inspect, so the caller can tell an
+            unreadable match from a missing one (#898).
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
@@ -397,7 +434,11 @@ def _pattern_files(
         raw = [
             match for match in raw if Path(match.removesuffix(suffix)).suffix.lower() in suffixes
         ]
-    check = wanted if wanted is not None else _is_file
+
+    def default_check(match: Path) -> bool:
+        return _is_file(match, skipped)
+
+    check = wanted if wanted is not None else default_check
     files = [Path(match.removesuffix(suffix)) for match in raw if check(Path(match))]
     if not wildcards:
         return files
@@ -498,7 +539,9 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
     # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
     # hash order on ext4) => sort for deterministic output on every platform
     found = _walk_movies(root, extensions, exclude)
-    resolved = (_resolved_movie(movie, warn=True) for movie in found)
+    # dedupe before resolving: on Windows both extension globs find the same
+    # path, and one bad link must be named once (#898)
+    resolved = (_resolved_movie(movie, warn=True) for movie in dict.fromkeys(found))
     return sorted(dict.fromkeys(movie for movie in resolved if movie is not None))
 
 
@@ -540,7 +583,7 @@ def _resolved_movie(path: Path, *, warn: bool) -> Path | None:
         pass  # a dangling link: resolve to the target it names
     except OSError as error:
         if warn:
-            log_warning(f"skipped '{path}': could not be inspected: {error}")
+            _warn_uninspectable(path, error)
         return None
     # realpath: resolve() raises on a link loop on older Python versions
     return Path(os.path.realpath(path))
