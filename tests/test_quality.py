@@ -24,7 +24,7 @@ from shrinkray.tools import handbrake as tools_handbrake
 from shrinkray.tools import vmaf as tools_vmaf
 
 
-def _whole_file_streams(path: Path) -> tools_ffprobe.StreamSizeBreakdown:
+def _whole_file_streams(path: Path, **_kwargs: object) -> tools_ffprobe.StreamSizeBreakdown:
     """The old whole-file split for tests that fake the search without audio."""
     return tools_ffprobe.StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
 
@@ -502,8 +502,19 @@ class TestPlanReuse(unittest.TestCase):
             # source snapshot has no dimensions, so the model and scale
             # cannot enter it)
             vmaf_recipe=overrides.pop("vmaf_recipe", tools_vmaf.vmaf_recipe().fingerprint()),
+            audio_languages=overrides.pop("audio_languages", None),
+            subtitle_languages=overrides.pop("subtitle_languages", None),
         )
-        config = type("Conf", (), {"handbrake_encoder": "svt_av1", "min_saving_percent": 15})()
+        config = type(
+            "Conf",
+            (),
+            {
+                "handbrake_encoder": "svt_av1",
+                "min_saving_percent": 15,
+                "handbrake_audio_languages": result.audio_languages or [],
+                "handbrake_subtitle_languages": result.subtitle_languages or [],
+            },
+        )()
         record_plan = overrides.pop("record_plan", service.record_plan)
         record_plan(self.connection, movie, result, config)
 
@@ -840,12 +851,17 @@ class TestPlanReuse(unittest.TestCase):
     def test_a_grown_encode_names_what_it_was_made_from_and_with(self):
         """The verdict holds for these bytes and settings only (issue #780)."""
         movie = self._movie()
-        self._store_plan(movie, crop=(140, 140, 0, 0))
         settings = {
             "encoder_preset": "4",
             "audio_languages": ["eng"],
             "subtitle_languages": ["deu"],
         }
+        self._store_plan(
+            movie,
+            crop=(140, 140, 0, 0),
+            audio_languages=settings["audio_languages"],
+            subtitle_languages=settings["subtitle_languages"],
+        )
         result, _ = self._encode_growing(movie, factor=1.5, **settings)
         self.assertEqual(
             result.encode_fingerprint,
@@ -4000,7 +4016,16 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
             ],
         }
 
-    def _plan(self, factor: float, min_saving_percent: int = 15, probe=None, db_file=None):
+    def _plan(
+        self,
+        factor: float,
+        min_saving_percent: int = 15,
+        probe=None,
+        db_file=None,
+        packets=None,
+        audio_languages=None,
+        subtitle_languages=None,
+    ):
         with contextlib.ExitStack() as stack:
             for target, kwargs in (
                 ("probe_duration_seconds", {"return_value": 240.0}),
@@ -4023,11 +4048,17 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
             stack.enter_context(
                 patch.object(tools_ffprobe, "run_ffprobe", return_value=probe or self._probe())
             )
+            if packets is not None:
+                stack.enter_context(
+                    patch.object(tools_ffprobe, "run_ffprobe_packets", return_value=packets)
+                )
             return engine_plan.plan_quality(
                 self.movie,
                 target_vmaf=95.0,
                 min_saving_percent=min_saving_percent,
                 db_file=db_file,
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
 
     def test_the_predicted_size_adds_the_copied_streams_bytes(self) -> None:
@@ -4076,9 +4107,137 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
                 {"codec_type": "audio", "tags": {"language": "eng"}},
             ],
         }
-        result = self._plan(0.5, probe=probe)
+        result = self._plan(0.5, probe=probe, packets=[])
         self.assertFalse(result.success)
         self.assertEqual(result.skipped_reason, "size unmeasured")
+
+    def test_an_unmeasurable_split_skips_before_samples_and_search(self) -> None:
+        """User finding 7: the split is measured before sample extraction,
+        so an unmeasurable film is reported at once, without spending probes."""
+        events: list[dict] = []
+        with (
+            patch.object(engine_plan, "probe_duration_seconds", return_value=240.0),
+            patch.object(
+                engine_plan, "_source_dimensions", return_value={"width": 1920, "height": 1080}
+            ),
+            patch.object(engine_plan, "source_codec", return_value="h264"),
+            patch.object(engine_plan, "source_bit_depth", return_value=None),
+            patch.object(engine_plan, "find_handbrake", return_value="hb"),
+            patch.object(engine_plan, "detect_crop_summary_cached", return_value=None),
+            patch.object(engine_plan, "detect_crop_rect", return_value=None),
+            patch.object(engine_plan, "stream_size_breakdown", return_value=None),
+            patch.object(engine_plan, "extract_samples") as extract,
+            patch.object(engine_plan, "find_optimal_crf_and_skip") as search,
+        ):
+            result = engine_plan.plan_quality(self.movie, progress=events.append)
+        self.assertFalse(result.success)
+        self.assertEqual(result.skipped_reason, "size unmeasured")
+        self.assertIsNone(result.chosen_crf)
+        extract.assert_not_called()
+        search.assert_not_called()
+        self.assertEqual(events[-1]["chosen"]["reason"], "size unmeasured")
+
+    def test_a_probe_failure_raises_and_is_not_stored_as_unmeasured(self) -> None:
+        """User finding 5: a failed probe is a failure to report and retry,
+        never a reusable `size unmeasured` skip."""
+        with (
+            patch.object(engine_plan, "probe_duration_seconds", return_value=240.0),
+            patch.object(
+                engine_plan, "_source_dimensions", return_value={"width": 1920, "height": 1080}
+            ),
+            patch.object(engine_plan, "source_codec", return_value="h264"),
+            patch.object(engine_plan, "source_bit_depth", return_value=None),
+            patch.object(engine_plan, "find_handbrake", return_value="hb"),
+            patch.object(engine_plan, "detect_crop_summary_cached", return_value=None),
+            patch.object(engine_plan, "detect_crop_rect", return_value=None),
+            patch.object(
+                tools_ffprobe,
+                "run_ffprobe",
+                side_effect=RuntimeError("ffprobe failed for 'movie.mkv': timed out"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            engine_plan.plan_quality(self.movie)
+
+    def test_language_filters_shape_the_prediction_and_the_gate(self) -> None:
+        """Correctness 3 / user finding 4: a configured audio filter drops
+        the tracks HandBrake will not copy from the prediction."""
+        probe = {
+            "format": {"duration": "240.0", "size": "1000"},
+            "streams": [
+                {"codec_type": "video", "tags": {"NUMBER_OF_BYTES": "500"}},
+                {"codec_type": "audio", "tags": {"language": "eng", "NUMBER_OF_BYTES": "300"}},
+                {"codec_type": "audio", "tags": {"language": "deu", "NUMBER_OF_BYTES": "200"}},
+            ],
+        }
+        filtered = self._plan(0.6, probe=probe, audio_languages=["eng"])
+        self.assertTrue(filtered.success, filtered.error)
+        self.assertEqual(filtered.output_size, 500 * 0.6 + 300)
+        unfiltered = self._plan(0.6, probe=probe)
+        self.assertEqual(unfiltered.output_size, 500 * 0.6 + 500)
+        # at factor 0.8 the filtered file saves 30 % and encodes; the
+        # unfiltered prediction is 10 % and skips below the 15 % minimum
+        self.assertTrue(self._plan(0.8, probe=probe, audio_languages=["eng"]).success)
+        skipped = self._plan(0.8, probe=probe)
+        self.assertEqual(skipped.skipped_reason, "saving below minimum")
+
+    def test_the_encode_path_uses_the_language_filters(self) -> None:
+        from shrinkray.engine.pipeline import _probe_movie
+        from shrinkray.engine.search import SkipEncode
+
+        probe = {
+            "format": {"duration": "240.0", "size": "1000"},
+            "streams": [
+                {"codec_type": "video", "tags": {"NUMBER_OF_BYTES": "500"}},
+                {"codec_type": "audio", "tags": {"language": "eng", "NUMBER_OF_BYTES": "300"}},
+                {"codec_type": "audio", "tags": {"language": "deu", "NUMBER_OF_BYTES": "200"}},
+            ],
+        }
+        with contextlib.ExitStack() as stack:
+            for target in ("find_handbrake", "detect_crop_summary_cached", "detect_crop_rect"):
+                stack.enter_context(
+                    patch.object(
+                        engine_pipeline,
+                        target,
+                        return_value="hb" if target == "find_handbrake" else None,
+                    )
+                )
+            stack.enter_context(
+                patch.object(
+                    engine_pipeline,
+                    "find_optimal_crf_and_skip",
+                    return_value=(22, 96.0, [], False, 0.8),
+                )
+            )
+            stack.enter_context(patch.object(tools_ffprobe, "run_ffprobe", return_value=probe))
+            kwargs = {
+                "cancel": None,
+                "db_file": None,
+                "encoder_threads": None,
+                "progress": None,
+                "use_probe_cache": False,
+                "crop_sample_count": 3,
+                "source_width": 1920,
+                "source_height": 1080,
+                "source_bit_depth": None,
+            }
+            # unfiltered: 500 * 0.8 + 500 = 900 (10 %) skips
+            with self.assertRaises(SkipEncode):
+                _probe_movie(self.movie, 96.0, 15, (14, 45), 2, 10.0, "svt_av1", "5", **kwargs)
+            # keeping only eng: 500 * 0.8 + 300 = 700 (30 %) encodes
+            crf, _achieved, _probes, _crop = _probe_movie(
+                self.movie,
+                96.0,
+                15,
+                (14, 45),
+                2,
+                10.0,
+                "svt_av1",
+                "5",
+                audio_languages=["eng"],
+                **kwargs,
+            )
+        self.assertEqual(crf, 22)
 
     def test_the_encode_path_applies_the_same_whole_file_gate(self) -> None:
         """The encode boundary's gate 8 measures the same whole-file saving:
@@ -4134,8 +4293,10 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
 
 class TestStreamSizeBreakdown(unittest.TestCase):
     """Issue #778: the ffprobe parse of per-stream bytes: stored stream sizes
-    first, bitrate x duration when a container reports no size, and None when
-    a copied stream's bytes cannot be measured."""
+    first, bitrate x duration when a container reports no size, a bounded
+    packet sample when neither is reported, and None only when a copied audio
+    stream still cannot be measured. A failed probe raises, never reads as
+    unmeasured."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -4145,9 +4306,31 @@ class TestStreamSizeBreakdown(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _breakdown(self, probe):
-        with patch.object(tools_ffprobe, "run_ffprobe", return_value=probe):
-            return tools_ffprobe.stream_size_breakdown(self.movie)
+    def _breakdown(self, probe, packets=None, packet_effect=None, **kwargs):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(tools_ffprobe, "run_ffprobe", return_value=probe))
+            if packet_effect is not None:
+                stack.enter_context(
+                    patch.object(tools_ffprobe, "run_ffprobe_packets", side_effect=packet_effect)
+                )
+            else:
+                stack.enter_context(
+                    patch.object(tools_ffprobe, "run_ffprobe_packets", return_value=packets or [])
+                )
+            return tools_ffprobe.stream_size_breakdown(self.movie, **kwargs)
+
+    @staticmethod
+    def _audio_packets(index: int = 1, size: int = 500, count: int = 10, duration: float = 0.5):
+        """10 x 500 bytes over 5 s => 1000 B/s => 100 000 bytes over 100 s."""
+        return [
+            {
+                "stream_index": index,
+                "size": str(size),
+                "duration_time": str(duration),
+                "pts_time": str(i * duration),
+            }
+            for i in range(count)
+        ]
 
     def test_stored_stream_sizes_are_used(self) -> None:
         probe = {
@@ -4192,6 +4375,21 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertEqual(breakdown.video_bytes, 600)
         self.assertEqual(breakdown.copied_bytes, 400)
 
+    def test_the_caller_total_size_is_used_for_the_video_fallback(self) -> None:
+        """The run-start size the caller passes is the total (correctness 5):
+        the file's own stat is not read a second time."""
+        probe = {
+            "format": {"duration": "10.0", "size": "1000"},
+            "streams": [
+                {"codec_type": "video"},
+                {"codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "400"}},
+            ],
+        }
+        breakdown = self._breakdown(probe, total_size=700)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.video_bytes, 300)
+        self.assertEqual(breakdown.copied_bytes, 400)
+
     def test_a_video_only_file_uses_its_whole_size(self) -> None:
         probe = {
             "format": {"duration": "10.0", "size": "1000"},
@@ -4202,15 +4400,215 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertEqual(breakdown.video_bytes, 1000)
         self.assertEqual(breakdown.copied_bytes, 0)
 
-    def test_an_unmeasurable_copied_stream_returns_none(self) -> None:
+    def test_an_unmeasurable_audio_stream_returns_none(self) -> None:
         probe = {
             "format": {"duration": "10.0", "size": "1000"},
             "streams": [
-                {"codec_type": "video", "bit_rate": "4000", "duration": "10.0"},
-                {"codec_type": "audio"},
+                {"index": 0, "codec_type": "video", "bit_rate": "4000", "duration": "10.0"},
+                {"index": 1, "codec_type": "audio"},
             ],
         }
         self.assertIsNone(self._breakdown(probe))
+
+    def test_untagged_ffmpeg_mkv_measures_audio_from_a_bounded_packet_sample(self) -> None:
+        """An ffmpeg-muxed MKV reports only DURATION for its audio stream (no
+        bit_rate, BPS or NUMBER_OF_BYTES); the bounded packet sample supplies
+        its average bitrate, so the file stays plannable (blocker finding 1)."""
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {"language": "eng", "DURATION": "00:01:40.000"},
+                },
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested):
+            calls.append(list(requested))
+            return self._audio_packets()
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertEqual(calls, [[(0.0, 30.0)]])
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.copied_bytes, 100_000)
+        self.assertEqual(breakdown.video_bytes, 900_000)
+
+    def test_a_later_subtitle_stream_is_sampled_across_the_film(self) -> None:
+        """A subtitle track with no packet in the first 30 s (an ASS track
+        that starts later) gets four bounded windows across the film instead
+        of blocking the whole film."""
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 2, "codec_type": "subtitle", "tags": {"DURATION": "00:01:40.000"}},
+            ],
+        }
+        intervals: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested):
+            intervals.append(list(requested))
+            if len(intervals) == 1:
+                return self._audio_packets()
+            # 900 bytes over the 90 sampled seconds = 10 B/s => 1000 bytes/100 s
+            return [
+                {
+                    "stream_index": 2,
+                    "size": "900",
+                    "duration_time": "3.0",
+                    "pts_time": "20.0",
+                }
+            ]
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(
+            intervals,
+            [
+                [(0.0, 30.0)],
+                [(20.0, 15.0), (40.0, 15.0), (60.0, 15.0), (80.0, 15.0)],
+            ],
+        )
+        self.assertEqual(breakdown.copied_bytes, 100_000 + 1000)
+        self.assertEqual(breakdown.video_bytes, 1_000_000 - 101_000)
+
+    def test_a_subtitle_stream_with_no_packets_counts_as_zero(self) -> None:
+        """One untagged or sparse subtitle track must not block a film whose
+        audio is measurable (user finding 1)."""
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 2, "codec_type": "subtitle", "tags": {"DURATION": "00:01:40.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested):
+            calls.append(list(requested))
+            return self._audio_packets()
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(len(calls), 2, "the unmatched subtitle must trigger the later windows")
+        self.assertEqual(breakdown.copied_bytes, 100_000)
+
+    def test_a_failed_metadata_probe_raises_not_unmeasured(self) -> None:
+        with (
+            patch.object(
+                tools_ffprobe,
+                "run_ffprobe",
+                side_effect=RuntimeError("ffprobe error: timed out"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            tools_ffprobe.stream_size_breakdown(self.movie)
+
+    def test_a_failed_packet_probe_raises_not_unmeasured(self) -> None:
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:01:40.000"}},
+            ],
+        }
+        with (
+            patch.object(tools_ffprobe, "run_ffprobe", return_value=probe),
+            patch.object(
+                tools_ffprobe,
+                "run_ffprobe_packets",
+                side_effect=RuntimeError("ffprobe error: timed out"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            tools_ffprobe.stream_size_breakdown(self.movie)
+
+    def test_an_unmeasurable_audio_stream_after_sampling_returns_none(self) -> None:
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:01:40.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def empty(path, requested):
+            calls.append(list(requested))
+            return []
+
+        breakdown = self._breakdown(probe, packet_effect=empty)
+        self.assertIsNone(breakdown)
+        self.assertEqual(len(calls), 2)
+
+    def test_zero_sizes_are_a_measured_zero_not_unmeasured(self) -> None:
+        """Integration finding 6: an empty track's stored 0 or a zero
+        bitrate over a known duration is measured, not unknown."""
+        probe = {
+            "format": {"duration": "10.0", "size": "1000"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"NUMBER_OF_BYTES": "600"}},
+                {"index": 1, "codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "0"}},
+                {"index": 2, "codec_type": "subtitle", "bit_rate": "0", "duration": "10.0"},
+            ],
+        }
+        with patch.object(tools_ffprobe, "run_ffprobe_packets") as packets:
+            breakdown = self._breakdown(probe)
+        packets.assert_not_called()
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.video_bytes, 600)
+        self.assertEqual(breakdown.copied_bytes, 0)
+
+    def test_negative_sizes_are_rejected_as_unknown(self) -> None:
+        probe = {
+            "format": {"duration": "10.0", "size": "1000"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"NUMBER_OF_BYTES": "600"}},
+                {"index": 1, "codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "-5"}},
+            ],
+        }
+        self.assertIsNone(self._breakdown(probe))
+
+    def test_language_filters_count_only_the_tracks_the_encode_keeps(self) -> None:
+        """Correctness 3 / user finding 4: the filter HandBrake receives
+        decides which copied bytes are in the prediction; untagged tracks
+        count as 'und' and B/T spellings match."""
+        probe = {
+            "format": {"duration": "10.0"},
+            "streams": [
+                {"codec_type": "video", "tags": {"NUMBER_OF_BYTES": "500"}},
+                {"codec_type": "audio", "tags": {"language": "eng", "NUMBER_OF_BYTES": "300"}},
+                {"codec_type": "audio", "tags": {"language": "deu", "NUMBER_OF_BYTES": "200"}},
+                {"codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "100"}},
+                {"codec_type": "subtitle", "tags": {"language": "eng", "NUMBER_OF_BYTES": "50"}},
+                {"codec_type": "subtitle", "tags": {"language": "deu", "NUMBER_OF_BYTES": "40"}},
+            ],
+        }
+        self.assertEqual(self._breakdown(probe).copied_bytes, 690)
+        self.assertEqual(
+            self._breakdown(
+                probe, audio_languages=["eng"], subtitle_languages=["eng"]
+            ).copied_bytes,
+            350,
+        )
+        self.assertEqual(
+            self._breakdown(probe, audio_languages=["ger"]).copied_bytes,
+            200 + 50 + 40,
+        )
+        self.assertEqual(
+            self._breakdown(probe, audio_languages=["eng", "und"]).copied_bytes,
+            300 + 100 + 50 + 40,
+        )
+        self.assertEqual(
+            self._breakdown(probe, subtitle_languages=["deu"]).copied_bytes,
+            300 + 200 + 100 + 40,
+        )
 
 
 if __name__ == "__main__":

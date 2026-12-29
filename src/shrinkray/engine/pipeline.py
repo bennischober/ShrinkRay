@@ -84,7 +84,8 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     encode_fingerprint,
-    predicted_output_size,
+    predicted_size_from_split,
+    source_stream_split,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
@@ -157,6 +158,10 @@ from shrinkray.engine.search import (
 from shrinkray.engine.search import target_unreachable
 from shrinkray.logger import log, log_error
 from shrinkray.tools import process as resources
+from shrinkray.tools.ffprobe import (
+    language_variants,
+    stream_language,
+)
 from shrinkray.tools.ffprobe import (
     probe_duration_seconds as probe_duration_seconds,
 )
@@ -384,7 +389,7 @@ def tracks_survived(
             # survive. Tracks without a language tag count as "und" and a
             # filter that does not list "und" may drop them.
             wanted = {lang.strip().lower() for lang in kept_languages if lang.strip()}
-            wanted |= _639_2_variants(wanted)
+            wanted |= language_variants(wanted)
         else:
             wanted = None
         expected_in = sum(
@@ -404,53 +409,6 @@ def tracks_survived(
     return True, ""
 
 
-# every ISO 639-2 language with distinct bibliographic (B) and terminology (T)
-# codes - the full list, so no language is reported "lost" because the muxer
-# tagged the output with the other spelling (review of #287)
-_639_2_B_TO_T = {
-    "alb": "sqi",
-    "arm": "hye",
-    "baq": "eus",
-    "bur": "mya",
-    "chi": "zho",
-    "cze": "ces",
-    "dut": "nld",
-    "fre": "fra",
-    "geo": "kat",
-    "ger": "deu",
-    "gre": "ell",
-    "ice": "isl",
-    "mac": "mkd",
-    "mao": "mri",
-    "may": "msa",
-    "per": "fas",
-    "rum": "ron",
-    "slo": "slk",
-    "tib": "bod",
-    "wel": "cym",
-}
-
-
-def _639_2_variants(codes: set[str]) -> set[str]:
-    """Adds the ISO 639-2/B spellings of the given T-code language set.
-
-    HandBrake's --audio-lang-list accepts both the B and the T code, but the
-    muxer and ffprobe tag the OUTPUT stream with whichever spelling the
-    container carried (mkv tags are B codes: ger/deu, fre/fra). The check
-    compares the SAME spelling on both sides by normalizing both to the set
-    of all variants.
-    """
-    bib = _639_2_B_TO_T
-    variants: set[str] = set()
-    for code in codes:
-        variants.add(code)
-        if code in bib:
-            variants.add(bib[code])
-        elif code in bib.values():
-            variants.add(next(k for k, v in bib.items() if v == code))
-    return variants
-
-
 def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
     """Counts audio/subtitle streams per (kind, language) via ffprobe.
 
@@ -467,8 +425,8 @@ def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
     for s in streams:
         kind = s.get("codec_type")
         if kind in ("audio", "subtitle"):
-            lang = (s.get("tags") or {}).get("language", "und") or "und"
-            counts[(kind, lang.strip().lower())] = counts.get((kind, lang.strip().lower()), 0) + 1
+            lang = stream_language(s)
+            counts[(kind, lang)] = counts.get((kind, lang), 0) + 1
     return counts
 
 
@@ -1023,6 +981,9 @@ def _probe_movie(
     source_width: int | None = None,
     source_height: int | None = None,
     source_bit_depth: int | None = None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+    input_size: int | None = None,
 ) -> tuple[int, float, list[SampleProbe], tuple[int, int, int, int] | None]:
     """Shared probing pipeline of plan_quality and encode_with_quality.
 
@@ -1050,6 +1011,12 @@ def _probe_movie(
         source_height (int | None): The source frame height, same purpose.
         source_bit_depth (int | None): The source's bit depth (the recipe's
             analysis pixel format).
+        audio_languages (list[str] | None): The configured audio filter; the
+            copied-share prediction counts only the tracks the encode keeps
+            (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
+        input_size (int | None): The source's total size in bytes (the run
+            identity's size); None stats the file once.
 
     Returns:
         tuple: The chosen CRF, its VMAF, all probes and the crop bars
@@ -1123,6 +1090,42 @@ def _probe_movie(
             height=source_height,
             bit_depth=source_bit_depth,
         )
+        if input_size is None:
+            input_size = input_file.stat().st_size
+        # gate 8's source split is measured BEFORE the samples and the CRF
+        # search (issue #778): an unmeasurable file is reported at once
+        # instead of spending probes; a probe failure raises (never a stored
+        # skip), so a transient error is reported and retried.
+        split = source_stream_split(
+            input_file,
+            input_size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+        )
+        if split is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": None,
+                            "vmaf": None,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source([]),
+                        },
+                        source=probe_source([]),
+                        measured_at=None,
+                    )
+                )
+            raise SkipEncode(
+                "size prediction unmeasured (copied stream bytes could not be measured)",
+                chosen_crf=None,
+                achieved_vmaf=None,
+                probe_count=0,
+            )
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         crf, achieved, probes, skip, chosen_factor = find_optimal_crf_and_skip(
             input_file,
@@ -1196,34 +1199,8 @@ def _probe_movie(
         # the encode demands more than "smaller" - the same gate the plan
         # applies, on the same whole-file prediction (issue #778: the
         # video-only factor applies to the video stream's bytes, copied audio
-        # and subtitle streams keep their bytes). An unmeasurable split is
-        # reported as unmeasured and the file is left alone, never guessed.
-        input_size = input_file.stat().st_size
-        predicted_size = predicted_output_size(input_file, input_size, chosen_factor)
-        if predicted_size is None:
-            if progress:
-                progress(
-                    progress_event(
-                        "crf-search",
-                        file=file_state(input_file.name, str(input_file), "crf-search"),
-                        target_vmaf=target_vmaf,
-                        chosen={
-                            "crf": crf,
-                            "vmaf": achieved,
-                            "predicted_bytes": None,
-                            "reason": "size unmeasured",
-                            "source": probe_source(probes),
-                        },
-                        source=probe_source(probes),
-                        measured_at=probe_measured_at(probes),
-                    )
-                )
-            raise SkipEncode(
-                "size prediction unmeasured (copied stream bytes could not be measured)",
-                chosen_crf=crf,
-                achieved_vmaf=achieved,
-                probe_count=len(probes),
-            )
+        # and subtitle streams keep their bytes).
+        predicted_size = predicted_size_from_split(split, chosen_factor)
         saving_percent = (1.0 - predicted_size / input_size) * 100.0
         if saving_percent < min_saving_percent:
             if progress:
@@ -1571,6 +1548,8 @@ def encode_with_quality(
                 bit_depth=snapshot["bit_depth"],
             ).fingerprint(),
             min_saving_percent=min_saving_percent,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     crf_source: str | None = None
     plan_created_at: str | None = None
@@ -1695,6 +1674,9 @@ def encode_with_quality(
                 source_width=(snapshot or {}).get("width"),
                 source_height=(snapshot or {}).get("height"),
                 source_bit_depth=(snapshot or {}).get("bit_depth"),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+                input_size=identity.size,
             )
         except SkipEncode as e:
             # the record-time recheck (issue #436): the skip verdict rides

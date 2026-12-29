@@ -56,7 +56,12 @@ from shrinkray.engine.search import (
     target_unreachable,
 )
 from shrinkray.logger import log
-from shrinkray.tools.ffprobe import get_data, probe_duration_seconds, stream_size_breakdown
+from shrinkray.tools.ffprobe import (
+    StreamSizeBreakdown,
+    get_data,
+    probe_duration_seconds,
+    stream_size_breakdown,
+)
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.vmaf import vmaf_recipe
 
@@ -189,6 +194,8 @@ def _lookup_plan(
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Consults the plan cache for a valid plan of this movie+settings.
 
@@ -213,6 +220,9 @@ def _lookup_plan(
         vmaf_recipe (str): The crop-independent part of the measurement
             recipe (`VmafRecipe.fingerprint`, issue #308). A stored plan
             without one never matches (`db.get_valid_plan`).
+        audio_languages (list[str] | None): The configured audio language
+            filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -237,6 +247,8 @@ def _lookup_plan(
             vmaf_statistic=VMAF_STATISTIC,
             vmaf_recipe=vmaf_recipe,
             min_saving_percent=min_saving_percent,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     except (OSError, sqlite3.Error) as e:
         # a damaged or unopenable metadata.db must not stop the job: no
@@ -406,6 +418,10 @@ class QualityResult:
             (a result built outside the engine's capture).
         encode_fingerprint (str | None): What the finished encode was made
             from and with (`encode_fingerprint`), when its size is the reason of the skip.
+        audio_languages (list[str] | None): The audio language filter the
+            decision was made under (None/empty keeps every track); part of
+            the plan fingerprint (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
     """
 
     input: Path
@@ -457,6 +473,8 @@ class QualityResult:
     # the record and the plan cache
     encoder: str = DEFAULT_ENCODER
     encode_fingerprint: str | None = None
+    audio_languages: list[str] | None = None
+    subtitle_languages: list[str] | None = None
     # set when the space check before the encode refused it (issue #923)
     disk_free_bytes: int | None = None
     disk_needed_bytes: int | None = None
@@ -774,6 +792,8 @@ def stored_plan_row(
     probe_encoder_preset: str,
     crop_sample_count: int,
     db_file: Path | None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Reads the stored plan an eligible decision may reuse.
 
@@ -793,6 +813,9 @@ def stored_plan_row(
             with (the fingerprint keys on it, issue #22).
         crop_sample_count (int): The stored plan's crop sample count.
         db_file (Path | None): The database file (None = no cache).
+        audio_languages (list[str] | None): The configured audio language
+            filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -819,30 +842,97 @@ def stored_plan_row(
         crop_sample_count=crop_sample_count,
         vmaf_recipe=recipe.fingerprint(),
         min_saving_percent=min_saving_percent,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
 
 
-def predicted_output_size(input_file: Path, input_size: int, factor: float) -> int | None:
+def source_stream_split(
+    input_file: Path,
+    input_size: int,
+    *,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+) -> StreamSizeBreakdown | None:
+    """Measures the source's video and copied-stream bytes (issue #778).
+
+    The run-start size is handed to the split so the video fallback and the
+    copied-bytes guard use the same bytes the decision was made about.
+
+    Args:
+        input_file (Path): The source movie file.
+        input_size (int): The source file's total size in bytes (the run
+            identity's size).
+        audio_languages (list[str] | None): The configured audio filter.
+        subtitle_languages (list[str] | None): The configured subtitle filter.
+
+    Returns:
+        StreamSizeBreakdown | None: The split, or None when unmeasurable.
+
+    Raises:
+        RuntimeError: If an ffprobe read fails.
+        OSError: If the file cannot be stat'ed.
+    """
+    return stream_size_breakdown(
+        input_file,
+        total_size=input_size,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
+    )
+
+
+def predicted_size_from_split(split: StreamSizeBreakdown, factor: float) -> int:
+    """Applies the video-only factor to the video bytes and adds copied bytes.
+
+    Args:
+        split (StreamSizeBreakdown): The measured source split.
+        factor (float): The video-only size factor at the chosen CRF.
+
+    Returns:
+        int: The predicted whole-file size in bytes.
+    """
+    return int(split.video_bytes * factor + split.copied_bytes)
+
+
+def predicted_output_size(
+    input_file: Path,
+    input_size: int,
+    factor: float,
+    *,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+    split: StreamSizeBreakdown | None = None,
+) -> int | None:
     """Predicts the output file's whole size from the video-only factor (issue #778).
 
     The CRF search's factor is measured on video-only sample windows, while the
-    final encode copies every audio and subtitle stream unchanged. The
-    prediction therefore applies the factor to the video stream's bytes only
-    and adds the copied streams' bytes.
+    final encode copies every audio and subtitle stream the language filters
+    keep unchanged. The prediction therefore applies the factor to the video
+    stream's bytes only and adds the kept copied streams' bytes.
 
     Args:
         input_file (Path): The source movie file.
         input_size (int): The source file's total size in bytes.
         factor (float): The video-only size factor at the chosen CRF.
+        audio_languages (list[str] | None): The configured audio filter.
+        subtitle_languages (list[str] | None): The configured subtitle filter.
+        split (StreamSizeBreakdown | None): An already-measured split; None
+            measures it (the one ffprobe split in `source_stream_split`).
 
     Returns:
         int | None: The predicted whole-file size in bytes, or None when the
             video/copied-stream split cannot be measured.
     """
-    breakdown = stream_size_breakdown(input_file)
-    if breakdown is None:
+    if split is None:
+        split = source_stream_split(
+            input_file,
+            input_size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+        )
+    if split is None:
         return None
-    return int(breakdown.video_bytes * factor + breakdown.copied_bytes)
+    return predicted_size_from_split(split, factor)
 
 
 def search_quality(
@@ -858,6 +948,8 @@ def search_quality(
     progress: ProgressCallback | None = None,
     use_probe_cache: bool = True,
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> QualityResult:
     """Runs the bar pass, the sample extraction and the CRF search.
 
@@ -885,6 +977,10 @@ def search_quality(
         use_probe_cache (bool): Reuse stored probe scores (issue #29).
         crop_sample_count (int): cropdetect windows per movie; more samples
             can only shrink the crop (issue #181).
+        audio_languages (list[str] | None): The configured audio language
+            filter; the copied-share prediction counts only the tracks the
+            encode keeps (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         QualityResult: The prediction (success=False with a skipped_reason
@@ -966,6 +1062,66 @@ def search_quality(
             height=height,
             bit_depth=source_bit_depth(input_file),
         )
+        # gate 8's source split is measured BEFORE the samples and the CRF
+        # search (issue #778): a file whose copied streams cannot be measured
+        # is reported at once instead of spending minutes of probe encodes
+        # only to be left alone. A probe failure raises (never a stored skip):
+        # a transient error is reported as a failure and retried.
+        split = source_stream_split(
+            input_file,
+            identity.size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+        )
+        if split is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": None,
+                            "vmaf": None,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source([]),
+                        },
+                        source=probe_source([]),
+                        measured_at=None,
+                    )
+                )
+            ensure_unchanged(input_file, identity, "plan")
+            log(f"Plan for '{input_file.name}': skip (size unmeasured)")
+            return QualityResult(
+                input=input_file,
+                output=input_file,
+                success=False,
+                target_vmaf=target_vmaf,
+                min_saving_percent=min_saving_percent,
+                chosen_crf=None,
+                achieved_vmaf=None,
+                probes=[],
+                input_size=identity.size,
+                output_size=identity.size,
+                error=(
+                    "skipped: size prediction unmeasured "
+                    "(copied stream bytes could not be measured)"
+                ),
+                skipped_reason="size unmeasured",
+                input_mtime=identity.mtime,
+                encoder_preset=encoder_preset,
+                probe_encoder_preset=probe_encoder_preset,
+                crop=crop,
+                crf_range=crf_range,
+                sample_count=sample_count,
+                sample_seconds=sample_seconds,
+                hdr=hdr,
+                encoder=effective_encoder,
+                vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+            )
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         # extract the windows once and hand the same list to the search and
         # the reported size factor: each extraction decodes and writes every
@@ -1046,6 +1202,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
 
         # the minimum-saving threshold (issue #316, the maintainer's
@@ -1056,59 +1214,11 @@ def search_quality(
         # the old rule. The search's own would-not-shrink skip (factor >= 1.0)
         # needs no threshold. Gate 8 judges the WHOLE-file prediction (issue
         # #778): the factor applies to the video stream's bytes only, copied
-        # audio and subtitle streams keep their bytes; an unmeasurable split
-        # is reported as unmeasured and the file is left alone, never guessed.
+        # audio and subtitle streams keep their bytes.
         saving_percent = (1.0 - factor) * 100.0
         predicted_size: int | None = None
         if not skip:
-            predicted_size = predicted_output_size(input_file, identity.size, factor)
-            if predicted_size is None:
-                if progress:
-                    progress(
-                        progress_event(
-                            "crf-search",
-                            file=file_state(input_file.name, str(input_file), "crf-search"),
-                            target_vmaf=target_vmaf,
-                            chosen={
-                                "crf": crf,
-                                "vmaf": achieved,
-                                "predicted_bytes": None,
-                                "reason": "size unmeasured",
-                                "source": probe_source(probes),
-                            },
-                            source=probe_source(probes),
-                            measured_at=probe_measured_at(probes),
-                        )
-                    )
-                ensure_unchanged(input_file, identity, "plan")
-                log(f"Plan for '{input_file.name}': skip (size unmeasured)")
-                return QualityResult(
-                    input=input_file,
-                    output=input_file,
-                    success=False,
-                    target_vmaf=target_vmaf,
-                    min_saving_percent=min_saving_percent,
-                    chosen_crf=crf,
-                    achieved_vmaf=achieved,
-                    probes=probes,
-                    input_size=identity.size,
-                    output_size=identity.size,
-                    error=(
-                        "skipped: size prediction unmeasured "
-                        "(copied stream bytes could not be measured)"
-                    ),
-                    skipped_reason="size unmeasured",
-                    input_mtime=identity.mtime,
-                    encoder_preset=encoder_preset,
-                    probe_encoder_preset=probe_encoder_preset,
-                    crop=crop,
-                    crf_range=crf_range,
-                    sample_count=sample_count,
-                    sample_seconds=sample_seconds,
-                    hdr=hdr,
-                    encoder=effective_encoder,
-                    vmaf_recipe=recipe.fingerprint(),
-                )
+            predicted_size = predicted_size_from_split(split, factor)
             saving_percent = (1.0 - predicted_size / identity.size) * 100.0
         if not skip and saving_percent < min_saving_percent:
             if progress:
@@ -1159,6 +1269,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
 
         if skip:
@@ -1209,6 +1321,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
         # the record-time recheck on the SUCCESS path too (issue #436): the
         # chosen CRF and the size estimate are decisions about these bytes,
@@ -1260,6 +1374,8 @@ def search_quality(
             hdr=hdr,
             encoder=effective_encoder,
             vmaf_recipe=recipe.fingerprint(),
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1285,6 +1401,8 @@ def plan_quality(
     min_source_size_gb: float = 0.0,
     candidate_codecs: tuple[str, ...] = CANDIDATE_CODECS,
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> QualityResult:
     """Probes a movie and predicts the outcome without encoding it.
 
@@ -1334,11 +1452,16 @@ def plan_quality(
             samples can only shrink the crop once the bars are the ones
             common to every sample, the safe direction for an
             irreversible crop.
+        audio_languages (list[str] | None): The configured audio language
+            filter; the copied-share prediction counts only the tracks the
+            encode keeps (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         QualityResult: The prediction (success=False with a skipped_reason
-            for skip decisions; input/output sizes carry the size estimate
-            as output_size = input_size * estimated factor).
+            for skip decisions; output_size carries the whole-file size
+            estimate: the video stream's bytes times the estimated factor
+            plus the copied audio and subtitle streams' bytes, issue #778).
 
     Raises:
         FileNotFoundError: If the input file does not exist.
@@ -1370,6 +1493,8 @@ def plan_quality(
         progress=progress,
         use_probe_cache=use_probe_cache,
         crop_sample_count=crop_sample_count,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
 
 

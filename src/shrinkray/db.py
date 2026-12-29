@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS plans (
     vmaf_statistic TEXT NOT NULL DEFAULT 'min',
     vmaf_recipe TEXT NOT NULL DEFAULT '',
     min_saving_percent INTEGER NOT NULL DEFAULT 0,
+    audio_languages TEXT NOT NULL DEFAULT '',
+    subtitle_languages TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -590,6 +592,21 @@ MIGRATIONS = {
         # so it cannot say. Older rows keep NULL: unknown, never a guess.
         "ALTER TABLE files ADD COLUMN first_seen TEXT",
     ],
+    28: [
+        # the language filters decide which copied tracks the encode keeps, so
+        # they are part of the plan fingerprint (issue #778). Empty = no
+        # filter = every track.
+        "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT ''",
+        # a plan stored before #778 predicted the output size as the WHOLE
+        # file times the video-only factor, and its gate-8 verdict was
+        # decided under that optimistic number: an old encode verdict can
+        # encode below the minimum saving, and the old estimated_size is the
+        # figure /api/movie, /api/library and /api/snapshot show. Dropping
+        # the rows re-plans them, as v15 and v21 did for earlier changes to
+        # the plan's meaning; the next plan run rewrites them.
+        "DELETE FROM plans",
+    ],
 }
 
 
@@ -939,6 +956,24 @@ def _probes_json(probes: list) -> str:
     )
 
 
+def _language_filter_key(languages: list[str] | None) -> str:
+    """Canonical fingerprint string of a configured language filter.
+
+    Order, case and surrounding whitespace do not change which tracks
+    HandBrake keeps, so the fingerprint compares the sorted lower-case set;
+    empty means no filter (every track is copied).
+
+    Args:
+        languages (list[str] | None): The configured ISO 639-2 codes.
+
+    Returns:
+        str: Comma-separated sorted codes, '' for no filter.
+    """
+    if not languages:
+        return ""
+    return ",".join(sorted({lang.strip().lower() for lang in languages if lang.strip()}))
+
+
 def save_plan(
     connection: sqlite3.Connection,
     file_id: int,
@@ -961,6 +996,8 @@ def save_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> int:
     """Stores (upserts) the plan decision for one file — one row per file.
 
@@ -995,6 +1032,9 @@ def save_plan(
             recipe existed.
         min_saving_percent (int): The minimum-saving threshold the verdict
             was decided under (fingerprint, issue #316).
+        audio_languages (list[str] | None): The audio language filter the
+            verdict was decided under (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         int: The plan row id.
@@ -1006,8 +1046,9 @@ def save_plan(
             file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
             estimated_size, input_mtime, input_size, encoder, encoder_preset,
             target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
-            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent,
+            audio_languages, subtitle_languages
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1030,6 +1071,8 @@ def save_plan(
             vmaf_statistic,
             vmaf_recipe,
             min_saving_percent,
+            _language_filter_key(audio_languages),
+            _language_filter_key(subtitle_languages),
         ),
     )
     connection.commit()
@@ -1123,6 +1166,8 @@ def get_valid_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Returns the file's stored plan when the fingerprint matches.
 
@@ -1150,6 +1195,9 @@ def get_valid_plan(
             from other settings (issue #780).
         min_saving_percent (int): The pending encode's minimum-saving
             threshold (issue #316).
+        audio_languages (list[str] | None): The pending encode's audio
+            language filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -1188,6 +1236,8 @@ def get_valid_plan(
         or not row["vmaf_recipe"]
         or str(row["vmaf_recipe"]) != vmaf_recipe
         or int(row["min_saving_percent"]) != min_saving_percent
+        or str(row["audio_languages"]) != _language_filter_key(audio_languages)
+        or str(row["subtitle_languages"]) != _language_filter_key(subtitle_languages)
     ):
         return None
     return cast("sqlite3.Row", row)

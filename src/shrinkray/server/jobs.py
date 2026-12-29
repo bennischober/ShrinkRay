@@ -1826,6 +1826,8 @@ def execute_plan(
                         encoder_threads=cap_threads(config.handbrake_max_threads),
                         progress=report_plan_search,
                         crop_sample_count=config.crop_sample_count,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
             except Cancelled:
                 queue.mark_cancelled(search_row)
@@ -1885,6 +1887,8 @@ def execute_plan(
                         sample_every=sample_every,
                         sample_count=sample_count,
                         sample_seconds=sample_seconds,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
             except (RuntimeError, FileNotFoundError) as e:
                 failed(movie, e)
@@ -2131,6 +2135,8 @@ def _stored_plan(
         ),
         crop_sample_count=config.crop_sample_count,
         db_file=_db_file_of(connection),
+        audio_languages=config.handbrake_audio_languages,
+        subtitle_languages=config.handbrake_subtitle_languages,
     )
 
 
@@ -2516,6 +2522,8 @@ def _encode_measured(
                         encoder_threads=cap_threads(config.handbrake_max_threads),
                         progress=report_stage_progress,
                         crop_sample_count=config.crop_sample_count,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
                 except Cancelled:
                     queue.mark_cancelled(search_row)

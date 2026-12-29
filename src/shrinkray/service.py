@@ -422,6 +422,15 @@ def record_plan(
         # a duck-typed result without the #436 field (the tests' SimpleNamespace
         # fakes): the commit-time stat is the only identity available
         run_mtime = stat.st_mtime
+    # the language filters the decision was made under (issue #778): the
+    # result carries them when the engine was given them; a duck-typed result
+    # or a gate skip falls back to the config in effect
+    audio_languages = getattr(result, "audio_languages", None)
+    if audio_languages is None:
+        audio_languages = getattr(config, "handbrake_audio_languages", [])
+    subtitle_languages = getattr(result, "subtitle_languages", None)
+    if subtitle_languages is None:
+        subtitle_languages = getattr(config, "handbrake_subtitle_languages", [])
     plan_id = db.save_plan(
         connection,
         row["id"],
@@ -449,6 +458,8 @@ def record_plan(
         result.vmaf_statistic,
         result.vmaf_recipe or "",
         result.min_saving_percent,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
     # the record first: a kill in between leaves the failure listed
     db.clear_failure(connection, movie, planned=True)

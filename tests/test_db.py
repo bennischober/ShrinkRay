@@ -266,11 +266,14 @@ class TestDb(unittest.TestCase):
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
             self.assertEqual(version["version"], db.SCHEMA_VERSION)
             columns = {
-                row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
+                row["name"]: row for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
             }
             self.assertIn("min_saving_percent", columns)
+            self.assertEqual(str(columns["min_saving_percent"]["dflt_value"]), "0")
+            # the later #778 migration (v28) drops every stored plan, so the
+            # pre-#316 row does not survive to the current schema either
             row = migrated.execute("SELECT min_saving_percent FROM plans").fetchone()
-            self.assertEqual(row["min_saving_percent"], 0)
+            self.assertIsNone(row)
             migrated.close()
 
     def test_migration_v20_to_v21_remeasures_deeper_than_8_bit_sources(self):
@@ -368,7 +371,10 @@ class TestDb(unittest.TestCase):
                     "SELECT f.name FROM plans p JOIN files f ON f.id = p.file_id ORDER BY f.id"
                 ).fetchall()
             ]
-            self.assertEqual(kept, ["eight", "hdr"])
+            # v21 kept the 8-bit and gate-skip rows; the later #778 migration
+            # (v28) drops every stored plan, so none survives to the current
+            # schema
+            self.assertEqual(kept, [])
             migrated.close()
 
     def test_set_encode_output_clearing_is_the_discard(self):
@@ -695,6 +701,51 @@ class TestDb(unittest.TestCase):
             reopened.close()
         self.assertEqual([row["stage"] for row in rows], [0, 1])
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
+
+    def test_migration_v27_to_v28_drops_stored_plans(self):
+        """Issue #778: every pre-#778 plan predicted the size with the old
+        whole-file formula and its gate-8 verdict was decided under that
+        optimistic number, so migration 28 drops every stored plan (it
+        re-plans them) and adds the language-filter fingerprint columns."""
+        path = Path(self.tmp.name) / "test.db"
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+        )
+        file_id = int(self.connection.execute("SELECT id FROM files").fetchone()[0])
+        db.save_plan(
+            self.connection,
+            file_id=file_id,
+            chosen_crf=22,
+            achieved_vmaf=96.0,
+            crop=None,
+            probes=[],
+            skipped_reason=None,
+            estimated_size=600,
+            input_mtime=1.0,
+            input_size=1000,
+            encoder="svt_av1",
+            encoder_preset="5",
+            target_vmaf=96.0,
+            crf_low=14,
+            crf_high=45,
+            sample_count=2,
+            sample_seconds=10.0,
+            vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+            min_saving_percent=15,
+            audio_languages=["eng"],
+            subtitle_languages=["deu"],
+        )
+        self.connection.execute("ALTER TABLE plans DROP COLUMN audio_languages")
+        self.connection.execute("ALTER TABLE plans DROP COLUMN subtitle_languages")
+        self.connection.execute("UPDATE schema_version SET version = 27")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            columns = {row["name"] for row in migrated.execute("PRAGMA table_info(plans)")}
+            count = migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0]
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertTrue({"audio_languages", "subtitle_languages"} <= columns)
+        self.assertEqual(count, 0, "a pre-#778 stored plan must not survive as valid")
 
     def test_migration_v23_to_v24_keeps_the_recorded_skips(self):
         """Issue #780: a skip from before the upgrade names no encode."""

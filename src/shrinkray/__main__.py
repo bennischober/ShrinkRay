@@ -1436,6 +1436,8 @@ def plan(
                     sample_count=sample_count,
                     sample_seconds=sample_seconds,
                     cancel=cancel,
+                    audio_languages=config.handbrake_audio_languages,
+                    subtitle_languages=config.handbrake_subtitle_languages,
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 name = db.escaped_text(movie.name)

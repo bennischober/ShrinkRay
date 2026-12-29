@@ -94,7 +94,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `source`/`measured_at`. `plans.probes` stores the per-probe measured_at/cached so a
   later reuse can say when the measurement was taken.
   `chosen.reason` is `null` for a prediction, else the skip reason (`no size gain`,
-  `target unreachable`, `saving below minimum`). The search does not compute a
+  `target unreachable`, `saving below minimum`, `size unmeasured`). The search does not compute a
   predicted size per probe, so `probe.predicted_bytes` is always `null`; the plan's
   `estimated_size` is the whole-file prediction.
 - `encode.percent`/`fps`/`avg_fps`/`eta_seconds` are parsed from HandBrake's

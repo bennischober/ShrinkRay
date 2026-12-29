@@ -498,6 +498,13 @@ class TestProbeProgress(unittest.TestCase):
                 patch.object(engine_search, "estimate_size_factor", return_value=0.5),
                 patch.object(engine_search, "probe_crf", return_value=95.0),
                 patch.object(engine_search, "probe_crf", return_value=95.0),
+                patch.object(
+                    engine_plan,
+                    "stream_size_breakdown",
+                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
+                        video_bytes=path.stat().st_size, copied_bytes=0
+                    ),
+                ),
             ):
                 engine_plan.plan_quality(src)
         self.assertEqual(fake.call_count, 1)
@@ -523,7 +530,7 @@ class TestProbeProgress(unittest.TestCase):
                 patch.object(
                     engine_plan,
                     "stream_size_breakdown",
-                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
                         video_bytes=path.stat().st_size, copied_bytes=0
                     ),
                 ),
@@ -597,6 +604,13 @@ class TestProbeProgress(unittest.TestCase):
             patch.object(engine_search, "estimate_size_factor", return_value=0.5) as fake_estimate,
             patch.object(engine_search, "find_optimal_crf", return_value=(22, 95.5, [])),
             patch.object(engine_search, "measure_vmaf", return_value=95.5),
+            patch.object(
+                engine_plan,
+                "stream_size_breakdown",
+                side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
+                    video_bytes=path.stat().st_size, copied_bytes=0
+                ),
+            ),
             tempfile.TemporaryDirectory() as tmp,
         ):
             src = Path(tmp) / "in.mkv"

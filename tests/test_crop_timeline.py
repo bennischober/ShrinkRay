@@ -711,6 +711,12 @@ class TestCropLimitFollowsBitDepth(unittest.TestCase):
                 "shrinkray.engine.plan.extract_samples",
                 side_effect=_ReachedFallback("stop before the CRF search"),
             ),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=lambda path, **kwargs: __import__(
+                    "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
+                ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+            ),
             self.assertRaises(_ReachedFallback),
         ):
             plan_module.plan_quality(self.movie)
@@ -937,6 +943,12 @@ class TestPlanUsesTheTimelineDetector(unittest.TestCase):
                 ) as find,
                 patch("shrinkray.engine.plan.find_handbrake", return_value="hb"),
                 patch("shrinkray.engine.plan.get_data", return_value={"hdr": False}),
+                patch(
+                    "shrinkray.engine.plan.stream_size_breakdown",
+                    side_effect=lambda path, **kwargs: __import__(
+                        "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
+                    ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+                ),
             ):
                 result = plan_module.plan_quality(movie, db_file=db_file)
             find.assert_called_once()
@@ -1037,6 +1049,12 @@ class TestCropBarsOrFallback(unittest.TestCase):
                     return_value=(20, 96.0, [], False, 0.5),
                 ),
                 patch("shrinkray.engine.plan.extract_samples", return_value=[]),
+                patch(
+                    "shrinkray.engine.plan.stream_size_breakdown",
+                    side_effect=lambda path, **kwargs: __import__(
+                        "shrinkray.tools.ffprobe", fromlist=["StreamSizeBreakdown"]
+                    ).StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0),
+                ),
             ):
                 result = plan_quality(movie, target_vmaf=95.0, db_file=None)
             sampled.assert_not_called()
@@ -1103,7 +1121,7 @@ class TestCropBarsOrFallback(unittest.TestCase):
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
                 patch(
                     "shrinkray.engine.plan.stream_size_breakdown",
-                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
                         video_bytes=path.stat().st_size, copied_bytes=0
                     ),
                 ),

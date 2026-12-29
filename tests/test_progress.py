@@ -257,7 +257,7 @@ class TestStructuredEventSequence(unittest.TestCase):
                 patch.object(
                     engine_plan,
                     "stream_size_breakdown",
-                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
                         video_bytes=path.stat().st_size, copied_bytes=0
                     ),
                 ),
@@ -556,7 +556,7 @@ class TestStructuredEventSequence(unittest.TestCase):
                 patch.object(
                     engine_plan,
                     "stream_size_breakdown",
-                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                    side_effect=lambda path, **kwargs: tools_ffprobe.StreamSizeBreakdown(
                         video_bytes=path.stat().st_size, copied_bytes=0
                     ),
                 ),
