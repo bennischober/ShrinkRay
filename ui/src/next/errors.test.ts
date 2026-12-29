@@ -126,4 +126,20 @@ describe('errors', () => {
     expect(list([failure()], { library: [] }).entries[0]).toMatchObject({ path: null, details: 'raw text' })
     expect(list([failure()]).entries[0]).toMatchObject({ path, details: 'raw text' })
   })
+
+  it('names a folder the watcher could not list', () => {
+    const status = { roots: ['/media'], unreadable_folders: ['/media/Movies'] } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(1)
+    expect(said(result.entries[0])).toBe(
+      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+    )
+    expect(result.entries[0]).toMatchObject({ path: null, details: null })
+  })
 })

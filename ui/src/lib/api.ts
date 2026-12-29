@@ -450,6 +450,11 @@ export interface Status {
    * folder that cannot be read keeps it false. A file the watcher skips is not
    * in the library, so an empty one does not mean an empty folder */
   first_scan_done?: boolean
+  /** the library folders the watcher could not list in its last look (issue
+   * #935), sorted; empty when it can read all. Updated on every walk, also
+   * after the first scan; a folder that cannot be read keeps `first_scan_done`
+   * false until a pass gets through every folder */
+  unreadable_folders?: string[]
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null
    * while it runs. Stopped with null also means not started yet: at every

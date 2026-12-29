@@ -273,6 +273,23 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
   }
 }
 
+function unreadableEntry(folder: string): ErrorEntry {
+  return {
+    key: `folder ${folder}`,
+    title: `Folder cannot be read: ${folder}`,
+    heading: 'Folder cannot be read',
+    name: folder,
+    answers: answers(
+      `ShrinkRay cannot list the folder ${quoted(folder)}.`,
+      'What it holds is not in the list.',
+      'Check that ShrinkRay may read the folder on the server.',
+    ),
+    extras: [],
+    path: null,
+    details: null,
+  }
+}
+
 function missingEntry(movie: Movie, input: ErrorInput): ErrorEntry {
   const roots = input.status.roots ?? []
   const root = roots.find((r) => movie.path.startsWith(`${r.replace(/[\\/]$/, '')}/`)) ?? (listed(roots) || 'your folder')
@@ -335,9 +352,11 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
   const container = input.status.in_container === true
   const folders = listed(input.status.roots ?? []) || 'your folder'
   const runs = failedRuns(input.jobs, input.status.roots ?? [])
+  const foldersUnreadable = input.status.unreadable_folders ?? []
   const films = new Map(input.library.map((m) => [m.path, m]))
   const failed = new Set(input.failures.newest.map((f) => f.path))
   const entries = runs.map((run) => runEntry(run, container, folders))
+  for (const folder of foldersUnreadable) entries.push(unreadableEntry(folder))
   for (const failure of input.failures.newest) {
     const movie = films.get(failure.path)
     // one entry per film; an empty place was emptied by ShrinkRay, so it comes
@@ -360,6 +379,6 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     entries,
     runs: runs.length,
     unlisted: Math.max(0, unlisted),
-    count: runs.length + input.failures.ids.length + gone,
+    count: runs.length + foldersUnreadable.length + input.failures.ids.length + gone,
   }
 }

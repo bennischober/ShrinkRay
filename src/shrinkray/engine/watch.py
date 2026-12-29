@@ -41,10 +41,15 @@ from shrinkray.engine.pipeline import (
 )
 from shrinkray.engine.plan import MIN_ENCODE_SECONDS, QualityResult
 from shrinkray.engine.samples import ProgressCallback
-from shrinkray.engine.scan import find_movies, process_movie
+from shrinkray.engine.scan import (
+    discover_movie_files,
+    find_movies,
+    process_movie,
+    unreadable_folder_message,
+)
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import log, log_error
-from shrinkray.replace import STAGING_DIR_PREFIX, is_staging_path, swap_leftover
+from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.ffprobe import probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.process import Cancelled
@@ -355,7 +360,11 @@ def _reset_files_that_are_back(roots: list[Path], extensions: list[str], db_file
                 return
             # by the scan's own rules: a file that the library leaves out (its
             # suffix, a dot-directory) is missing for a scan although it is there
-            found = {str(movie) for root in roots for movie in find_movies(root, extensions)}
+            found = {
+                str(movie)
+                for root in roots
+                for movie in find_movies(root, extensions, report=False)
+            }
             back = [path for path in there if path in found]
             if back:
                 db.reset_missing(connection, back)
@@ -408,12 +417,21 @@ def _is_gone(path: Path, roots: list[Path]) -> bool:
     return False
 
 
-def find_new_movies(inbox: Path, extensions: list[str], known: set[str]) -> list[Path]:
+def find_new_movies(
+    inbox: Path,
+    extensions: list[str],
+    known: set[str],
+    *,
+    unreadable: list[Path] | None = None,
+) -> list[Path]:
     """Finds movie files under the roots that are not in the known set.
 
     The tree is walked RECURSIVELY, not one directory: Mode B's watchdog is
     specified over the mounted library, where a new file can appear in any
     subdirectory. An inbox only ever catches what someone drops in one folder.
+    The walk shares the scanner's rules (`discover_movie_files`, issue #935):
+    dot-directories and staging paths are not library content, and a folder
+    that cannot be listed is reported instead of silently skipped.
 
     A path is "known" when it is in `known` at the same mtime and size, so a
     CHANGED file (same path, new content) is a new question and gets
@@ -424,26 +442,17 @@ def find_new_movies(inbox: Path, extensions: list[str], known: set[str]) -> list
         inbox (Path): The root directory to watch (walked recursively).
         extensions (list[str]): The extensions to search for.
         known (set[str]): "path:mtime:size" keys that were already decided.
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
 
     Returns:
         list[Path]: The new or changed movie files.
     """
-    movies: list[Path] = []
-    for extension in extensions:
-        extension = extension.lower().lstrip(".")
-        # recursive: a new file anywhere in the tree must be picked up
-        movies.extend(inbox.rglob(f"*.{extension}"))
-        movies.extend(inbox.rglob(f"*.{extension.upper()}"))
-    # windows glob is case-insensitive => deduplicate, then filter known.
-    # the retained originals and staging copies are NEVER movies: in place the
-    # library holds <name> and <name>.shrinkray-original side by side, and
-    # re-encoding a retained original would double the library on every pass.
-    # The staging DIRECTORY (the in-place working dir) and everything inside it
-    # is the same non-movie class: an in-flight or crashed run's encode must
-    # not be picked up as a new arrival (issue #237).
-    unique = list(dict.fromkeys(movies))
+    movies, folders = discover_movie_files(inbox, extensions)
+    if unreadable is not None:
+        unreadable.extend(folders)
     kept = []
-    for m in unique:
+    for m in movies:
         try:
             identity = _identity(m)
         except OSError:
@@ -451,39 +460,9 @@ def find_new_movies(inbox: Path, extensions: list[str], known: set[str]) -> list
             # this stat (issue #427's discovery-class escapes) - skip it;
             # it is gone, there is nothing to watch
             continue
-        if any(part.startswith(".") for part in m.relative_to(inbox).parts[:-1]):
-            # a dot-DIRECTORY inside the watched root is not library
-            # content (issue #439) - the same segment rule find_movies
-            # applies, so the two listings share one membership rule: the
-            # watcher must not encode what the scanner would not catalogue
-            continue
-        if identity not in known and not is_staging_path(m, inbox):
+        if identity not in known:
             kept.append(m)
     return kept
-
-
-def _unreadable_folder(roots: list[Path]) -> str | None:
-    """Returns a library folder under the roots that cannot be read, if any.
-
-    The movie listing skips such a folder without an error, so what it holds is
-    unknown (issue #922). Dot-directories are not library content.
-
-    Args:
-        roots (list[Path]): The watched folders.
-
-    Returns:
-        str | None: The first folder that cannot be listed or entered, or None.
-    """
-    unreadable: list[str] = []
-    for root in roots:
-        for folder, subfolders, _ in os.walk(
-            root, onerror=lambda e: unreadable.append(str(e.filename))
-        ):
-            # listable without the right to enter it: its files cannot be read
-            if not os.access(folder, os.X_OK):
-                unreadable.append(folder)
-            subfolders[:] = [name for name in subfolders if not name.startswith(".")]
-    return unreadable[0] if unreadable else None
 
 
 def _identity(path: Path) -> str:
@@ -1039,6 +1018,11 @@ COPYING: dict[str, str] = {}
 # COPYING while this is unchanged has not been looked at again yet.
 WATCHER_LOOKED_AT: str | None = None
 
+# the library folders the watcher could not list in its last walk (issue #935):
+# sorted paths, empty when it could read all. Updated on every walk, also after
+# the first scan; published by the status routes.
+UNREADABLE_FOLDERS: list[str] = []
+
 
 def _drop_copying(path: str) -> None:
     """Removes one path from the published copying list.
@@ -1254,10 +1238,12 @@ def watch(
             )
 
     global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE, COPYING, WATCHER_LOOKED_AT
+    global UNREADABLE_FOLDERS
     FIRST_SCAN_DONE = False
     COPYING = {}
     WATCHER_LOOKED_AT = None
-    reported_unreadable: str | None = None
+    UNREADABLE_FOLDERS = []
+    reported_unreadable: set[str] = set()
     try:
         acquired = acquire_lock(lock_file)
     except OSError as e:
@@ -1372,11 +1358,17 @@ def watch(
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
+                unreadable_now: list[Path] = []
                 candidates = [
                     (root, movie)
                     for root in roots
-                    for movie in find_new_movies(root, extensions, known)
+                    for movie in find_new_movies(root, extensions, known, unreadable=unreadable_now)
                 ]
+                UNREADABLE_FOLDERS = sorted({str(folder) for folder in unreadable_now})
+                for folder in UNREADABLE_FOLDERS:
+                    if folder not in reported_unreadable:
+                        log_error(unreadable_folder_message(Path(folder)))
+                reported_unreadable = set(UNREADABLE_FOLDERS)
                 copying_now: dict[str, str] = {}
                 previous_copying = COPYING
                 for movie_root, movie in candidates:
@@ -1632,16 +1624,8 @@ def watch(
                     # so the watcher has finished a look for the status routes'
                     # watcher_looked_at (issue #945)
                     WATCHER_LOOKED_AT = _utc_stamp()
-                    if not FIRST_SCAN_DONE:
-                        unreadable = _unreadable_folder(roots)
-                        if unreadable is None:
-                            FIRST_SCAN_DONE = True
-                        elif unreadable != reported_unreadable:
-                            log_error(
-                                f"Cannot read the folder '{unreadable}': what it holds is "
-                                "unknown => check its permissions."
-                            )
-                            reported_unreadable = unreadable
+                    if not FIRST_SCAN_DONE and not UNREADABLE_FOLDERS:
+                        FIRST_SCAN_DONE = True
 
                 # what this pass found still young; a pause or a closed time
                 # window that broke the pass discards the whole pass's copying

@@ -147,9 +147,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   those queued, each file once (by path: a restart queues files twice), and once more when its modification time or size changed after a job for it began (`Job.version`); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
   counter). `first_scan_done` (`engine.watch.FIRST_SCAN_DONE`) is true once a
   watch pass got through every folder since the start; a folder that cannot be
-  read keeps it false and is logged (#935). It says nothing about the library: a
-  file the watcher skips has no row (#936). `probe.sample` and
-  `probe.samples` on a running probe's events name the test piece at work.
+  read keeps it false until a pass gets through every folder. `unreadable_folders`
+  (`engine.watch.UNREADABLE_FOLDERS`, #935) names the sorted folders the watcher
+  could not list or enter in its last walk, updated on every pass (also after the
+  first scan) while a newly unreadable folder is logged once per change; it says
+  nothing about the library: a file the watcher skips has no row (#936).
+  `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
   database's folder) and `output_folder` (the folder this start validated,

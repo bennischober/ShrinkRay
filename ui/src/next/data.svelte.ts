@@ -178,7 +178,11 @@ export class DashboardData {
       config: this.config,
       view: fileProgressFor,
       eventsUp: eventsConnected(),
-      errors: this.errorFilms + (this.connection === 'live' ? this.failedRuns.length : 0),
+      errors:
+        this.errorFilms +
+        (this.connection === 'live'
+          ? this.failedRuns.length + (this.status?.unreadable_folders?.length ?? 0)
+          : 0),
       failedRuns: this.failedRuns,
       waiting: waiting.length,
       waitingOutsideCopying: waiting.filter((movie) => !this.copyingOf.has(movie.path)).length,

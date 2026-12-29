@@ -30,7 +30,7 @@ from rich.progress import (
 from shrinkray import db
 from shrinkray.db import MovieRecord
 from shrinkray.engine.crop import get_crop_summary, has_black_bars
-from shrinkray.logger import log, log_warning
+from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import (
     STAGING_SUFFIX,
     is_staging_path,
@@ -421,8 +421,29 @@ def _is_within(path: Path, directory: Path) -> bool:
     return True
 
 
-def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) -> list[Path]:
-    """Finds all movie files with the given extensions recursively.
+def unreadable_folder_message(folder: Path) -> str:
+    """The one wording for a library folder a walk could not list (issue #935).
+
+    Args:
+        folder (Path): The folder that could not be listed or entered.
+
+    Returns:
+        str: The operator-facing message naming the folder.
+    """
+    return f"Cannot read the folder '{folder}': what it holds is unknown => check its permissions."
+
+
+def discover_movie_files(
+    root: Path, extensions: list[str], exclude: Path | None = None
+) -> tuple[list[Path], list[Path]]:
+    """The movie files below a folder and the folders the walk could not list.
+
+    One walk for the scanner and the watcher (issue #935): a folder that cannot
+    be listed or entered is reported instead of silently dropped (the old
+    `Path.glob`/`Path.rglob` swallowed the `PermissionError`). Dot-directories
+    below `root` are not library content (issue #439); a dot-FILE is. The
+    staging directory and the swap's siblings are never library movies
+    (issue #237), scoped to the walk root (issue #286).
 
     Args:
         root (Path): Root directory to search in.
@@ -431,37 +452,55 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
             output directory of an encode run).
 
     Returns:
-        list[Path]: List of movie files.
+        tuple[list[Path], list[Path]]: Paths below `root` as given (links in
+            them are not followed, and a file may be listed twice), and the
+            folders under `root` that could not be listed or entered.
     """
-    # absolute paths: the db cache is keyed by absolute path, so a relative scan
-    # root must not produce relative cache misses.
-    # on windows glob is case insensitive => the same file is found twice.
-    # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
-    # hash order on ext4) => sort for deterministic output on every platform
-    found = _walk_movies(root, extensions, exclude)
-    return sorted(dict.fromkeys(movie.resolve() for movie in found))
-
-
-def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> list[Path]:
-    """The movie files below a folder, as the library shows them.
-
-    Args:
-        root (Path): Root directory to search in.
-        extensions (list[str]): Extensions to search for.
-        exclude (Path | None): Directory to exclude from the search.
-
-    Returns:
-        list[Path]: Paths below `root` as given; links in them are not
-            followed, and a file may be listed twice.
-    """
+    # glob is case sensitive on linux => check both cases; on windows the
+    # filesystem is case-insensitive (any mix of cases matches)
+    lowered: set[str] = set()
+    suffixes: set[str] = set()
+    for extension in extensions:
+        suffix = "." + extension.lower().lstrip(".")
+        lowered.add(suffix)
+        suffixes.add(suffix)
+        suffixes.add(suffix.upper())
+    windows = os.name == "nt"
+    search = lowered if windows else suffixes
     excluded = exclude.resolve() if exclude is not None else None
     movies: list[Path] = []
-    for extension in extensions:
-        extension = extension.lower().lstrip(".")
-        # glob is case sensitive on linux => check both cases
-        candidates = list(root.glob(f"**/*.{extension}"))
-        candidates.extend(root.glob(f"**/*.{extension.upper()}"))
-        for candidate in candidates:
+    unreadable: list[Path] = []
+
+    def refused(error: OSError) -> None:
+        unreadable.append(Path(error.filename or root))
+
+    for folder, subfolders, names in os.walk(root, onerror=refused):
+        here = Path(folder)
+        # a dot-DIRECTORY inside the scan root is not library content (issue
+        # #439): backups, media-server previews, a .git checkout - the same
+        # convention every organizing tool uses. A path-SEGMENT rule, not a
+        # name rule: a dot-FILE is still a library file, and an explicit user
+        # ask (Mode A) is never second-guessed (this filter runs in the WALK only).
+        kept: list[str] = []
+        for name in sorted(subfolders):
+            if name.startswith("."):
+                continue
+            if excluded is not None:
+                try:
+                    (here / name).resolve().relative_to(excluded)
+                    continue  # an excluded subtree is not walked (and not reported)
+                except ValueError:
+                    pass
+            kept.append(name)
+        subfolders[:] = kept
+        if not os.access(here, os.X_OK):
+            # listable without the right to enter it: its files cannot be read
+            unreadable.append(here)
+        for name in sorted(names):
+            checked = name.lower() if windows else name
+            if not any(checked.endswith(suffix) for suffix in search):
+                continue
+            candidate = here / name
             if excluded is not None:
                 try:
                     candidate.resolve().relative_to(excluded)
@@ -469,21 +508,74 @@ def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> lis
                 except ValueError:
                     pass
             if is_staging_path(candidate, root):
-                # ShrinkRay's own working state: an in-flight or crashed
-                # in-place run's staging directory and the swap's siblings are
-                # never library movies (issue #237). The prefix check is
-                # scoped to the walk root (issue #286): a library below an
-                # ancestor named .shrinkray-* is still a library.
-                continue
-            if any(part.startswith(".") for part in candidate.relative_to(root).parts[:-1]):
-                # a dot-DIRECTORY inside the scan root is not library
-                # content (issue #439): backups, media-server previews, a
-                # .git checkout - the same convention every organizing tool
-                # uses. A path-SEGMENT rule, not a name rule: a dot-FILE is
-                # still a library file, and an explicit user ask (Mode A)
-                # is never second-guessed (this filter runs in the WALK only).
                 continue
             movies.append(candidate)
+    return movies, unreadable
+
+
+def find_movies(
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None = None,
+    *,
+    unreadable: list[Path] | None = None,
+    report: bool = True,
+) -> list[Path]:
+    """Finds all movie files with the given extensions recursively.
+
+    A folder that cannot be listed is reported with `log_error` unless the
+    caller reports it itself (`report=False`), and collected in `unreadable`
+    when given (issue #935).
+
+    Args:
+        root (Path): Root directory to search in.
+        extensions (list[str]): Extensions to search for, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude from the search (e.g. the
+            output directory of an encode run).
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
+        report (bool): Log each unreadable folder, default True.
+
+    Returns:
+        list[Path]: List of movie files.
+    """
+    # absolute paths: the db cache is keyed by absolute path, so a relative scan
+    # root must not produce relative cache misses.
+    # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
+    # hash order on ext4) => sort for deterministic output on every platform
+    folders: list[Path] = []
+    found = _walk_movies(root, extensions, exclude, unreadable=folders)
+    if unreadable is not None:
+        unreadable.extend(folders)
+    if report:
+        for folder in sorted(set(folders)):
+            log_error(unreadable_folder_message(folder))
+    return sorted(dict.fromkeys(movie.resolve() for movie in found))
+
+
+def _walk_movies(
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None,
+    *,
+    unreadable: list[Path] | None = None,
+) -> list[Path]:
+    """The movie files below a folder, as the library shows them.
+
+    Args:
+        root (Path): Root directory to search in.
+        extensions (list[str]): Extensions to search for.
+        exclude (Path | None): Directory to exclude from the search.
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
+
+    Returns:
+        list[Path]: Paths below `root` as given; links in them are not
+            followed, and a file may be listed twice.
+    """
+    movies, folders = discover_movie_files(root, extensions, exclude)
+    if unreadable is not None:
+        unreadable.extend(folders)
     return movies
 
 
@@ -782,7 +874,13 @@ def scan_movies(
     movies_by_category: dict[str, list[dict]] = {}
 
     # search for movie files with the configured extensions, recursive
-    movies = files if files is not None else find_movies(root, config.extensions, exclude=exclude)
+    unreadable: list[Path] = []
+    movies = (
+        files
+        if files is not None
+        else find_movies(root, config.extensions, exclude=exclude, unreadable=unreadable)
+    )
+    unreadable_errors = [unreadable_folder_message(folder) for folder in sorted(set(unreadable))]
     # the implicit walk's reconcile carries the dot-directories the
     # discovery skipped (issue #439): the walk did not look there, so the
     # reconcile has no opinion about those rows either way - their
@@ -818,7 +916,7 @@ def scan_movies(
                 )
             log_prune_result(prune)
         log_warning(f"No movie files found in '{root}' with extensions {config.extensions}!")
-        return movies_by_category, movies, []
+        return movies_by_category, movies, unreadable_errors
 
     error_messages: list[str | None] = [None] * len(movies)
     results: list[dict | None] = [None] * len(movies)
@@ -895,6 +993,7 @@ def scan_movies(
 
     # collect in file order => deterministic output
     error_list = [error for error in error_messages if error is not None]
+    error_list.extend(unreadable_errors)
     for result in results:
         if result is None:
             continue

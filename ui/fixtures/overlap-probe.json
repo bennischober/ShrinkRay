@@ -3,6 +3,7 @@
     "copying": [],
     "run": {"job_id": 8, "done": 0, "total": 2},
     "first_scan_done": true,
+    "unreadable_folders": [],
     "watcher_looked_at": null,
     "watcher": "running",
     "watcher_error": null,
