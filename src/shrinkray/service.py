@@ -64,8 +64,9 @@ class EncodeOutcome:
         error (str | None): The failure message for failed encodes.
         encode_id (int | None): The encode row's id (issue #232) - a swap
             that is declined must clear that row's output_file, because the
-            encode is discarded with its staging directory; a caller that
-            swaps in place reads it from here instead of re-deriving it.
+            encode is discarded (in place, removed from the working folder at
+            once while the source stands); a caller that swaps in place reads
+            it from here instead of re-deriving it.
     """
 
     movie: str
@@ -204,7 +205,8 @@ def swap_encode_into_place(
     unfit = _why_unfit(source, error, input_size, input_mtime)
     if unfit is not None:
         # the encode row is corrected like any declined swap (issue #232): the
-        # artifact is discarded with its staging directory
+        # artifact is discarded (in place, removed at once while the source
+        # stands) and the row must stop pointing at the vanishing path
         log_error(f"Not replacing '{source.name}': {unfit}")
         _encode_discarded(connection, encode_id, unfit)
         if in_place:
@@ -2148,8 +2150,10 @@ def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
 
     A crash during `replace.stage` - which puts the verified output next to
     the source, a rename on one filesystem and a copy across filesystems or
-    for the two-folder `--replace` form - leaves a partial
-    `<name>.shrinkray-staging` beside an untouched source. A live copy writes
+    for the two-folder `--replace` form - or a refused swap into an output
+    folder (the two-folder `--replace` form, issue #915) leaves a
+    `<name>.shrinkray-staging` beside a present source: complete after a
+    rename, possibly partial while a copy stopped. A live copy writes
     continuously and the swap follows it at once, so its mtime is a heartbeat:
     past the probe scratch's floor
     (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and

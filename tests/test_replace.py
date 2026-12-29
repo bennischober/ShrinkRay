@@ -399,6 +399,35 @@ class TestTheSwapNeedsNoSecondCopy(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.output), "the refused symlink is removed")
         self.assertEqual(target.read_bytes(), b"TARGET", "the link's target is untouched")
 
+    def test_a_symlink_planted_after_the_rename_is_refused_and_removed(self) -> None:
+        """Issue #915: the rename moves the directory entry itself, so the
+        staging name is checked again after the rename; a symlink that lands
+        there is discarded instead of entering the library."""
+        target = self.root / "target.txt"
+        target.write_bytes(b"TARGET")
+        real_replace = os.replace
+        staged = replace.staging_path_for(self.source)
+
+        def rename_then_plant_symlink(src: object, dst: object) -> None:
+            real_replace(src, dst)
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                Path(dst).unlink()
+                try:
+                    Path(dst).symlink_to(target)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlinks are not available here")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=rename_then_plant_symlink),
+            self.assertRaises(replace.SwapError) as ctx,
+        ):
+            replace.stage(self.output, self.source)
+        self.assertIn("not a regular file", str(ctx.exception))
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(os.path.lexists(staged), "the planted symlink is removed")
+        self.assertFalse(replace.staging_path_for(self.source).is_symlink())
+        self.assertEqual(target.read_bytes(), b"TARGET", "the link's target is untouched")
+
     def test_a_copy_across_filesystems_that_runs_out_of_space_leaves_nothing(self) -> None:
         """The issue's reproduction across filesystems: the swap needs a copy
         and the disk refuses it. The film is untouched, no partial staging file

@@ -300,53 +300,19 @@ def _discard(path: Path) -> bool:
     return True
 
 
-def tidy_refused_stage(source: Path, output: Path, staged: Path) -> None:
-    """Puts right the staging file a refused swap left behind (issue #915).
-
-    `stage` moves the output to the staging name when both live on one
-    filesystem (the usual in-place case); when `swap` then refuses - an
-    earlier retained original is in the way, or a rename the filesystem
-    refused - the staged file would keep the new version beside the film and
-    hold its space. While the source stands the refused staging file is
-    discarded. Across filesystems `stage` copied, so `output` is still the
-    encode and the staging file is only a duplicate.
-
-    When the source vanished before the swap the encode may be its last copy:
-    the staging file is left beside the source for `recover` (which reports
-    `StagingOnly` and refuses to discard it, issue #774 round 7), whether
-    `stage` moved or copied it. A restore that failed left the original
-    retained beside the empty place; the staging file is then left for
-    `recover` to restore the source with.
-
-    Args:
-        source (Path): The library file the swap was refused for.
-        output (Path): The verified encoded file handed to `stage`.
-        staged (Path): The staging path `stage` returned.
-    """
-    if staged == output or not os.path.lexists(staged):
-        return
-    try:
-        present = source.exists()
-    except OSError:
-        return
-    if present:
-        _discard(staged)
-        return
-    # The source is gone: the staged file may be its last copy. Beside the
-    # empty path `recover` either restores the retained original (a restore
-    # failed) or refuses to discard a staging-only copy; either way the
-    # staging file must stay where `recover` can find it.
-
-
 def discard_refused_output(source: Path, output: Path, staged: Path | None = None) -> None:
     """Releases a declined in-place swap's encode so it does not hold space (issue #915).
 
     While the source stands the refused encode has no value left: the staging
-    file `stage` made beside the source is tidied (`tidy_refused_stage`) and
-    the encode is removed from the run's working folder, so the films after it
-    get the space. The source is never touched; an encode whose source is gone
-    is left alone, because it may be the last copy (a staging file stays beside
-    the source for `recover`).
+    file `stage` made beside the source (whether it moved the output there on
+    one filesystem or copied it) and the encode in the run's working folder
+    are discarded, so the films after it get the space. The source is never
+    touched.
+
+    When the source vanished before the swap the encode may be its last copy:
+    the staging file and the output are left alone. Beside the empty path
+    `recover` either restores the retained original (a restore failed) or
+    refuses to discard a staging-only copy (`StagingOnly`, issue #774 round 7).
 
     Args:
         source (Path): The library file the swap was for.
@@ -354,14 +320,14 @@ def discard_refused_output(source: Path, output: Path, staged: Path | None = Non
         staged (Path | None): The staging file `stage` returned, or None when
             staging itself failed.
     """
-    if staged is not None:
-        tidy_refused_stage(source, output, staged)
     try:
         present = source.exists()
     except OSError:
         return
     if not present:
         return  # the encode may be the last copy of a vanished source
+    if staged is not None and staged != output:
+        _discard(staged)
     _discard(output)
 
 

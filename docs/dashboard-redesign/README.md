@@ -312,7 +312,7 @@ The reason why a new version was not used is read from the same text, or from `e
 | "the source changed during the encode" | The film’s file changed while it was being converted. |
 | "the encode failed verification" | The new version did not pass the final check, for example because a sound or subtitle track is missing. |
 | "the output is not smaller" | The new version was not smaller. |
-| "could not stage the output next to the source" and "No space left on device" | There was not enough free space to put it in the film’s place. ShrinkRay needs room for the new version twice only when it has to copy it across filesystems until the film is replaced. |
+| "could not stage the output next to the source" and "No space left on device" | There was not enough free space to put it in the film’s place. ShrinkRay’s working folder and the film’s folder are on different disks, so ShrinkRay needed room for the new version twice. |
 | "already exists; move or delete the retained original" | An older original is still beside the film, and ShrinkRay never overwrites an original. |
 | anything else | no second sentence; the server's text is under Technical details |
 
