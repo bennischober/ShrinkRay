@@ -751,7 +751,7 @@ def process_movie(
     # run on a file a copy is still writing - a torn probe is exactly the cost
     # #437's witness exists to prevent, and the scan is the FIRST probe every
     # path runs. An unsettled file is catalogued from the stat() alone: the row
-    # carries no duration, so `is_unchanged` treats it as changed and the next
+    # carries no codec, so `is_unchanged` treats it as changed and the next
     # pass re-probes it; the entry point's own witness (#586/#587) still reports
     # the wait. (Function-local import: watch.py imports process_movie.)
     from shrinkray.engine.watch import check_stability
