@@ -69,6 +69,7 @@ from shrinkray.replace import (
     staging_only,
     staging_only_reason,
     swap_interrupted,
+    swap_source_for,
 )
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -476,15 +477,21 @@ def encode(
         # a dot-directory the folder walk skips (round 5, finding 1).
         if not any(char in path for char in "*?"):
             named = Path(path)
-            if dry_run and swap_interrupted(named):
+            try:
+                source = swap_source_for(named)
+            except (OSError, RuntimeError) as error:
+                log_warning(f"'{path}' was not checked for an interrupted swap: {error}")
+                source = named
+            if dry_run and swap_interrupted(source):
+                where = "" if source == named else f" at '{source}'"
                 log_warning(
-                    f"'{path}' has an interrupted swap (its original is retained beside "
+                    f"'{path}' has an interrupted swap{where} (its original is retained beside "
                     "the empty path); a real run restores it first - this dry run "
                     "leaves it untouched"
                 )
                 raise typer.Exit(0)
-            if dry_run and staging_only(named):
-                log_error(f"'{path}': {staging_only_reason(named)}")
+            if dry_run and staging_only(source):
+                log_error(f"'{path}': {staging_only_reason(source)}")
                 raise typer.Exit(1)
             refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
             if refused is not None:

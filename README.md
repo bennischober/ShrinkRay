@@ -324,14 +324,16 @@ is named in an error line and counted in the summary.
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
 restored and takes part in the run. For a glob the recovery covers everything below the
-folder in front of the first wildcard, not only what the pattern matches. A movie the
-folder or glob holds as a symbolic link is recovered in the folder the link leads to. A
-folder another encoder is working in is named and left alone, a source with only its
-staging copy left is named and never discarded, and `--dry-run` reports what a real run
-would resolve without taking a lock or touching a file. A folder left alone or a recovery
-that failed does not change the exit code, which is about the files the run itself
-encoded (a glob left with no file to match still exits 1): the error is printed, and the
-summary line counts and names every source whose path is still empty.
+folder in front of the first wildcard, not only what the pattern matches. A movie held as
+a symbolic link — named directly as `encode <link>`, or in a folder or a glob — is
+recovered at the file the link leads to, under that target folder's encode lock;
+`--dry-run` names its swap without touching anything. A folder another encoder is working
+in is named and left alone, a source with only its staging copy left is named and never
+discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
+touching a file. A folder left alone or a recovery that failed does not change the exit
+code, which is about the files the run itself encoded (a glob left with no file to match
+still exits 1): the error is printed, and the summary line counts and names every source
+whose path is still empty.
 
 ### `plan` — look before you leap
 
@@ -432,14 +434,16 @@ nothing, so its originals are found by that suffix on disk. Its total covers the
 that are still on disk; it says separately how many recorded swaps have no original left,
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
-swap a crash interrupted; a folder another encoder is working in is left alone and named,
-and the command then exits 1 (as it does when a folder could not be read or locked, or a
-file could not be moved). The resident app runs the same walk over its folders in the
-background at every start, and every encode first resolves an interrupted swap in the
-folder it works in; a one-shot `encode` of a folder or glob first runs this
-walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
-renames is renamed back, and the unfinished copy of an interrupted staging step beside a
-present file is removed. Each folder is resolved while holding its encode lock; on a full
+swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
+file the link leads to, under that target folder's encode lock; a folder another encoder
+is working in is left alone and named, and the command then exits 1 (as it does when a
+folder could not be read or locked, or a file could not be moved). The resident app runs
+the same walk over its folders in the background at every start, and every encode first
+resolves an interrupted swap in the folder it works in; a one-shot `encode` of a folder or
+glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)). Resolving
+means: an original whose swap stopped between its two renames is renamed back, and the
+unfinished copy of an interrupted staging step beside a present file is removed. Each
+folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to

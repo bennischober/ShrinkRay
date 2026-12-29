@@ -46,6 +46,15 @@ def _interrupt(folder: Path) -> Path:
     return source
 
 
+def _symlink_or_skip(test: unittest.TestCase, link: Path, target: Path) -> None:
+    """Creates a symbolic link, or skips where the host cannot (Windows
+    without the symlink privilege), as the suite's other symlink tests do."""
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        test.skipTest(f"no symlinks here: {error}")
+
+
 class TestSwap(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -848,6 +857,132 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(top.read_bytes(), b"ORIGINAL")
         self.assertFalse(below.exists())
         self.assertEqual(report.resolved, {str(top): "restored the original"})
+
+    def test_recover_directory_follows_a_file_link_to_its_target(self) -> None:
+        """Issue #896: a library holds a movie as a symbolic link; the swap's
+        siblings sit beside the file the link leads to, in that folder, and
+        that folder's encode slot is the one taken."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertEqual(claimed, [target.parent])
+
+    def test_recover_directory_recovers_only_the_linked_source_outside_the_walk(self) -> None:
+        """Issue #896: a link outside the walked folder recovers the source it
+        points at, not another interrupted swap beside the target."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertTrue(replace.swap_interrupted(other))
+
+    def test_recover_directory_recovers_a_linked_target_in_a_walked_folder_once(self) -> None:
+        """Issue #896: when the walk already covers the target folder, the link
+        does not add a second recovery of it."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        target = _interrupt(library / "store")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertEqual(claimed, [target.parent])
+
+    def test_preview_recovery_names_a_linked_files_swap_without_touching_it(self) -> None:
+        """Issue #896: the dry-run twin lists the target's swap and changes
+        nothing."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.preview_recovery(library)
+        self.assertEqual(report.resolved, {str(target): "would restore the original"})
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(list(root.rglob(".shrinkray_encode.lock")), [])
+
+    def test_recover_directory_never_discards_a_linked_staging_only_target(self) -> None:
+        """Issue #896: a link to a target whose retained original is gone
+        reports the staging-only state and leaves the only bytes alone."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {})
+        self.assertIn("only a staging copy remains", report.failed[str(target)])
+
+    def test_restore_interrupted_source_follows_a_file_link(self) -> None:
+        """Issue #896: the named-file recovery of `encode <link>` and an
+        encode job resolves the link and restores the target under its slot."""
+        root = Path(self.tmp.name).resolve()
+        link = root / "library" / "shown.mkv"
+        link.parent.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, link, target)
+        reason = lock_mod.restore_interrupted_source(link, "encode-job")
+        self.assertIsNone(reason)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+
+    def test_restore_interrupted_source_claims_the_linked_files_target_folder(self) -> None:
+        """Issue #896: the encode slot taken for a named link is the target
+        folder's, not the link folder's."""
+        root = Path(self.tmp.name).resolve()
+        link = root / "library" / "shown.mkv"
+        link.parent.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, link, target)
+        held = lock_mod.acquire_encode_slot(target.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        reason = lock_mod.restore_interrupted_source(link, "encode-job")
+        self.assertIn("rival-encode", reason or "")
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertFalse((link.parent / ".shrinkray_encode.lock").exists())
 
 
 class TestLedger(unittest.TestCase):

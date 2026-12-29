@@ -485,6 +485,27 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertFalse(replace.staging_path_for(source).exists())
         stop.wait.assert_not_called()  # nothing held: no retry is armed
 
+    def test_a_linked_file_leads_the_boot_walk_to_its_target_outside_the_root(self) -> None:
+        """Issue #896: the boot walk is the same `recover_directory` as
+        `retained recover --dir`; a library file held as a link is restored
+        at the target, in the folder the link leads to."""
+        library = self.root / "library"
+        library.mkdir()
+        source = self._interrupt(self.root / "store")
+        try:
+            (library / "shown.mkv").symlink_to(source)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        app_module.allow_roots([library])
+        stop = _running()
+        with mock.patch.object(app_module, "log") as log:
+            _recover(stop, mock.Mock())
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertIn(f"swap recovery: '{source.resolve()}' restored the original", lines)
+        stop.wait.assert_not_called()
+
     def test_boot_runs_the_recovery_off_the_boot_path(self) -> None:
         """Round 4, finding 2: the walk can take minutes on a large library,
         so run_app hands it to a thread and goes on to bind the server."""

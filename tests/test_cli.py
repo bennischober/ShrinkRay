@@ -1398,6 +1398,53 @@ class TestRetainedRecover(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
 
+    def _link(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+
+    def test_a_linked_file_is_recovered_at_its_target_under_its_lock(self) -> None:
+        """Issue #896: `retained recover --dir` follows a file link in the
+        folder to the target's swap and takes the target folder's slot."""
+        from shrinkray import replace
+
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        self._link(library / "shown.mkv", target)
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(library)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+        self.assertIn(f"{target}: restored the original", result.output.replace("\n", ""))
+
+    def test_a_linked_files_held_target_folder_exits_1_untouched(self) -> None:
+        """Issue #896: the slot a linked file's recovery needs is its target
+        folder's, and a live holder there leaves the swap untouched."""
+        from shrinkray import replace
+        from shrinkray.engine import lock as lock_mod
+
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        self._link(library / "shown.mkv", target)
+        held = lock_mod.acquire_encode_slot(target.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result = CliRunner().invoke(app, ["retained", "recover", "--dir", str(library)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertFalse((library / ".shrinkray_encode.lock").exists())
+
     def test_a_dry_run_touches_nothing_and_takes_no_slot(self) -> None:
         """Round 7, finding 3: `encode --dry-run` on a file whose swap was
         interrupted reports what a real run would do and leaves the staging
@@ -1832,6 +1879,80 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 _result, scanned = self._run(*argv, str(library))
                 self.assertEqual(scanned, [[]])
                 self.assertEqual(sum("left alone" in m for m in self.messages), 1, self.messages)
+        self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
+
+    def test_encode_naming_a_linked_file_restores_the_swap_at_its_target(self) -> None:
+        """Issue #896: `encode <link>` resolves the file link for the named
+        recovery, takes its target folder's slot, and `--dry-run` names the
+        target's swap without touching it."""
+        from shrinkray import replace
+
+        library = self._library_of_links()
+        link = library / "shown.mkv"
+        before = sorted((p.name, p.read_bytes()) for p in self.title.iterdir())
+        with patch("shrinkray.engine.lock.acquire_encode_slot") as acquire:
+            dry, _scanned = self._run("encode", "--dry-run", str(link))
+        self.assertEqual(dry.exit_code, 0, dry.output)
+        acquire.assert_not_called()
+        self.assertTrue(
+            any("has an interrupted swap" in m and str(self.source) in m for m in self.messages),
+            self.messages,
+        )
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.title.iterdir()), before)
+        self.assertEqual(list(self.root.rglob(".shrinkray_encode.lock")), [])
+        real, scanned = self._run("encode", str(link))
+        self.assertEqual(real.exit_code, 0, real.output)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertEqual(scanned, [[self.source]])
+
+    def test_encode_naming_a_linked_file_under_a_held_target_folder_exits_1(self) -> None:
+        """Issue #896: a live encoder holding the target folder refuses the
+        named link's restore, and the link's own folder is not locked."""
+        from shrinkray import replace
+        from shrinkray.engine import lock as lock_mod
+
+        library = self._library_of_links()
+        link = library / "shown.mkv"
+        held = lock_mod.acquire_encode_slot(self.title, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        result, scanned = self._run("encode", str(link))
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(scanned, [])
+        self.assertFalse(self.source.exists())
+        self.assertTrue(replace.staging_path_for(self.source).exists())
+        self.assertTrue(
+            any(
+                f"'{link}': interrupted swap not recovered" in m and "rival-encode" in m
+                for m in self.messages
+            ),
+            self.messages,
+        )
+        self.assertFalse((library / ".shrinkray_encode.lock").exists())
+
+    def test_encode_naming_a_linked_staging_only_file_exits_1_and_is_kept(self) -> None:
+        """Issue #896: a link to a staging-only target names the manual step
+        and leaves its only bytes alone."""
+        from shrinkray import replace
+
+        replace.retained_path_for(self.source).unlink()
+        library = self._library_of_links()
+        link = library / "shown.mkv"
+        for argv in (("encode", "--dry-run"), ("encode",)):
+            with self.subTest(argv=argv):
+                self.messages.clear()
+                result, scanned = self._run(*argv, str(link))
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertEqual(scanned, [])
+                self.assertTrue(
+                    any(
+                        "only a staging copy remains" in m and str(self.source) in m
+                        for m in self.messages
+                    ),
+                    self.messages,
+                )
         self.assertEqual(replace.staging_path_for(self.source).read_bytes(), b"NEW")
 
     def test_the_summary_counts_a_restored_source(self) -> None:

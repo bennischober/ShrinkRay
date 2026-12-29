@@ -25,6 +25,7 @@ renames it back.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
@@ -34,7 +35,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from shrinkray.logger import log_error
+from shrinkray.logger import log_error, log_warning
 
 # the suffix of a retained original. Fixed, not configurable: it works on any
 # mount, needs no configuration and is impossible to get wrong. The leading dot
@@ -140,6 +141,29 @@ def staging_path_for(source: Path) -> Path:
         Path: The staging sibling path (source name + STAGING_SUFFIX).
     """
     return source.with_name(source.name + STAGING_SUFFIX)
+
+
+def swap_source_for(path: Path) -> Path:
+    """Returns the path whose swap state belongs to a library path.
+
+    A movie the library holds as a symbolic link is encoded at the file the
+    link leads to (the scan resolves links), so the swap renames its siblings
+    beside that target, not beside the link. Any other path is returned
+    unchanged.
+
+    Args:
+        path (Path): A library path, as named by the operator or found in a folder.
+
+    Returns:
+        Path: The link's target for a symbolic link; `path` otherwise.
+
+    Raises:
+        OSError: The link could not be resolved.
+        RuntimeError: The link leads to itself (Python before 3.13).
+    """
+    if not path.is_symlink():
+        return path
+    return path.resolve()
 
 
 def stage(output: Path, source: Path) -> Path:
@@ -393,6 +417,28 @@ def staging_only_reason(source: Path) -> str:
     )
 
 
+def swap_behind_link(link: Path) -> Path | None:
+    """Finds the interrupted swap a symbolic link leads to.
+
+    Args:
+        link (Path): A symbolic link that leads to no file it can see.
+
+    Returns:
+        Path | None: The source with an empty path, or None when no
+            interrupted swap is known there.
+
+    Raises:
+        OSError: The link or its target could not be inspected.
+        RuntimeError: The link leads to itself (Python before 3.13).
+    """
+    # stat, not exists: it tells a missing target from one that cannot be
+    # inspected on every Python version
+    with contextlib.suppress(FileNotFoundError):
+        link.stat()
+    target = link.resolve()
+    return target if (swap_interrupted(target) or staging_only(target)) else None
+
+
 def recover(source: Path) -> str:
     """Resolves an interrupted swap in one source's directory.
 
@@ -595,6 +641,12 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     happens inside one. A swap there (an explicitly named one-shot file) is
     recovered by naming that folder itself as the directory.
 
+    A file held as a symbolic link is recovered where the link leads (issue
+    #896): the swap's siblings are beside the target, so the target's folder
+    is claimed and the linked source recovered there, even when the target
+    lies outside the walk or in a dot-directory the walk skips. A folder the
+    walk itself covers is recovered once.
+
     Each folder is recovered under its encode slot (`claim_folder`): the
     swap's siblings belong to a running stage or swap while one holds the
     folder, and discarding its staging copy or restoring its original
@@ -623,7 +675,7 @@ def recover_directory(directory: Path, *, claim_folder: FolderClaim) -> Recovery
     report = RecoveryReport()
     if not _can_walk(directory, report):
         return report
-    for folder, staged_names in _walk_staged(directory, report):
+    for folder, staged_names in _walk_recovery(directory, report):
         _recover_under_claim(folder, staged_names, claim_folder, report)
     return report
 
@@ -650,20 +702,37 @@ def _can_walk(directory: Path, report: RecoveryReport) -> bool:
         return False
 
 
-def _walk_staged(directory: Path, report: RecoveryReport) -> Iterator[tuple[Path, list[str]]]:
-    """Yields each folder of a walk that holds staging files, with their names.
+def _folder_key(folder: Path) -> str:
+    """A folder's canonical identity for comparing walk paths with link targets.
+
+    Args:
+        folder (Path): The folder path.
+
+    Returns:
+        str: The real path, case-normalised on Windows.
+    """
+    return os.path.normcase(os.path.realpath(folder))
+
+
+def _walk_staged(
+    directory: Path, report: RecoveryReport
+) -> Iterator[tuple[Path, list[str], list[Path]]]:
+    """Yields each folder of a walk that holds staging files or a linked swap.
 
     The scan's dot-directory rule applies below the walk root (issue #439):
     a dot-directory (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
     working directory) is never entered. A folder that cannot be listed is
-    recorded in `report.unreadable` and the walk goes on.
+    recorded in `report.unreadable` and the walk goes on. A symbolic link to a
+    file whose target holds an interrupted or staging-only swap is listed too
+    (issue #896).
 
     Args:
         directory (Path): The directory to walk.
         report (RecoveryReport): Where unreadable folders are recorded.
 
     Yields:
-        tuple[Path, list[str]]: The folder and its sorted staging file names.
+        tuple[Path, list[str], list[Path]]: The folder, its sorted staging
+            file names, and the targets of its file links that hold a swap.
     """
 
     def unreadable(error: OSError) -> None:
@@ -671,9 +740,63 @@ def _walk_staged(directory: Path, report: RecoveryReport) -> Iterator[tuple[Path
 
     for folder, subfolders, files in os.walk(directory, onerror=unreadable):
         subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
+        folder_path = Path(folder)
         staged_names = sorted(name for name in files if name.endswith(STAGING_SUFFIX))
-        if staged_names:
-            yield Path(folder), staged_names
+        linked: set[Path] = set()
+        for name in files:
+            if name.endswith(STAGING_SUFFIX):
+                continue
+            candidate = folder_path / name
+            # only a link with no target it can see can lead to a swap
+            if os.path.islink(candidate) and not os.path.exists(candidate):
+                try:
+                    target = swap_behind_link(candidate)
+                except (OSError, RuntimeError) as error:
+                    log_warning(f"'{candidate}' was not checked for an interrupted swap: {error}")
+                    continue
+                if target is not None:
+                    linked.add(target)
+        if staged_names or linked:
+            yield folder_path, staged_names, sorted(linked)
+
+
+def _walk_recovery(directory: Path, report: RecoveryReport) -> list[tuple[Path, list[str]]]:
+    """Lists the folder recoveries a walk of one directory calls for.
+
+    A folder that holds staging files is recovered with all of them. A file
+    link in a walked folder can lead to a swap outside what the walk covers
+    (another tree, a dot-directory): its target folder is listed for that
+    source only, unless the walk covers the folder already (issue #896).
+
+    Args:
+        directory (Path): The directory to walk.
+        report (RecoveryReport): Where unreadable folders are recorded.
+
+    Returns:
+        list[tuple[Path, list[str]]]: Each folder to recover and its staging
+            file names.
+    """
+    entries = list(_walk_staged(directory, report))
+    jobs: list[tuple[Path, list[str]]] = [
+        (folder, staged_names) for folder, staged_names, _ in entries if staged_names
+    ]
+    covered = {_folder_key(folder) for folder, _ in jobs}
+    extra: dict[Path, set[str]] = {}
+    for _, _, linked in entries:
+        for source in linked:
+            if _folder_key(source.parent) in covered:
+                continue
+            extra.setdefault(source.parent, set()).add(source.name + STAGING_SUFFIX)
+    for folder, names in sorted(extra.items()):
+        try:
+            present = _staged_names_in(folder)
+        except OSError as error:
+            report.unreadable[str(folder)] = f"could not be read: {error}"
+            continue
+        names &= set(present)
+        if names:
+            jobs.append((folder, sorted(names)))
+    return jobs
 
 
 def preview_recovery(
@@ -682,12 +805,13 @@ def preview_recovery(
     """Lists what `recover_directory` would do, touching nothing.
 
     The read-only twin of `recover_directory` for `encode --dry-run` (issue
-    #839): the same walk and the same staging files, classified from the disk
-    alone (`swap_interrupted`, `staging_only`). No encode slot is asked for
-    and nothing is renamed or unlinked; the outcomes read as the recovery
-    would print them ("would restore the original"). A folder a live encoder
-    holds is not classified from its files: `folder_held` answers that from
-    the lock's heartbeat (review round 1, finding 3), and the folder goes to
+    #839): the same walk and the same staging files, including the targets
+    of file links (issue #896), classified from the disk alone
+    (`swap_interrupted`, `staging_only`). No encode slot is asked for and
+    nothing is renamed or unlinked; the outcomes read as the recovery would
+    print them ("would restore the original"). A folder a live encoder holds
+    is not classified from its files: `folder_held` answers that from the
+    lock's heartbeat (review round 1, finding 3), and the folder goes to
     `held` as a real recovery reports it. The callback sits outside this
     module because it lives in `engine.lock`, above this layer.
 
@@ -704,7 +828,7 @@ def preview_recovery(
     report = RecoveryReport()
     if not _can_walk(directory, report):
         return report
-    for folder, staged_names in _walk_staged(directory, report):
+    for folder, staged_names in _walk_recovery(directory, report):
         _preview_staged(folder, staged_names, folder_held, report)
     return report
 

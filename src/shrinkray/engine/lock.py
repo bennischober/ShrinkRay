@@ -59,6 +59,7 @@ from shrinkray.replace import (
     staging_only,
     staging_only_reason,
     swap_interrupted,
+    swap_source_for,
 )
 
 # how often the holder proves it is still alive (a touch of the lock file)
@@ -664,14 +665,17 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
     the slot could run (issue #774 round 6). This takes the slot for the
     recovery alone (`try_encode_slot`), runs the same recovery
     `guard_encodes` runs (`_recover_held_folder`) and releases it; the
-    caller then reads the restored file as usual. A recovery that ran but
-    left the path empty - a refused rename, an original held open on Windows
-    - is a reason too, naming the error, never None (round 21): the caller
-    would otherwise go on with a missing file and record no outcome.
+    caller then reads the restored file as usual. A file held as a symbolic
+    link names the swap at the file the link leads to, and the slot is that
+    target folder's (issue #896). A recovery that ran but left the path empty
+    - a refused rename, an original held open on Windows - is a reason too,
+    naming the error, never None (round 21): the caller would otherwise go
+    on with a missing file and record no outcome.
 
     Args:
-        source (Path): The named file; the slot is taken only when its path
-            is empty with its retained original and staging copy beside it
+        source (Path): The named file, or the file a symbolic link leads to;
+            the slot is taken only when the target path is empty with its
+            retained original and staging copy beside it
             (`replace.swap_interrupted`).
         holder (str): The label naming the caller in a rival's busy message.
 
@@ -682,23 +686,30 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
         a staging copy remains (`replace.staging_only_reason`) - for the
         caller to report as a skip.
     """
-    if staging_only(source):
+    try:
+        target = swap_source_for(source)
+    except (OSError, RuntimeError) as link_error:
+        # a loop or an unreadable link says nothing about a swap; the caller
+        # reports the path as it found it
+        log_warning(f"'{source}' was not checked for an interrupted swap: {link_error}")
+        return None
+    if staging_only(target):
         # recovery never decides this state (the staging copy may be the
         # file's only content): no slot, the operator's manual step instead
-        return staging_only_reason(source)
-    if not swap_interrupted(source):
+        return staging_only_reason(target)
+    if not swap_interrupted(target):
         return None
-    with try_encode_slot(source.parent, holder) as refused:
+    with try_encode_slot(target.parent, holder) as refused:
         if refused is not None:
             return refused.reason
-        report = _recover_held_folder(source.parent)
-    if source.exists():
+        report = _recover_held_folder(target.parent)
+    if target.exists():
         return None
     error = next(
-        (reason for path, reason in report.failed.items() if Path(path).name == source.name),
+        (reason for path, reason in report.failed.items() if Path(path) == target),
         "its path is still empty after the swap recovery (see the log)",
     )
-    retained = retained_path_for(source)
+    retained = retained_path_for(target)
     if retained.exists():
         return f"the restore failed: {error}; the original is kept at '{retained}'"
     return f"the restore failed: {error}"

@@ -8,7 +8,6 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
-import contextlib
 import glob
 import os
 import sqlite3
@@ -34,8 +33,7 @@ from shrinkray.logger import log, log_warning
 from shrinkray.replace import (
     STAGING_SUFFIX,
     is_staging_path,
-    staging_only,
-    swap_interrupted,
+    swap_behind_link,
 )
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
@@ -298,16 +296,10 @@ def _swap_behind_link(link: Path) -> Path | None:
             interrupted swap is known there.
     """
     try:
-        # stat, not exists: it tells a missing target from one that cannot be
-        # inspected on every Python version
-        with contextlib.suppress(FileNotFoundError):
-            link.stat()
-        target = link.resolve()
-        interrupted = swap_interrupted(target) or staging_only(target)
+        return swap_behind_link(link)
     except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
         log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
         return None
-    return target if interrupted else None
 
 
 def _is_dangling_link(path: Path) -> bool:
