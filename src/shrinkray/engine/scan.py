@@ -161,37 +161,27 @@ def resolve_input_paths(
             exactly its files and reconciles only those rows.
 
     Raises:
-        FileNotFoundError: If the path does not exist, cannot be inspected,
+        FileNotFoundError: If the path does not exist, cannot be read,
             or the glob matches no movie file.
     """
     if not any(char in argument for char in "*?"):
         path = Path(argument)
-        # explicit stat, not Path.is_file/is_dir: up to Python 3.13 pathlib
-        # raises PermissionError for a path below a folder that may not be
-        # entered, from 3.14 it says False without naming the reason (#898)
-        error: OSError | None = None
-        mode: int | None = None
-        try:
-            mode = path.stat().st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        except OSError as stat_error:
-            error = stat_error
+        mode, error = _stat_mode(path)
         if mode is not None and stat.S_ISREG(mode):
             # a single movie is one item: no walk, and no extension check -
             # the operator named the file explicitly; realpath: resolve()
             # raises on a link loop on older Python versions
             return Path(os.path.realpath(path.parent)), [Path(os.path.realpath(path))], False
         if mode is None or not stat.S_ISDIR(mode):
-            # a literal path that does not exist or cannot be inspected, OR
-            # a bracketed glob that happens to contain no * or ? (e.g.
+            # a literal path that does not exist or cannot be read, OR a
+            # bracketed glob that happens to contain no * or ? (e.g.
             # 'movies/[2024] film.mkv'): only treat it as a pattern when it
             # has one to expand, else the error is the honest one (issue
             # #200: '[' is legal in a name)
             if not is_glob_argument(argument):
                 if error is not None:
                     raise FileNotFoundError(
-                        f"'{db.escaped_text(argument)}' could not be inspected: "
+                        f"'{db.escaped_text(argument)}'{_link_target_note(path)} could not be read: "
                         f"{db.escaped_text(str(error))}"
                     )
                 raise FileNotFoundError(f"'{argument}' does not exist")
@@ -209,7 +199,7 @@ def resolve_input_paths(
             reason = error if error is not None else (skipped[0] if skipped else None)
             if reason is not None:
                 raise FileNotFoundError(
-                    f"'{db.escaped_text(argument)}' could not be inspected: "
+                    f"'{db.escaped_text(argument)}' could not be read: "
                     f"{db.escaped_text(str(reason))}"
                 )
             raise FileNotFoundError(f"'{argument}' does not exist")
@@ -347,22 +337,62 @@ def _is_dangling_link(path: Path) -> bool:
     return os.path.islink(path) and not os.path.exists(path)
 
 
+def _stat_mode(path: Path) -> tuple[int | None, OSError | None]:
+    """The mode of a path, or why it could not be inspected.
+
+    Explicit stat, not Path.is_file/is_dir: up to Python 3.13 pathlib raises
+    PermissionError for a path below a folder that may not be entered, from
+    3.14 it says False without naming the reason (#898).
+
+    Args:
+        path (Path): The path to stat.
+
+    Returns:
+        tuple[int | None, OSError | None]: The st_mode, or None when the path
+            is missing or not a directory along the way; the OSError when the
+            path exists but cannot be inspected (no permission, a link loop).
+    """
+    try:
+        return path.stat().st_mode, None
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as error:
+        return None, error
+
+
+def _link_target_note(path: Path) -> str:
+    """The immediate target of a symbolic link, for a diagnostic (#898).
+
+    readlink, not realpath: a link loop's realpath is the link itself, while
+    readlink names the target the link points at, as `ls -l` shows it.
+
+    Args:
+        path (Path): The path that may be a symbolic link.
+
+    Returns:
+        str: `` (target '<escaped target>')`` for a link; an empty string for
+            any other path.
+    """
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return ""
+    return f" (target '{db.escaped_text(target)}')"
+
+
 def _warn_uninspectable(path: Path, error: OSError) -> None:
-    """Names a path that could not be inspected, with its link's target (#898).
+    """Names a path that could not be read, with its link's target (#898).
 
     The path and target are escaped so a name cannot forge a log line or
     send a terminal sequence; the target tells the user which folder to check
     when the link sits in a readable library.
 
     Args:
-        path (Path): The path that could not be inspected.
+        path (Path): The path that could not be read.
         error (OSError): The error raised while inspecting it.
     """
-    target = ""
-    if os.path.islink(path):
-        target = f" (target '{db.escaped_text(os.path.realpath(path))}')"
     log_warning(
-        f"skipped '{db.escaped_text(str(path))}'{target}: could not be inspected: "
+        f"skipped '{db.escaped_text(str(path))}'{_link_target_note(path)}: could not be read: "
         f"{db.escaped_text(str(error))}"
     )
 
@@ -385,15 +415,13 @@ def _is_file(path: Path, skipped: list[OSError] | None = None) -> bool:
         bool: True for a regular file; False when it is missing, a directory,
             a dangling link, or cannot be inspected (warned).
     """
-    try:
-        return stat.S_ISREG(path.stat().st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
+    mode, error = _stat_mode(path)
+    if error is not None:
         _warn_uninspectable(path, error)
         if skipped is not None:
             skipped.append(error)
         return False
+    return mode is not None and stat.S_ISREG(mode)
 
 
 def _pattern_files(
@@ -482,11 +510,7 @@ def linked_sources(
     named = None if any(char in argument for char in "*?") else Path(argument)
     if named is not None and os.path.isdir(named):
         base = named
-        found = [
-            path
-            for path in _walk_movies(base, extensions, exclude)
-            if _resolved_movie(path, warn=False) is not None
-        ]
+        found = _walk_movies(base, extensions, exclude)
     elif named is not None and os.path.isfile(named):
         base, found = named.parent, [named]
     else:
@@ -545,29 +569,16 @@ def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) 
     return sorted(dict.fromkeys(movie for movie in resolved if movie is not None))
 
 
-def _is_dir(path: Path) -> bool:
-    """Tells whether a path is a directory without raising for one unreadable.
-
-    Args:
-        path (Path): The path to test.
-
-    Returns:
-        bool: True for a directory the process can inspect; False otherwise.
-    """
-    try:
-        return stat.S_ISDIR(path.stat().st_mode)
-    except OSError:
-        return False
-
-
 def _resolved_movie(path: Path, *, warn: bool) -> Path | None:
     """Resolves one library candidate through its links, passing over a bad one.
 
-    A link that cannot be followed (a folder that may not be entered, a link
-    that points at itself) raises from Path.resolve on older Python versions
-    and resolves to itself on newer ones; stat is asked here on every version
-    so all of them pass the link over the same way (#898). A dangling link
-    still resolves to where it leads, as the swap recovery needs its target.
+    A link that cannot be followed fails the stat here on every Python
+    version. A link that points at itself (a loop) raises from Path.resolve
+    up to Python 3.12 and resolves to itself from 3.13; a link into a folder
+    that may not be entered fails stat() on every version, and Path.is_file
+    and Path.exists raise for it up to 3.13. The stat is asked here so all
+    versions pass the link over the same way (#898). A dangling link still
+    resolves to where it leads, as the swap recovery needs its target.
 
     Args:
         path (Path): The candidate as the library shows it.
@@ -577,11 +588,8 @@ def _resolved_movie(path: Path, *, warn: bool) -> Path | None:
     Returns:
         Path | None: The real path, or None when the path cannot be inspected.
     """
-    try:
-        path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        pass  # a dangling link: resolve to the target it names
-    except OSError as error:
+    _, error = _stat_mode(path)
+    if error is not None:
         if warn:
             _warn_uninspectable(path, error)
         return None
@@ -947,7 +955,7 @@ def scan_movies(
             str(candidate)
             for candidate in resolved_root.rglob("*")
             if candidate.name.startswith(".")
-            and _is_dir(candidate)
+            and os.path.isdir(candidate)
             and candidate != resolved_root
             and not is_staging_path(candidate, resolved_root)
         }

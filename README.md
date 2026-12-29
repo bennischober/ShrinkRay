@@ -325,8 +325,8 @@ you may not enter, or whose link points at itself, is named in a warning (with t
 and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
 supported Python version, and the other files are processed. A literal file path naming such a
 link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
-a folder you may not enter, is reported as unreadable and exits 1 instead of ending in a
-traceback.
+a folder you may not enter, is reported as unreadable (`could not be read`) and exits 1
+instead of ending in a traceback.
 
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and

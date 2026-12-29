@@ -2140,8 +2140,8 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                 self.assertEqual(scanned, [[movie]])
                 self.assertEqual(len(self.messages), 1, self.messages)
                 self.assertIn(str(link), self.messages[0])
-                self.assertIn(f"(target '{os.path.realpath(link)}')", self.messages[0])
-                self.assertIn("could not be inspected", self.messages[0])
+                self.assertIn(f"(target '{os.readlink(link)}')", self.messages[0])
+                self.assertIn("could not be read", self.messages[0])
 
     def test_a_link_into_an_unreadable_folder_is_named_and_passed_over(self) -> None:
         (self.store / "in").chmod(0)
@@ -2149,6 +2149,42 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
 
     def test_a_link_to_itself_is_named_and_passed_over(self) -> None:
         self._assert_link_passed_over(self.loop_link, self.loop, self.loop_ok)
+
+    def test_a_two_link_loop_names_the_immediate_target(self) -> None:
+        folder = self.root / "loop2"
+        folder.mkdir()
+        ok = folder / "ok.mkv"
+        ok.write_bytes(b"x")
+        a, b = folder / "a.mkv", folder / "b.mkv"
+        try:
+            a.symlink_to(b)
+            b.symlink_to(a)
+        except OSError as error:
+            self.skipTest(f"no symlinks here: {error}")
+        self.messages.clear()
+        result, scanned = self._run("plan", str(folder))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(scanned, [[ok]])
+        self.assertTrue(
+            any(f"'{a}' (target '{b}')" in message for message in self.messages), self.messages
+        )
+        self.assertTrue(
+            any(f"'{b}' (target '{a}')" in message for message in self.messages), self.messages
+        )
+
+    def test_a_literal_link_argument_names_its_target(self) -> None:
+        (self.store / "in").chmod(0)
+        for link, target in ((self.locked_link, self.hidden), (self.loop_link, self.loop_link)):
+            for command in (("plan",), ("encode", "--dry-run")):
+                argv = (*command, str(link))
+                with self.subTest(argv=argv):
+                    self.messages.clear()
+                    result, scanned = self._run(*argv)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertEqual(scanned, [])
+                    said = " ".join(self.messages)
+                    self.assertIn(f"'{link}' (target '{target}')", said)
+                    self.assertIn("could not be read", said)
 
     def test_resolve_input_paths_passes_over_a_link_it_cannot_follow(self) -> None:
         (self.store / "in").chmod(0)
@@ -2166,7 +2202,7 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                     self.assertEqual(found, [movie])
                     warning.assert_called_once()
                     self.assertIn(str(link), warning.call_args.args[0])
-                    self.assertIn(f"target '{os.path.realpath(link)}'", warning.call_args.args[0])
+                    self.assertIn(f"target '{os.readlink(link)}'", warning.call_args.args[0])
 
     def test_linked_sources_passes_over_a_link_it_cannot_follow(self) -> None:
         (self.store / "in").chmod(0)
@@ -2197,7 +2233,7 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                     self.assertEqual(scanned, [])
                     self.assertTrue(
                         any(
-                            argument in message and "could not be inspected" in message
+                            argument in message and "could not be read" in message
                             for message in self.messages
                         ),
                         self.messages,
@@ -2217,7 +2253,7 @@ class TestUnfollowableLinkResolution(unittest.TestCase):
                     self.assertEqual(result.exit_code, 1, result.output)
                     self.assertEqual(scanned, [])
                     said = " ".join(self.messages)
-                    self.assertIn("could not be inspected", said)
+                    self.assertIn("could not be read", said)
                     self.assertNotIn("does not exist", said)
                     self.assertIn(str(link), said)
 
