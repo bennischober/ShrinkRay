@@ -246,15 +246,17 @@ function jobFileFailures(
   })
 }
 
-/** The files the newest finished or failed scan, plan or encode run of each
+/** The files the newest finished (`done`) scan, plan or encode run of each
  * kind over a folder reports failed, when no `failures` row or library row
  * names them (issue #966). The jobs are newest first, like `failedRuns`: a
- * newer run of the same kind that finished or failed settles every file its
- * folders cover (one that was stopped does not), and a newer finished scan
- * settles them too, because a scan reports every file it cannot read or hold
- * and catalogues the rest. A stage row and a watcher's job name one file whose
- * failure is the server's `failures` list, and a file reported by more than
- * one kind appears once, from the newest run that reported it. */
+ * newer finished run of the same kind settles every file its folders cover,
+ * and a newer finished scan settles them too, because a scan reports every
+ * file it cannot read or hold and catalogues the rest. A run that failed as a
+ * whole has no per-file result and reports its own row (`failedRuns`), and a
+ * run that was stopped reports nothing; neither settles a file. A stage row
+ * and a watcher's job name one file whose failure is the server's `failures`
+ * list, and a file reported by more than one kind appears once, from the
+ * newest run that reported it. */
 export function failedJobFiles(
   jobs: readonly Job[],
   roots: readonly string[],
@@ -272,7 +274,7 @@ export function failedJobFiles(
   for (const job of jobs) {
     if (isStageRow(job) || job.payload.watcher != null) continue
     if (job.kind !== 'scan' && job.kind !== 'plan' && job.kind !== 'encode') continue
-    if (job.state !== 'done' && job.state !== 'failed') continue
+    if (job.state !== 'done') continue
     const newer = newerFolders.get(job.kind) ?? new Set<string>()
     const folders = jobPaths(job).map(pathKey)
     const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
@@ -299,7 +301,7 @@ export function failedJobFiles(
     }
     for (const folder of folders) newer.add(folder)
     newerFolders.set(job.kind, newer)
-    if (job.kind === 'scan' && job.state === 'done') {
+    if (job.kind === 'scan') {
       for (const folder of folders) scanned.add(folder)
     }
   }

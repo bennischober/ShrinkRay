@@ -163,11 +163,36 @@ describe('errors', () => {
       'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
     )
     expect(said(result.entries[0])).toContain(
-      'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, ShrinkRay looks through your folder again and this error clears. If not, the error stays until a new scan runs.',
+      'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, a restart scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, then restart: ShrinkRay then scans your folder again, tests the films and converts the unfinished ones. The error clears when a scan finishes without reporting the file.',
     )
     expect(said(result.entries[0])).toContain('ShrinkRay did not change the file.')
     expect(said(result.entries[0])).not.toContain('It is still in your folder')
     expect(said(result.entries[0])).toContain('docker restart shrinkray')
+  })
+
+  it('keeps the error when the backlog is off and the renamed file has no newer run, and tells how to start a scan', () => {
+    const oldJob = job({
+      id: 1,
+      result: {
+        outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+      },
+    })
+    // renamed and restarted with app.auto_backlog off: the library has the new
+    // name, no newer job ran, so the old entry stays and the action says how to
+    // make a scan run
+    const kept = list([], { library: [movie({ path: '/media/cafe.mkv' })], jobs: [oldJob] })
+    expect(kept.count).toBe(1)
+    const action = kept.entries[0].answers.find((a) => a.label === 'Action')!.text
+    expect(action).toContain('open shrinkray setup in a terminal')
+    expect(action).toContain('“Work the backlog on start”')
+    expect(action).toContain('“After a restart: every unfinished film”')
+    expect(action).toContain('scans your folder again, tests the films and converts the unfinished ones')
+    // a newer finished scan over the folder clears it
+    const scan = job({ id: 2, kind: 'scan', payload: { paths: ['/media'] }, result: { errors: [] } })
+    expect(list([], { library: [movie({ path: '/media/cafe.mkv' })], jobs: [scan, oldJob] })).toMatchObject({
+      count: 0,
+      entries: [],
+    })
   })
 
   it('blames the folder when only a folder in the path is not valid UTF-8', () => {
@@ -209,6 +234,8 @@ describe('errors', () => {
     expect(said(read.entries[0])).toContain('Could not read: x.mkv')
     expect(said(read.entries[0])).toContain('ShrinkRay could not read the file, so it is not in your list.')
     expect(said(read.entries[0])).toContain('ShrinkRay did not change the file.')
+    expect(said(read.entries[0])).toContain('open shrinkray setup in a terminal')
+    expect(said(read.entries[0])).toContain('“Work the backlog on start”')
     expect(read.entries[0].details).toContain('boom')
     expect(
       list([], {
@@ -271,6 +298,16 @@ describe('errors', () => {
     const failedScan = { ...scan, state: 'failed' as const, result: null, error: 'mount gone' }
     const afterFailed = list([], { library: [], jobs: [failedScan, older] })
     expect(afterFailed.entries.map((e) => e.title)).toContain('File name not valid: caf\\udce9.mkv')
+    // nor does a failed scan settle an older scan's file
+    const olderScan = job({
+      id: 3,
+      kind: 'scan',
+      payload: { paths: ['/media'] },
+      result: { errors: [oddMessage] },
+    })
+    const afterFailedSameKind = list([], { library: [], jobs: [failedScan, olderScan] })
+    expect(afterFailedSameKind.entries.map((e) => e.title)).toContain('File name not valid: caf\\udce9.mkv')
+    expect(afterFailedSameKind.entries.map((e) => e.key)).toContain('run 2')
   })
 
   it('keeps failed runs first and counts run-reported files with the failures', () => {

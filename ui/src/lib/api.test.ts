@@ -246,7 +246,7 @@ describe('failedJobFiles (issue #966)', () => {
     expect(failedJobFiles([job(failed)], ['/other'], { failures: [], library: [] })).toEqual([])
   })
 
-  it('lets a newer finished scan settle every kind, but not a failed or stopped one', () => {
+  it('lets a newer finished scan settle every kind, and a failed or stopped run settles nothing', () => {
     const plan = {
       kind: 'plan' as const,
       result: { plans: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'error', error: oddMessage }] },
@@ -257,13 +257,20 @@ describe('failedJobFiles (issue #966)', () => {
     const scan = (state: 'done' | 'failed' = 'done', errors: string[] = []) => ({
       kind: 'scan' as const,
       state,
-      result: { errors },
+      result: state === 'done' ? { errors } : null,
     })
     // a newer finished scan over the folder settles what an older plan or encode reported
     expect(find([scan(), encode, plan])).toEqual([])
     // a scan that failed as a whole, or is still running, did not finish looking
     expect(find([scan('failed'), encode, plan]).map((file) => file.path)).toEqual([odd])
     expect(find([{ ...scan(), state: 'running' }, encode, plan]).map((file) => file.path)).toEqual([odd])
+    // a newer failed run does not settle an older run of its own kind either
+    const olderScan = { kind: 'scan' as const, result: { errors: [oddMessage] } }
+    expect(find([scan('failed'), olderScan]).map((file) => file.path)).toEqual([odd])
+    expect(find([{ kind: 'plan', state: 'failed', result: null }, plan]).map((file) => file.path)).toEqual([
+      odd,
+    ])
+    expect(find([{ state: 'failed', result: null }, encode]).map((file) => file.path)).toEqual([odd])
     // a newer scan that still reports the file keeps it, once, from the scan
     const still = find([scan('done', [oddMessage]), encode, plan])
     expect(still).toHaveLength(1)

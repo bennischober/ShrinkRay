@@ -113,12 +113,14 @@ const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
 const FAILED_ACTION =
   'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
 const JOB_NO_CHANGE = 'ShrinkRay did not change the file.'
+const BACKLOG_RESTART =
+  'If Settings says “After a restart: every unfinished film”, a restart scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, then restart: ShrinkRay then scans your folder again, tests the films and converts the unfinished ones.'
 const JOB_FAILED_ACTION =
-  'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries it again when the file changes. If Settings says “After a restart: every unfinished film”, a restart looks through your folder again.'
+  `Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries it again when the file changes. ${BACKLOG_RESTART} The error clears when a scan finishes without reporting the file.`
 const UNSTORABLE_ERROR =
   'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.'
 const UNSTORABLE_ACTION =
-  'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, ShrinkRay looks through your folder again and this error clears. If not, the error stays until a new scan runs.'
+  `Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. ${BACKLOG_RESTART} The error clears when a scan finishes without reporting the file.`
 
 const JOB_FAILURES: Record<
   'scan' | 'plan' | 'encode',
