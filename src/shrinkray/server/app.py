@@ -1295,10 +1295,10 @@ def _unreadable_folders_field() -> dict:
     """The library folders the watcher could not list in its last walk.
 
     One read for both /api/status and /api/snapshot (issue #935). The watcher
-    updates the list on every poll (a held-back pass walks read-only), so a
-    folder that becomes unreadable after the first scan is named too; a
-    continuous watch clears it when it stops. Odd bytes are escaped like every
-    other response string.
+    updates the list on every full pass, and on held-back passes on the idle
+    backoff (every 4 minutes by default), so a folder that becomes unreadable
+    after the first scan is named too; a continuous watch clears it when it
+    stops. Odd bytes are escaped like every other response string.
 
     Returns:
         dict: `unreadable_folders`: the sorted paths, empty when all can be read.

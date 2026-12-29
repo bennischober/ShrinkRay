@@ -500,20 +500,24 @@ def encode(
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
         unreadable_folders: list[Path] = []
+        warned_folders: list[Path] = []
 
         def report_recovery_unlisted() -> None:
             """Prints the recovery's unreadable folders the listing did not report.
 
             Both walks see the same folder; its `skipped ... could not be read`
-            warning would otherwise repeat the listing's `Cannot list the
-            folder ...` error (issue #935 review).
+            warning would otherwise repeat the listing's own line (issue #935
+            review). A folder whose read error was not a permission refusal is
+            suppressed too when the listing already warned about it.
             """
-            listed = [Path(os.path.realpath(folder)) for folder in unreadable_folders]
+            listed = [
+                Path(os.path.realpath(folder)) for folder in (*unreadable_folders, *warned_folders)
+            ]
             for folder, reason in recovery.unlisted.items():
                 real = Path(os.path.realpath(folder))
                 if any(real == one or real.is_relative_to(one) for one in listed):
                     continue
-                log_warning(f"skipped '{folder}': {reason}")
+                _warn_skipped_unreadable(folder, reason)
 
         try:
             root, files, walked = resolve_input_paths(
@@ -521,6 +525,7 @@ def encode(
                 config.extensions,
                 exclude=output_dir,
                 unreadable=unreadable_folders,
+                warned=warned_folders,
             )
         except FileNotFoundError as e:
             report_recovery_unlisted()
@@ -531,6 +536,11 @@ def encode(
                 raise typer.Exit(0) from None
             log_error(str(e))
             raise typer.Exit(1) from e
+        except BaseException:
+            # an interrupt before the listing returns must not swallow the
+            # recovery's unreadable folders (issue #935 review)
+            report_recovery_unlisted()
+            raise
         report_recovery_unlisted()
         # a folder scan hands on the target of a link even when it is missing;
         # one the recovery just named as still empty has nothing to encode, and
@@ -1368,8 +1378,8 @@ def plan(
     # the probes are the expensive part: closing the terminal cancels them
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
+    unreadable_folders: list[Path] = []
     try:
-        unreadable_folders: list[Path] = []
         try:
             # plan prints each unreadable folder itself (table row or --no-table
             # error line), so the resolver does not log it a second time
@@ -1605,8 +1615,10 @@ def plan(
             # the HDR estimate bias (issue #98): say so where the estimate is shown
             console.print(f"[yellow]{HDR_ESTIMATE_NOTE}[/yellow]")
     except _EncodeCancelled as e:
-        # the plan is cut short: no table and no totals for a partial run,
-        # and a nonzero exit, the same contract as an encode's cancel
+        # the plan is cut short: no table and no totals for a partial run, so
+        # the folders the listing could not read are named here instead
+        for folder in sorted(set(unreadable_folders)):
+            log_error(unreadable_folder_message(folder))
         log_error(str(e))
         raise typer.Exit(1) from e
     finally:
@@ -1707,7 +1719,6 @@ def _recover_covered_swaps(
     matched = interrupted_sources(path, extensions, exclude)
     # realpath: resolve() raises on a link loop on older Python versions
     root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
-    unlisted: set[str] = set()
 
     def claim(folder: Path) -> contextlib.AbstractContextManager[ClaimRefused | None]:
         return try_encode_slot(folder, "encode-cli")
@@ -1719,7 +1730,6 @@ def _recover_covered_swaps(
         _print_recovery_report(report, skip_unreadable=True)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
-        unlisted.update(report.unreadable)
         recovery.unlisted.update(report.unreadable)
         recovery.would_match = recovery.would_match or any(
             report.resolved.get(str(source)) == "would restore the original" for source in matched
@@ -1742,7 +1752,7 @@ def _recover_covered_swaps(
     # a folder that can be entered but not listed: the recovery saw no file in
     # it, but a link or the glob led to this source by name
     for source in matched:
-        if str(source.parent) in unlisted and not os.path.exists(source):
+        if str(source.parent) in recovery.unlisted and not os.path.exists(source):
             log_error(
                 f"'{source}' not recovered: the source path is empty after an "
                 "interrupted swap, and its folder could not be listed"
@@ -1775,7 +1785,12 @@ def _print_recovery_report(report: RecoveryReport, *, skip_unreadable: bool = Fa
         log_error(f"'{path}' {reason}")
     if not skip_unreadable:
         for path, reason in report.unreadable.items():
-            log_warning(f"skipped '{path}': {reason}")
+            _warn_skipped_unreadable(path, reason)
+
+
+def _warn_skipped_unreadable(path: str, reason: str) -> None:
+    """The one warning line for a recovery folder it could not read."""
+    log_warning(f"skipped '{path}': {reason}")
 
 
 @app.command("retained")

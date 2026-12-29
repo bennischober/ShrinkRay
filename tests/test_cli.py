@@ -1907,8 +1907,9 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                # issue #935: a real encode now counts the unreadable folder
-                # as a failure (non-zero exit); a dry run still only reports it
+                # issue #935: a real encode counts the unreadable folder apart
+                # from the failed files and exits non-zero; a dry run still
+                # only reports it
                 expected = 1 if argv[0] == "retained" or "--dry-run" not in argv else 0
                 self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
@@ -1988,9 +1989,9 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 warning.assert_called_once()
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
-    def _assert_unreachable_root(self, folder: Path, *, recovery_warning: bool) -> None:
-        """A glob below a folder that cannot be reached names it and ends in
-        the ordinary "no match" error, not in a traceback."""
+    def _assert_unreachable_root(self, folder: Path) -> None:
+        """A glob below a folder that cannot be reached names it once and ends
+        in the ordinary "no match" error, not in a traceback."""
         pattern = str(folder / "*.mkv")
         for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
             with self.subTest(argv=argv):
@@ -2005,31 +2006,45 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 self.assertIn("matched no movie file", self.messages[-1])
                 # the listing names the folder with its own reason (error for a
                 # blocked folder, warning for a link loop); the recovery's
-                # skipped warning only remains where the listing did not
-                # report the folder (issue #935 review)
+                # skipped warning is suppressed for the folder the listing
+                # already named (issue #935 review)
                 listed = [
                     str(call.args[0])
                     for calls in (listing_error.call_args_list, listing_warning.call_args_list)
                     for call in calls
                 ]
-                self.assertTrue(any(str(folder) in message for message in listed), listed)
+                named = [message for message in listed if str(folder) in message]
+                self.assertEqual(len(named), 1, listed)
+                self.assertIn("Cannot list the folder", named[0])
                 skipped = [m for m in self.messages if "skipped '" in m]
-                if recovery_warning:
-                    self.assertEqual(len(skipped), 1, self.messages)
-                    self.assertIn(f"skipped '{folder}': could not be read", skipped[0])
-                else:
-                    self.assertEqual(skipped, [], self.messages)
+                self.assertEqual(skipped, [], self.messages)
 
     def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
         below = self.root / "Locked" / "sub"
         below.mkdir(parents=True)
         self._lock_folder(below.parent, 0)
-        self._assert_unreachable_root(below, recovery_warning=False)
+        self._assert_unreachable_root(below)
 
     def test_a_glob_below_a_link_to_itself_ends_in_the_no_match_error(self) -> None:
         loop = self.root / "loop"
         self._link(loop, loop)
-        self._assert_unreachable_root(loop, recovery_warning=True)
+        self._assert_unreachable_root(loop)
+
+    def test_an_interrupted_resolve_still_names_the_recovery_unreadable_folder(self) -> None:
+        locked = self.root / "Locked"
+        locked.mkdir()
+        self._lock_folder(locked, 0)
+        try:
+            with patch("shrinkray.__main__.resolve_input_paths", side_effect=KeyboardInterrupt):
+                result, _scanned = self._run("encode", str(self.root))
+        finally:
+            locked.chmod(0o755)
+        self.assertIsInstance(result.exception, SystemExit)
+        self.assertEqual(result.exit_code, 130, result.output)
+        named = [m for m in self.messages if str(locked) in m]
+        self.assertEqual(len(named), 1, self.messages)
+        self.assertIn("skipped '", named[0])
+        self.assertIn("could not be read", named[0])
 
     def _longest_staged(self, folder: Path) -> Path:
         """A source whose staging name just fits a 255-byte limit, so that its

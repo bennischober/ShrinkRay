@@ -473,7 +473,8 @@ def _publish_unreadable(
 ) -> set[str]:
     """Publishes the folders the walk could not list and logs new problems.
 
-    The status field changes on every pass; a folder newly unreadable, or a
+    The status field changes on every full pass, and on held-back passes on the
+    idle backoff (every 4 minutes by default); a folder newly unreadable, or a
     read error that was not a permission refusal, is logged once per change
     (issue #935): the same key stays in the returned set while it persists, so
     the next pass does not repeat the line.
