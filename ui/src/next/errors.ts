@@ -1,7 +1,17 @@
 /** The errors of the specification: per film what happened, what it means for
  * the file and what to do (issues #764, #808). The server's own text is never
  * in these sentences; it stands under Technical details. */
-import { failedRuns, type FileFailure, type Job, jobPaths, type Movie, type RetainedFile, type Status } from '../lib/api'
+import {
+  failedJobFiles,
+  failedRuns,
+  type FileFailure,
+  type Job,
+  type JobFileFailure,
+  jobPaths,
+  type Movie,
+  type RetainedFile,
+  type Status,
+} from '../lib/api'
 import { fileName, folderName, splitName } from './names'
 import { clockTime, counted, fileSize, listed, quoted, serverTime } from './words'
 
@@ -100,6 +110,45 @@ function spaceExtras(input: ErrorInput, container: boolean): { action: string; e
 }
 
 const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
+const FAILED_ACTION =
+  'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
+const NO_CHANGE = 'ShrinkRay did not change the file. It is still in your folder.'
+
+const JOB_FAILURES: Record<
+  'scan' | 'plan' | 'encode',
+  { heading: string; error: string }
+> = {
+  scan: {
+    heading: 'Could not read',
+    error: 'ShrinkRay could not read the file, so it is not in your list.',
+  },
+  plan: { heading: 'Could not test', error: 'The file could not be tested.' },
+  encode: { heading: 'Conversion failed', error: 'The file could not be converted.' },
+}
+
+function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
+  const name = failure.movie ? splitName(failure.movie).head : ''
+  const unstorable = failure.error.includes('not valid UTF-8')
+  const said = JOB_FAILURES[failure.kind]
+  const heading = unstorable ? 'File name not valid' : said.heading
+  const title = name ? `${heading}: ${name}` : heading
+  return {
+    key: `job ${failure.key}`,
+    heading,
+    ...(name ? { name } : {}),
+    title,
+    answers: unstorable
+      ? answers(
+          'The file’s name is not valid UTF-8, so ShrinkRay cannot handle it.',
+          NO_CHANGE,
+          'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. It tries the file again.',
+        )
+      : answers(said.error, NO_CHANGE, FAILED_ACTION),
+    extras: unstorable && container ? [{ type: 'command', text: RESTART }] : [],
+    path: null,
+    details: failure.error || null,
+  }
+}
 
 /** Why a new version was not used, read from the server's text. */
 export function notUsedReason(error: string): string {
@@ -261,9 +310,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
     default: {
       // only "failed" says that the file is as it was: an older record, or an
       // interrupted swap, proves nothing about it
-      const action =
-        'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
-      const all = answers('The file could not be converted.', 'Original unchanged.', action)
+      const all = answers('The file could not be converted.', 'Original unchanged.', FAILED_ACTION)
       return {
         ...entry,
         ...titled('Conversion failed', name),
@@ -349,6 +396,11 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     // without a row there is no film page, so the server's text stays here
     entries.push(movie ? entry : { ...entry, path: null })
   }
+  const jobFailures = failedJobFiles(input.jobs, input.status.roots ?? [], {
+    failures: input.failures.newest,
+    library: input.library,
+  })
+  for (const failure of jobFailures) entries.push(jobFailureEntry(failure, container))
   const unlisted = input.failures.ids.length - input.failures.newest.length
   let gone = 0
   for (const movie of input.library) {
@@ -360,6 +412,6 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     entries,
     runs: runs.length,
     unlisted: Math.max(0, unlisted),
-    count: runs.length + input.failures.ids.length + gone,
+    count: runs.length + input.failures.ids.length + jobFailures.length + gone,
   }
 }

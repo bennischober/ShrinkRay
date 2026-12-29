@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  failedJobFiles,
   failedOutcomeNote,
   failedRuns,
   isFailedOutcome,
@@ -106,6 +107,148 @@ describe('failedRuns (issue #799)', () => {
   it('leaves out the jobs whose file has a failure of its own', () => {
     expect(ids({ payload: { paths: ['/m/a.mkv'], watcher: true } })).toEqual([])
     expect(ids({ kind: 'decision', payload: { paths: ['/m/a.mkv'], pipeline: 'encode' } })).toEqual([])
+  })
+})
+
+describe('failedJobFiles (issue #966)', () => {
+  const failedOutcome = (path: string, error = 'boom') => ({
+    movie: path.split('/').at(-1)!,
+    path,
+    state: 'failed',
+    error,
+  })
+  const find = (
+    jobs: Partial<Job>[],
+    options: { failures?: { path: string }[]; library?: { path: string }[] } = {},
+  ) =>
+    failedJobFiles(
+      jobs.map((over, i) => job({ id: 9 - i, payload: { paths: ['/media'] }, ...over })),
+      ['/media'],
+      { failures: options.failures ?? [], library: options.library ?? [] },
+    )
+  const odd = '/media/caf\\udce9.mkv'
+  const oddMessage = `'${odd}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
+
+  it('reads a failed scan error, plan entry and encode outcome by file', () => {
+    const scan = find([
+      { kind: 'scan', result: { movies: 1, categories: 1, errors: [oddMessage], cancelled: false } },
+    ])
+    expect(scan).toHaveLength(1)
+    expect(scan[0]).toMatchObject({ kind: 'scan', path: odd, movie: 'caf\\udce9.mkv', error: oddMessage })
+
+    const plan = find([
+      {
+        kind: 'plan',
+        result: {
+          plans: [
+            { movie: 'caf\\udce9.mkv', path: odd, state: 'error', error: oddMessage, failure: 'decision' },
+            { movie: 'ok.mkv', path: '/media/ok.mkv', state: 'skip', reason: 'no size gain' },
+          ],
+        },
+      },
+    ])
+    expect(plan.map((file) => file.path)).toEqual([odd])
+
+    const encode = find([
+      {
+        result: {
+          outcomes: [
+            { movie: 'a.mkv', path: '/media/a.mkv', state: 'failed', error: 'boom' },
+            { movie: 'b.mkv', path: '/media/b.mkv', state: 'encoded' },
+            { movie: 'c.mkv', path: '/media/c.mkv', state: 'skipped', error: 'hdr not supported' },
+          ],
+        },
+      },
+    ])
+    expect(encode).toEqual([
+      expect.objectContaining({ kind: 'encode', path: '/media/a.mkv', movie: 'a.mkv', error: 'boom' }),
+    ])
+  })
+
+  it('reads a scan read error by the file in its message', () => {
+    const message = "A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"
+    expect(find([{ kind: 'scan', result: { errors: [message] } }])).toEqual([
+      expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: message }),
+    ])
+    // an unknown message still stays visible, without a name to show
+    expect(find([{ kind: 'scan', result: { errors: ['something odd'] } }])).toEqual([
+      expect.objectContaining({ path: '', movie: '', error: 'something odd' }),
+    ])
+  })
+
+  it('lets the newest finished run of a kind over the folder decide, and a newer clean one settle it', () => {
+    const failed = { result: { outcomes: [failedOutcome('/media/a.mkv')] } }
+    const clean = { result: { outcomes: [{ movie: 'a.mkv', path: '/media/a.mkv', state: 'encoded' }] } }
+    expect(find([clean, failed]).map((file) => file.path)).toEqual([])
+    expect(find([failed, clean]).map((file) => file.path)).toEqual(['/media/a.mkv'])
+    // one that has not ended, or was stopped, says nothing yet and settles nothing
+    for (const state of ['queued', 'running', 'cancelled', 'interrupted'] as const) {
+      expect(find([{ state, result: clean.result }, failed]).map((file) => file.path)).toEqual([
+        '/media/a.mkv',
+      ])
+    }
+    // the newest failed run's failed files win over an older run's
+    expect(
+      find([
+        { result: { outcomes: [failedOutcome('/media/b.mkv')] } },
+        { result: { outcomes: [failedOutcome('/media/a.mkv')] } },
+      ]).map((file) => file.path),
+    ).toEqual(['/media/b.mkv'])
+  })
+
+  it('settles a file when a newer run of the same kind covers its folder, not another kind', () => {
+    const failed = {
+      result: {
+        outcomes: [failedOutcome('/media/Show/a.mkv'), failedOutcome('/media/Other/b.mkv')],
+      },
+    }
+    // a newer run over the subfolder covers the file there, not the sibling
+    expect(
+      find([{ payload: { paths: ['/media/Show'] }, result: { outcomes: [] } }, failed]).map(
+        (file) => file.path,
+      ),
+    ).toEqual(['/media/Other/b.mkv'])
+    // a newer run of another kind does not settle it
+    expect(find([{ kind: 'plan', result: { plans: [] } }, failed]).map((file) => file.path)).toEqual([
+      '/media/Show/a.mkv',
+      '/media/Other/b.mkv',
+    ])
+    // an unwatched folder needs nobody
+    expect(failedJobFiles([job(failed)], ['/other'], { failures: [], library: [] })).toEqual([])
+  })
+
+  it('shows a failed file once, from the newest run that reported it', () => {
+    const scan = { kind: 'scan' as const, result: { errors: [oddMessage] } }
+    const plan = {
+      kind: 'plan' as const,
+      result: { plans: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'error', error: oddMessage }] },
+    }
+    const encode = {
+      result: {
+        outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+      },
+    }
+    const files = find([encode, plan, scan])
+    expect(files).toHaveLength(1)
+    expect(files[0].kind).toBe('encode')
+  })
+
+  it('leaves out a file a failures row or library row already names', () => {
+    const failed = { result: { outcomes: [failedOutcome('/media/a.mkv')] } }
+    expect(find([failed], { failures: [{ path: '/media/a.mkv' }] })).toEqual([])
+    expect(find([failed], { library: [{ path: '/media/a.mkv' }] })).toEqual([])
+    expect(find([failed], { library: [{ path: '/media/other.mkv' }] })).toHaveLength(1)
+  })
+
+  it('leaves out stage rows, watcher jobs and runs that name no file', () => {
+    const result = { outcomes: [failedOutcome('/media/a.mkv')] }
+    expect(
+      find([{ kind: 'decision', payload: { paths: ['/media/a.mkv'], pipeline: 'encode' }, result }]),
+    ).toEqual([])
+    expect(find([{ payload: { paths: ['/media/a.mkv'], watcher: true }, result }])).toEqual([])
+    expect(
+      find([{ result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'boom' }] } }]),
+    ).toEqual([])
   })
 })
 
