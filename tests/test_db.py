@@ -2759,7 +2759,8 @@ class TestDb(unittest.TestCase):
         """Issue #897: a real probed Matroska file carries the duration tag
         and no frame-count tags, so `get_raw_duration` returns None and the
         row has `duration_raw` NULL although it was probed. The probe's
-        `codec` is the marker (as in the watcher's #780 rule): with it set,
+        `codec` is the marker: a successful probe writes one, while the
+        stat-only row an unsettled file gets (#738) has none; with it set,
         the unchanged row is taken from the scan cache."""
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "real.mkv"
@@ -2773,6 +2774,28 @@ class TestDb(unittest.TestCase):
                 category="Cat",
                 codec="h264",
                 duration="00:01:10",
+                duration_raw=None,
+            )
+            db.upsert_file(self.connection, record)
+            row = db.get_file_by_path(self.connection, file)
+            self.assertTrue(db.is_unchanged(row, file))
+
+    def test_a_probed_row_without_duration_is_a_valid_cache_entry(self):
+        """Issue #897: a successful probe that finds no duration at all (for
+        example a raw stream, issue #877) still writes a codec; it was
+        probed, so the unchanged row is taken from the scan cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "raw.mkv"
+            file.write_bytes(b"x")
+            stat = file.stat()
+            record = db.MovieRecord(
+                path=file,
+                mtime=stat.st_mtime,
+                size=stat.st_size,
+                name="raw",
+                category="Cat",
+                codec="h264",
+                duration=None,
                 duration_raw=None,
             )
             db.upsert_file(self.connection, record)

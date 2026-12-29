@@ -44,7 +44,7 @@ class TestScanAsksTheWitness(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "library"
+        self.root = Path(self.tmp.name).resolve() / "library"
         self.root.mkdir()
         self.connection = db.connect(Path(self.tmp.name) / "metadata.db")
         self.addCleanup(self.connection.close)

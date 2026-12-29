@@ -808,7 +808,9 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     must be re-probed on the next pass, or its nulls would freeze behind a
     mtime+size match forever. `codec`, not `duration_raw`, is the marker: a
     real probed Matroska file carries the duration tag and no frame-count
-    tags, so `get_raw_duration` returns None for it (issue #897).
+    tags, so `get_raw_duration` returns None for it (issue #897), and a
+    successful probe that found no duration at all (codec set, both duration
+    fields NULL) was still probed and is cached.
 
     Args:
         row (sqlite3.Row): The stored file row.
