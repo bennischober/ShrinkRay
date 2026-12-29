@@ -828,10 +828,14 @@ def connect(db_path: Path) -> SharedConnection:
 def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """Checks if a stored file entry is still valid (mtime and size match).
 
-    A row without probe metadata (duration_raw NULL) is never valid: the
-    stat-only row an unsettled file gets from the scan (issue #738) and a
-    probe that found no duration must both be re-probed on the next pass, or
-    their nulls would freeze behind a mtime+size match forever.
+    A row without probe metadata (`codec` NULL) is never valid: the stat-only
+    row an unsettled file gets from the scan (issue #738) has no codec and
+    must be re-probed on the next pass, or its nulls would freeze behind a
+    mtime+size match forever. `codec`, not `duration_raw`, is the marker: a
+    real probed Matroska file carries the duration tag and no frame-count
+    tags, so `get_raw_duration` returns None for it (issue #897), and a
+    successful probe that found no duration at all (codec set, both duration
+    fields NULL) was still probed and is cached.
 
     Args:
         row (sqlite3.Row): The stored file row.
@@ -843,9 +847,7 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """
     stat = path.stat()
     return bool(
-        row["mtime"] == stat.st_mtime
-        and row["size"] == stat.st_size
-        and row["duration_raw"] is not None
+        row["mtime"] == stat.st_mtime and row["size"] == stat.st_size and row["codec"] is not None
     )
 
 
@@ -857,6 +859,10 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     and the watcher's earlier sighting), never moves it later, and never fills
     a stored NULL (unknown, issue #945).
 
+    The row's own id is read back by path in the same transaction, before the
+    commit; `lastrowid` is the connection's last insert, which on a conflict
+    can be another table's row (issue #883).
+
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
@@ -864,7 +870,7 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     Returns:
         int: The file id.
     """
-    cursor = connection.execute(
+    connection.execute(
         """
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
@@ -923,8 +929,11 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.first_seen,
         ),
     )
+    # the upsert holds SQLite's write lock until commit, so the row read here
+    # is the one just written and no other connection can change it in between
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(record.path),)).fetchone()
     connection.commit()
-    return int(cursor.lastrowid or 0)
+    return int(row[0])
 
 
 def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:

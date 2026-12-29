@@ -2830,10 +2830,10 @@ class TestDb(unittest.TestCase):
             row = db.get_file_by_path(self.connection, file)
             self.assertIsNotNone(row)
             self.assertEqual(row["name"], "test")
-            # a metadata-less row (this record carries no duration) is never a
+            # a metadata-less row (this record carries no codec) is never a
             # valid cache entry (issue #738): the stat-only row an unsettled
-            # file gets and a probe that found no duration must be re-probed,
-            # or their nulls would freeze behind the mtime+size match
+            # file gets has no codec and must be re-probed, or its nulls would
+            # freeze behind the mtime+size match (issue #897)
             self.assertFalse(db.is_unchanged(row, file))
             # changed size => invalid
             file.write_bytes(b"more bytes than before")
@@ -2852,8 +2852,56 @@ class TestDb(unittest.TestCase):
                 size=stat.st_size,
                 name="test",
                 category="Cat",
+                codec="h264",
                 duration="00:00:10",
                 duration_raw=10.0,
+            )
+            db.upsert_file(self.connection, record)
+            row = db.get_file_by_path(self.connection, file)
+            self.assertTrue(db.is_unchanged(row, file))
+
+    def test_a_probed_matroska_row_is_a_valid_cache_entry(self):
+        """Issue #897: a real probed Matroska file carries the duration tag
+        and no frame-count tags, so `get_raw_duration` returns None and the
+        row has `duration_raw` NULL although it was probed. The probe's
+        `codec` is the marker: a successful probe writes one, while the
+        stat-only row an unsettled file gets (#738) has none; with it set,
+        the unchanged row is taken from the scan cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "real.mkv"
+            file.write_bytes(b"x")
+            stat = file.stat()
+            record = db.MovieRecord(
+                path=file,
+                mtime=stat.st_mtime,
+                size=stat.st_size,
+                name="real",
+                category="Cat",
+                codec="h264",
+                duration="00:01:10",
+                duration_raw=None,
+            )
+            db.upsert_file(self.connection, record)
+            row = db.get_file_by_path(self.connection, file)
+            self.assertTrue(db.is_unchanged(row, file))
+
+    def test_a_probed_row_without_duration_is_a_valid_cache_entry(self):
+        """Issue #897: a successful probe that finds no duration at all (for
+        example a raw stream, issue #877) still writes a codec; it was
+        probed, so the unchanged row is taken from the scan cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "raw.mkv"
+            file.write_bytes(b"x")
+            stat = file.stat()
+            record = db.MovieRecord(
+                path=file,
+                mtime=stat.st_mtime,
+                size=stat.st_size,
+                name="raw",
+                category="Cat",
+                codec="h264",
+                duration=None,
+                duration_raw=None,
             )
             db.upsert_file(self.connection, record)
             row = db.get_file_by_path(self.connection, file)
@@ -2867,6 +2915,22 @@ class TestDb(unittest.TestCase):
         self.assertEqual(file_id, file_id2)
         row = db.get_file_by_path(self.connection, Path("D:/Movies/test.mkv"))
         self.assertEqual(row["name"], "updated")
+
+    def test_upsert_returns_own_id_after_another_tables_insert(self):
+        """Issue #883: on a known path the upsert updates without inserting, so
+        sqlite's lastrowid is whatever row another table inserted last - here an
+        encode."""
+        record = self._record("D:/Movies/test.mkv")
+        file_id = db.upsert_file(self.connection, record)
+        for _ in range(3):
+            encode_id = db.add_encode(
+                self.connection, file_id, "VMAF>96", "svt_av1", 1000, 400, 60.0
+            )
+        self.assertNotEqual(encode_id, file_id)
+        self.assertEqual(db.upsert_file(self.connection, record), file_id)
+        other = self._record("D:/Movies/other.mkv")
+        other_id = db.upsert_file(self.connection, other)
+        self.assertEqual(other_id, db.get_file_by_path(self.connection, other.path)["id"])
 
     def test_compute_hash(self):
 
