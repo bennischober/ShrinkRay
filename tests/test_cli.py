@@ -1942,7 +1942,12 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 named = [m for m in self.messages if f"'{self.source}'" in m]
                 self.assertEqual(len(named), 1, self.messages)
                 self.assertIn("could not be listed", named[0])
-                self.assertEqual(sum("skipped '" in m for m in self.messages), 1, self.messages)
+                # a folder the listing reports itself is not named again by the
+                # recovery warning (issue #935 review)
+                expected_skipped = 0 if argv[-1] == by_glob else 1
+                self.assertEqual(
+                    sum("skipped '" in m for m in self.messages), expected_skipped, self.messages
+                )
                 self.assertFalse(self.source.exists())
                 if exit_code == 0:
                     # not handed on: there is nothing to encode or to wait for
@@ -1983,30 +1988,48 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 warning.assert_called_once()
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
-    def _assert_unreachable_root(self, folder: Path) -> None:
+    def _assert_unreachable_root(self, folder: Path, *, recovery_warning: bool) -> None:
         """A glob below a folder that cannot be reached names it and ends in
         the ordinary "no match" error, not in a traceback."""
         pattern = str(folder / "*.mkv")
         for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
             with self.subTest(argv=argv):
                 self.messages.clear()
-                result, _scanned = self._run(*argv)
+                with (
+                    patch("shrinkray.engine.scan.log_error") as listing_error,
+                    patch("shrinkray.engine.scan.log_warning") as listing_warning,
+                ):
+                    result, _scanned = self._run(*argv)
                 self.assertIsInstance(result.exception, SystemExit)
                 self.assertEqual(result.exit_code, 1, result.output)
-                self.assertEqual(len(self.messages), 2, self.messages)
-                self.assertIn(f"skipped '{folder}': could not be read", self.messages[0])
-                self.assertIn("matched no movie file", self.messages[1])
+                self.assertIn("matched no movie file", self.messages[-1])
+                # the listing names the folder with its own reason (error for a
+                # blocked folder, warning for a link loop); the recovery's
+                # skipped warning only remains where the listing did not
+                # report the folder (issue #935 review)
+                listed = [
+                    str(call.args[0])
+                    for calls in (listing_error.call_args_list, listing_warning.call_args_list)
+                    for call in calls
+                ]
+                self.assertTrue(any(str(folder) in message for message in listed), listed)
+                skipped = [m for m in self.messages if "skipped '" in m]
+                if recovery_warning:
+                    self.assertEqual(len(skipped), 1, self.messages)
+                    self.assertIn(f"skipped '{folder}': could not be read", skipped[0])
+                else:
+                    self.assertEqual(skipped, [], self.messages)
 
     def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
         below = self.root / "Locked" / "sub"
         below.mkdir(parents=True)
         self._lock_folder(below.parent, 0)
-        self._assert_unreachable_root(below)
+        self._assert_unreachable_root(below, recovery_warning=False)
 
     def test_a_glob_below_a_link_to_itself_ends_in_the_no_match_error(self) -> None:
         loop = self.root / "loop"
         self._link(loop, loop)
-        self._assert_unreachable_root(loop)
+        self._assert_unreachable_root(loop, recovery_warning=True)
 
     def _longest_staged(self, folder: Path) -> Path:
         """A source whose staging name just fits a 255-byte limit, so that its

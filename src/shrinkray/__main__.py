@@ -500,6 +500,21 @@ def encode(
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
         unreadable_folders: list[Path] = []
+
+        def report_recovery_unlisted() -> None:
+            """Prints the recovery's unreadable folders the listing did not report.
+
+            Both walks see the same folder; its `skipped ... could not be read`
+            warning would otherwise repeat the listing's `Cannot list the
+            folder ...` error (issue #935 review).
+            """
+            listed = [Path(os.path.realpath(folder)) for folder in unreadable_folders]
+            for folder, reason in recovery.unlisted.items():
+                real = Path(os.path.realpath(folder))
+                if any(real == one or real.is_relative_to(one) for one in listed):
+                    continue
+                log_warning(f"skipped '{folder}': {reason}")
+
         try:
             root, files, walked = resolve_input_paths(
                 path,
@@ -508,6 +523,7 @@ def encode(
                 unreadable=unreadable_folders,
             )
         except FileNotFoundError as e:
+            report_recovery_unlisted()
             if recovery.would_match:
                 # a dry run of a glob whose only matches are the interrupted
                 # sources it says it would restore: a real run restores them
@@ -515,6 +531,7 @@ def encode(
                 raise typer.Exit(0) from None
             log_error(str(e))
             raise typer.Exit(1) from e
+        report_recovery_unlisted()
         # a folder scan hands on the target of a link even when it is missing;
         # one the recovery just named as still empty has nothing to encode, and
         # waiting for it to settle would only run into the timeout
@@ -742,8 +759,9 @@ def _record_encodes(
             (issue #839), for the summary.
         left_empty (Sequence[Path]): The sources that recovery left with an
             empty path; the summary names the ones still empty at the end.
-        unreadable (Sequence[Path]): Folders the listing could not read; they
-            count as failed in the summary and the exit status (issue #935).
+        unreadable (Sequence[Path]): Folders the listing could not read; the
+            closing summary counts them apart from the failed files and the
+            exit status is non-zero (issue #935).
     """
     # one precedence for every entry point (issue #526): an explicit flag,
     # then quality.sample_count when set, then quality.sample_every (density,
@@ -764,7 +782,8 @@ def _record_encodes(
     if not dry_run:
         encoded_count = 0
         skipped_count = 0
-        failed_count = len(unreadable)
+        failed_count = 0
+        unreadable_folders = sorted(set(unreadable))
         bytes_before = 0
         bytes_after = 0
         # sources whose path a failed swap left empty: the summary must never
@@ -1200,14 +1219,22 @@ def _record_encodes(
         else:
             subject = "Other sources" if recovered else "Sources"
             clause = f"{subject} are untouched; outputs are in '{output_dir}'."
+        # a folder the listing could not read is counted apart from the failed
+        # files: it is no film, and the operator has to look at the error lines
+        # above for its name (issue #935 review)
+        unlisted = ""
+        if unreadable_folders:
+            unlisted = (
+                f"{len(unreadable_folders)} folder(s) could not be listed (see the errors above). "
+            )
         console.print(
             f"Encoded {encoded_count} file(s), skipped {skipped_count}, "
-            f"failed {failed_count}: {totals}. {recovered}{clause}",
+            f"failed {failed_count}: {totals}. {recovered}{unlisted}{clause}",
             markup=False,
             emoji=False,
             soft_wrap=True,
         )
-        if failed_count:
+        if failed_count or unreadable_folders:
             # raised outside the try: typer.Exit subclasses RuntimeError, and a
             # raise inside would be caught by the handler above and logged as a
             # bogus error line
@@ -1344,10 +1371,14 @@ def plan(
     try:
         unreadable_folders: list[Path] = []
         try:
+            # plan prints each unreadable folder itself (table row or --no-table
+            # error line), so the resolver does not log it a second time
             root, files, walked = resolve_input_paths(
-                path, config.extensions, unreadable=unreadable_folders
+                path, config.extensions, unreadable=unreadable_folders, report=False
             )
         except FileNotFoundError as e:
+            for folder in sorted(set(unreadable_folders)):
+                log_error(unreadable_folder_message(folder))
             log_error(str(e))
             raise typer.Exit(1) from e
         _, movies, _ = scan_movies(root, config, connection=connection, files=files, walked=walked)
@@ -1636,11 +1667,14 @@ class _CoveredRecovery:
         restored: The sources put back at their path.
         left_empty: The sources whose path the recovery left empty (all of the
             interrupted ones in a dry run).
+        unlisted: The folders the recovery could not read, by path => why; the
+            run prints the ones the listing does not report itself (issue #935).
     """
 
     would_match: bool = False
     restored: list[Path] = field(default_factory=list)
     left_empty: list[Path] = field(default_factory=list)
+    unlisted: dict[str, str] = field(default_factory=dict)
 
 
 def _recover_covered_swaps(
@@ -1679,10 +1713,14 @@ def _recover_covered_swaps(
         return try_encode_slot(folder, "encode-cli")
 
     def take_over(report: RecoveryReport) -> None:
-        _print_recovery_report(report)
+        # a folder's unreadable line is printed after the input is resolved,
+        # where the listing's own report is known: the same folder is not
+        # named twice (issue #935 review)
+        _print_recovery_report(report, skip_unreadable=True)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
         unlisted.update(report.unreadable)
+        recovery.unlisted.update(report.unreadable)
         recovery.would_match = recovery.would_match or any(
             report.resolved.get(str(source)) == "would restore the original" for source in matched
         )
@@ -1713,7 +1751,7 @@ def _recover_covered_swaps(
     return recovery
 
 
-def _print_recovery_report(report: RecoveryReport) -> None:
+def _print_recovery_report(report: RecoveryReport, *, skip_unreadable: bool = False) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
     The one wording for both commands (issue #839).
@@ -1721,6 +1759,9 @@ def _print_recovery_report(report: RecoveryReport) -> None:
     Args:
         report (RecoveryReport): What the walk resolved, held, failed or
             could not read.
+        skip_unreadable (bool): Leave the unreadable folders to the caller;
+            `encode` prints those the listing does not report itself (issue
+            #935).
     """
     for source, outcome in report.resolved.items():
         # a library path is data, not markup: "[director cut]" in a
@@ -1732,8 +1773,9 @@ def _print_recovery_report(report: RecoveryReport) -> None:
         log_error(f"left '{folder}' alone: {reason}")
     for path, reason in report.failed.items():
         log_error(f"'{path}' {reason}")
-    for path, reason in report.unreadable.items():
-        log_warning(f"skipped '{path}': {reason}")
+    if not skip_unreadable:
+        for path, reason in report.unreadable.items():
+            log_warning(f"skipped '{path}': {reason}")
 
 
 @app.command("retained")

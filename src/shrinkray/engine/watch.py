@@ -48,7 +48,7 @@ from shrinkray.engine.scan import (
     unreadable_folder_message,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
-from shrinkray.logger import log, log_error
+from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.ffprobe import probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
@@ -423,6 +423,7 @@ def find_new_movies(
     known: set[str],
     *,
     unreadable: list[Path] | None = None,
+    errors: list[str] | None = None,
 ) -> list[Path]:
     """Finds movie files under the roots that are not in the known set.
 
@@ -444,11 +445,13 @@ def find_new_movies(
         known (set[str]): "path:mtime:size" keys that were already decided.
         unreadable (list[Path] | None): Extended with the folders the walk
             could not list or enter.
+        errors (list[str] | None): When given, extended with the warning
+            messages for read errors that are not a permission refusal.
 
     Returns:
         list[Path]: The new or changed movie files.
     """
-    movies, folders = discover_movie_files(inbox, extensions)
+    movies, folders = discover_movie_files(inbox, extensions, errors=errors)
     if unreadable is not None:
         unreadable.extend(folders)
     kept = []
@@ -465,43 +468,58 @@ def find_new_movies(
     return kept
 
 
-def _publish_unreadable(folders: list[Path], reported: set[str]) -> set[str]:
-    """Publishes the folders the walk could not list and logs new ones (issue #935).
+def _publish_unreadable(
+    folders: list[Path], reported: set[str], warnings: list[str] | None = None
+) -> set[str]:
+    """Publishes the folders the walk could not list and logs new problems.
+
+    The status field changes on every pass; a folder newly unreadable, or a
+    read error that was not a permission refusal, is logged once per change
+    (issue #935): the same key stays in the returned set while it persists, so
+    the next pass does not repeat the line.
 
     Args:
         folders (list[Path]): The folders the walk could not list or enter.
-        reported (set[str]): The folders reported on the previous pass.
+        reported (set[str]): The keys reported on the previous pass.
+        warnings (list[str]): Warning messages for read errors that are not a
+            permission refusal.
 
     Returns:
-        set[str]: The folders reported on this pass.
+        set[str]: The folder paths and warning messages reported on this pass.
     """
     global UNREADABLE_FOLDERS
     UNREADABLE_FOLDERS = sorted({str(folder) for folder in folders})
     for folder in UNREADABLE_FOLDERS:
         if folder not in reported:
             log_error(unreadable_folder_message(Path(folder)))
-    return set(UNREADABLE_FOLDERS)
+    for message in sorted(set(warnings or ())):
+        if message not in reported:
+            log_warning(message)
+    return set(UNREADABLE_FOLDERS) | set(warnings or ())
 
 
-def _walk_unreadable(roots: list[Path], extensions: list[str]) -> list[Path]:
-    """Walks the roots read-only for the folders it cannot list (issue #935).
+def _refresh_unreadable(roots: list[Path], extensions: list[str], reported: set[str]) -> set[str]:
+    """Walks the roots read-only and publishes what could not be listed (issue #935).
 
     Used on passes the watcher holds back (paused, outside the encode window,
     disk floor): the status still names the folders that cannot be read now,
-    without encoding anything or adding a file to `known`.
+    without encoding anything or adding a file to `known`. Other read errors
+    are collected and deduplicated like the folders.
 
     Args:
         roots (list[Path]): The watched folders.
         extensions (list[str]): The extensions of the library's files.
+        reported (set[str]): The keys reported on the previous pass.
 
     Returns:
-        list[Path]: The folders the walk could not list or enter.
+        set[str]: The keys reported on this pass.
     """
     folders: list[Path] = []
+    warnings: list[str] = []
     for root in roots:
-        _, unreadable = discover_movie_files(root, extensions)
+        _, unreadable = discover_movie_files(root, extensions, errors=warnings)
         folders.extend(unreadable)
-    return folders
+    return _publish_unreadable(folders, reported, warnings)
 
 
 def _identity(path: Path) -> str:
@@ -1254,6 +1272,12 @@ def watch(
         known = _known_identities_from_db(db_file)
     lock_file = WATCH_LOCK_FILE
     sleep_interval = poll_interval
+    # while held back (paused, outside the encode window, disk floor) the
+    # read-only status walk runs on the idle backoff (4 min by default), not
+    # on every poll or fs event: a paused watcher must not walk a NAS library
+    # per arriving file for days (issue #935 review)
+    held_back_interval = poll_interval * MAX_POLL_MULTIPLIER
+    held_back_since_walk = held_back_interval
 
     # misconfiguration guard: when the output lands inside the watched
     # inbox, the next pass sees it as a new movie and re-encodes - for
@@ -1326,6 +1350,28 @@ def watch(
 
         with staging as work_dir:
             target_dir = Path(work_dir)
+
+            def held_back(interval: float) -> bool:
+                """Keeps the status folder list current on a held-back pass.
+
+                Paused, outside the encode window or low on disk, the watcher
+                still refreshes `UNREADABLE_FOLDERS` read-only, on the idle
+                backoff interval rather than every poll, and sleeps without
+                the fs waiter so an arriving file does not trigger a library
+                walk. Returns True when the pass must end the loop (`once`).
+                """
+                nonlocal reported_unreadable, held_back_since_walk
+                if held_back_since_walk >= held_back_interval:
+                    reported_unreadable = _refresh_unreadable(
+                        roots, extensions, reported_unreadable
+                    )
+                    held_back_since_walk = 0.0
+                if once:
+                    return True
+                _wait_or_stop(interval, stop_event)
+                held_back_since_walk += interval
+                return False
+
             while True:
                 if stop_event is not None and stop_event.is_set():
                     log("Watch stopped (stop event set).")
@@ -1348,12 +1394,8 @@ def watch(
                     paused_reason = reason
                     SPACE_WAIT_FREE_BYTES = None
                     COPYING = {}
-                    reported_unreadable = _publish_unreadable(
-                        _walk_unreadable(roots, extensions), reported_unreadable
-                    )
-                    if once:
+                    if held_back(poll_interval):
                         return
-                    _wait_or_stop(poll_interval, stop_event, waiter=waiter)
                     continue
                 if paused_reason is not None:
                     log("Watcher resumed.")
@@ -1374,12 +1416,8 @@ def watch(
                         window_reason = "outside the encode window"
                     SPACE_WAIT_FREE_BYTES = None
                     COPYING = {}
-                    reported_unreadable = _publish_unreadable(
-                        _walk_unreadable(roots, extensions), reported_unreadable
-                    )
-                    if once:
+                    if held_back(poll_interval):
                         return
-                    _wait_or_stop(poll_interval, stop_event, waiter=waiter)
                     continue
                 if window_reason is not None:
                     log("Watcher inside the encode window: resuming.")
@@ -1399,20 +1437,25 @@ def watch(
                         "watcher retries when space frees up."
                     )
                     COPYING = {}
-                    reported_unreadable = _publish_unreadable(
-                        _walk_unreadable(roots, extensions), reported_unreadable
-                    )
-                    if once:
+                    if held_back(sleep_interval):
                         return
-                    _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
                 unreadable_now: list[Path] = []
+                other_errors_now: list[str] = []
                 candidates = [
                     (root, movie)
                     for root in roots
-                    for movie in find_new_movies(root, extensions, known, unreadable=unreadable_now)
+                    for movie in find_new_movies(
+                        root,
+                        extensions,
+                        known,
+                        unreadable=unreadable_now,
+                        errors=other_errors_now,
+                    )
                 ]
-                reported_unreadable = _publish_unreadable(unreadable_now, reported_unreadable)
+                reported_unreadable = _publish_unreadable(
+                    unreadable_now, reported_unreadable, other_errors_now
+                )
                 copying_now: dict[str, str] = {}
                 previous_copying = COPYING
                 for movie_root, movie in candidates:
@@ -1676,6 +1719,8 @@ def watch(
                 # list (COPYING is cleared while the watcher is held back)
                 COPYING = dict(copying_now)
                 sleep_interval = next_poll_interval(sleep_interval, poll_interval, bool(candidates))
+                # a new hold-back starts with a fresh status walk
+                held_back_since_walk = held_back_interval
                 if once:
                     return
                 _wait_or_stop(sleep_interval, stop_event, waiter=waiter)

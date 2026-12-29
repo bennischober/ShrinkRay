@@ -9,11 +9,10 @@ printing tables and writing output files belongs to the CLI layer.
 from __future__ import annotations
 
 import contextlib
-import fnmatch
 import glob
 import os
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
@@ -127,18 +126,26 @@ def get_category(filename: Path, root: Path) -> str:
     return parts[0]
 
 
-def _report_unreadable_folders(folders: list[Path], unreadable: list[Path] | None) -> None:
-    """Logs the folders a listing could not read and collects them for the caller.
+def _report_unreadable_folders(
+    folders: list[Path], unreadable: list[Path] | None, *, report: bool = True
+) -> None:
+    """Sorts, deduplicates and logs the folders a listing could not read.
+
+    The one place that settles a listing's unreadable folders (issue #935):
+    callers that print the folder themselves (`plan`) pass `report=False` and
+    get the unique folders collected in `unreadable` without a log line.
 
     Args:
         folders (list[Path]): The folders the walk or glob could not list.
         unreadable (list[Path] | None): Extended with the unique folders when given.
+        report (bool): Log each folder with `log_error`, default True.
     """
     unique = sorted(set(folders))
     if unreadable is not None:
         unreadable.extend(unique)
-    for folder in unique:
-        log_error(unreadable_folder_message(folder))
+    if report:
+        for folder in unique:
+            log_error(unreadable_folder_message(folder))
 
 
 def resolve_input_paths(
@@ -147,6 +154,7 @@ def resolve_input_paths(
     exclude: Path | None = None,
     *,
     unreadable: list[Path] | None = None,
+    report: bool = True,
 ) -> tuple[Path, list[Path], bool]:
     """Resolves a CLI path argument to a category root and its movie files.
 
@@ -163,8 +171,9 @@ def resolve_input_paths(
     the matching itself. A pattern that matches nothing is an error, not an empty
     run - silently doing nothing is the failure mode this refuses.
 
-    A folder the directory walk or the glob could not list is logged and, when
-    `unreadable` is given, collected there (issue #935).
+    A folder the directory walk or the glob could not list is logged (unless
+    `report` is false) and, when `unreadable` is given, collected there
+    (issue #935). `plan` passes `report=False` and prints the folders itself.
 
     Args:
         argument (str): The path, directory or glob pattern from the CLI.
@@ -172,6 +181,7 @@ def resolve_input_paths(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
         unreadable (list[Path] | None): Extended with the folders the walk or
             glob could not list or enter.
+        report (bool): Log each unreadable folder, default True.
 
     Returns:
         tuple[Path, list[Path], bool]: The category root, the resolved movie
@@ -200,12 +210,9 @@ def resolve_input_paths(
             # error is the honest one (issue #200: '[' is legal in a name)
             if not is_glob_argument(argument):
                 raise FileNotFoundError(f"'{argument}' does not exist")
-            folders: list[Path] = []
-            bracketed = [
-                file.resolve()
-                for file in _pattern_files(argument, extensions, exclude, unreadable=folders)
-            ]
-            _report_unreadable_folders(folders, unreadable)
+            folders = _unreadable_in_pattern(argument, extensions, exclude)
+            bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+            _report_unreadable_folders(folders, unreadable, report=report)
             if bracketed:
                 return (
                     literal_folder(argument).resolve(),
@@ -213,23 +220,16 @@ def resolve_input_paths(
                     False,
                 )
             raise FileNotFoundError(f"'{argument}' does not exist")
-        found_folders: list[Path] = []
-        movies = find_movies(
-            path,
-            extensions,
-            exclude=exclude,
-            unreadable=found_folders,
-            report=False,
+        return (
+            path.resolve(),
+            find_movies(path, extensions, exclude=exclude, unreadable=unreadable, report=report),
+            True,
         )
-        _report_unreadable_folders(found_folders, unreadable)
-        return path.resolve(), movies, True
 
     # a glob: expand it here, because a quoted pattern arrives unexpanded
-    folders = []
-    matches = [
-        file.resolve() for file in _pattern_files(argument, extensions, exclude, unreadable=folders)
-    ]
-    _report_unreadable_folders(folders, unreadable)
+    folders = _unreadable_in_pattern(argument, extensions, exclude)
+    matches = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+    _report_unreadable_folders(folders, unreadable, report=report)
     if not matches:
         suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
         raise FileNotFoundError(
@@ -357,145 +357,28 @@ def _is_dangling_link(path: Path) -> bool:
     return os.path.islink(path) and not os.path.exists(path)
 
 
-def _glob_join(folder: str, name: str) -> str:
-    """Joins a glob's folder and entry without a stray separator at the root."""
-    if not folder or not name:
-        return folder or name
-    return os.path.join(folder, name)
+def _unreadable_in_pattern(pattern: str, extensions: list[str], exclude: Path | None) -> list[Path]:
+    """The folders a glob's leading folder holds that the walk could not list.
 
+    `glob.glob` swallows the `PermissionError` of a folder it cannot list, so a
+    pattern through such a folder matched nothing and said nothing (issue #935).
+    The pattern's leading literal folder is walked with the scanner's walk,
+    which reports the folders it could not list or enter - the same scope the
+    recovery walk before an `encode` already covers (issue #839). It walks no
+    further than that literal folder, so a pattern whose last segment is
+    literal below a wildcard still names a blocked folder in between.
 
-def _glob_names(
-    folder: str,
-    dironly: bool,
-    unreadable: list[Path] | None,
-    exclude: Path | None,
-) -> list[str]:
-    """Lists one folder for the glob walk and records a refused one (issue #935).
+    Args:
+        pattern (str): The glob pattern from the CLI.
+        extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude (e.g. the output dir).
 
-    `glob.glob` swallows every OSError from a folder it cannot list, so a glob
-    argument hid a library folder the user may not read. This mirrors the
-    standard library's matching rules but keeps the refusal: a PermissionError
-    is collected in `unreadable`, unless the folder is inside `exclude`.
+    Returns:
+        list[Path]: The folders the literal folder's walk could not list or
+            enter; only folders, never the files inside one.
     """
-
-    def record() -> None:
-        if unreadable is not None:
-            here = Path(folder) if folder else Path(os.curdir)
-            if exclude is None or not _is_within(Path(os.path.realpath(here)), exclude):
-                unreadable.append(here)
-
-    names: list[str] = []
-    try:
-        with os.scandir(folder or os.curdir) as entries:
-            for entry in entries:
-                try:
-                    if dironly and not entry.is_dir():
-                        continue
-                except OSError:
-                    continue
-                names.append(entry.name)
-    except PermissionError:
-        record()
-        return []
-    except OSError:
-        return []
-    if not os.access(folder or os.curdir, os.X_OK):
-        # listable without the right to enter it: its files cannot be read
-        record()
-    return names
-
-
-def _glob1(
-    folder: str,
-    pattern: str,
-    dironly: bool,
-    unreadable: list[Path] | None,
-    exclude: Path | None,
-) -> list[str]:
-    """Matches one path segment with `fnmatch`, as `glob.glob` does."""
-    names = _glob_names(folder, dironly, unreadable, exclude)
-    if not pattern.startswith("."):
-        names = [name for name in names if not name.startswith(".")]
-    return fnmatch.filter(names, pattern)
-
-
-def _glob0(folder: str, basename: str) -> list[str]:
-    """Handles a literal last segment: only existence, never a listing."""
-    if basename:
-        if os.path.lexists(_glob_join(folder, basename)):
-            return [basename]
-    elif os.path.isdir(folder):
-        return [basename]
-    return []
-
-
-def _rlistdir(
-    folder: str,
-    dironly: bool,
-    unreadable: list[Path] | None,
-    exclude: Path | None,
-) -> Iterator[str]:
-    """Recursively yields the non-hidden entries of `folder` for `**`."""
-    for name in _glob_names(folder, dironly, unreadable, exclude):
-        if name.startswith("."):
-            continue
-        yield name
-        path = _glob_join(folder, name)
-        for deeper in _rlistdir(path, dironly, unreadable, exclude):
-            yield _glob_join(name, deeper)
-
-
-def _glob2(
-    folder: str,
-    dironly: bool,
-    unreadable: list[Path] | None,
-    exclude: Path | None,
-) -> Iterator[str]:
-    """Yields `**` matches in `folder`: the folder itself and every descendant."""
-    if not folder or os.path.isdir(folder):
-        yield ""
-    yield from _rlistdir(folder, dironly, unreadable, exclude)
-
-
-def _iglob_paths(
-    pathname: str,
-    recursive: bool,
-    dironly: bool,
-    unreadable: list[Path] | None,
-    exclude: Path | None,
-) -> Iterator[str]:
-    """The standard library's recursive glob walk with refusals recorded."""
-    dirname, basename = os.path.split(pathname)
-    if not glob.has_magic(pathname):
-        if basename:
-            if os.path.lexists(pathname):
-                yield pathname
-        elif os.path.isdir(dirname or pathname):
-            yield pathname
-        return
-    if not dirname:
-        if recursive and basename == "**":
-            yield from _glob2("", dironly, unreadable, exclude)
-        else:
-            yield from _glob1("", basename, dironly, unreadable, exclude)
-        return
-    if dirname != pathname and glob.has_magic(dirname):
-        dirs = list(_iglob_paths(dirname, recursive, True, unreadable, exclude))
-    else:
-        dirs = [dirname]
-
-    def in_dir(folder: str) -> Iterator[str]:
-        if glob.has_magic(basename):
-            if recursive and basename == "**":
-                yield from _glob2(folder, dironly, unreadable, exclude)
-            else:
-                yield from _glob1(folder, basename, dironly, unreadable, exclude)
-        else:
-            yield from _glob0(folder, basename)
-
-    for directory in dirs:
-        for name in in_dir(directory):
-            yield os.path.join(directory, name)
+    _, unreadable = discover_movie_files(literal_folder(pattern), extensions, exclude)
+    return unreadable
 
 
 def _pattern_files(
@@ -504,14 +387,13 @@ def _pattern_files(
     exclude: Path | None,
     suffix: str = "",
     wanted: Callable[[Path], bool] = Path.is_file,
-    *,
-    unreadable: list[Path] | None = None,
 ) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
     A pattern whose only wildcard is a bracket names its files explicitly, so
-    neither the extensions nor `exclude` apply to it (issue #200). A folder the
-    pattern could not list is collected in `unreadable` when given (issue #935).
+    neither the extensions nor `exclude` apply to it (issue #200). The matching
+    is `glob.glob`'s own; the folders a pattern could not list are collected
+    beside it by `_unreadable_in_pattern` (issue #935).
 
     Args:
         pattern (str): The glob pattern from the CLI.
@@ -520,21 +402,19 @@ def _pattern_files(
         suffix (str): Match the files that carry this suffix after the movie's
             name instead, and return the movie paths without it.
         wanted (Callable[[Path], bool]): Which of the matched paths count.
-        unreadable (list[Path] | None): Extended with the folders the glob
-            could not list or enter.
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
     """
-    excluded = exclude.resolve() if exclude is not None else None
     files = [
         Path(match.removesuffix(suffix))
-        for match in _iglob_paths(pattern + suffix, True, False, unreadable, excluded)
+        for match in glob.glob(pattern + suffix, recursive=True)
         if wanted(Path(match))
     ]
     if not any(char in pattern for char in "*?"):
         return files
     suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
+    excluded = exclude.resolve() if exclude is not None else None
     return [
         file
         for file in files
@@ -622,11 +502,18 @@ def unreadable_folder_message(folder: Path) -> str:
         str: The operator-facing message naming the folder.
     """
     name = db.escaped_text(str(folder))
-    return f"Cannot read the folder '{name}': what it holds is unknown => check its permissions."
+    return (
+        f"Cannot list the folder '{name}': what it holds is unknown => "
+        "check that it is there and that ShrinkRay may enter and read it."
+    )
 
 
 def discover_movie_files(
-    root: Path, extensions: list[str], exclude: Path | None = None
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None = None,
+    *,
+    errors: list[str] | None = None,
 ) -> tuple[list[Path], list[Path]]:
     """The movie files below a folder and the folders the walk could not list.
 
@@ -637,11 +524,21 @@ def discover_movie_files(
     staging directory and the swap's siblings are never library movies
     (issue #237), scoped to the walk root (issue #286).
 
+    A folder that is listable without the right to enter it is reported and not
+    descended into: nothing below it can be read. A folder that fails with a
+    non-permission read error is logged as a warning (or collected in `errors`
+    when given) and not reported as unreadable. The walk root itself being
+    missing or not a folder is unreadable too (a watched root that vanished);
+    a subfolder that vanished between listing and descending is skipped.
+
     Args:
         root (Path): Root directory to search in.
         extensions (list[str]): Extensions to search for, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude from the search (e.g. the
             output directory of an encode run).
+        errors (list[str] | None): When given, extended with the warning
+            messages for read errors that are not a permission refusal instead
+            of logging them.
 
     Returns:
         tuple[list[Path], list[Path]]: Paths below `root` as given (directory
@@ -668,19 +565,32 @@ def discover_movie_files(
         if isinstance(error, PermissionError):
             unreadable.append(path)
         elif isinstance(error, (FileNotFoundError, NotADirectoryError)):
-            # a folder that vanished between listing and descending, or a path
-            # that is not a folder: nothing was left unread (issue #935 review)
-            return
+            if path == root:
+                # the walk root itself is gone or not a folder: it cannot be
+                # listed, so the library was not looked through
+                unreadable.append(path)
+            # else: a folder that vanished between listing and descending left
+            # nothing unread behind (issue #935 review)
         else:
             # another read error is still reported, with its own reason rather
             # than as a permission problem
-            log_warning(
+            message = (
                 f"Cannot list the folder '{db.escaped_text(str(path))}': "
                 f"{db.escaped_text(error.strerror or str(error))}"
             )
+            if errors is not None:
+                errors.append(message)
+            else:
+                log_warning(message)
 
     for folder, subfolders, names in os.walk(root, onerror=refused):
         here = Path(folder)
+        if not os.access(here, os.X_OK) and here.is_dir():
+            # listable without the right to enter it: its files cannot be read,
+            # and nothing below it can be listed or entered either
+            unreadable.append(here)
+            subfolders[:] = []
+            continue
         # a dot-DIRECTORY inside the scan root is not library content (issue
         # #439): backups, media-server previews, a .git checkout - the same
         # convention every organizing tool uses. A path-SEGMENT rule, not a
@@ -698,9 +608,6 @@ def discover_movie_files(
                     pass
             kept.append(name)
         subfolders[:] = kept
-        if not os.access(here, os.X_OK) and here.is_dir():
-            # listable without the right to enter it: its files cannot be read
-            unreadable.append(here)
         for name in sorted(names):
             checked = name.lower() if windows else name
             if not any(checked.endswith(suffix) for suffix in search):
@@ -730,7 +637,8 @@ def find_movies(
 
     A folder that cannot be listed is reported with `log_error` unless the
     caller reports it itself (`report=False`), and collected in `unreadable`
-    when given (issue #935).
+    when given (issue #935). Another read error is logged as a warning only
+    when `report` is true.
 
     Args:
         root (Path): Root directory to search in.
@@ -739,7 +647,7 @@ def find_movies(
             output directory of an encode run).
         unreadable (list[Path] | None): Extended with the folders the walk
             could not list or enter.
-        report (bool): Log each unreadable folder, default True.
+        report (bool): Log each unreadable folder and other read error, default True.
 
     Returns:
         list[Path]: List of movie files.
@@ -749,12 +657,12 @@ def find_movies(
     # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
     # hash order on ext4) => sort for deterministic output on every platform
     folders: list[Path] = []
-    found = _walk_movies(root, extensions, exclude, unreadable=folders)
-    if unreadable is not None:
-        unreadable.extend(folders)
+    other_errors: list[str] = []
+    found = _walk_movies(root, extensions, exclude, unreadable=folders, errors=other_errors)
+    _report_unreadable_folders(folders, unreadable, report=report)
     if report:
-        for folder in sorted(set(folders)):
-            log_error(unreadable_folder_message(folder))
+        for message in sorted(set(other_errors)):
+            log_warning(message)
     return sorted(dict.fromkeys(movie.resolve() for movie in found))
 
 
@@ -764,6 +672,7 @@ def _walk_movies(
     exclude: Path | None,
     *,
     unreadable: list[Path] | None = None,
+    errors: list[str] | None = None,
 ) -> list[Path]:
     """The movie files below a folder, as the library shows them.
 
@@ -773,12 +682,14 @@ def _walk_movies(
         exclude (Path | None): Directory to exclude from the search.
         unreadable (list[Path] | None): Extended with the folders the walk
             could not list or enter.
+        errors (list[str] | None): When given, extended with the warning
+            messages for read errors that are not a permission refusal.
 
     Returns:
         list[Path]: Paths below `root` as given; directory links in them are
             not followed.
     """
-    movies, folders = discover_movie_files(root, extensions, exclude)
+    movies, folders = discover_movie_files(root, extensions, exclude, errors=errors)
     if unreadable is not None:
         unreadable.extend(folders)
     return movies
@@ -1085,7 +996,8 @@ def scan_movies(
         if files is not None
         else find_movies(root, config.extensions, exclude=exclude, unreadable=unreadable)
     )
-    unreadable_errors = [unreadable_folder_message(folder) for folder in sorted(set(unreadable))]
+    # find_movies already settled the list (sorted, one entry per folder)
+    unreadable_errors = [unreadable_folder_message(folder) for folder in unreadable]
     # the implicit walk's reconcile carries the dot-directories the
     # discovery skipped (issue #439): the walk did not look there, so the
     # reconcile has no opinion about those rows either way - their

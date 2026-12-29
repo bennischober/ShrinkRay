@@ -311,9 +311,11 @@ A stateless run (no `--db`) records nothing and decides every file afresh; with 
 directory it skips the files whose output is already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
-when at least one file failed or the run was cancelled or aborted. A run that
-completes ends with one summary line (encoded, skipped, failed and the byte
-totals); a `--dry-run`, a cancelled or an aborted run prints none. A failed file
+when at least one file failed, a folder the listing could not read was found,
+or the run was cancelled or aborted. A run that completes ends with one summary
+line (encoded, skipped, failed, the folders the listing could not read and the
+byte totals); a `--dry-run`, a cancelled or an aborted run prints none (a dry
+run reports an unreadable folder but exits 0). A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
@@ -330,8 +332,9 @@ folder another encoder is working in is named and left alone, a source with only
 staging copy left is named and never discarded, and `--dry-run` reports what a real run
 would resolve without taking a lock or touching a file. A folder left alone or a recovery
 that failed does not change the exit code, which is about the files the run itself
-encoded (a glob left with no file to match still exits 1): the error is printed, and the
-summary line counts and names every source whose path is still empty.
+encoded and the folders the listing could not read (a glob left with no file to match
+still exits 1): the error is printed, and the summary line counts and names every source
+whose path is still empty.
 
 ### `plan` — look before you leap
 

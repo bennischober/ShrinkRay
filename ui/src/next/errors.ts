@@ -281,10 +281,13 @@ function unreadableEntry(folder: string): ErrorEntry {
     name: folder,
     answers: answers(
       // prose, not a copied shell argument: quoted() returns null for the
-      // server's escaped \udcXX bytes and shell-escapes an apostrophe
-      `ShrinkRay cannot list the folder '${folder}'.`,
+      // server's escaped \udcXX bytes and shell-escapes an apostrophe; and a
+      // path with its own apostrophe would end the prose quoting early
+      folder.includes("'")
+        ? `ShrinkRay cannot list the folder ${folder}.`
+        : `ShrinkRay cannot list the folder '${folder}'.`,
       'What it holds is not in the list.',
-      'Check that ShrinkRay may read the folder on the server.',
+      'Check that the folder is there and that ShrinkRay may read it on the server.',
     ),
     extras: [],
     path: null,

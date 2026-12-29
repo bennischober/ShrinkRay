@@ -138,7 +138,7 @@ describe('errors', () => {
     })
     expect(result.count).toBe(1)
     expect(said(result.entries[0])).toBe(
-      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
     )
     expect(result.entries[0]).toMatchObject({ path: null, details: null })
   })
@@ -157,10 +157,10 @@ describe('errors', () => {
     })
     expect(result.count).toBe(2)
     expect(said(result.entries.find((entry) => entry.name === "/media/Bob's Movies")!)).toBe(
-      "Folder cannot be read: /media/Bob's Movies | ShrinkRay cannot list the folder '/media/Bob's Movies'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+      "Folder cannot be read: /media/Bob's Movies | ShrinkRay cannot list the folder /media/Bob's Movies. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
     )
     expect(said(result.entries.find((entry) => entry.name === '/media/Bad\\udcff')!)).toBe(
-      "Folder cannot be read: /media/Bad\\udcff | ShrinkRay cannot list the folder '/media/Bad\\udcff'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+      "Folder cannot be read: /media/Bad\\udcff | ShrinkRay cannot list the folder '/media/Bad\\udcff'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
     )
   })
 })
