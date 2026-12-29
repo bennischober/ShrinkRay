@@ -34,6 +34,7 @@ from shrinkray.replace import (
     STAGING_SUFFIX,
     is_staging_path,
     swap_behind_link,
+    unchecked_link_reason,
 )
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
@@ -237,7 +238,7 @@ def literal_folder(pattern: str) -> Path:
 
 def interrupted_sources(
     argument: str, extensions: list[str], exclude: Path | None = None
-) -> list[Path]:
+) -> tuple[list[Path], set[str]]:
     """The movie files a folder or glob reaches whose swap left a staging copy.
 
     A swap a crash interrupted leaves the source's path empty, so a glob
@@ -247,8 +248,9 @@ def interrupted_sources(
 
     A file the library holds as a link is swapped where the link leads: the
     staging copy is there, and the link in the library dangles. Those are
-    found by their link, for both shapes. A folder's other sources are not
-    listed: the recovery walk finds them itself.
+    found by their link, for both shapes, and a link that cannot be inspected
+    (no permission, a loop) is warned about once. A folder's other sources are
+    not listed: the recovery walk finds them itself.
 
     Args:
         argument (str): The existing folder or the glob pattern from the CLI.
@@ -256,9 +258,13 @@ def interrupted_sources(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
 
     Returns:
-        list[Path]: The sources (present or not), in their resolved folders.
+        tuple[list[Path], set[str]]: The sources (present or not), in their
+            resolved folders, and the real paths of the links whose swap could
+            not be checked (already warned about), so the recovery walk does
+            not report the same link a second time.
     """
     sources: set[Path] = set()
+    unchecked: set[str] = set()
     if is_glob_argument(argument):
         links = _pattern_files(argument, extensions, exclude, wanted=_is_dangling_link)
         # a closing `**` matches files at any depth; with a suffix appended it
@@ -278,28 +284,18 @@ def interrupted_sources(
     else:
         found = _walk_movies(Path(argument), extensions, exclude)
         links = [path for path in found if _is_dangling_link(path)]
-    sources.update(target for link in links if (target := _swap_behind_link(link)) is not None)
-    return sorted(sources)
-
-
-def _swap_behind_link(link: Path) -> Path | None:
-    """Finds the interrupted swap a dangling link leads to.
-
-    A link that cannot be followed (no permission, a loop) says nothing about
-    a swap: it is named in a warning, and the other files go on.
-
-    Args:
-        link (Path): A link that leads to no file (`_is_dangling_link`).
-
-    Returns:
-        Path | None: The source with an empty path, or None when no
-            interrupted swap is known there.
-    """
-    try:
-        return swap_behind_link(link)
-    except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
-        log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
-        return None
+    for link in links:
+        try:
+            target = swap_behind_link(link)
+        except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
+            # a link that cannot be followed says nothing about a swap: it is
+            # named once in a warning, and the other files go on
+            log_warning(f"'{link}' {unchecked_link_reason(error)}")
+            unchecked.add(os.path.realpath(link))
+            continue
+        if target is not None:
+            sources.add(target)
+    return sorted(sources), unchecked
 
 
 def _is_dangling_link(path: Path) -> bool:

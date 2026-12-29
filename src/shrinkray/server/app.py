@@ -2325,38 +2325,37 @@ def _recover_swaps_under(directories: list[Path]) -> list[_HeldFolder]:
     return held
 
 
-def _retry_held_folders(folders: Sequence[Path | _HeldFolder]) -> list[Path]:
+def _retry_held_folders(folders: Sequence[_HeldFolder]) -> list[_HeldFolder]:
     """Retries each folder a live lock held at the first walk, itself only.
 
     Not the subtree below it (issue #774 round 12): the first walk already
     recovered or reported every subfolder, and the worker runs by now and
     may hold one - the retry neither repeats the walk's lines nor claims a
     folder it has no business in. A folder the first walk listed for a file
-    link outside the walked tree only is retried for that linked source only
-    (issue #896).
+    link outside the walked tree only is retried for that linked source only,
+    and keeps that restriction if it is still held for a later retry (issue
+    #896).
 
     Args:
-        folders (Sequence[Path | _HeldFolder]): The held folders.
+        folders (Sequence[_HeldFolder]): The held folders and, for a
+            linked-only folder, the staging names the retry is limited to.
 
     Returns:
-        list[Path]: The folders still held by a live encoder.
+        list[_HeldFolder]: The folders still held by a live encoder, with
+        their staged-name restriction preserved.
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_claimed_folder
 
     held: list[_HeldFolder] = []
     for item in folders:
-        if isinstance(item, _HeldFolder):
-            folder, staged_names = item.folder, item.staged_names
-        else:
-            folder, staged_names = item, None
         report = recover_claimed_folder(
-            folder,
+            item.folder,
             claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery"),
-            staged_names=staged_names,
+            staged_names=item.staged_names,
         )
         _log_recovery(report, held)
-    return [item.folder for item in held]
+    return held
 
 
 def _log_recovery(report: RecoveryReport, held: list[_HeldFolder]) -> None:
@@ -2538,14 +2537,15 @@ def _recover_interrupted_swaps(
     )
     if stop.wait(stale_window_seconds()):
         return
-    still_held: list[Path] = []
+    still_held: list[_HeldFolder] = []
     try:
         still_held = _retry_held_folders(held)
     except Exception as e:
         # broad on purpose, as for the backlog above: the thread's exception
         # would reach stderr only, and the still-held folders are named below
         log_error(f"swap recovery: the retry crashed: {e}")
-    for folder in still_held:
+    for item in still_held:
+        folder = item.folder
         log_warning(
             f"swap recovery: '{folder}' is still held by a live encoder after the "
             "retry; that holder recovers it on taking the slot - if a source there "

@@ -458,7 +458,9 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # resolved: allow_roots and the walk report canonical paths (a
+        # symlinked TMPDIR - macOS - would not match the unresolved root)
+        self.root = Path(self.tmp.name).resolve()
         self.previous_roots = app_module.allowed_roots()
         app_module.allow_roots([self.root])
         # no app: another test can have left one with a closed database
@@ -569,6 +571,41 @@ class TestBootRecoveryWalksTheTree(unittest.TestCase):
         self.assertFalse(replace.staging_path_for(source).exists())
         self.assertTrue(replace.swap_interrupted(other))
         stop.wait.assert_called_once()
+
+    def test_a_still_held_linked_target_keeps_its_restriction_across_retries(self) -> None:
+        """Issue #896: a linked-only target folder still held at the retry
+        keeps its staged-name restriction, so a later retry cannot recover an
+        unrelated swap beside the linked source."""
+        library = self.root / "library"
+        library.mkdir()
+        store = library / ".hidden" / "store"
+        source = self._interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        try:
+            (library / "shown.mkv").symlink_to(source)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        held = lock_mod.acquire_encode_slot(store, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        app_module.allow_roots([library])
+        with mock.patch.object(app_module, "log"):
+            first = app_module._recover_swaps_under([library])
+        self.assertEqual(
+            first,
+            [app_module._HeldFolder(store, (replace.staging_path_for(source).name,))],
+        )
+        with mock.patch.object(app_module, "log"):
+            still = app_module._retry_held_folders(first)
+        self.assertEqual(still, first)
+        lock_mod.release_encode_slot(held)
+        with mock.patch.object(app_module, "log"):
+            after = app_module._retry_held_folders(still)
+        self.assertEqual(after, [])
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
+        self.assertTrue(replace.swap_interrupted(other))
 
     def test_an_uninspectable_link_is_logged_as_an_error_at_boot(self) -> None:
         """Issue #896: a link whose target cannot be inspected is reported at

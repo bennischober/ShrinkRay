@@ -60,6 +60,7 @@ from shrinkray.replace import (
     staging_only_reason,
     swap_interrupted,
     swap_source_for,
+    unchecked_link_reason,
 )
 
 # how often the holder proves it is still alive (a touch of the lock file)
@@ -691,7 +692,7 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
     except (OSError, RuntimeError) as link_error:
         # a loop or an unreadable link says nothing about a swap; the caller
         # reports the path as it found it
-        log_warning(f"'{source}' was not checked for an interrupted swap: {link_error}")
+        log_warning(f"'{source}' {unchecked_link_reason(link_error)}")
         return None
     if staging_only(target):
         # recovery never decides this state (the staging copy may be the

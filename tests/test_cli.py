@@ -1658,6 +1658,8 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
     def test_a_looping_link_warns_once_in_a_folder_or_glob_encode(self) -> None:
         """Issue #896: the scan lookup and the recovery walk do not report
         the same uninspectable link twice."""
+        from loguru import logger
+
         library = self.root / "library"
         library.mkdir()
         movie = library / "ok.mkv"
@@ -1668,20 +1670,92 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         except OSError as error:  # Windows without the symlink privilege
             self.skipTest(f"no symlinks here: {error}")
         for argument in (str(library), str(library / "*.mkv")):
-            with (
-                self.subTest(argument=argument),
-                patch("shrinkray.engine.scan.log_warning") as warning,
-            ):
-                self.messages.clear()
-                result, scanned = self._run("encode", "--dry-run", argument)
+            with self.subTest(argument=argument):
+                captured: list[str] = []
+                sink_id = logger.add(
+                    lambda message, target=captured: target.append(str(message)), level="INFO"
+                )
+                try:
+                    self.messages.clear()
+                    result, scanned = self._run("encode", "--dry-run", argument)
+                finally:
+                    logger.remove(sink_id)
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertIn(movie.resolve(), scanned[0])
-                warning.assert_called_once()
-                self.assertIn(str(loop), warning.call_args.args[0])
-                self.assertEqual(
-                    [m for m in self.messages if "was not checked for an interrupted swap" in m],
-                    [],
+                # every seam: the scan's warning and any recovery report line
+                unchecked = [
+                    line
+                    for line in captured + self.messages
+                    if "was not checked for an interrupted swap" in line
+                ]
+                self.assertEqual(len(unchecked), 1, unchecked + captured + self.messages)
+                self.assertIn(str(loop), unchecked[0])
+
+    def test_a_link_the_scan_does_not_match_is_still_reported_by_folder_encode(self) -> None:
+        """Issue #896: the recovery walk checks every file link, so a
+        non-movie loop the scan does not match is still reported."""
+        library = self.root / "library"
+        library.mkdir()
+        (library / "ok.mkv").write_bytes(b"x")
+        loop = library / "notes.txt"
+        try:
+            loop.symlink_to(loop)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        result, _scanned = self._run("encode", "--dry-run", str(library))
+        self.assertEqual(result.exit_code, 0, result.output)
+        unchecked = [m for m in self.messages if "was not checked for an interrupted swap" in m]
+        self.assertEqual(len(unchecked), 1, self.messages)
+        self.assertIn(str(loop), unchecked[0])
+
+    def test_a_link_below_a_non_recursive_glob_is_still_reported(self) -> None:
+        """Issue #896: the walk recurses below a glob's literal folder, so a
+        loop the non-recursive glob does not match is still reported."""
+        library = self.root / "library"
+        (library / "sub").mkdir(parents=True)
+        (library / "ok.mkv").write_bytes(b"x")
+        loop = library / "sub" / "loop.mkv"
+        try:
+            loop.symlink_to(loop)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        result, _scanned = self._run("encode", "--dry-run", str(library / "*.mkv"))
+        self.assertEqual(result.exit_code, 0, result.output)
+        unchecked = [m for m in self.messages if "was not checked for an interrupted swap" in m]
+        self.assertEqual(len(unchecked), 1, self.messages)
+        self.assertIn(str(loop), unchecked[0])
+
+    def test_encode_naming_a_loop_warns_once_and_exits_1(self) -> None:
+        """Issue #896: a named loop link is resolved for the dry run and the
+        real run through one layer, so it warns once, not twice."""
+        from loguru import logger
+
+        library = self.root / "library"
+        library.mkdir()
+        loop = library / "loop.mkv"
+        try:
+            loop.symlink_to(loop)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        for argv in (("encode", "--dry-run"), ("encode",)):
+            with self.subTest(argv=argv):
+                captured: list[str] = []
+                sink_id = logger.add(
+                    lambda message, target=captured: target.append(str(message)), level="INFO"
                 )
+                try:
+                    self.messages.clear()
+                    result, _scanned = self._run(*argv, str(loop))
+                finally:
+                    logger.remove(sink_id)
+                self.assertEqual(result.exit_code, 1, result.output)
+                unchecked = [
+                    line
+                    for line in captured + self.messages
+                    if "was not checked for an interrupted swap" in line
+                ]
+                self.assertEqual(len(unchecked), 1, unchecked + captured + self.messages)
+                self.assertIn(str(loop), unchecked[0])
 
     def test_a_staging_only_source_is_reported_as_left_alone(self) -> None:
         from shrinkray import replace

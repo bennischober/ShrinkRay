@@ -30,7 +30,8 @@ import errno
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterator, Sequence
+import unicodedata
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -163,6 +164,11 @@ def swap_source_for(path: Path) -> Path:
     """
     if not path.is_symlink():
         return path
+    # stat first, as in `swap_behind_link`: from Python 3.13 `resolve()`
+    # returns the loop's own path instead of raising, so the link loop must be
+    # caught here to be reported as uninspectable rather than as missing
+    with contextlib.suppress(FileNotFoundError):
+        path.stat()
     return path.resolve()
 
 
@@ -438,7 +444,38 @@ def swap_behind_link(link: Path) -> Path | None:
     with contextlib.suppress(FileNotFoundError):
         link.stat()
     target = link.resolve()
-    return target if staging_path_for(target).exists() else None
+    # `_is_present`, not `Path.exists`: the staging name can exceed NAME_MAX
+    # when the target's name is near the limit, and up to Python 3.13
+    # `Path.exists` raises ENAMETOOLONG there
+    return target if _is_present(staging_path_for(target)) else None
+
+
+def unchecked_link_reason(error: OSError | RuntimeError) -> str:
+    """Words why a symbolic link could not be checked for an interrupted swap.
+
+    The caller names the link path; the reason does not repeat it and says
+    what the operator can do about it.
+
+    Args:
+        error (OSError | RuntimeError): What inspecting the link raised.
+
+    Returns:
+        str: The reason after the link path, ending with the manual step.
+    """
+    if isinstance(error, RuntimeError) or (
+        isinstance(error, OSError) and error.errno == errno.ELOOP
+    ):
+        why = "the link leads to itself"
+    elif isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM):
+        why = "permission denied reaching its target"
+    elif isinstance(error, OSError):
+        why = error.strerror or "the link could not be inspected"
+    else:
+        why = "the link could not be inspected"
+    return (
+        f"was not checked for an interrupted swap: {why}; "
+        "fix or remove the link and run recovery again"
+    )
 
 
 def recover(source: Path) -> str:
@@ -731,6 +768,36 @@ def _can_walk(directory: Path, report: RecoveryReport) -> bool:
         return False
 
 
+def _filesystem_folds_case(folder: Path) -> bool:
+    """Tells whether the filesystem holding a folder ignores letter case.
+
+    Windows compares names case-insensitively (`os.path.normcase` lower-cases
+    there). On macOS volumes are case- and normalisation-insensitive by
+    default while `os.path.normcase` is the identity, so an existing folder is
+    probed: its name with the case swapped resolves to the same folder on a
+    case-insensitive volume and to nothing (or a different file) elsewhere.
+
+    Args:
+        folder (Path): An existing folder, or a path within one.
+
+    Returns:
+        bool: True when names differing only in case name the same folder.
+    """
+    if os.path.normcase("A") == "a":
+        return True
+    for candidate in (folder, *folder.parents):
+        toggled = candidate.name.swapcase()
+        if not toggled or toggled == candidate.name:
+            continue
+        try:
+            return os.path.samefile(candidate, candidate.with_name(toggled))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return False
+
+
 def _folder_key(folder: Path) -> str:
     """A folder's canonical identity for comparing walk paths with link targets.
 
@@ -738,9 +805,13 @@ def _folder_key(folder: Path) -> str:
         folder (Path): The folder path.
 
     Returns:
-        str: The real path, case-normalised on Windows.
+        str: The real path, case- and Unicode-normalisation-folded when the
+        filesystem compares names that way (Windows; default macOS volumes).
     """
-    return os.path.normcase(os.path.realpath(folder))
+    real = os.path.realpath(folder)
+    if _filesystem_folds_case(folder):
+        return unicodedata.normalize("NFD", real).casefold()
+    return os.path.normcase(real)
 
 
 def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
@@ -761,78 +832,32 @@ def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
     return False
 
 
-def _walk_staged(
-    directory: Path, report: RecoveryReport
-) -> Iterator[tuple[Path, list[str], list[Path]]]:
-    """Yields each folder of a walk that holds staging files or a linked swap.
+def _match_staged_names(wanted: set[str], present: Sequence[str], folder: Path) -> set[str]:
+    """Matches the linked sources' staging names to the names on disk.
 
-    The scan's dot-directory rule applies below the walk root (issue #439):
-    a dot-directory (a snapshot, a backup, ShrinkRay's own `.shrinkray-*`
-    working directory) is never entered. A folder that cannot be listed is
-    recorded in `report.unreadable` and the walk goes on. A symbolic link to a
-    file whose target holds a swap state - an interrupted swap, a staging-only
-    state, or an orphaned staging copy beside a present source - is listed too
-    (issue #896). A link whose target cannot be inspected is recorded in
-    `report.unchecked`.
-
-    Scans each folder once with `os.scandir`, reading the link kind from the
-    directory entry rather than calling `os.path.islink` on every file name.
+    A link's stored target spelling can differ in case (or Unicode
+    normalisation) from the name the swap siblings were created under on a
+    case-insensitive filesystem (Windows; default macOS volumes), so exact
+    names are matched first and the present names are then compared under the
+    folder's own name folding.
 
     Args:
-        directory (Path): The directory to walk.
-        report (RecoveryReport): Where unreadable folders and unchecked links
-            are recorded.
+        wanted (set[str]): Staging names built from the links' targets.
+        present (Sequence[str]): The staging names actually in the folder.
+        folder (Path): The folder holding them.
 
-    Yields:
-        tuple[Path, list[str], list[Path]]: The folder, its sorted staging
-            file names, and the targets of its file links that hold a swap.
+    Returns:
+        set[str]: The present names that correspond to a wanted name.
     """
-    stack = [directory]
-    while stack:
-        folder_path = stack.pop()
-        try:
-            with os.scandir(folder_path) as scanner:
-                entries = list(scanner)
-        except OSError as error:
-            report.unreadable[str(error.filename or folder_path)] = f"could not be read: {error}"
-            continue
-        subfolders: list[str] = []
-        staged_names: list[str] = []
-        linked: set[Path] = set()
-        for entry in entries:
-            try:
-                is_link = entry.is_symlink()
-            except OSError:
-                continue
-            try:
-                is_dir = entry.is_dir()
-            except OSError:
-                # a link loop cannot be inspected by following it
-                is_dir = False
-            if is_dir:
-                # a directory link is not descended into and is not a file link
-                if not is_link and not entry.name.startswith("."):
-                    subfolders.append(entry.name)
-                continue
-            if entry.name.endswith(STAGING_SUFFIX):
-                staged_names.append(entry.name)
-                continue
-            if not is_link:
-                continue
-            candidate = folder_path / entry.name
-            try:
-                target = swap_behind_link(candidate)
-            except (OSError, RuntimeError) as error:
-                report.unchecked[str(candidate)] = (
-                    f"was not checked for an interrupted swap: {error}"
-                )
-                continue
-            if target is not None:
-                linked.add(target)
-        for name in sorted(subfolders, reverse=True):
-            stack.append(folder_path / name)
-        if staged_names or linked:
-            yield folder_path, sorted(staged_names), sorted(linked)
+    found = wanted & set(present)
+    missing = wanted - found
+    if not missing or not _filesystem_folds_case(folder):
+        return found
+    folded = {unicodedata.normalize("NFD", name).casefold(): name for name in missing}
+    for name in present:
+        if unicodedata.normalize("NFD", name).casefold() in folded:
+            found.add(name)
+    return found
 
 
 def _walk_recovery(
@@ -842,12 +867,25 @@ def _walk_recovery(
 ) -> list[tuple[Path, list[str], bool]]:
     """Lists the folder recoveries a walk of one directory calls for.
 
+    The walk lists each folder once with `os.scandir`, reading the link kind
+    from the directory entry. The scan's dot-directory rule applies below the
+    walk root (issue #439): a dot-directory (a snapshot, a backup, ShrinkRay's
+    own `.shrinkray-*` working directory) is never entered. A folder that
+    cannot be listed is recorded in `report.unreadable` and the walk goes on.
+    A `.shrinkray-staging` name is classified by its name before any link
+    check, so a folder that can be listed but not searched still yields its
+    staging files when an entry cannot be stat'ed (the #839 case); any other
+    entry whose kind or link target cannot be inspected is recorded in
+    `report.unchecked` rather than treated as absent.
+
     A folder that holds staging files is recovered with all of them. A file
-    link in a walked folder can lead to a swap outside what the walk covers
-    (another tree, a dot-directory): its target folder is listed for that
-    source only, unless the walk covers the folder already (issue #896).
-    When `allowed_roots` is given, a target folder outside all of them is not
-    listed for recovery; its source is recorded in `report.outside`.
+    link in a walked folder can lead to a swap state - an interrupted swap, a
+    staging-only state, or an orphaned staging copy beside a present source
+    (issue #896) - outside what the walk covers (another tree, a
+    dot-directory): its target folder is listed for that source only, unless
+    the walk covers the folder already. When `allowed_roots` is given, a
+    target folder outside all of them is not listed for recovery; its source
+    is recorded in `report.outside`.
 
     Args:
         directory (Path): The directory to walk.
@@ -861,13 +899,69 @@ def _walk_recovery(
             staging file names, and whether it is limited to the linked
             source (`True` only for a target folder the walk does not cover).
     """
-    entries = list(_walk_staged(directory, report))
+    staged_in: dict[Path, list[str]] = {}
+    linked_in: list[set[Path]] = []
+    stack = [directory]
+    while stack:
+        folder_path = stack.pop()
+        try:
+            with os.scandir(folder_path) as scanner:
+                entries = list(scanner)
+        except OSError as error:
+            report.unreadable[str(error.filename or folder_path)] = f"could not be read: {error}"
+            continue
+        subfolders: list[str] = []
+        staged_names: list[str] = []
+        linked: set[Path] = set()
+        for entry in entries:
+            candidate = folder_path / entry.name
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                # a folder with the search permission missing, or a link
+                # loop: the old `os.walk` treated such an entry as a file
+                is_dir = False
+            if is_dir:
+                try:
+                    is_link = entry.is_symlink()
+                except OSError:
+                    # cannot tell a directory link from a directory
+                    is_link = True
+                # a directory link is not descended into
+                if not is_link and not entry.name.startswith("."):
+                    subfolders.append(entry.name)
+                continue
+            if entry.name.endswith(STAGING_SUFFIX):
+                staged_names.append(entry.name)
+                continue
+            try:
+                is_link = entry.is_symlink()
+            except OSError as error:
+                # the entry might be a file link to a swap: never read the
+                # folder as clean
+                report.unchecked[str(candidate)] = unchecked_link_reason(error)
+                continue
+            if not is_link:
+                continue
+            try:
+                target = swap_behind_link(candidate)
+            except (OSError, RuntimeError) as error:
+                report.unchecked[str(candidate)] = unchecked_link_reason(error)
+                continue
+            if target is not None:
+                linked.add(target)
+        for name in sorted(subfolders, reverse=True):
+            stack.append(folder_path / name)
+        if staged_names:
+            staged_in[folder_path] = sorted(staged_names)
+        if linked:
+            linked_in.append(linked)
     jobs: list[tuple[Path, list[str], bool]] = [
-        (folder, staged_names, False) for folder, staged_names, _ in entries if staged_names
+        (folder, staged_names, False) for folder, staged_names in staged_in.items()
     ]
     covered = {_folder_key(folder) for folder, _, _ in jobs}
     extra: dict[Path, set[str]] = {}
-    for _, _, linked in entries:
+    for linked in linked_in:
         for source in linked:
             folder = source.parent
             if _folder_key(folder) in covered:
@@ -882,9 +976,9 @@ def _walk_recovery(
         except OSError as error:
             report.unreadable[str(folder)] = f"could not be read: {error}"
             continue
-        names &= set(present)
-        if names:
-            jobs.append((folder, sorted(names), True))
+        matched = _match_staged_names(names, present, folder)
+        if matched:
+            jobs.append((folder, sorted(matched), True))
     return jobs
 
 
@@ -917,8 +1011,8 @@ def preview_recovery(
     report = RecoveryReport()
     if not _can_walk(directory, report):
         return report
-    for folder, staged_names, linked_only in _walk_recovery(directory, report):
-        _preview_staged(folder, staged_names, folder_held, report, linked_only=linked_only)
+    for folder, staged_names, _ in _walk_recovery(directory, report):
+        _preview_staged(folder, staged_names, folder_held, report)
     return report
 
 
@@ -951,8 +1045,6 @@ def _preview_staged(
     staged_names: list[str],
     folder_held: Callable[[Path], str | None] | None,
     report: RecoveryReport,
-    *,
-    linked_only: bool = False,
 ) -> None:
     """Classifies one folder's staged sources from the disk alone.
 
@@ -962,8 +1054,6 @@ def _preview_staged(
         folder_held (Callable[[Path], str | None] | None): As in
             `preview_recovery`.
         report (RecoveryReport): Collects the outcomes.
-        linked_only (bool): Whether the folder was listed for a linked source
-            outside the walk only.
     """
     sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
     presence = _presence(sources)
@@ -975,8 +1065,6 @@ def _preview_staged(
     reason = folder_held(folder) if folder_held is not None else None
     if reason is not None:
         report.held[str(folder)] = reason
-        if linked_only:
-            report.held_staged[str(folder)] = list(staged_names)
         return
     for source, present in presence.items():
         if isinstance(present, OSError):
@@ -1029,7 +1117,9 @@ def recover_claimed_folder(
         present if staged_names is None else [name for name in present if name in set(staged_names)]
     )
     if names:
-        _recover_under_claim(folder, names, claim_folder, report)
+        _recover_under_claim(
+            folder, names, claim_folder, report, linked_only=staged_names is not None
+        )
     return report
 
 

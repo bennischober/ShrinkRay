@@ -327,7 +327,11 @@ restored and takes part in the run. For a glob the recovery covers everything be
 folder in front of the first wildcard, not only what the pattern matches. A movie held as
 a symbolic link — named directly as `encode <link>`, or in a folder or a glob — is
 recovered at the file the link leads to, under that target folder's encode lock;
-`--dry-run` names its swap without touching anything. A folder another encoder is working
+`--dry-run` names its swap without touching anything. When the link leads outside the
+folder or glob being recovered, only the linked source is restored, not another
+interrupted swap beside it — `shrinkray retained recover --dir <target folder>` recovers
+the rest. A link that cannot be inspected is reported as an error line and the run goes
+on with the other files. A folder another encoder is working
 in is named and left alone, a source with only its staging copy left is named and never
 discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
 touching a file. A folder left alone or a recovery that failed does not change the exit
@@ -435,8 +439,10 @@ that are still on disk; it says separately how many recorded swaps have no origi
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
 swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
-file the link leads to, under that target folder's encode lock, and a link that cannot be
-inspected is reported (the command exits 1); a folder another encoder is working in is
+file the link leads to, under that target folder's encode lock (when the target folder
+lies outside the walked folder, only the linked source is recovered there, not another
+swap beside it), and a link that cannot be inspected is reported (the command exits 1); a
+folder another encoder is working in is
 left alone and named, and the command then exits 1 (as it does when a folder could not be
 read or locked, or a file could not be moved). The resident app runs the same walk over
 its allowed roots in the background at every start, staying inside those roots: a link

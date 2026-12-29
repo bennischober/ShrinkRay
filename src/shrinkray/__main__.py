@@ -11,7 +11,7 @@ import signal
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -70,6 +70,7 @@ from shrinkray.replace import (
     staging_only_reason,
     swap_interrupted,
     swap_source_for,
+    unchecked_link_reason,
 )
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -477,26 +478,28 @@ def encode(
         # a dot-directory the folder walk skips (round 5, finding 1).
         if not any(char in path for char in "*?"):
             named = Path(path)
-            try:
-                source = swap_source_for(named)
-            except (OSError, RuntimeError) as error:
-                log_warning(f"'{path}' was not checked for an interrupted swap: {error}")
-                source = named
-            if dry_run and swap_interrupted(source):
-                where = "" if source == named else f" at '{source}'"
-                log_warning(
-                    f"'{path}' has an interrupted swap{where} (its original is retained beside "
-                    "the empty path); a real run restores it first - this dry run "
-                    "leaves it untouched"
-                )
-                raise typer.Exit(0)
-            if dry_run and staging_only(source):
-                log_error(f"'{path}': {staging_only_reason(source)}")
-                raise typer.Exit(1)
-            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
-            if refused is not None:
-                log_error(f"'{path}': interrupted swap not recovered: {refused}")
-                raise typer.Exit(1)
+            if dry_run:
+                try:
+                    source = swap_source_for(named)
+                except (OSError, RuntimeError) as error:
+                    log_warning(f"'{path}' {unchecked_link_reason(error)}")
+                    source = named
+                if swap_interrupted(source):
+                    where = "" if source == named else f" at '{source}'"
+                    log_warning(
+                        f"'{path}' has an interrupted swap{where} (its original is retained "
+                        "beside the empty path); a real run restores it first - this dry run "
+                        "leaves it untouched"
+                    )
+                    raise typer.Exit(0)
+                if staging_only(source):
+                    log_error(f"'{path}': {staging_only_reason(source)}")
+                    raise typer.Exit(1)
+            else:
+                refused = restore_interrupted_source(named, "encode-cli")
+                if refused is not None:
+                    log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                    raise typer.Exit(1)
         # a folder or glob gets the recovery `retained recover --dir` and the
         # boot walk run (issue #839). It runs BEFORE resolve_input_paths: an
         # interrupted source is not a file discovery finds, so it would be
@@ -1648,7 +1651,7 @@ def _recover_covered_swaps(
     if not is_glob and not Path(path).is_dir():
         return recovery
     # looked up before the recovery, which removes the staging copies
-    matched = interrupted_sources(path, extensions, exclude)
+    matched, scan_unchecked = interrupted_sources(path, extensions, exclude)
     # realpath: resolve() raises on a link loop on older Python versions
     root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
     unlisted: set[str] = set()
@@ -1657,9 +1660,10 @@ def _recover_covered_swaps(
         return try_encode_slot(folder, "encode-cli")
 
     def take_over(report: RecoveryReport) -> None:
-        # an uninspectable link is already named by `interrupted_sources`'s
-        # lookup when it is a movie link; the recovery report would repeat it
-        _print_recovery_report(report, show_unchecked=False)
+        # a link the scan's lookup already warned about is not reported
+        # again; a link it did not match (a non-movie name, or one below a
+        # non-recursive glob) is still printed here
+        _print_recovery_report(report, skip_unchecked=scan_unchecked)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
         unlisted.update(report.unreadable)
@@ -1693,7 +1697,9 @@ def _recover_covered_swaps(
     return recovery
 
 
-def _print_recovery_report(report: RecoveryReport, *, show_unchecked: bool = True) -> None:
+def _print_recovery_report(
+    report: RecoveryReport, *, skip_unchecked: Collection[str] = frozenset()
+) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
     The one wording for both commands (issue #839).
@@ -1701,8 +1707,9 @@ def _print_recovery_report(report: RecoveryReport, *, show_unchecked: bool = Tru
     Args:
         report (RecoveryReport): What the walk resolved, held, failed,
             could not read or could not check.
-        show_unchecked (bool): Whether uninspectable links are printed; the
-            encode folder/glob recovery leaves them to the scan's own warning.
+        skip_unchecked (Collection[str]): Link paths already named by another
+            layer (the scan's warning in a folder/glob encode); their
+            `report.unchecked` entries are not printed again.
     """
     for source, outcome in report.resolved.items():
         # a library path is data, not markup: "[director cut]" in a
@@ -1716,8 +1723,8 @@ def _print_recovery_report(report: RecoveryReport, *, show_unchecked: bool = Tru
         log_error(f"'{path}' {reason}")
     for path, reason in report.unreadable.items():
         log_warning(f"skipped '{path}': {reason}")
-    if show_unchecked:
-        for path, reason in report.unchecked.items():
+    for path, reason in report.unchecked.items():
+        if path not in skip_unchecked:
             log_error(f"'{path}' {reason}")
 
 

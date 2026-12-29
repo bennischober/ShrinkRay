@@ -1023,7 +1023,10 @@ class TestRecovery(unittest.TestCase):
         _symlink_or_skip(self, loop, loop)
         report = replace.recover_directory(library, claim_folder=_claim)
         self.assertIn(str(loop), report.unchecked)
-        self.assertIn("was not checked for an interrupted swap", report.unchecked[str(loop)])
+        reason = report.unchecked[str(loop)]
+        self.assertIn("was not checked for an interrupted swap", reason)
+        self.assertNotIn(str(loop), reason)
+        self.assertIn("fix or remove the link", reason)
         preview = replace.preview_recovery(library)
         self.assertIn(str(loop), preview.unchecked)
 
@@ -1072,6 +1075,123 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(retried.resolved, {str(target): "restored the original"})
         self.assertEqual(target.read_bytes(), b"ORIGINAL")
         self.assertTrue(replace.swap_interrupted(other))
+
+    def test_swap_source_for_rejects_a_loop(self) -> None:
+        """Issue #896: a link that leads to itself is unresolvable on every
+        Python version, never returned as its own target."""
+        root = Path(self.tmp.name).resolve()
+        loop = root / "loop.mkv"
+        _symlink_or_skip(self, loop, loop)
+        with self.assertRaises((OSError, RuntimeError)):
+            replace.swap_source_for(loop)
+
+    def test_a_link_to_a_long_named_source_does_not_fail_the_walk(self) -> None:
+        """Issue #896: a healthy live link whose target name leaves no room
+        for the staging suffix (`NAME_MAX`) is not an uninspectable link - the
+        staging copy is simply absent (Python before 3.14 raised ENAMETOOLONG
+        from Path.exists)."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        store.mkdir()
+        try:
+            name_max = os.pathconf(store, "PC_NAME_MAX")
+        except (AttributeError, OSError, ValueError):
+            name_max = 255
+        if name_max <= len(".mkv") + len(replace.STAGING_SUFFIX) + 10:
+            self.skipTest("file names on this filesystem are too short to test NAME_MAX")
+        length = name_max - len(replace.STAGING_SUFFIX) + 1
+        target = store / ("a" * (length - len(".mkv")) + ".mkv")
+        try:
+            target.write_bytes(b"FILM")
+        except OSError as error:
+            self.skipTest(f"cannot create a long file name here: {error}")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        self.assertGreater(len(replace.staging_path_for(target).name), name_max)
+        self.assertIsNone(replace.swap_behind_link(library / "shown.mkv"))
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.unchecked, {})
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.failed, {})
+
+    def test_recover_directory_matches_a_linked_target_spelled_in_a_different_case(self) -> None:
+        """Issue #896: on a case-insensitive filesystem a link's stored target
+        spelling can differ in case from the swap siblings' names; the walk
+        matches the present staging file under the folder's name folding."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        store.mkdir()
+        actual = store / "film.mkv"
+        replace.retained_path_for(actual).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(actual).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", actual)
+        spelled = store / "Film.mkv"
+        with (
+            mock.patch.object(replace, "swap_behind_link", return_value=spelled),
+            mock.patch.object(replace, "_filesystem_folds_case", return_value=True),
+        ):
+            report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.resolved, {str(actual): "restored the original"})
+        self.assertEqual(actual.read_bytes(), b"ORIGINAL")
+
+    def test_a_folder_whose_entries_cannot_be_statted_still_reports_its_swap(self) -> None:
+        """Issue #896: on a filesystem that does not report the entry kind,
+        `DirEntry.is_dir`/`is_symlink` stat; in a folder that can be listed
+        but not searched the walk still finds the staging file by name and
+        records the entry it could not inspect, never a clean tree."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        source = _interrupt(library)
+        names = [path.name for path in sorted(library.iterdir())]
+        real_scandir = os.scandir
+
+        class UnreadableEntry:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def is_dir(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+            def is_symlink(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+        class FakeScandir:
+            def __init__(self) -> None:
+                self._entries = [UnreadableEntry(name) for name in names]
+
+            def __enter__(self) -> list[UnreadableEntry]:
+                return self._entries
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        def scandir(folder: object) -> object:
+            if Path(str(folder)) == library:
+                return FakeScandir()
+            return real_scandir(folder)
+
+        with mock.patch("shrinkray.replace.os.scandir", side_effect=scandir):
+            report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertIn(str(library / (source.name + replace.RETAINED_SUFFIX)), report.unchecked)
+
+    def test_allowed_roots_fold_case_on_a_case_insensitive_filesystem(self) -> None:
+        """Issue #896: a linked target whose stored spelling differs only in
+        case from an allowed root is inside it on a case-insensitive
+        filesystem (macOS default volumes; Windows folds through normcase)."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "Library"
+        store = library / "Store"
+        store.mkdir(parents=True)
+        spelled = root / "library" / "store"
+        self.assertFalse(replace._under_any_root(spelled, [library]))
+        with mock.patch.object(replace, "_filesystem_folds_case", return_value=True):
+            self.assertTrue(replace._under_any_root(spelled, [library]))
+            self.assertEqual(replace._folder_key(store), replace._folder_key(spelled))
 
 
 class TestLedger(unittest.TestCase):
