@@ -112,7 +112,13 @@ function spaceExtras(input: ErrorInput, container: boolean): { action: string; e
 const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
 const FAILED_ACTION =
   'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
-const NO_CHANGE = 'ShrinkRay did not change the file. It is still in your folder.'
+const JOB_NO_CHANGE = 'ShrinkRay did not change the file.'
+const JOB_FAILED_ACTION =
+  'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries it again when the file changes. If Settings says “After a restart: every unfinished film”, a restart looks through your folder again.'
+const UNSTORABLE_ERROR =
+  'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.'
+const UNSTORABLE_ACTION =
+  'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, ShrinkRay looks through your folder again and this error clears. If not, the error stays until a new scan runs.'
 
 const JOB_FAILURES: Record<
   'scan' | 'plan' | 'encode',
@@ -126,11 +132,31 @@ const JOB_FAILURES: Record<
   encode: { heading: 'Conversion failed', error: 'The file could not be converted.' },
 }
 
+const ODD_ESCAPE = /^\\ud[89a-f][0-9a-f]{2}/i
+const ODD_ANYWHERE = /\\ud[89a-f][0-9a-f]{2}/i
+
+/** The last part of an escaped path. A backslash that starts a `\udcXX`
+ * escape of a lone surrogate is part of the name, not a separator. */
+function lastSegment(path: string): string {
+  let at = -1
+  for (let i = 0; i < path.length; i += 1) {
+    if (path[i] !== '/' && path[i] !== '\\') continue
+    if (path[i] === '\\' && ODD_ESCAPE.test(path.slice(i))) continue
+    at = i
+  }
+  return path.slice(at + 1)
+}
+
 function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
   const name = failure.movie ? splitName(failure.movie).head : ''
-  const unstorable = failure.error.includes('not valid UTF-8')
+  const unstorable = failure.unstorable
   const said = JOB_FAILURES[failure.kind]
-  const heading = unstorable ? 'File name not valid' : said.heading
+  let heading = said.heading
+  if (unstorable) {
+    heading = ODD_ANYWHERE.test(lastSegment(failure.path))
+      ? 'File name not valid'
+      : 'Folder name not valid'
+  }
   const title = name ? `${heading}: ${name}` : heading
   return {
     key: `job ${failure.key}`,
@@ -138,12 +164,8 @@ function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntr
     ...(name ? { name } : {}),
     title,
     answers: unstorable
-      ? answers(
-          'The file’s name is not valid UTF-8, so ShrinkRay cannot handle it.',
-          NO_CHANGE,
-          'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. It tries the file again.',
-        )
-      : answers(said.error, NO_CHANGE, FAILED_ACTION),
+      ? answers(UNSTORABLE_ERROR, JOB_NO_CHANGE, UNSTORABLE_ACTION)
+      : answers(said.error, JOB_NO_CHANGE, JOB_FAILED_ACTION),
     extras: unstorable && container ? [{ type: 'command', text: RESTART }] : [],
     path: null,
     details: failure.error || null,

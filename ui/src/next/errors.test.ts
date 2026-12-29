@@ -160,12 +160,34 @@ describe('errors', () => {
     expect(result.entries[0]).toMatchObject({ path: null, details: oddMessage })
     expect(said(result.entries[0])).toContain('File name not valid: caf\\udce9')
     expect(said(result.entries[0])).toContain(
-      'The file’s name is not valid UTF-8, so ShrinkRay cannot handle it.',
+      'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
     )
     expect(said(result.entries[0])).toContain(
-      'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. It tries the file again.',
+      'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, ShrinkRay looks through your folder again and this error clears. If not, the error stays until a new scan runs.',
     )
+    expect(said(result.entries[0])).toContain('ShrinkRay did not change the file.')
+    expect(said(result.entries[0])).not.toContain('It is still in your folder')
     expect(said(result.entries[0])).toContain('docker restart shrinkray')
+  })
+
+  it('blames the folder when only a folder in the path is not valid UTF-8', () => {
+    const folder = '/media/bad\\udce9 folder/Folder Film (2003).mkv'
+    const message = `'${folder}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
+    const entry = list([], {
+      library: [],
+      jobs: [
+        job({
+          result: {
+            outcomes: [{ movie: 'Folder Film (2003).mkv', path: folder, state: 'failed', error: message }],
+          },
+        }),
+      ],
+    }).entries[0]
+    expect(entry.title).toBe('Folder name not valid: Folder Film (2003).mkv')
+    expect(said(entry)).toContain(
+      'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
+    )
+    expect(said(entry)).toContain('Rename the file or its folder to a valid UTF-8 name')
   })
 
   it('shows a scan error by its name and what to do', () => {
@@ -186,6 +208,7 @@ describe('errors', () => {
     expect(read.count).toBe(1)
     expect(said(read.entries[0])).toContain('Could not read: x.mkv')
     expect(said(read.entries[0])).toContain('ShrinkRay could not read the file, so it is not in your list.')
+    expect(said(read.entries[0])).toContain('ShrinkRay did not change the file.')
     expect(read.entries[0].details).toContain('boom')
     expect(
       list([], {
@@ -193,6 +216,25 @@ describe('errors', () => {
         jobs: [job({ kind: 'scan', result: { errors: [oddMessage] } })],
       }).entries[0].title,
     ).toBe('File name not valid: caf\\udce9.mkv')
+  })
+
+  it('does not call a read error of a valid name "File name not valid"', () => {
+    const named = list([], {
+      library: [],
+      jobs: [
+        job({
+          kind: 'scan',
+          result: {
+            errors: [
+              "A reading error occured in 'not valid UTF-8' at '/media/not valid UTF-8.mkv'. Exception: boom",
+            ],
+          },
+        }),
+      ],
+    }).entries[0]
+    expect(named.title).toBe('Could not read: not valid UTF-8.mkv')
+    expect(said(named)).toContain('ShrinkRay could not read the file, so it is not in your list.')
+    expect(named.details).toContain('boom')
   })
 
   it('does not double a file a failure or library row already names', () => {
@@ -206,7 +248,7 @@ describe('errors', () => {
     expect(withJob([], [])).toMatchObject({ count: 1 })
   })
 
-  it('settles a run-reported file when a newer run of its kind reports none', () => {
+  it('settles a run-reported file when a newer run of its kind or a finished scan reports none', () => {
     const older = job({
       id: 1,
       result: {
@@ -223,6 +265,12 @@ describe('errors', () => {
     // a stopped newer run settles nothing
     const stopped = job({ id: 2, state: 'cancelled', result: { outcomes: [] } })
     expect(list([], { library: [], jobs: [stopped, older] }).count).toBe(1)
+    // a newer finished scan settles the old file; a failed scan does not
+    const scan = job({ id: 2, kind: 'scan', payload: { paths: ['/media'] }, result: { errors: [] } })
+    expect(list([], { library: [], jobs: [scan, older] })).toMatchObject({ count: 0, entries: [] })
+    const failedScan = { ...scan, state: 'failed' as const, result: null, error: 'mount gone' }
+    const afterFailed = list([], { library: [], jobs: [failedScan, older] })
+    expect(afterFailed.entries.map((e) => e.title)).toContain('File name not valid: caf\\udce9.mkv')
   })
 
   it('keeps failed runs first and counts run-reported files with the failures', () => {

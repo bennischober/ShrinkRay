@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
   failedJobFiles,
@@ -10,6 +12,8 @@ import {
   movieOutcome,
   storeToken,
   storedToken,
+  UNSTORABLE_REASON,
+  unstorablePath,
   type Job,
 } from './api'
 
@@ -168,12 +172,37 @@ describe('failedJobFiles (issue #966)', () => {
   it('reads a scan read error by the file in its message', () => {
     const message = "A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"
     expect(find([{ kind: 'scan', result: { errors: [message] } }])).toEqual([
-      expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: message }),
+      expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: message, unstorable: false }),
     ])
+    // a name with a newline or quotes still keeps its path
+    const newline = "A reading error occured in 'x\ny' at '/media/x\ny.mkv'. Exception: boom"
+    expect(find([{ kind: 'scan', result: { errors: [newline] } }])[0]).toMatchObject({
+      path: '/media/x\ny.mkv',
+      movie: 'x\ny.mkv',
+    })
+    const quoted = "A reading error occured in 'a' at 'b' at '/media/a' at 'b.mkv'. Exception: boom"
+    expect(find([{ kind: 'scan', result: { errors: [quoted] } }])[0]).toMatchObject({
+      path: "/media/a' at 'b.mkv",
+      movie: "a' at 'b.mkv",
+    })
+    // a name that merely says "not valid UTF-8" is a read error, not a bad name
+    const named = "A reading error occured in 'not valid UTF-8' at '/media/not valid UTF-8.mkv'. Exception: boom"
+    expect(find([{ kind: 'scan', result: { errors: [named] } }])[0]).toMatchObject({
+      path: '/media/not valid UTF-8.mkv',
+      unstorable: false,
+    })
     // an unknown message still stays visible, without a name to show
     expect(find([{ kind: 'scan', result: { errors: ['something odd'] } }])).toEqual([
       expect.objectContaining({ path: '', movie: '', error: 'something odd' }),
     ])
+  })
+
+  it('recognises only the exact server unstorable message', () => {
+    expect(unstorablePath(oddMessage)).toBe(odd)
+    expect(unstorablePath("A reading error occured in 'x' at '/media/x.mkv'. Exception: not valid UTF-8")).toBeNull()
+    expect(
+      find([{ kind: 'scan', result: { errors: [oddMessage] } }])[0].unstorable,
+    ).toBe(true)
   })
 
   it('lets the newest finished run of a kind over the folder decide, and a newer clean one settle it', () => {
@@ -217,6 +246,34 @@ describe('failedJobFiles (issue #966)', () => {
     expect(failedJobFiles([job(failed)], ['/other'], { failures: [], library: [] })).toEqual([])
   })
 
+  it('lets a newer finished scan settle every kind, but not a failed or stopped one', () => {
+    const plan = {
+      kind: 'plan' as const,
+      result: { plans: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'error', error: oddMessage }] },
+    }
+    const encode = {
+      result: { outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }] },
+    }
+    const scan = (state: 'done' | 'failed' = 'done', errors: string[] = []) => ({
+      kind: 'scan' as const,
+      state,
+      result: { errors },
+    })
+    // a newer finished scan over the folder settles what an older plan or encode reported
+    expect(find([scan(), encode, plan])).toEqual([])
+    // a scan that failed as a whole, or is still running, did not finish looking
+    expect(find([scan('failed'), encode, plan]).map((file) => file.path)).toEqual([odd])
+    expect(find([{ ...scan(), state: 'running' }, encode, plan]).map((file) => file.path)).toEqual([odd])
+    // a newer scan that still reports the file keeps it, once, from the scan
+    const still = find([scan('done', [oddMessage]), encode, plan])
+    expect(still).toHaveLength(1)
+    expect(still[0].kind).toBe('scan')
+    // a newer scan over another folder does not settle it
+    expect(
+      find([{ ...scan(), payload: { paths: ['/media/Other'] } }, encode]).map((file) => file.path),
+    ).toEqual([odd])
+  })
+
   it('shows a failed file once, from the newest run that reported it', () => {
     const scan = { kind: 'scan' as const, result: { errors: [oddMessage] } }
     const plan = {
@@ -249,6 +306,19 @@ describe('failedJobFiles (issue #966)', () => {
     expect(
       find([{ result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'boom' }] } }]),
     ).toEqual([])
+  })
+})
+
+describe('server message forms (issue #966)', () => {
+  it('matches the strings the server writes', () => {
+    const server = resolve(process.cwd(), '../src/shrinkray')
+    const db = readFileSync(resolve(server, 'db.py'), 'utf8')
+    const block = /UNSTORABLE_REASON = \(\s*"([^"]*)"\s*"([^"]*)"\s*\)/.exec(db)
+    expect(block).not.toBeNull()
+    expect(`${block![1]}${block![2]}`).toBe(UNSTORABLE_REASON)
+    expect(db).toContain(`return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"`)
+    const scan = readFileSync(resolve(server, 'engine/scan.py'), 'utf8')
+    expect(scan).toContain(`f"A reading error occured in '{name}' at '{filename}'. Exception: {e}"`)
   })
 })
 
