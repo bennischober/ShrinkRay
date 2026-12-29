@@ -312,7 +312,7 @@ The reason why a new version was not used is read from the same text, or from `e
 | "the source changed during the encode" | The film’s file changed while it was being converted. |
 | "the encode failed verification" | The new version did not pass the final check, for example because a sound or subtitle track is missing. |
 | "the output is not smaller" | The new version was not smaller. |
-| "could not stage the output next to the source" and "No space left on device" | There was not enough free space to put it in the film’s place. ShrinkRay’s working folder and the film’s folder are on different disks, so ShrinkRay needed room for the new version twice. |
+| "could not stage the output next to the source" and "No space left on device" | There was not enough free space to put it in the film’s place. If ShrinkRay had to copy the new version beside the film, it needed room for the new version twice. |
 | "already exists; move or delete the retained original" | An older original is still beside the film, and ShrinkRay never overwrites an original. |
 | anything else | no second sentence; the server's text is under Technical details |
 
@@ -326,7 +326,7 @@ The reason why a new version was not used is read from the same text, or from `e
 - "Then restart ShrinkRay. It converts the film again; a film being converted starts over." and `docker restart shrinkray`. Moving the original does not change the film, so the watcher does not take it up by itself. Starting again needs `app.auto_backlog`, which the container turns on.
 - "Until then, every restart converts this film again without a result."
 
-The file status is then "ShrinkRay did not touch the film and does not keep the new version." The refused swap removes the new version from ShrinkRay’s working folder and any staging copy it made beside the film at once while the film stands ([#915](https://github.com/bennischober/ShrinkRay/issues/915)). A copy ending in **.shrinkray-staging** can remain beside a present film only after a crash between staging and the swap, which recovery discards, or from an earlier run.
+The file status is then "ShrinkRay did not touch the film and does not keep the new version." The refused swap removes the new version from ShrinkRay’s working folder and any staging copy it made beside the film at once while the film stands ([#915](https://github.com/bennischober/ShrinkRay/issues/915)). A copy ending in **.shrinkray-staging** can remain beside a present film after a crash between staging and the swap, which recovery discards, after a refused swap in the two-folder `--replace` form, which keeps it beside the source for recovery, or from an earlier run.
 
 "Original unchanged" is not said here, because the film itself may have changed. A swap that failed halfway and could not be undone also ends with "(the encode is discarded)"; its `path_empty` is `true`, so it is "Film’s place is empty" or "Film back in its place", never "Conversion not used".
 

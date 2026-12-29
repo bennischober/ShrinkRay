@@ -439,8 +439,8 @@ background at every start, and every encode first resolves an interrupted swap i
 folder it works in; a one-shot `encode` of a folder or glob first runs this
 walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
 renames is renamed back, and a staging copy beside a present file - left by an interrupted
-staging step or by a swap into an output folder (`--replace`) that was refused after staging -
-is removed. Each folder is resolved while holding its encode lock; on a full
+staging step or by an encode into an output directory (`--replace`) whose swap was refused
+after staging - is removed. Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to
@@ -476,8 +476,9 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
 - **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
-  for more than an hour (from an interrupted staging step or a refused swap into an
-  output folder); the finding names the recover command that removes it.
+  for more than an hour (from an interrupted staging step or an encode into an output
+  directory (`--replace`) whose swap was refused after staging); the finding names the
+  recover command that removes it.
 
 For a swap recorded in the database, once a scan has read the encode, `doctor` also compares
 the file's size with the catalog. It reports when they differ because you put the original

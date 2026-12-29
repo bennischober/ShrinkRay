@@ -65,13 +65,13 @@ describe('errors', () => {
     expect(text).not.toContain('tries again when the file changes')
   })
 
-  it('says the working folder and the film’s folder are on different disks when the copy needs room twice', () => {
+  it('says ShrinkRay needed room for the new version twice when it had to copy it beside the film', () => {
     const text = only({
       kind: 'not_used',
       error: 'the swap was declined: could not stage the output next to the source: [Errno 28] No space left on device',
     })
     expect(text).toContain(
-      'ShrinkRay’s working folder and the film’s folder are on different disks, so ShrinkRay needed room for the new version twice.',
+      'If ShrinkRay had to copy the new version beside the film, it needed room for the new version twice.',
     )
     expect(text).toContain('ShrinkRay did not touch the film and does not keep the new version.')
   })

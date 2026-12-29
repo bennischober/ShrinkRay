@@ -109,7 +109,7 @@ export function notUsedReason(error: string): string {
     return ' The new version did not pass the final check, for example because a sound or subtitle track is missing.'
   if (error.includes('the output is not smaller')) return ' The new version was not smaller.'
   if (noRoom(error))
-    return ' There was not enough free space to put it in the film’s place. ShrinkRay’s working folder and the film’s folder are on different disks, so ShrinkRay needed room for the new version twice.'
+    return ' There was not enough free space to put it in the film’s place. If ShrinkRay had to copy the new version beside the film, it needed room for the new version twice.'
   if (olderOriginal(error))
     return ' An older original is still beside the film, and ShrinkRay never overwrites an original.'
   return ''

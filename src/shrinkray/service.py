@@ -162,13 +162,16 @@ def swap_encode_into_place(
     swap clears the encode row's output_file (issue #232): the encode is
     discarded, so the row must not point at a path that is about to vanish -
     that lie is what made `doctor` report every in-place encode as vanished.
-    While the source stands the refused encode is also removed from the run's
-    working folder at once and a staging file is discarded (issue #915), so it
-    does not hold space back from the films after it; an encode whose source
-    vanished is left alone, and a staging file stays beside the source for
-    `recover`, because it may be the last copy. A swap is also declined when
-    the caller reports a verification finding (the `error` argument): the
-    source is never touched.
+    In place (`in_place=True`), while the source stands the refused encode is
+    also removed from the run's working folder at once and a staging file is
+    discarded (issue #915), so it does not hold space back from the films
+    after it; an encode whose source vanished is left alone, and a staging
+    file stays beside the source for `recover`, because it may be the last
+    copy. In the two-folder `--replace` form (`in_place=False`) a declined
+    swap keeps the output and any staging copy: the caller settles the output
+    per file, and a staging copy after a refused swap stays beside the source
+    for `recover`. A swap is also declined when the caller reports a
+    verification finding (the `error` argument): the source is never touched.
 
     Args:
         connection: The database connection, or None for a stateless run (the
@@ -2150,10 +2153,10 @@ def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
 
     A crash during `replace.stage` - which puts the verified output next to
     the source, a rename on one filesystem and a copy across filesystems or
-    for the two-folder `--replace` form - or a refused swap into an output
-    folder (the two-folder `--replace` form, issue #915) leaves a
-    `<name>.shrinkray-staging` beside a present source: complete after a
-    rename, possibly partial while a copy stopped. A live copy writes
+    for the two-folder `--replace` form - or the two-folder `--replace`
+    form's refused swap (issue #915) leaves a `<name>.shrinkray-staging`
+    beside a present source: complete after a rename, possibly partial while
+    a copy stopped. A live copy writes
     continuously and the swap follows it at once, so its mtime is a heartbeat:
     past the probe scratch's floor
     (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
