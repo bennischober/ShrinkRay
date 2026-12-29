@@ -1,17 +1,20 @@
 """A library folder that cannot be read is reported, never skipped silently (issue #935).
 
-`Path.glob`/`Path.rglob` swallowed the `PermissionError`, so a film folder the
-process may not list disappeared from every walk: the watcher, the one-shot
-listing, `plan`, `encode` and a scan job. The walks now record the folders they
-could not list; the watcher publishes them in `status.unreadable_folders` (also
-after the first scan) and every listing run reports them.
+`Path.glob`/`Path.rglob` and the CLI's glob expansion swallowed the
+`PermissionError`, so a film folder the process may not list disappeared from
+every walk: the watcher, the one-shot listing, `plan`, `encode` and a scan job.
+The walks now record the folders they could not list; the watcher publishes them
+in `status.unreadable_folders` (also after the first scan and while held back)
+and every listing run reports them.
 """
 
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -22,6 +25,7 @@ import shrinkray.server.app as app_module
 from shrinkray import db
 from shrinkray.__main__ import app
 from shrinkray.config import Conf
+from shrinkray.engine import pause
 from shrinkray.engine import scan as scan_mod
 from shrinkray.engine import watch as watch_mod
 from shrinkray.engine.scan import find_movies, scan_movies
@@ -137,6 +141,115 @@ class TestTheWatcherReportsUnreadableFolders(unittest.TestCase):
         logged_text = "".join(str(call.args[0]) for call in logged.call_args_list)
         self.assertEqual(logged_text.count(str(blocked)), 1)
 
+    def test_a_paused_pass_refreshes_the_unreadable_folders(self) -> None:
+        blocked = self.media / "Movies"
+        blocked.mkdir()
+        stop = threading.Event()
+        state = {"blocked": True}
+        seen: list[dict] = []
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            if state["blocked"] and not isinstance(path, int) and Path(path) == blocked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses()[0])
+            if len(seen) == 1:
+                pause.set_operator_paused(self.root, True)
+                state["blocked"] = False
+            elif len(seen) == 2:
+                pause.set_operator_paused(self.root, False)
+            else:
+                stop.set()
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=scandir),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "disk_free_bytes", return_value=1 << 40),
+            mock.patch.object(watch_mod, "log_error"),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.root / "out",
+                stop_event=stop,
+                db_file=self.root / "metadata.db",
+            )
+        self.assertEqual(
+            [status["unreadable_folders"] for status in seen],
+            [[str(blocked)], [], []],
+        )
+        self.assertEqual([status["first_scan_done"] for status in seen], [False, False, True])
+
+    def test_a_pass_outside_the_encode_window_refreshes_the_unreadable_folders(self) -> None:
+        blocked = self.media / "Movies"
+        blocked.mkdir()
+        stop = threading.Event()
+        state = {"blocked": False, "window": True}
+        seen: list[dict] = []
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            if state["blocked"] and not isinstance(path, int) and Path(path) == blocked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        def window(*args: object, **kwargs: object) -> bool:
+            return bool(state["window"])
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses()[0])
+            if len(seen) == 1:
+                state["window"] = False
+                state["blocked"] = True
+            elif len(seen) == 2:
+                state["window"] = True
+                state["blocked"] = False
+            else:
+                stop.set()
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=scandir),
+            mock.patch.object(watch_mod, "encode_window_open", side_effect=window),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "disk_free_bytes", return_value=1 << 40),
+            mock.patch.object(watch_mod, "log_error"),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.root / "out",
+                stop_event=stop,
+                db_file=self.root / "metadata.db",
+            )
+        self.assertEqual(
+            [status["unreadable_folders"] for status in seen],
+            [[], [str(blocked)], []],
+        )
+
+    def test_a_stopped_continuous_watcher_clears_the_unreadable_folders(self) -> None:
+        blocked = self.media / "Movies"
+        blocked.mkdir()
+        stop = threading.Event()
+
+        def stop_after_wait(*args: object, **kwargs: object) -> None:
+            stop.set()
+
+        with (
+            _scandir_refusing(blocked),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=stop_after_wait),
+            mock.patch.object(watch_mod, "disk_free_bytes", return_value=1 << 40),
+            mock.patch.object(watch_mod, "log_error"),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.root / "out",
+                stop_event=stop,
+                db_file=self.root / "metadata.db",
+            )
+        for status in self.statuses():
+            self.assertEqual(status["unreadable_folders"], [])
+
 
 class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
     def setUp(self) -> None:
@@ -197,25 +310,176 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         self.assertTrue(any(str(self.blocked) in error for error in errors))
         self.assertIn(str(self.blocked), logged.call_args.args[0])
 
-    def test_the_cli_plan_reports_the_folder(self) -> None:
+    def _settled_movie(self, name: str = "good.mkv") -> Path:
+        movie = self.root / name
+        movie.write_bytes(b"x" * 16)
+        old = time.time() - 7200
+        os.utime(movie, (old, old))
+        return movie
+
+    def test_the_cli_plan_reports_the_folder_and_fails_when_nothing_was_planned(self) -> None:
         with (
             _scandir_refusing(self.blocked),
             mock.patch("shrinkray.service.all_problems", return_value=[]),
             mock.patch.object(scan_mod, "log_error") as logged,
         ):
             result = CliRunner().invoke(app, ["plan", str(self.root), "--no-table"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn(str(self.blocked), logged.call_args.args[0])
+        self.assertIn(str(self.blocked), result.output)
+
+    def test_the_cli_plan_keeps_other_files_and_counts_the_folder(self) -> None:
+        self._settled_movie()
+        skipped = SimpleNamespace(
+            skipped_reason="too short",
+            chosen_crf=None,
+            achieved_vmaf=None,
+            input_size=16,
+            output_size=16,
+            saved_percent=0.0,
+            crop=None,
+            hdr=False,
+        )
+        with (
+            _scandir_refusing(self.blocked),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+            mock.patch("shrinkray.engine.plan.plan_quality", return_value=skipped),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            result = CliRunner().invoke(app, ["plan", str(self.root), "--no-table"])
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn(str(self.blocked), logged.call_args.args[0])
+        self.assertIn("folder(s) could not be listed", result.output)
 
-    def test_the_cli_encode_reports_the_folder(self) -> None:
+    def test_the_cli_encode_reports_the_folder_and_fails_the_run(self) -> None:
         with (
             _scandir_refusing(self.blocked),
             mock.patch("shrinkray.service.all_problems", return_value=[]),
             mock.patch.object(scan_mod, "log_error") as logged,
         ):
             result = CliRunner().invoke(app, ["encode", str(self.root)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("failed 1", result.output)
+        self.assertIn(str(self.blocked), logged.call_args.args[0])
+
+    def test_resolve_input_paths_reports_a_folder_a_glob_could_not_list(self) -> None:
+        good = self._settled_movie()
+        unreadable: list[Path] = []
+        with (
+            _scandir_refusing(self.blocked),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            _root, found, walked = scan_mod.resolve_input_paths(
+                str(self.root / "**" / "*.mkv"), [".mkv"], unreadable=unreadable
+            )
+        self.assertEqual(found, [good.resolve()])
+        self.assertFalse(walked)
+        self.assertEqual(unreadable, [self.blocked])
+        self.assertIn(str(self.blocked), logged.call_args.args[0])
+
+    def test_the_cli_plan_reports_the_folder_for_a_glob(self) -> None:
+        self._settled_movie()
+        skipped = SimpleNamespace(
+            skipped_reason="too short",
+            chosen_crf=None,
+            achieved_vmaf=None,
+            input_size=16,
+            output_size=16,
+            saved_percent=0.0,
+            crop=None,
+            hdr=False,
+        )
+        with (
+            _scandir_refusing(self.blocked),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+            mock.patch("shrinkray.engine.plan.plan_quality", return_value=skipped),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            result = CliRunner().invoke(
+                app, ["plan", str(self.root / "**" / "*.mkv"), "--no-table"]
+            )
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn(str(self.blocked), logged.call_args.args[0])
+        self.assertIn("folder(s) could not be listed", result.output)
+
+    def test_the_cli_plan_glob_names_the_folder_when_nothing_matched(self) -> None:
+        with (
+            _scandir_refusing(self.blocked),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            result = CliRunner().invoke(
+                app, ["plan", str(self.root / "**" / "*.mkv"), "--no-table"]
+            )
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertTrue(
+            any(str(self.blocked) in str(call.args[0]) for call in logged.call_args_list)
+        )
+
+    def test_a_missing_or_non_folder_root_is_not_unreadable(self) -> None:
+        movie = self._settled_movie()
+        with mock.patch.object(scan_mod, "log_error") as logged:
+            self.assertEqual(
+                scan_mod.discover_movie_files(self.root / "missing", [".mkv"]),
+                ([], []),
+            )
+            self.assertEqual(scan_mod.discover_movie_files(movie, [".mkv"]), ([], []))
+        logged.assert_not_called()
+
+    def test_a_folder_that_vanishes_mid_walk_is_not_unreadable(self) -> None:
+        real = os.scandir
+        vanished = self.root / "Gone"
+
+        def scandir(path: Any = ".") -> Any:
+            if not isinstance(path, int) and Path(path) == vanished:
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real(path)
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=scandir),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            _, unreadable = scan_mod.discover_movie_files(self.root, [".mkv"])
+        self.assertEqual(unreadable, [])
+        logged.assert_not_called()
+
+    def test_another_read_error_is_reported_with_its_reason(self) -> None:
+        real = os.scandir
+        failed = self.root / "Broken"
+        failed.mkdir()
+
+        def scandir(path: Any = ".") -> Any:
+            if not isinstance(path, int) and Path(path) == failed:
+                raise OSError(5, "Input/output error", str(path))
+            return real(path)
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=scandir),
+            mock.patch.object(scan_mod, "log_warning") as warned,
+        ):
+            _, unreadable = scan_mod.discover_movie_files(self.root, [".mkv"])
+        self.assertEqual(unreadable, [])
+        self.assertIn("Input/output error", warned.call_args.args[0])
+        self.assertNotIn("permissions", warned.call_args.args[0])
+
+    @unittest.skipIf(os.name == "nt", "control characters are not legal in Windows folder names")
+    def test_a_folder_name_with_control_characters_is_escaped(self) -> None:
+        library = self.root / "library"
+        library.mkdir()
+        bad = library / "Movies\n2026-12-29 ERROR \x1b[2J"
+        bad.mkdir()
+        with (
+            _scandir_refusing(bad),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            _, movies, errors = scan_movies(library, Conf(), workers=1)
+        self.assertEqual(movies, [])
+        self.assertEqual(len(errors), 1)
+        for message in (*errors, logged.call_args.args[0]):
+            self.assertNotIn("\n", message)
+            self.assertNotIn("\x1b", message)
+            self.assertIn("\\x0a", message)
+            self.assertIn("\\x1b", message)
 
     def test_a_scan_job_returns_the_folder_error(self) -> None:
         connection = db.connect(self.root / "metadata.db")

@@ -142,4 +142,25 @@ describe('errors', () => {
     )
     expect(result.entries[0]).toMatchObject({ path: null, details: null })
   })
+
+  it('names a folder with an apostrophe or escaped bytes as the server sent it', () => {
+    const status = {
+      roots: ['/media'],
+      unreadable_folders: ["/media/Bob's Movies", '/media/Bad\\udcff'],
+    } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(2)
+    expect(said(result.entries.find((entry) => entry.name === "/media/Bob's Movies")!)).toBe(
+      "Folder cannot be read: /media/Bob's Movies | ShrinkRay cannot list the folder '/media/Bob's Movies'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+    )
+    expect(said(result.entries.find((entry) => entry.name === '/media/Bad\\udcff')!)).toBe(
+      "Folder cannot be read: /media/Bad\\udcff | ShrinkRay cannot list the folder '/media/Bad\\udcff'. | What it holds is not in the list. | Check that ShrinkRay may read the folder on the server.",
+    )
+  })
 })

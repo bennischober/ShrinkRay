@@ -21,7 +21,7 @@ Flat by design: `tests/fixtures/` is the only subdirectory, and no `tests/engine
 | `test_auth`, `test_metrics` | `server.app` token gate, Prometheus render |
 | `test_status_hold` | the status fields that say why nothing is converted (#921): `paused_by`/`paused_since`, `space_wait_free_bytes` through real watch passes, `in_container` |
 | `test_run_position` | `status.run` over folder and watcher jobs and a pause (#922), `first_scan_done` through real watch passes, the probe event's test piece |
-| `test_unreadable_folders` | a library folder that cannot be listed is reported by `find_movies`, `scan_movies`, the CLI `plan`/`encode`, server plan/encode/scan jobs, and `status.unreadable_folders` on every watch pass, also after the first scan (#935) |
+| `test_unreadable_folders` | a library folder that cannot be listed is reported by `find_movies`, `scan_movies`, `resolve_input_paths` (folder and glob), the CLI `plan`/`encode` (counts, exit code, escaped names), server plan/encode/scan jobs, and `status.unreadable_folders` on every watch poll, also after the first scan and while paused or outside the window (#935) |
 | `test_status_setup` | the status fields that say what the server is and where it writes (#924): `version`, `data_folder`, `output_folder` |
 | `test_server_status` | the `/api/status` watcher/worker fields and their liveness (#648/#649), the app queue/lock wiring, `JobRequest`'s `target_vmaf` validator (#596), and the boot swap recovery with its backlog ordering |
 | `test_vmaf_watchdog` | a silent `measure_vmaf` completing under a short stall watchdog, cancel still terminating it, an unspawnable binary raising the measure shape (#431/#458) |

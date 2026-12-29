@@ -465,6 +465,45 @@ def find_new_movies(
     return kept
 
 
+def _publish_unreadable(folders: list[Path], reported: set[str]) -> set[str]:
+    """Publishes the folders the walk could not list and logs new ones (issue #935).
+
+    Args:
+        folders (list[Path]): The folders the walk could not list or enter.
+        reported (set[str]): The folders reported on the previous pass.
+
+    Returns:
+        set[str]: The folders reported on this pass.
+    """
+    global UNREADABLE_FOLDERS
+    UNREADABLE_FOLDERS = sorted({str(folder) for folder in folders})
+    for folder in UNREADABLE_FOLDERS:
+        if folder not in reported:
+            log_error(unreadable_folder_message(Path(folder)))
+    return set(UNREADABLE_FOLDERS)
+
+
+def _walk_unreadable(roots: list[Path], extensions: list[str]) -> list[Path]:
+    """Walks the roots read-only for the folders it cannot list (issue #935).
+
+    Used on passes the watcher holds back (paused, outside the encode window,
+    disk floor): the status still names the folders that cannot be read now,
+    without encoding anything or adding a file to `known`.
+
+    Args:
+        roots (list[Path]): The watched folders.
+        extensions (list[str]): The extensions of the library's files.
+
+    Returns:
+        list[Path]: The folders the walk could not list or enter.
+    """
+    folders: list[Path] = []
+    for root in roots:
+        _, unreadable = discover_movie_files(root, extensions)
+        folders.extend(unreadable)
+    return folders
+
+
 def _identity(path: Path) -> str:
     """Returns the change-tracking key of one movie file.
 
@@ -1309,6 +1348,9 @@ def watch(
                     paused_reason = reason
                     SPACE_WAIT_FREE_BYTES = None
                     COPYING = {}
+                    reported_unreadable = _publish_unreadable(
+                        _walk_unreadable(roots, extensions), reported_unreadable
+                    )
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1332,6 +1374,9 @@ def watch(
                         window_reason = "outside the encode window"
                     SPACE_WAIT_FREE_BYTES = None
                     COPYING = {}
+                    reported_unreadable = _publish_unreadable(
+                        _walk_unreadable(roots, extensions), reported_unreadable
+                    )
                     if once:
                         return
                     _wait_or_stop(poll_interval, stop_event, waiter=waiter)
@@ -1354,6 +1399,9 @@ def watch(
                         "watcher retries when space frees up."
                     )
                     COPYING = {}
+                    reported_unreadable = _publish_unreadable(
+                        _walk_unreadable(roots, extensions), reported_unreadable
+                    )
                     if once:
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
@@ -1364,11 +1412,7 @@ def watch(
                     for root in roots
                     for movie in find_new_movies(root, extensions, known, unreadable=unreadable_now)
                 ]
-                UNREADABLE_FOLDERS = sorted({str(folder) for folder in unreadable_now})
-                for folder in UNREADABLE_FOLDERS:
-                    if folder not in reported_unreadable:
-                        log_error(unreadable_folder_message(Path(folder)))
-                reported_unreadable = set(UNREADABLE_FOLDERS)
+                reported_unreadable = _publish_unreadable(unreadable_now, reported_unreadable)
                 copying_now: dict[str, str] = {}
                 previous_copying = COPYING
                 for movie_root, movie in candidates:
@@ -1642,6 +1686,11 @@ def watch(
             waiter.stop()
         SPACE_WAIT_FREE_BYTES = None
         COPYING = {}
+        if not once:
+            # a continuous watcher that stopped has no current walk to report
+            # (a folder error must not outlive the running watcher); one pass
+            # (`once`) keeps its result for its caller and the status routes
+            UNREADABLE_FOLDERS = []
         release_lock(lock_file)
 
 

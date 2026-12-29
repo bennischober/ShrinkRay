@@ -280,7 +280,9 @@ function unreadableEntry(folder: string): ErrorEntry {
     heading: 'Folder cannot be read',
     name: folder,
     answers: answers(
-      `ShrinkRay cannot list the folder ${quoted(folder)}.`,
+      // prose, not a copied shell argument: quoted() returns null for the
+      // server's escaped \udcXX bytes and shell-escapes an apostrophe
+      `ShrinkRay cannot list the folder '${folder}'.`,
       'What it holds is not in the list.',
       'Check that ShrinkRay may read the folder on the server.',
     ),

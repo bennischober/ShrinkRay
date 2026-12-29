@@ -1907,7 +1907,10 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                self.assertEqual(result.exit_code, int(argv[0] == "retained"), result.output)
+                # issue #935: a real encode now counts the unreadable folder
+                # as a failure (non-zero exit); a dry run still only reports it
+                expected = 1 if argv[0] == "retained" or "--dry-run" not in argv else 0
+                self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
                 named = [m for m in self.messages if f"'{locked}'" in m]
                 self.assertEqual(len(named), 1, self.messages)

@@ -53,6 +53,7 @@ from shrinkray.engine.scan import (
     literal_folder,
     resolve_input_paths,
     scan_movies,
+    unreadable_folder_message,
 )
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import file_scope, log, log_error, log_warning
@@ -498,8 +499,14 @@ def encode(
         recovery = _recover_covered_swaps(path, config.extensions, output_dir, dry_run)
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
+        unreadable_folders: list[Path] = []
         try:
-            root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
+            root, files, walked = resolve_input_paths(
+                path,
+                config.extensions,
+                exclude=output_dir,
+                unreadable=unreadable_folders,
+            )
         except FileNotFoundError as e:
             if recovery.would_match:
                 # a dry run of a glob whose only matches are the interrupted
@@ -577,6 +584,7 @@ def encode(
                 layout=layout,
                 restored=len(recovery.restored),
                 left_empty=recovery.left_empty,
+                unreadable=unreadable_folders,
             )
     finally:
         if connection is not None:
@@ -701,6 +709,7 @@ def _record_encodes(
     layout: MirroredLayout | None = None,
     restored: int = 0,
     left_empty: Sequence[Path] = (),
+    unreadable: Sequence[Path] = (),
 ) -> None:
     """Runs the encoding and records the results in the database.
 
@@ -733,6 +742,8 @@ def _record_encodes(
             (issue #839), for the summary.
         left_empty (Sequence[Path]): The sources that recovery left with an
             empty path; the summary names the ones still empty at the end.
+        unreadable (Sequence[Path]): Folders the listing could not read; they
+            count as failed in the summary and the exit status (issue #935).
     """
     # one precedence for every entry point (issue #526): an explicit flag,
     # then quality.sample_count when set, then quality.sample_every (density,
@@ -753,7 +764,7 @@ def _record_encodes(
     if not dry_run:
         encoded_count = 0
         skipped_count = 0
-        failed_count = 0
+        failed_count = len(unreadable)
         bytes_before = 0
         bytes_after = 0
         # sources whose path a failed swap left empty: the summary must never
@@ -1331,8 +1342,11 @@ def plan(
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
     try:
+        unreadable_folders: list[Path] = []
         try:
-            root, files, walked = resolve_input_paths(path, config.extensions)
+            root, files, walked = resolve_input_paths(
+                path, config.extensions, unreadable=unreadable_folders
+            )
         except FileNotFoundError as e:
             log_error(str(e))
             raise typer.Exit(1) from e
@@ -1359,6 +1373,12 @@ def plan(
         waits = 0
         wait_rows: list[tuple[str, str]] = []
         error_rows: list[tuple[str, str]] = []
+        folders_unreadable = sorted(set(unreadable_folders))
+        for folder in folders_unreadable:
+            name = db.escaped_text(str(folder))
+            reason = unreadable_folder_message(folder)
+            table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(reason))
+            error_rows.append((name, reason))
         cancel = signals.enter_context(_cancel_on_terminal_close())
         for movie in movies:
             # a signal that landed while no child ran (recording the previous
@@ -1520,15 +1540,24 @@ def plan(
             console.print(
                 f"[yellow]{waits} file(s) not complete yet; plan them again later.[/yellow]"
             )
-        if errors:
+        if errors or folders_unreadable:
+            where = "the errors above" if no_table else "the error rows above"
+            problems: list[str] = []
+            if errors:
+                problems.append(f"{errors} of {len(movies)} movie(s) could not be planned")
+            if folders_unreadable:
+                problems.append(f"{len(folders_unreadable)} folder(s) could not be listed")
             if plans:
-                where = "the errors above" if no_table else "the error rows above"
-                console.print(
-                    f"[yellow]{errors} of {len(movies)} movie(s) could not be planned; "
-                    f"see {where}.[/yellow]"
-                )
+                console.print(f"[yellow]{' and '.join(problems)}; see {where}.[/yellow]")
             else:
-                log_error(f"None of the {errors} movie(s) could be planned; see the errors above.")
+                if errors and not folders_unreadable:
+                    log_error(
+                        f"None of the {errors} movie(s) could be planned; see the errors above."
+                    )
+                else:
+                    log_error(
+                        f"Nothing could be planned: {' and '.join(problems)}; see the errors above."
+                    )
                 raise typer.Exit(1)
         if total_input > 0 and total_output > 0:
             # the percentage comes from the byte totals, not the rounded GB

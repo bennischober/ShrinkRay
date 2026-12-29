@@ -149,9 +149,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   watch pass got through every folder since the start; a folder that cannot be
   read keeps it false until a pass gets through every folder. `unreadable_folders`
   (`engine.watch.UNREADABLE_FOLDERS`, #935) names the sorted folders the watcher
-  could not list or enter in its last walk, updated on every pass (also after the
-  first scan) while a newly unreadable folder is logged once per change; it says
-  nothing about the library: a file the watcher skips has no row (#936).
+  could not list or enter in its last walk, updated on every poll (also after the
+  first scan; a paused, outside-window or low-disk pass walks read-only to
+  refresh it) while a newly unreadable folder is logged once per change, and
+  cleared when a continuous watch stops; it says nothing about the library: a
+  file the watcher skips has no row (#936).
   `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
