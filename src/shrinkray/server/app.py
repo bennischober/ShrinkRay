@@ -1045,7 +1045,12 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
         Response: The metrics in Prometheus text exposition format.
     """
     s = get_state()
-    root = _allowed_roots[0] if _allowed_roots else None
+    # $SHRINKRAY_WATCH_OUTPUT sends every conversion to the output folder, so
+    # that is the disk whose free space matters; in place it is the first
+    # watched folder (issue #940)
+    root = s.queue.output_folder
+    if root is None and _allowed_roots:
+        root = _allowed_roots[0]
     # the gauges answer the same questions /api/status does (issue #773): is
     # the worker serving, is the watcher watching, is the pause on, is the
     # boot window still open. The window is read FIRST: it closes only after
