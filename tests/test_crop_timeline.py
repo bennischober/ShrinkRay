@@ -1052,6 +1052,7 @@ class TestCropBarsOrFallback(unittest.TestCase):
         from unittest.mock import Mock, patch
 
         from shrinkray.engine import pipeline as engine_pipeline
+        from shrinkray.tools import ffprobe as tools_ffprobe
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "movie.mkv"
@@ -1100,6 +1101,12 @@ class TestCropBarsOrFallback(unittest.TestCase):
                 ),
                 patch.object(engine_pipeline, "source_codec", return_value="h264"),
                 patch.object(engine_pipeline, "find_handbrake", return_value="hb"),
+                patch(
+                    "shrinkray.engine.plan.stream_size_breakdown",
+                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                        video_bytes=path.stat().st_size, copied_bytes=0
+                    ),
+                ),
                 patch.object(engine_pipeline, "_encode_with_command", side_effect=fake_encode),
             ):
                 result = engine_pipeline.encode_with_quality(

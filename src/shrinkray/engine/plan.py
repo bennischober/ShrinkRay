@@ -56,7 +56,7 @@ from shrinkray.engine.search import (
     target_unreachable,
 )
 from shrinkray.logger import log
-from shrinkray.tools.ffprobe import get_data, probe_duration_seconds
+from shrinkray.tools.ffprobe import get_data, probe_duration_seconds, stream_size_breakdown
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.vmaf import vmaf_recipe
 
@@ -822,6 +822,29 @@ def stored_plan_row(
     )
 
 
+def predicted_output_size(input_file: Path, input_size: int, factor: float) -> int | None:
+    """Predicts the output file's whole size from the video-only factor (issue #778).
+
+    The CRF search's factor is measured on video-only sample windows, while the
+    final encode copies every audio and subtitle stream unchanged. The
+    prediction therefore applies the factor to the video stream's bytes only
+    and adds the copied streams' bytes.
+
+    Args:
+        input_file (Path): The source movie file.
+        input_size (int): The source file's total size in bytes.
+        factor (float): The video-only size factor at the chosen CRF.
+
+    Returns:
+        int | None: The predicted whole-file size in bytes, or None when the
+            video/copied-stream split cannot be measured.
+    """
+    breakdown = stream_size_breakdown(input_file)
+    if breakdown is None:
+        return None
+    return int(breakdown.video_bytes * factor + breakdown.copied_bytes)
+
+
 def search_quality(
     decision: Decision,
     *,
@@ -1031,8 +1054,62 @@ def search_quality(
         # fifth element above) is the prediction, and a saving below the
         # configured threshold is not worth the encode's cost. 0 reproduces
         # the old rule. The search's own would-not-shrink skip (factor >= 1.0)
-        # needs no threshold.
+        # needs no threshold. Gate 8 judges the WHOLE-file prediction (issue
+        # #778): the factor applies to the video stream's bytes only, copied
+        # audio and subtitle streams keep their bytes; an unmeasurable split
+        # is reported as unmeasured and the file is left alone, never guessed.
         saving_percent = (1.0 - factor) * 100.0
+        predicted_size: int | None = None
+        if not skip:
+            predicted_size = predicted_output_size(input_file, identity.size, factor)
+            if predicted_size is None:
+                if progress:
+                    progress(
+                        progress_event(
+                            "crf-search",
+                            file=file_state(input_file.name, str(input_file), "crf-search"),
+                            target_vmaf=target_vmaf,
+                            chosen={
+                                "crf": crf,
+                                "vmaf": achieved,
+                                "predicted_bytes": None,
+                                "reason": "size unmeasured",
+                                "source": probe_source(probes),
+                            },
+                            source=probe_source(probes),
+                            measured_at=probe_measured_at(probes),
+                        )
+                    )
+                ensure_unchanged(input_file, identity, "plan")
+                log(f"Plan for '{input_file.name}': skip (size unmeasured)")
+                return QualityResult(
+                    input=input_file,
+                    output=input_file,
+                    success=False,
+                    target_vmaf=target_vmaf,
+                    min_saving_percent=min_saving_percent,
+                    chosen_crf=crf,
+                    achieved_vmaf=achieved,
+                    probes=probes,
+                    input_size=identity.size,
+                    output_size=identity.size,
+                    error=(
+                        "skipped: size prediction unmeasured "
+                        "(copied stream bytes could not be measured)"
+                    ),
+                    skipped_reason="size unmeasured",
+                    input_mtime=identity.mtime,
+                    encoder_preset=encoder_preset,
+                    probe_encoder_preset=probe_encoder_preset,
+                    crop=crop,
+                    crf_range=crf_range,
+                    sample_count=sample_count,
+                    sample_seconds=sample_seconds,
+                    hdr=hdr,
+                    encoder=effective_encoder,
+                    vmaf_recipe=recipe.fingerprint(),
+                )
+            saving_percent = (1.0 - predicted_size / identity.size) * 100.0
         if not skip and saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1139,8 +1216,10 @@ def search_quality(
         ensure_unchanged(input_file, identity, "plan")
         # worded as a prediction, never a promise (issue #471): the swap is
         # a later, separately-reported step
+        assert predicted_size is not None  # only a non-skip plan reaches here
         log(
-            f"Plan for '{input_file.name}': encode at CRF {crf} (predicted {factor:.2f}x of source)"
+            f"Plan for '{input_file.name}': encode at CRF {crf} "
+            f"(predicted {predicted_size / identity.size:.2f}x of source)"
         )
         if progress:
             progress(
@@ -1151,7 +1230,7 @@ def search_quality(
                     chosen={
                         "crf": crf,
                         "vmaf": achieved,
-                        "predicted_bytes": int(identity.size * factor),
+                        "predicted_bytes": predicted_size,
                         "reason": None,
                         "source": probe_source(probes),
                     },
@@ -1169,7 +1248,7 @@ def search_quality(
             achieved_vmaf=achieved,
             probes=probes,
             input_size=identity.size,
-            output_size=int(identity.size * factor),
+            output_size=predicted_size,
             input_mtime=identity.mtime,
             error=None,
             encoder_preset=encoder_preset,

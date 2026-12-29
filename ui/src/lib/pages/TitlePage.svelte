@@ -293,7 +293,7 @@
   /** The search-level skip reasons: the search RAN and found nothing worth
    * encoding. Every other skip reason is a gate that rejected the file
    * before the search — that is the Decision entry's story. */
-  const SEARCH_SKIPS: readonly string[] = ['no size gain', 'target unreachable', 'saving below minimum']
+  const SEARCH_SKIPS: readonly string[] = ['no size gain', 'target unreachable', 'saving below minimum', 'size unmeasured']
 
   const timeline = $derived.by<TimelineEntry[] | null>(() => {
     if (encodes === null) return null

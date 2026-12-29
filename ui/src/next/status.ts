@@ -61,6 +61,10 @@ export function reasonWords(
       'It would not get enough smaller',
       `ShrinkRay replaces a film only when that saves at least ${saving}%.`,
     ],
+    'size unmeasured': [
+      'ShrinkRay could not measure how much of it is audio and subtitles',
+      'Without that it cannot tell how much space a conversion would save, so it leaves the film alone.',
+    ],
     'no size gain': smaller,
     'output not smaller': smaller,
     'target unreachable': [

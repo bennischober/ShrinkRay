@@ -248,6 +248,7 @@ const REASON_WORDS: Record<string, string> = {
   'no size gain': 'No size gain',
   'target unreachable': 'Quality target unreachable',
   'saving below minimum': 'Predicted saving below the minimum',
+  'size unmeasured': 'Size unmeasured',
   // not in DESIGN.md's glossary table — plain operator wording
   'output not smaller': 'Output not smaller',
 }
@@ -277,6 +278,8 @@ const GATE_EXPLANATIONS: Record<string, string> = {
   'no size gain': 'No compression setting produced a smaller file at the quality target.',
   'target unreachable': 'No setting reached the VMAF quality target.',
   'saving below minimum': 'The predicted saving is below the minimum worth an encode.',
+  'size unmeasured':
+    'The audio and subtitle bytes could not be measured, so ShrinkRay left the file alone.',
   'output not smaller': 'The encode did not produce a smaller file, so nothing was swapped.',
 }
 

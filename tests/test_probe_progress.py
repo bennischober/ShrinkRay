@@ -520,6 +520,13 @@ class TestProbeProgress(unittest.TestCase):
                 ) as fake_search,
                 patch.object(engine_plan, "extract_samples", return_value=[(Path("s0.mkv"), 10.0)]),
                 patch.object(engine_search, "estimate_size_factor", return_value=0.5),
+                patch.object(
+                    engine_plan,
+                    "stream_size_breakdown",
+                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                        video_bytes=path.stat().st_size, copied_bytes=0
+                    ),
+                ),
             ):
                 result = engine_plan.plan_quality(src, progress=events.append)
         self.assertTrue(result.success)

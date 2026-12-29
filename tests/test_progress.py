@@ -17,6 +17,7 @@ from shrinkray.engine import search as engine_search
 from shrinkray.engine.progress import provenance as progress_provenance
 from shrinkray.engine.search import SampleProbe
 from shrinkray.server import jobs
+from shrinkray.tools import ffprobe as tools_ffprobe
 from shrinkray.tools import handbrake as tools_handbrake
 
 
@@ -253,6 +254,13 @@ class TestStructuredEventSequence(unittest.TestCase):
                     ),
                 ),
                 patch.object(engine_samples, "_run", side_effect=fake_run),
+                patch.object(
+                    engine_plan,
+                    "stream_size_breakdown",
+                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                        video_bytes=path.stat().st_size, copied_bytes=0
+                    ),
+                ),
             ):
                 result = engine_plan.search_quality(
                     decision,
@@ -545,6 +553,13 @@ class TestStructuredEventSequence(unittest.TestCase):
                     ),
                 ),
                 patch.object(engine_samples, "_run", side_effect=fake_run),
+                patch.object(
+                    engine_plan,
+                    "stream_size_breakdown",
+                    side_effect=lambda path: tools_ffprobe.StreamSizeBreakdown(
+                        video_bytes=path.stat().st_size, copied_bytes=0
+                    ),
+                ),
                 patch.object(engine_pipeline, "_lookup_plan", return_value=plan_row),
                 patch.object(
                     engine_pipeline,

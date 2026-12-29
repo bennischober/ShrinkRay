@@ -84,6 +84,7 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     encode_fingerprint,
+    predicted_output_size,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
@@ -1193,8 +1194,37 @@ def _probe_movie(
             )
         # the minimum-saving threshold (issue #316): the decision to SPEND
         # the encode demands more than "smaller" - the same gate the plan
-        # applies, on the same factor the decision computed
-        saving_percent = (1.0 - chosen_factor) * 100.0
+        # applies, on the same whole-file prediction (issue #778: the
+        # video-only factor applies to the video stream's bytes, copied audio
+        # and subtitle streams keep their bytes). An unmeasurable split is
+        # reported as unmeasured and the file is left alone, never guessed.
+        input_size = input_file.stat().st_size
+        predicted_size = predicted_output_size(input_file, input_size, chosen_factor)
+        if predicted_size is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": crf,
+                            "vmaf": achieved,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source(probes),
+                        },
+                        source=probe_source(probes),
+                        measured_at=probe_measured_at(probes),
+                    )
+                )
+            raise SkipEncode(
+                "size prediction unmeasured (copied stream bytes could not be measured)",
+                chosen_crf=crf,
+                achieved_vmaf=achieved,
+                probe_count=len(probes),
+            )
+        saving_percent = (1.0 - predicted_size / input_size) * 100.0
         if saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1228,7 +1258,7 @@ def _probe_movie(
                     chosen={
                         "crf": crf,
                         "vmaf": achieved,
-                        "predicted_bytes": int(input_file.stat().st_size * chosen_factor),
+                        "predicted_bytes": predicted_size,
                         "reason": None,
                         "source": probe_source(probes),
                     },
@@ -1679,6 +1709,8 @@ def encode_with_quality(
                 skip_reason = "saving below minimum"
             elif "unreachable" in str(e):
                 skip_reason = "target unreachable"
+            elif "unmeasured" in str(e):
+                skip_reason = "size unmeasured"
             else:
                 skip_reason = "no size gain"
             # the line only for the cases no existing line covers (issue #471's
@@ -1686,7 +1718,7 @@ def encode_with_quality(
             # search layer; the threshold's own numbers come from its message
             if skip_reason == "target unreachable":
                 log(f"Encode for '{input_file.name}': skip (target unreachable)")
-            elif skip_reason == "saving below minimum":
+            elif skip_reason in ("saving below minimum", "size unmeasured"):
                 log(f"Encode for '{input_file.name}': skip ({e})")
             return QualityResult(
                 input=input_file,

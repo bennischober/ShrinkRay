@@ -10,6 +10,7 @@ import json
 import math
 import re
 import subprocess
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
@@ -361,6 +362,176 @@ def get_bitrate(probe: dict) -> float:
         return float(round(Decimal(bit_rate) / (1024 * 1024), 2))
     except (InvalidOperation, ValueError):
         return 0.00
+
+
+@dataclass(frozen=True)
+class StreamSizeBreakdown:
+    """The source's bytes split into re-encoded video and copied streams (issue #778).
+
+    Attributes:
+        video_bytes (int): Bytes of the first video stream (the one re-encoded).
+        copied_bytes (int): Bytes of every copied audio and subtitle stream.
+    """
+
+    video_bytes: int
+    copied_bytes: int
+
+
+def _tag_value(stream: dict, name: str) -> str | None:
+    """Reads a stream tag by name, accepting ffprobe's language-suffixed keys.
+
+    Args:
+        stream (dict): The ffprobe stream object.
+        name (str): The tag name (case-insensitive).
+
+    Returns:
+        str | None: The tag value, or None when the stream carries no such tag.
+    """
+    tags = stream.get("tags")
+    if not isinstance(tags, dict):
+        return None
+    wanted = name.upper()
+    for key, value in tags.items():
+        key_text = str(key).upper()
+        if key_text == wanted or key_text.startswith(wanted + "-"):
+            return str(value)
+    return None
+
+
+def _positive_float(value: object) -> float | None:
+    """Parses a positive float from ffprobe's string/number fields.
+
+    Args:
+        value (object): The raw field.
+
+    Returns:
+        float | None: The value when it is a positive number, else None.
+    """
+    if value is None:
+        return None
+    try:
+        parsed = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
+def _parse_duration_tag(value: str | None) -> float | None:
+    """Parses a stream's DURATION tag ('HH:MM:SS.frac' or plain seconds).
+
+    Args:
+        value (str | None): The tag value.
+
+    Returns:
+        float | None: The duration in seconds when positive and readable.
+    """
+    if not value:
+        return None
+    plain = _positive_float(value)
+    if plain is not None:
+        return plain
+    parts = value.strip().split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _stream_bytes(stream: dict, format_duration: float | None) -> int | None:
+    """Returns one stream's byte size from stored size or bitrate x duration.
+
+    Args:
+        stream (dict): The ffprobe stream object.
+        format_duration (float | None): The container duration, the last
+            duration fallback when the stream carries none of its own.
+
+    Returns:
+        int | None: The stream's bytes, or None when neither a stored size nor
+            a bitrate with a duration is reported.
+    """
+    # NUMBER_OF_BYTES is what mkvmerge writes (Matroska's stream statistics);
+    # containers that write it need no bitrate estimate.
+    stored = _positive_float(_tag_value(stream, "NUMBER_OF_BYTES"))
+    if stored is not None:
+        return int(stored)
+    raw_size = _positive_float(stream.get("size"))
+    if raw_size is not None:
+        return int(raw_size)
+    bit_rate = _positive_float(stream.get("bit_rate"))
+    if bit_rate is None:
+        bit_rate = _positive_float(_tag_value(stream, "BPS"))
+    if bit_rate is None:
+        return None
+    duration = _positive_float(stream.get("duration"))
+    if duration is None:
+        duration = _parse_duration_tag(_tag_value(stream, "DURATION"))
+    if duration is None:
+        duration = format_duration
+    if duration is None:
+        return None
+    return int(bit_rate * duration / 8)
+
+
+def stream_size_breakdown(path: Path) -> StreamSizeBreakdown | None:
+    """Measures the source's video bytes and copied-stream bytes (issue #778).
+
+    The CRF search's size factor is measured on video-only sample windows, so
+    the prediction may apply it only to the video stream's bytes and add every
+    copied audio and subtitle stream's bytes unchanged. Each stream's bytes
+    come from the probe's per-stream size (``NUMBER_OF_BYTES`` or a stream
+    ``size`` field), or bitrate x duration when the container reports no size.
+    A copied stream whose bytes cannot be measured makes the split unmeasured
+    (None) - never a guessed share. When the video stream carries no size of
+    its own, its bytes are the file's total size minus the measured copied
+    bytes.
+
+    Args:
+        path (Path): The source media file.
+
+    Returns:
+        StreamSizeBreakdown | None: The split, or None when it cannot be
+            measured (unreadable probe, no video stream, or a copied stream
+            with no size and no bitrate/duration).
+    """
+    try:
+        probe = run_ffprobe(path)
+        total_size = path.stat().st_size
+    except (RuntimeError, OSError) as e:
+        log(f"Stream sizes unmeasured for '{path}': {e}")
+        return None
+    streams = [s for s in (probe.get("streams") or []) if isinstance(s, dict)]
+    video = get_video_stream(streams)
+    if video is None:
+        return None
+    fmt = probe.get("format")
+    format_duration = _positive_float(fmt.get("duration")) if isinstance(fmt, dict) else None
+    copied_bytes = 0
+    for stream in streams:
+        if stream is video:
+            continue
+        if stream.get("codec_type") not in ("audio", "subtitle"):
+            continue
+        measured = _stream_bytes(stream, format_duration)
+        if measured is None:
+            log(
+                f"Stream sizes unmeasured for '{path}': "
+                f"{stream.get('codec_type')} stream {stream.get('index', '?')} "
+                "reports no size or bitrate"
+            )
+            return None
+        copied_bytes += measured
+    if copied_bytes > total_size:
+        log(f"Stream sizes unmeasured for '{path}': copied streams exceed the file size")
+        return None
+    video_bytes = _stream_bytes(video, format_duration)
+    if video_bytes is None:
+        video_bytes = total_size - copied_bytes
+    if video_bytes <= 0 and copied_bytes <= 0:
+        return None
+    return StreamSizeBreakdown(video_bytes=video_bytes, copied_bytes=copied_bytes)
 
 
 def get_data(path: Path, config: Conf | None = None) -> dict:

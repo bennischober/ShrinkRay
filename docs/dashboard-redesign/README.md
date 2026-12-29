@@ -425,6 +425,7 @@ The reasons. The second sentence is shown on the film's page, followed by "The f
 | Reason from the server | Line | On its page |
 |---|---|---|
 | `saving below minimum` | It would not get enough smaller | ShrinkRay replaces a film only when that saves at least 15%. |
+| `size unmeasured` | ShrinkRay could not measure how much of it is audio and subtitles | Without that it cannot tell how much space a conversion would save, so it leaves the film alone. |
 | `no size gain`, `output not smaller` | It would not get smaller | A new version would be at least as big as this one. |
 | `target unreachable` | It can’t get smaller without visibly losing quality | No setting reached the required quality of 96. |
 | `hdr not supported` | It is an HDR film, which ShrinkRay can’t handle yet | ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone. |
