@@ -16,8 +16,10 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from shrinkray.db import escaped_text
 from shrinkray.telemetry import save_failure
 from shrinkray.tools.ffprobe import FFPROBE_TIMEOUT
+from shrinkray.tools.handbrake import ISOBFF_SUFFIXES
 from shrinkray.tools.process import Cancelled, _run, cpu_count
 
 FFMPEG_BINARY = "ffmpeg"
@@ -581,7 +583,10 @@ def build_disposition_remux_command(
     #889), and no HandBrake option separates the two. This command copies every
     stream, chapter and metadata item unchanged and sets only the subtitle
     streams' default/forced disposition flags; the list index is the subtitle
-    stream's ordinal in the output file.
+    stream's ordinal in the output file. ``-progress pipe:1`` gives the stream
+    copy a progress cadence so the stall watchdog protects it even under
+    ``-v error``; an ISOBFF target keeps HandBrake's ``--optimize`` layout
+    with ``-movflags +faststart`` (the Matroska muxer rejects movflags).
 
     Args:
         input_file (Path): The encoded file to rewrite.
@@ -598,6 +603,8 @@ def build_disposition_remux_command(
         "-v",
         "error",
         "-nostdin",
+        "-progress",
+        "pipe:1",
         "-i",
         str(input_file),
         "-map",
@@ -616,6 +623,8 @@ def build_disposition_remux_command(
         if forced:
             flags.append("forced")
         command += [f"-disposition:s:{index}", "+".join(flags) if flags else "0"]
+    if output_file.suffix.lower() in ISOBFF_SUFFIXES:
+        command += ["-movflags", "+faststart"]
     command.append(str(output_file))
     return command
 
@@ -628,9 +637,9 @@ def remux_subtitle_dispositions(
 ) -> None:
     """Copies every stream to a new file while setting subtitle dispositions.
 
-    ffmpeg with ``-v error`` is silent for the whole copy, so the stall
-    watchdog is opted out (like libvmaf, issue #431); the cancel event stays
-    the kill path.
+    The command reports progress on stdout (``-progress pipe:1``) while
+    stderr stays at ``-v error``, so the stall watchdog stays enabled: a hung
+    copy is terminated and reported as a restore failure, not held forever.
 
     Args:
         input_file (Path): The encoded file to rewrite.
@@ -640,21 +649,23 @@ def remux_subtitle_dispositions(
         cancel (threading.Event | None): Cooperative cancellation.
 
     Raises:
-        RuntimeError: If ffmpeg cannot spawn or fails.
+        RuntimeError: If ffmpeg cannot spawn or fails or stalls.
         Cancelled: When the cancel event fires.
     """
     command = build_disposition_remux_command(input_file, output_file, subtitle_dispositions)
     try:
-        code, err = _run(command, cancel=cancel, watchdog=False)
+        code, err = _run(command, cancel=cancel)
     except OSError as e:
         raise RuntimeError(f"cannot run '{command[0]}' to restore subtitle flags: {e}") from e
     if code == -1:
         raise Cancelled("cancelled while restoring subtitle flags")
+    if code == -2:
+        raise RuntimeError(f"ffmpeg stalled while restoring subtitle flags: {escaped_text(err)}")
     if code != 0:
-        raise RuntimeError(f"ffmpeg could not restore subtitle flags: {err[-400:]}")
+        raise RuntimeError(f"ffmpeg could not restore subtitle flags: {escaped_text(err[-400:])}")
     if not output_file.is_file() or output_file.stat().st_size == 0:
         raise RuntimeError(
-            f"ffmpeg wrote no file to '{output_file}' while restoring subtitle flags"
+            f"ffmpeg wrote no file to '{escaped_text(str(output_file))}' while restoring subtitle flags"
         )
 
 

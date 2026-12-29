@@ -823,8 +823,12 @@ The behaviour, per file:
   over from the source — all of them by default, or only the languages set in
   `handbrake.audio_languages` / `handbrake.subtitle_languages` — and each subtitle track
   keeps its source's default and forced flags (restored from the source when HandBrake
-  changes them, [#889](https://github.com/bennischober/ShrinkRay/issues/889)). An audio
-  codec HandBrake cannot pass through is converted losslessly (FLAC) rather than copied.
+  changes them, [#889](https://github.com/bennischober/ShrinkRay/issues/889)); in an
+  MP4/MOV container, whose muxer always enables the first subtitle track, a source with no
+  default subtitle keeps that container-required default. An encode whose flags could not
+  be restored is reported as a verification finding and never replaces an existing file (a
+  file at a free output path in two-folder mode still carries the finding). An audio codec
+  HandBrake cannot pass through is converted losslessly (FLAC) rather than copied.
 
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding

@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001  (the language table mirrors HandBrake's native names verbatim)
 """handbrake: the HandBrakeCLI invocation boundary (issue #97 phase 2).
 
 Moved verbatim from encode.py and quality.py: binary discovery
@@ -37,6 +38,260 @@ def find_handbrake() -> str | None:
         if Path(path).is_file():
             return path
     return None
+
+
+# containers of the ISO base media file format (QuickTime family): their
+# muxers require at least one enabled subtitle track (HandBrake's
+# HB_MUX_MASK_ISOBFF_FAMILY in libhb/muxavformat.c; ffmpeg's movenc.c
+# enable_tracks), so the first subtitle track reads default=1 when the source
+# has no default subtitle.
+ISOBFF_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".3gp", ".3g2"})
+
+# HandBrake 1.11.2's libhb/lang.c table (languages[]), one row per line:
+# English name | native name | ISO 639-1 | ISO 639-2/T | ISO 639-2/B | obsolete
+# 2-letter code. The maps below mirror lang_for_code2 (source stream tags: only
+# the 639-2/T and /B fields of the first three lowercased characters are known,
+# everything else is "und") and lang_lookup (CLI filter entries match any
+# field, English/native names, 2-letter codes and obsolete aliases; an unknown
+# entry resolves to HandBrake's "any").
+_LANGUAGE_TABLE = """
+Unknown|||und||
+Afar|Qafar|aa|aar||
+Abkhaz|Аԥсуа бызшәа|ab|abk||
+Afrikaans|Afrikaans|af|afr||
+Akan|Akan|ak|aka||
+Albanian|shqip|sq|sqi|alb|
+Amharic|አማርኛ|am|amh||
+Arabic|العربية|ar|ara||
+Aragonese|aragonés|an|arg||
+Armenian|Հայերեն|hy|hye|arm|
+Assamese|অসমীয়া|as|asm||
+Avar|магӏарул мацӏ|av|ava||
+Avestan||ae|ave||
+Aymara|Aymar aru|ay|aym||
+Azerbaijani|Azərbaycan­ılı|az|aze||
+Bashkir|Башҡорт|ba|bak||
+Bambara|Bamana|bm|bam||
+Basque|euskara|eu|eus|baq|
+Belarusian|Беларуская|be|bel||
+Bengali|Bangla|bn|ben||
+Bihari||bh|bih||
+Bislama|Bislama|bi|bis||
+Bosnian|bosanski|bs|bos||
+Breton|brezhoneg|br|bre||
+Bulgarian|български|bg|bul||
+Burmese|ဗမာ|my|mya|bur|
+Catalan|català|ca|cat||
+Chamorro|Finu' Chamorro|ch|cha||
+Chechen|Нохчийн Мотт|ce|che||
+Chinese|中文|zh|zho|chi|
+Church Slavonic||cu|chu||
+Chuvash|Чӑвашла|cv|chv||
+Cornish|kernewek|kw|cor||
+Corsican|Corsu|co|cos||
+Cree||cr|cre||
+Croatian|hrvatski|hr|hrv||
+Croatian|hrvatski||hrv|scr|
+Czech|čeština|cs|ces|cze|
+Danish|dansk|da|dan||
+Divehi|ދިވެހިބަސް|dv|div||
+Dutch|Nederlands|nl|nld|dut|
+Dzongkha|རྫོང་ཁ|dz|dzo||
+English|English|en|eng||
+Esperanto|esperanto|eo|epo||
+Estonian|eesti|et|est||
+Ewe|eʋegbe|ee|ewe||
+Faroese|føroyskt|fo|fao||
+Fijian|Na Vosa Vakaviti|fj|fij||
+Finnish|suomi|fi|fin||
+French|Francais|fr|fra|fre|
+Filipino|Wikang Filipino||fil||
+Western Frisian|Frysk|fy|fry||
+Fulah|Fulah|ff|ful||
+Georgian|ქართული|ka|kat|geo|
+German|Deutsch|de|deu|ger|
+Gaelic (Scots)|Gàidhlig|gd|gla||
+Galician|galego|gl|glg||
+Manx|Gaelg|gv|glv||
+Greek, Modern|Ελληνικά|el|ell|gre|
+Greenlandic|Kalaallisut|kl|kal||
+Guarani|Avañe’ẽ|gn|grn||
+Gujarati|ગુજરાતી|gu|guj||
+Haitian||ht|hat||
+Hausa|Hausa|ha|hau||
+Hebrew|עברית|he|heb||iw
+Herero|Otjiherero|hz|her||
+Hindi|हिंदी|hi|hin||
+Hiri Motu||ho|hmo||
+Hungarian|magyar|hu|hun||
+Igbo|Igbo|ig|ibo||
+Icelandic|íslenska|is|isl|ice|
+Ido||io|ido||
+Inuktitut|Inuktitut|iu|iku||
+Interlingue||ie|ile||
+Interlingua||ia|ina||
+Indonesian|Bahasa Indonesia|id|ind||in
+Inupiaq||ik|ipk||
+Irish|Gaeilge|ga|gle||
+Italian|italiano|it|ita||
+Javanese|Basa Jawa|jv|jav||jw
+Japanese|日本語|ja|jpn||
+Kannada||kn|kan||
+Kashmiri|کٲشُر|ks|kas||
+Kanuri|Kanuri|kr|kau||
+Kazakh|қазақ тілі|kk|kaz||
+Central Khmer|ភាសាខ្មែរ|km|khm||
+Kikuyu|Gikuyu|ki|kik||
+Kinyarwanda|Kinyarwanda|rw|kin||
+Kirghiz|قىرعىزچا|ky|kir||
+Komi|Коми кыв|kv|kom||
+Kongo|Kikongo|kg|kon||
+Korean|한국어|ko|kor||
+Kuanyama|Oshikwanyama|kj|kua||
+Kurdish|کوردی|ku|kur||
+Lao|ລາວ|lo|lao||
+Latin|lingua latīna|la|lat||
+Latvian|latviešu|lv|lav||
+Limburgish|Limburgs|li|lim||
+Lingala|lingála|ln|lin||
+Lithuanian|lietuvių|lt|lit||
+Luxembourgish|Lëtzebuergesch|lb|ltz||
+Luba-Katanga|Tshiluba|lu|lub||
+Ganda|Luganda|lg|lug||
+Macedonian|македонски|mk|mkd|mac|
+Marshallese|Kajin M̧ajeļ|mh|mah||
+Malayalam|മലയാളം|ml|mal||
+Maori|Reo Māori|mi|mri|mao|
+Marathi|मराठी|mr|mar||
+Malay|Bahasa Melayu|ms|msa|may|
+Malagasy|Malagasy|mg|mlg||
+Maltese|Malti|mt|mlt||
+Moldavian|limba moldovenească|mo|mol||
+Mongolian|Монгол хэл|mn|mon||
+Nauruan|dorerin Naoero|na|nau||
+Navajo|Diné bizaad|nv|nav||
+Ndebele, South|Nrebele|nr|nbl||
+Ndebele, North|isiNdebele|nd|nde||
+Ndonga|Oshindonga|ng|ndo||
+Nepali|नेपाली|ne|nep||
+Norwegian Nynorsk|nynorsk|nn|nno||
+Norwegian Bokmål|norsk bokmål|nb|nob||
+Norwegian|norsk|no|nor||
+Nuosu|ꆈꌠ꒿|ii|iii||
+Chewa|Nyanja|ny|nya||
+Occitan (post 1500); Provençal|Occitan|oc|oci||
+Ojibwe|ᐊᓂᔑᓈᐯᒧᐎᓐ|oj|oji||
+Oriya|ଓଡ଼ିଆ|or|ori||
+Oromo|Oromoo|om|orm||
+Ossetian; Ossetic|Ирон æвзаг|os|oss||
+Persian|فارسی|fa|fas|per|
+Pali|Pāli|pi|pli||
+Polish|polski|pl|pol||
+Portuguese|Portugues|pt|por||
+Punjabi|ਪੰਜਾਬੀ|pa|pan||
+Pashto|پښتو|ps|pus||
+Quechua|runasimi|qu|que||
+Romanian|română|ro|ron|rum|
+Romansh|rumantsch|rm|roh||
+Rundi|Ikirundi|rn|run||
+Russian|русский|ru|rus||
+Samoan|Gagana fa'a Sāmoa|sm|smo||
+Sango|Sängö|sg|sag||
+Sanskrit|संस्कृत|sa|san||
+Sardinian|sardu|sc|srd||
+Serbian|srpski|sr|srp|scc|
+Sinhala|සිංහල|si|sin||
+Slovak|slovenčina|sk|slk|slo|
+Slovenian|slovenščina|sl|slv||
+Northern Sami|davvisámegiella|se|sme||
+Shona|chiShona|sn|sna||
+Sindhi|سنڌي|sd|snd||
+Somali|Soomaali|so|som||
+Sotho, Southern|Sesotho|st|sot||
+Spanish|español|es|spa||
+Swati|Siswati|ss|ssw||
+Sundanese|Basa Sunda|su|sun||
+Swahili|Kiswahili|sw|swa||
+Swedish|svenska|sv|swe||
+Tahitian|Reo Tahiti|ty|tah||
+Tajik|Тоҷикӣ|tg|tgk||
+Tamil|தமிழ்|ta|tam||
+Tatar|Татар|tt|tat||
+Telugu|తెలుగు|te|tel||
+Tagalog|Katagalugan|tl|tgl||
+Thai|ไทย|th|tha||
+Tibetan|བོད་ཡིག|bo|bod|tib|
+Tigrinya|ትግርኛ|ti|tir||
+Tonga (Tonga Islands)|lea fakatonga|to|ton||
+Tswana|Setswana|tn|tsn||
+Tsonga|Xitsonga|ts|tso||
+Turkmen|Türkmen dili|tk|tuk||
+Turkish|Türkçe|tr|tur||
+Twi||tw|twi||
+Ukrainian|українська|uk|ukr||
+Urdu|اُردو|ur|urd||
+Uyghur|ئۇيغۇرچە|ug|uig||
+Uzbek|O'zbekcha|uz|uzb||
+Venda|Tshivenḓa|ve|ven||
+Vietnamese|Tiếng Việt|vi|vie||
+Volapük|Volapük|vo|vol||
+Welsh|Cymraeg|cy|cym|wel|
+Walloon|Walon|wa|wln||
+Wolof|Wolof|wo|wol||
+Xhosa|isiXhosa|xh|xho||
+Yiddish|ייִדיש|yi|yid||ji
+Yoruba|Èdè Yorùbá|yo|yor||
+Zhuang|Vahcuengh|za|zha||
+Zulu|isiZulu|zu|zul||
+"""
+
+_LANG_BY_CODE: dict[str, str] = {}
+_LANG_BY_ALIAS: dict[str, str] = {"any": "any", "yy": "any"}
+for _row in _LANGUAGE_TABLE.strip().splitlines():
+    _eng, _native, _iso1, _iso2, _iso2b, _obsolete = _row.split("|")
+    for _code in (_iso2, _iso2b):
+        if _code:
+            _LANG_BY_CODE.setdefault(_code, _iso2)
+    for _alias in (_eng, _native, _iso1, _iso2, _iso2b, _obsolete):
+        if _alias:
+            _LANG_BY_ALIAS.setdefault(_alias.lower(), _iso2)
+
+
+def canonical_language(tag: str) -> str:
+    """Resolves a source stream's language tag like HandBrake's lang_for_code2.
+
+    HandBrake lowercases the first three characters and matches only the ISO
+    639-2/T and /B fields of its lang.c table; a 2-letter tag, a BCP 47 tag
+    such as 'en-US', an obsolete code or an unknown 3-letter code becomes
+    'und'. Deprecated 'scr' matches Croatian and resolves to 'hrv'.
+
+    Args:
+        tag (str): The raw ffprobe language tag.
+
+    Returns:
+        str: The canonical ISO 639-2/T code, or 'und'.
+    """
+    code = tag[:3].lower()
+    if code == "any":
+        return "any"
+    return _LANG_BY_CODE.get(code, "und")
+
+
+def lookup_language(entry: str) -> str:
+    """Resolves a language filter entry like HandBrake's lang_lookup.
+
+    HandBrake's CLI matches a filter entry case-insensitively against ISO
+    639-1, ISO 639-2/T and /B codes, English and native names and the obsolete
+    2-letter aliases, and stores the ISO 639-2/T code; an unknown entry
+    resolves to the pseudo-language 'any' (every track matches).
+
+    Args:
+        entry (str): One entry of a language filter list.
+
+    Returns:
+        str: The canonical ISO 639-2/T code, or 'any'.
+    """
+    return _LANG_BY_ALIAS.get(entry.strip().lower(), "any")
 
 
 def build_encode_command(
