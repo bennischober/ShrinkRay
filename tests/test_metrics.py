@@ -2,9 +2,15 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
+import shrinkray.server.app as app_module
 from shrinkray import db
+from shrinkray.server.app import AppState
+from shrinkray.server.app import app as fast_app
 from shrinkray.server.metrics import CONTENT_TYPE, render_metrics
 from shrinkray.service import retained_states
 
@@ -285,3 +291,65 @@ class TestMetrics(unittest.TestCase):
 
     def test_the_content_type_is_the_prometheus_text_format(self) -> None:
         self.assertEqual(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+
+
+class TestTheDiskFreeGaugeFollowsTheOutputFolder(unittest.TestCase):
+    """Issue #940: with SHRINKRAY_WATCH_OUTPUT set, every conversion fills the
+    output folder's filesystem, so /metrics must report that disk's free
+    space - not the watched library's."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        self.media = root / "media"
+        self.media.mkdir()
+        self.out = root / "out"
+        self.out.mkdir()
+        roots = patch.object(app_module, "_allowed_roots", [self.media])
+        roots.start()
+        self.addCleanup(roots.stop)
+
+    def _scrape(self, output_folder: Path | None, usage=None) -> tuple[str, list[Path]]:
+        state = AppState(Path(self.tmp.name) / "test.db", output_folder=output_folder)
+        app_module.state = state
+
+        def drop() -> None:
+            state.shutdown()
+            app_module.state = None
+
+        self.addCleanup(drop)
+        measured: list[Path] = []
+
+        def disk_usage(path):
+            measured.append(Path(path))
+            if usage is not None:
+                return usage(path)
+            free = 222 if Path(path) == self.out else 111
+            return SimpleNamespace(total=1000, used=1000 - free, free=free)
+
+        with patch("shrinkray.server.metrics.shutil.disk_usage", side_effect=disk_usage):
+            response = TestClient(fast_app).get("/metrics")
+        self.assertEqual(response.status_code, 200)
+        return response.text, measured
+
+    def test_with_an_output_folder_the_gauge_reports_that_folders_disk(self) -> None:
+        body, measured = self._scrape(self.out)
+        self.assertEqual(measured, [self.out])
+        self.assertIn("\nshrinkray_disk_free_bytes 222\n", body)
+
+    def test_without_an_output_folder_the_gauge_reports_the_watched_folder(self) -> None:
+        body, measured = self._scrape(None)
+        self.assertEqual(measured, [self.media])
+        self.assertIn("\nshrinkray_disk_free_bytes 111\n", body)
+
+    def test_an_unreadable_output_folder_omits_the_gauge_instead_of_falling_back(self) -> None:
+        def refuse(path):
+            if Path(path) == self.out:
+                raise FileNotFoundError(path)
+            return SimpleNamespace(total=1000, used=889, free=111)
+
+        body, measured = self._scrape(self.out, usage=refuse)
+        self.assertEqual(measured, [self.out])
+        self.assertNotIn("\nshrinkray_disk_free_bytes ", body)
+        self.assertIn("# disk free unavailable:", body)
