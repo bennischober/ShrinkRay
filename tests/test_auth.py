@@ -169,6 +169,15 @@ class TestAuthEnabled(unittest.TestCase):
         response = self.client.get("/api/status", headers={"Authorization": "Bearer nope"})
         self.assertEqual(response.status_code, 401)
 
+    def test_a_wrong_key_with_a_non_ascii_letter_is_a_401(self) -> None:
+        """Issue #943: a presented key with a non-ASCII letter must be a 401,
+        not a 500 from hmac.compare_digest refusing non-ASCII strings. UTF-8
+        and latin-1 bytes both arrive decoded by Starlette as non-ASCII."""
+        for header in ("Bearer schlüssel".encode(), b"Bearer schl\xfcssel"):
+            with self.subTest(header=header):
+                response = self.client.get("/api/status", headers={"Authorization": header})
+                self.assertEqual(response.status_code, 401)
+
     def test_a_malformed_header_is_rejected(self) -> None:
         """The token must arrive as 'Bearer <token>', not bare or in another scheme."""
         for header in (TOKEN, f"Basic {TOKEN}", f"bearer {TOKEN}"):
@@ -188,6 +197,12 @@ class TestAuthEnabled(unittest.TestCase):
 
     def test_the_sse_stream_still_rejects_a_wrong_query_token(self) -> None:
         request = self._request("GET", "/api/events", query="token=nope")
+        response = asyncio.run(app_module.require_token(request, self._passthrough))
+        self.assertEqual(response.status_code, 401)
+
+    def test_the_sse_stream_rejects_a_non_ascii_query_token(self) -> None:
+        """Issue #943: the SSE query token is compared the same safe way."""
+        request = self._request("GET", "/api/events", query="token=schl%C3%BCssel")
         response = asyncio.run(app_module.require_token(request, self._passthrough))
         self.assertEqual(response.status_code, 401)
 
@@ -218,6 +233,54 @@ class TestAuthEnabled(unittest.TestCase):
     def test_the_www_authenticate_header_names_the_scheme(self) -> None:
         response = self.client.get("/api/status")
         self.assertEqual(response.headers.get("WWW-Authenticate"), "Bearer")
+
+
+class TestNonAsciiConfiguredToken(unittest.TestCase):
+    """Issue #943: a configured token with a character outside ASCII refuses
+    the start with a message that says why; it can never be sent reliably in
+    an HTTP header and must not become a request-time 500."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "test.db"
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop(AUTH_TOKEN_ENV, None)
+        os.environ.pop(app_module.TOKEN_FILE_ENV, None)
+
+    def tearDown(self) -> None:
+        app_module._file_token = None
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _start_refusal(self) -> str:
+        with (
+            mock.patch("shrinkray.service.all_problems", return_value=["stop here"]),
+            self.assertRaises(app_module.StartupRefusal) as caught,
+        ):
+            app_module.run_app(self.db, allowed_roots=[Path(self.tmp.name)])
+        return str(caught.exception)
+
+    def test_a_non_ascii_environment_token_refuses_to_start(self) -> None:
+        token = "schlüssel"
+        os.environ[AUTH_TOKEN_ENV] = token
+        message = self._start_refusal()
+        self.assertIn("ASCII", message)
+        self.assertIn(f"${AUTH_TOKEN_ENV}", message)
+        self.assertNotIn(f"${app_module.TOKEN_FILE_ENV}", message)
+        self.assertNotIn(token, message)
+
+    def test_a_non_ascii_token_file_refuses_to_start(self) -> None:
+        token = "schlüssel"
+        path = Path(self.tmp.name) / "token"
+        path.write_text(token + "\n", encoding="utf-8")
+        os.environ[app_module.TOKEN_FILE_ENV] = str(path)
+        message = self._start_refusal()
+        self.assertIn("ASCII", message)
+        self.assertIn(f"${app_module.TOKEN_FILE_ENV}", message)
+        self.assertIn(str(path), message)
+        self.assertIn("delete", message)
+        self.assertNotIn(token, message)
 
 
 class TestNonLoopbackRequiresAToken(unittest.TestCase):
