@@ -1149,6 +1149,73 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(report.resolved, {str(actual): "restored the original"})
         self.assertEqual(actual.read_bytes(), b"ORIGINAL")
 
+    def test_degenerate_inode_numbers_do_not_match_unrelated_staging_names(self) -> None:
+        """Issue #896: a mount that reports `st_ino == 0` for every entry
+        (some FAT/exFAT, SMB and FUSE mounts) has no identity to compare; a
+        wanted staging name must not match an unrelated present one."""
+        root = Path(self.tmp.name).resolve()
+        folder = root / "store"
+        folder.mkdir()
+        (folder / "aaa.mkv.shrinkray-staging").write_bytes(b"OTHER")
+        (folder / "film.mkv.shrinkray-staging").write_bytes(b"NEW")
+        real_lstat = os.lstat
+
+        def lstat(path: object) -> os.stat_result:
+            proposed = Path(str(path))
+            if proposed.parent == folder and proposed.name == "Film.mkv.shrinkray-staging":
+                result = real_lstat(folder / "film.mkv.shrinkray-staging")
+            else:
+                result = real_lstat(path)
+            fields = list(result)
+            fields[1] = 0
+            return os.stat_result(fields)
+
+        with mock.patch.object(replace.os, "lstat", side_effect=lstat):
+            matched = replace._match_staged_names(
+                {"Film.mkv.shrinkray-staging"},
+                ["aaa.mkv.shrinkray-staging", "film.mkv.shrinkray-staging"],
+                folder,
+            )
+            exact = replace._match_staged_names(
+                {"film.mkv.shrinkray-staging"},
+                ["aaa.mkv.shrinkray-staging", "film.mkv.shrinkray-staging"],
+                folder,
+            )
+        self.assertEqual(matched, set())
+        self.assertEqual(exact, {"film.mkv.shrinkray-staging"})
+
+    def test_a_degenerate_inode_number_does_not_let_a_linked_target_inside_an_allowed_root(
+        self,
+    ) -> None:
+        """Issue #896: a mount that reports `st_ino == 0` for every entry
+        cannot prove two folders are the same; the containment check must fall
+        back to the real-path comparison and keep the target outside."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        source = _interrupt(store)
+        _symlink_or_skip(self, library / "shown.mkv", source)
+        real_stat = os.stat
+
+        def stat_without_inode(path: object, *, follow_symlinks: bool = True) -> os.stat_result:
+            result = real_stat(path, follow_symlinks=follow_symlinks)
+            fields = list(result)
+            fields[1] = 0
+            return os.stat_result(fields)
+
+        with mock.patch.object(replace.os, "stat", side_effect=stat_without_inode):
+            self.assertFalse(replace._same_folder(store, library))
+            self.assertFalse(replace._under_any_root(store, [library]))
+            report = replace.recover_directory(
+                library, claim_folder=_claim, allowed_roots=[library]
+            )
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.outside, {str(source): "outside the allowed roots"})
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        self.assertEqual(list(store.glob(".shrinkray_encode.lock")), [])
+
     def test_a_folder_whose_entries_cannot_be_statted_still_reports_its_swap(self) -> None:
         """Issue #896: on a filesystem that does not report the entry kind,
         `DirEntry.is_dir`/`is_symlink` stat; in a folder that can be listed

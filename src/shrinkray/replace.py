@@ -794,13 +794,14 @@ def _can_walk(directory: Path, report: RecoveryReport) -> bool:
 def _same_folder(left: Path, right: Path) -> bool:
     """Tells whether two paths name the same folder by filesystem identity.
 
-    `os.path.samefile` asks the filesystem, so two spellings match only when
-    this filesystem treats them as the same entry: case on Windows and default
-    macOS volumes, Unicode normalisation on default macOS volumes, and not
-    sibling names NTFS keeps apart (for example NFC and NFD spellings, or
-    `ß` and `ss`). When either path cannot be stat'ed, both real paths are
-    compared with `os.path.normcase` only, which folds case on Windows and
-    nothing else.
+    `os.stat` and `os.path.samestat` ask the filesystem, so two spellings match
+    only when this filesystem treats them as the same entry: case on Windows
+    and default macOS volumes, Unicode normalisation on default macOS volumes,
+    and not sibling names NTFS keeps apart (for example NFC and NFD spellings,
+    or `ß` and `ss`). When either path cannot be stat'ed, or the filesystem
+    reports no inode number (`st_ino == 0`, as some FAT/exFAT, SMB and FUSE
+    mounts do) so identity cannot be compared, both real paths are compared
+    with `os.path.normcase` only, which folds case on Windows and nothing else.
 
     Args:
         left (Path): One path.
@@ -810,9 +811,14 @@ def _same_folder(left: Path, right: Path) -> bool:
         bool: True when both name the same folder or file.
     """
     try:
-        return os.path.samefile(left, right)
+        left_stat = os.stat(left)
+        right_stat = os.stat(right)
     except OSError:
-        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+        pass
+    else:
+        if left_stat.st_ino != 0 and right_stat.st_ino != 0:
+            return os.path.samestat(left_stat, right_stat)
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
 def _under_any_root(folder: Path, roots: Sequence[Path]) -> bool:
@@ -848,6 +854,8 @@ def _match_staged_names(wanted: set[str], present: Sequence[str], folder: Path) 
     are compared with the present names by filesystem identity (`os.lstat`
     and `os.path.samestat`). A filesystem that keeps sibling names apart
     (NTFS with NFC and NFD spellings) matches only the entry it resolves to.
+    An entry whose filesystem reports `st_ino == 0` (some FAT/exFAT, SMB and
+    FUSE mounts) has no identity to compare and matches only by exact name.
 
     Args:
         wanted (set[str]): Staging names built from the links' targets.
@@ -864,13 +872,18 @@ def _match_staged_names(wanted: set[str], present: Sequence[str], folder: Path) 
     present_stats: list[tuple[str, os.stat_result]] = []
     for name in present:
         try:
-            present_stats.append((name, os.lstat(folder / name)))
+            present_stat = os.lstat(folder / name)
         except OSError:
             continue
+        if present_stat.st_ino == 0:
+            continue
+        present_stats.append((name, present_stat))
     for name in missing:
         try:
             wanted_stat = os.lstat(folder / name)
         except OSError:
+            continue
+        if wanted_stat.st_ino == 0:
             continue
         for present_name, present_stat in present_stats:
             if os.path.samestat(wanted_stat, present_stat):
