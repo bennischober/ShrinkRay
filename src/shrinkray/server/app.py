@@ -2811,17 +2811,25 @@ def run_app(
             the working directory.
     """
     global _file_token
+    env_token = os.environ.get(AUTH_TOKEN_ENV, "")
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
-    if not os.environ.get(AUTH_TOKEN_ENV) and token_file:
+    if not env_token and token_file:
         _file_token = ensure_token_file(Path(token_file))
     token = _configured_token()
     if token is not None and not token.isascii():
+        if env_token:
+            source = f"${AUTH_TOKEN_ENV}"
+            remedy = "set it to an ASCII-only token (for example `openssl rand -hex 24`)."
+        else:
+            source = f"the token file '{token_file}' (${TOKEN_FILE_ENV})"
+            remedy = (
+                "write an ASCII-only token into it (for example `openssl rand -hex 24`), "
+                "or delete it to have a new one generated."
+            )
         raise StartupRefusal(
-            f"refusing to start: the dashboard token (from ${AUTH_TOKEN_ENV} or "
-            f"${TOKEN_FILE_ENV}) contains characters outside ASCII. HTTP headers "
-            "carry bytes, so a token with such characters cannot be matched "
-            "reliably; use an ASCII-only token (for example `openssl rand -hex "
-            "24`, or the file the container generates)."
+            f"refusing to start: the dashboard token in {source} contains characters "
+            f"outside ASCII. HTTP headers carry bytes, so a token with such characters "
+            f"cannot be matched reliably; {remedy}"
         )
     if not _is_loopback(host) and token is None:
         raise StartupRefusal(

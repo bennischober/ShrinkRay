@@ -266,6 +266,8 @@ class TestNonAsciiConfiguredToken(unittest.TestCase):
         os.environ[AUTH_TOKEN_ENV] = token
         message = self._start_refusal()
         self.assertIn("ASCII", message)
+        self.assertIn(f"${AUTH_TOKEN_ENV}", message)
+        self.assertNotIn(f"${app_module.TOKEN_FILE_ENV}", message)
         self.assertNotIn(token, message)
 
     def test_a_non_ascii_token_file_refuses_to_start(self) -> None:
@@ -275,6 +277,9 @@ class TestNonAsciiConfiguredToken(unittest.TestCase):
         os.environ[app_module.TOKEN_FILE_ENV] = str(path)
         message = self._start_refusal()
         self.assertIn("ASCII", message)
+        self.assertIn(f"${app_module.TOKEN_FILE_ENV}", message)
+        self.assertIn(str(path), message)
+        self.assertIn("delete", message)
         self.assertNotIn(token, message)
 
 
