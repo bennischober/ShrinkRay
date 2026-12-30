@@ -54,7 +54,7 @@ from shrinkray.engine.scan import (
     resolve_input_paths,
     scan_movies,
 )
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import DEFAULT_TARGET_VMAF, unreachable_skip_text
 from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 
     from shrinkray import service
     from shrinkray.config import Conf
+    from shrinkray.engine.plan import QualityResult
 
 from shrinkray.service import (
     MirroredLayout,
@@ -122,6 +123,29 @@ _PROGRESS_COLUMNS = (
 )
 
 DB_FILE = Path("metadata.db")
+
+
+def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
+    """The CLI line for a target-unreachable skip (issue #820).
+
+    Args:
+        name (str): The movie's display name.
+        result (QualityResult): The plan or encode result.
+
+    Returns:
+        str | None: The measured-facts line, or None when the result is not a
+            target-unreachable skip or recorded no best probe.
+    """
+    if (
+        result.skipped_reason != "target unreachable"
+        or result.best_probe_vmaf is None
+        or result.best_probe_crf is None
+    ):
+        return None
+    return (
+        f"{name}: Skipped: "
+        f"{unreachable_skip_text(result.target_vmaf, result.best_probe_crf, result.best_probe_vmaf)}"
+    )
 
 
 def _resolve_cli_db(db_file: Path | None) -> Path:
@@ -756,6 +780,9 @@ def _record_encodes(
         failed_count = 0
         bytes_before = 0
         bytes_after = 0
+        # measured-facts lines for target-unreachable skips (issue #820):
+        # printed after the progress bar so the bar cannot swallow them
+        unreachable_notes: list[str] = []
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing: set[Path] = set()
@@ -1116,6 +1143,9 @@ def _record_encodes(
                                 # so future runs do not re-probe
                                 if connection is not None:
                                     record_quality_results(connection, movie, result, config)
+                                note = _unreachable_skip_note(movie.name, result)
+                                if note is not None:
+                                    unreachable_notes.append(note)
                                 skipped_count += 1
                                 bytes_before += result.input_size
                                 bytes_after += result.input_size
@@ -1137,6 +1167,8 @@ def _record_encodes(
         # the closing line is printed AFTER the Progress context: its transient
         # bar would swallow a line printed inside it. markup=False keeps an output
         # directory's brackets literal in the console output.
+        for note in unreachable_notes:
+            console.print(escape(note), emoji=False, soft_wrap=True)
         if bytes_before:
             saved_percent = round((1 - bytes_after / bytes_before) * 100, 1)
             totals = (
@@ -1355,6 +1387,7 @@ def plan(
         total_input = total_output = 0
         skipped_n = 0
         plans: list = []
+        unreachable_notes: list[str] = []
         errors = 0
         waits = 0
         wait_rows: list[tuple[str, str]] = []
@@ -1472,6 +1505,9 @@ def plan(
                     "-",
                     Text(result.skipped_reason),
                 )
+                note = _unreachable_skip_note(movie.name, result)
+                if note is not None:
+                    unreachable_notes.append(note)
                 # a gate skip carries its real size with no output: counting
                 # only the input made every skipped movie read as fully saved
                 # (#788)
@@ -1505,6 +1541,8 @@ def plan(
                     emoji=False,
                     soft_wrap=True,
                 )
+        for note in unreachable_notes:
+            console.print(escape(note), emoji=False, soft_wrap=True)
         if waits:
             # a wait row is not an error row, but a scripted run (--no-table)
             # during a copy must still say WHAT it did not decide, with the

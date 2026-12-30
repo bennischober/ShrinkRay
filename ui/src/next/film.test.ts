@@ -298,6 +298,71 @@ describe('the page of one film', () => {
     expect(main()).not.toContain('original of this film')
   })
 
+  it('shows the best probe facts on a target-unreachable skip and never a saving', async () => {
+    const plan = {
+      crf: 14,
+      achieved_vmaf: 95.5,
+      skipped_reason: 'target unreachable',
+      estimated_size: null,
+      created_at: '2026-12-25 02:00:00',
+      encoder: 'svt_av1',
+      encoder_preset: '5',
+      probe_encoder_preset: '5',
+      target_vmaf: 96,
+      stale: false,
+      estimate_note: null,
+      probes: [
+        { crf: 14, vmaf: 95.5 },
+        { crf: 22, vmaf: 95.87 },
+      ],
+      best_probe_vmaf: 95.87,
+      best_probe_crf: 22,
+    }
+    film = row({ encode: null, plan })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [], plan }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It can’t get smaller without visibly losing quality.')
+    expect(main()).toContain('No setting reached the required quality of 96.')
+    expect(main()).toContain(
+      'The best test reached quality 95.87 out of 100, and no size was measured for that test.',
+    )
+    expect(main()).toContain(
+      'A required quality below 95.87 (for example 95.8) would let ShrinkRay test whether the film can get smaller.',
+    )
+    expect(main()).not.toContain('%')
+    expect(main()).not.toContain('saved')
+    const technical = clean(document.querySelector('details')!.textContent!)
+    expect(technical).toContain('Best probe VMAF 95.87')
+    expect(technical).toContain('Best probe CRF 22')
+  })
+
+  it('omits the lower-quality suggestion on a target-unreachable skip at or below 80', async () => {
+    const plan = {
+      crf: 50,
+      achieved_vmaf: 80,
+      skipped_reason: 'target unreachable',
+      estimated_size: null,
+      created_at: '2026-12-25 02:00:00',
+      encoder: 'svt_av1',
+      encoder_preset: '5',
+      probe_encoder_preset: '5',
+      target_vmaf: 96,
+      stale: false,
+      estimate_note: null,
+      probes: [{ crf: 50, vmaf: 80 }],
+      best_probe_vmaf: 80,
+      best_probe_crf: 50,
+    }
+    film = row({ encode: null, plan })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [], plan }
+    retained = []
+    await open()
+    expect(main()).toContain('The best test reached quality 80.00 out of 100')
+    expect(main()).not.toContain('A required quality below')
+    expect(main()).not.toContain('for example')
+  })
+
   it('claims no saving in the history of a film left alone for coming out bigger', async () => {
     const skipped = record({ outcome: 'skipped', outcome_reason: 'output not smaller' })
     film = row({ encode: skipped, size: 10e9 })

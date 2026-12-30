@@ -102,6 +102,10 @@ DEFAULT_SAMPLE_SECONDS = 4.0
 # file. It lives here, below the engine, so the config can default to it; the
 # engine re-exports it, so there is still one home (issue #252)
 DEFAULT_TARGET_VMAF = 96.0
+# the required VMAF's refusal floor: the maintainer's 2026-12-29 decision
+# (issue #785) refuses a target below 80, and the "target unreachable" skip's
+# lower-target suggestion is offered only above it (issue #820).
+MIN_TARGET_VMAF = 80.0
 # eligibility: sources below this size are never re-encoded (0 = gate off).
 # Probe cost is roughly constant per file while the payoff scales with size,
 # so the smallest files have the worst cost/benefit ratio

@@ -1,7 +1,7 @@
 /** What a film's row says about it (docs/dashboard-redesign/README.md,
  * "Films" and "Errors"): one place, so that a list and an error block cannot
  * tell two stories about one film. */
-import type { Config, CopyingFile, FileFailure, Movie } from '../lib/api'
+import type { Config, CopyingFile, FileFailure, Movie, MoviePlan } from '../lib/api'
 import { recordStands } from '../lib/format'
 import type { Work } from './state'
 import { dayAndTime, fileSize, onDay, serverTime } from './words'
@@ -38,13 +38,27 @@ export function finished(movie: Movie, copying?: CopyingFile | null): boolean {
   return verdict(movie, copying).result !== 'waiting'
 }
 
+/** The refusal floor below which no lower-target suggestion is offered (issue #820). */
+const UNREACHABLE_SUGGESTION_FLOOR = 80
+
+/** The largest one-decimal required quality strictly below `best`, or null
+ * when the suggestion must be omitted (issue #820: only above the floor). */
+export function lowerTargetExample(best: number): number | null {
+  if (!(best > UNREACHABLE_SUGGESTION_FLOOR)) return null
+  return Math.floor((Math.round(best * 100) - 1) / 10) / 10
+}
+
 /** Why a film was left alone: the line of the lists and the sentence its page
  * adds (the specification's "Films"). Null for a reason this page does not
- * know: the server's text then stands under Technical details. */
+ * know: the server's text then stands under Technical details. On a
+ * `target unreachable` skip the sentence adds the best test's measured quality
+ * and, above the 80 floor, the lower required quality that would let
+ * ShrinkRay test whether the film can get smaller (issue #820). */
 export function reasonWords(
   reason: string | null | undefined,
   config: Config | null,
   target?: number | null,
+  plan?: Pick<MoviePlan, 'skipped_reason' | 'best_probe_vmaf'> | null,
 ): { line: string; sentence: string } | null {
   const eligibility = config?.eligibility
   const usualLimit =
@@ -95,7 +109,20 @@ export function reasonWords(
     ],
   }
   const found = words[reason ?? '']
-  return found ? { line: found[0], sentence: found[1] } : null
+  if (!found) return null
+  let sentence = found[1]
+  if (
+    reason === 'target unreachable' &&
+    plan?.skipped_reason === 'target unreachable' &&
+    typeof plan.best_probe_vmaf === 'number'
+  ) {
+    const score = plan.best_probe_vmaf.toFixed(2)
+    sentence += ` The best test reached quality ${score} out of 100, and no size was measured for that test.`
+    const example = lowerTargetExample(plan.best_probe_vmaf)
+    if (example !== null)
+      sentence += ` A required quality below ${score} (for example ${example.toFixed(1)}) would let ShrinkRay test whether the film can get smaller.`
+  }
+  return { line: found[0], sentence }
 }
 
 /** The line of the reason a film was left alone. */

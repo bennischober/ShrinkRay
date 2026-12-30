@@ -358,6 +358,11 @@ export interface MoviePlan extends LibraryPlan {
     measured_at?: string | null
     cached?: boolean
   }[]
+  /** the target-unreachable skip's measured facts, built from `probes` (issue
+   * #820): the probe with the highest recorded VMAF and its CRF; null for
+   * every other plan */
+  best_probe_vmaf?: number | null
+  best_probe_crf?: number | null
   /** the HDR estimate bias note (issue #98): present only for HDR titles with
    * a live estimate — the prediction comes from easy-content probe windows */
   estimate_note?: string | null

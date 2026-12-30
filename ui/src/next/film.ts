@@ -244,6 +244,11 @@ export function technical(
       add('Black bars', applied.black_bars.every((side) => side === 0) ? 'none' : 'removed')
   }
   add('Skip reason', skipReason)
+  const plan = detail?.plan
+  if (skipReason === 'target unreachable' && plan?.skipped_reason === 'target unreachable') {
+    if (plan.best_probe_vmaf != null) add('Best probe VMAF', plan.best_probe_vmaf.toFixed(2))
+    if (plan.best_probe_crf != null) add('Best probe CRF', plan.best_probe_crf)
+  }
   add('Error', error)
   // without an open failure nothing else holds why a version was not used
   if (error === null && movie.encode?.outcome === 'discarded') add('Not used because', movie.encode.outcome_reason)

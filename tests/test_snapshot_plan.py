@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 import shrinkray.server.app as app_module
 from shrinkray import db, service
 from shrinkray.engine.plan import QualityResult
+from shrinkray.engine.search import SampleProbe
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
@@ -176,6 +177,51 @@ class TestTheSnapshotsPlan(unittest.TestCase):
         self.connection.commit()
         rows = self._snapshot(etag)["library"]
         self.assertFalse(rows[0]["plan"]["stale"])
+
+    def test_a_target_unreachable_plan_reports_its_best_probe_fields(self) -> None:
+        """Issue #820: `/api/movie` derives `best_probe_vmaf` and
+        `best_probe_crf` from the stored probes list for a target-unreachable
+        skip, and leaves them null for any other plan. The library row's
+        plan shape (list routes) does not carry them."""
+        movie = self._movie("grainy.mkv")
+        file_id = self.connection.execute(
+            "SELECT id FROM files WHERE path = ?", (str(movie.resolve()),)
+        ).fetchone()["id"]
+
+        def save(reason: str | None, probes: list[SampleProbe]) -> None:
+            db.save_plan(
+                self.connection,
+                file_id,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                crop=None,
+                probes=probes,
+                skipped_reason=reason,
+                estimated_size=None if reason else 4,
+                input_mtime=movie.stat().st_mtime,
+                input_size=16,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=70,
+                sample_count=3,
+                sample_seconds=4.0,
+            )
+            self.connection.commit()
+
+        probes = [SampleProbe(crf=14, vmaf=95.5), SampleProbe(crf=22, vmaf=95.87)]
+        save("target unreachable", probes)
+        plan = self.client.get("/api/movie", params={"path": str(movie)}).json()["plan"]
+        self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
+        library_plan = self._rows()["grainy"]["plan"]
+        self.assertNotIn("best_probe_vmaf", library_plan)
+        self.assertNotIn("best_probe_crf", library_plan)
+
+        save("no size gain", probes)
+        plan = self.client.get("/api/movie", params={"path": str(movie)}).json()["plan"]
+        self.assertIsNone(plan["best_probe_crf"])
+        self.assertIsNone(plan["best_probe_vmaf"])
 
     def test_an_av1_file_never_has_a_predicted_saving(self) -> None:
         movie = self._movie("a.mkv")

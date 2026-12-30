@@ -143,6 +143,8 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
       measured_at: null,
       cached: false,
     })),
+    best_probe_crf: null,
+    best_probe_vmaf: null,
   }
 }
 
@@ -193,7 +195,14 @@ function withPlans(library: Fixture['library'], plans: Fixture['plans']) {
   return library.map((movie) => {
     const plan = plans[movie.path]
     if (!plan) return { ...movie, plan: null }
-    const { probe_encoder_preset: _preset, probes: _probes, estimate_note: _note, ...listed } = plan
+    const {
+      probe_encoder_preset: _preset,
+      probes: _probes,
+      estimate_note: _note,
+      best_probe_crf: _best_crf,
+      best_probe_vmaf: _best_vmaf,
+      ...listed
+    } = plan
     return { ...movie, plan: listed }
   })
 }

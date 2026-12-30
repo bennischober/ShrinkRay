@@ -232,7 +232,8 @@
       }
     }
     if (result!.result === 'left') {
-      const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
+      const plan = detail?.plan
+      const words = reasonWords(result!.reason, data.config, plan?.target_vmaf, plan)
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
         text: [`${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`],
