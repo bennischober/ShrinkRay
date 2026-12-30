@@ -288,6 +288,29 @@ class TestTheSnapshotsPlan(unittest.TestCase):
         self.assertEqual(plan["skipped_reason"], "target unreachable")
         self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
 
+    def test_an_uncatalogued_movie_keeps_the_plan_of_its_encode_skip(self) -> None:
+        """Round 3: a fresh encode skip of a movie with no `files` row yet
+        (the watcher's failed scan-row fallback) creates the minimal file row
+        before recording the plan, so the skip row is not left without it and
+        `/api/movie` carries the best-probe facts."""
+        from shrinkray.config import load_config
+
+        movie = self.media / "grainy.mkv"
+        movie.write_bytes(b"x" * 16)
+        os.utime(movie, (1_000, 1_000))
+        result = self._unreachable_result(movie)
+        outcome = service.record_quality_results(self.connection, movie, result, load_config())
+        self.assertTrue(outcome.skipped)
+        files = self.connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        plans = self.connection.execute("SELECT COUNT(*) FROM plans").fetchone()[0]
+        self.assertEqual((files, plans), (1, 1))
+        self.assertIsNotNone(db.recorded_skip(self.connection, movie))
+        body = self.client.get("/api/movie", params={"path": str(movie)}).json()
+        plan = body["plan"]
+        self.assertEqual(plan["skipped_reason"], "target unreachable")
+        self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
+        self.assertFalse(plan["stale"])
+
     def test_a_failed_plan_write_leaves_no_skip_row_without_its_plan(self) -> None:
         """Round 2: recording the plan first means a failed plan write leaves
         neither row, so the next run re-decides instead of trusting a skip

@@ -1720,6 +1720,11 @@ def record_quality_results(
             and result.probes
             and result.crf_source == "probe"
         ):
+            # record_plan writes only for a movie with a file row; the skip's
+            # ensure_file_row creates the minimal row for an uncatalogued movie
+            # (the watcher's failed scan-row fallback) a moment later, so
+            # create it first or the plan would be silently dropped
+            ensure_file_row(connection, movie)
             record_plan(connection, movie, result, config)
         save_skip(
             connection,
