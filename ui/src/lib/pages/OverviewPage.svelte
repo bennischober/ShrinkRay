@@ -4,12 +4,13 @@
     key: string
     run?: Job
     file?: FileFailure
+    outcome?: JobFileFailure
     error: string
   }
 </script>
 
 <script lang="ts">
-  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type FileFailure, type Movie, type Status, type Job, type RetainedFile } from '../api'
+  import { humanizeError, isFailedOutcome, jobPaths, pathKey, type FileFailure, type JobFileFailure, type Movie, type Status, type Job, type RetainedFile } from '../api'
   import { bytes, kindWord, percent, reasonText, reclaimedBytes, relative, savedPercent, span, statusAnswer, titleBuckets, vmaf, verdictWord } from '../format'
   import PageHeader from '../components/PageHeader.svelte'
   import QueueOutlook from '../components/QueueOutlook.svelte'
@@ -399,14 +400,14 @@
         <div class="dim pad">no open failures</div>
       {:else}
         {#each showAllFailures ? failures : failures.slice(0, 4) as failure (failure.key)}
-          {@const { run, file } = failure}
-          {@const name = file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
+          {@const { run, file, outcome } = failure}
+          {@const name = outcome ? outcome.movie || outcome.path || 'a file' : file ? file.path.split(/[\\/]/).at(-1) : `#${run?.id} ${kindWord(run?.kind ?? '')}`}
           {@const errText = failure.error ? humanizeError(null, failure.error) : ''}
           {@const target = file && byPath.get(pathKey(file.path))}
           <div class="fail-row">
             <div class="fail-text">
               <!-- files in different folders can share a name -->
-              <span class="mono bad" title={file?.path}>{name}</span>
+              <span class="mono bad" title={file?.path ?? (outcome?.path || undefined)}>{name}</span>
               <!-- the error is the diagnosis: a long one becomes a button that
                    expands inline, so keyboard users can actually read it -->
               {#if errText.length > 60}

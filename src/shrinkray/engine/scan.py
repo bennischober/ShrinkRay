@@ -8,7 +8,6 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
-import contextlib
 import glob
 import os
 import sqlite3
@@ -35,8 +34,8 @@ from shrinkray.logger import log, log_warning
 from shrinkray.replace import (
     STAGING_SUFFIX,
     is_staging_path,
-    staging_only,
-    swap_interrupted,
+    swap_behind_link,
+    unchecked_link_reason,
 )
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
@@ -261,7 +260,7 @@ def literal_folder(pattern: str) -> Path:
 
 def interrupted_sources(
     argument: str, extensions: list[str], exclude: Path | None = None
-) -> list[Path]:
+) -> tuple[list[Path], set[str]]:
     """The movie files a folder or glob reaches whose swap left a staging copy.
 
     A swap a crash interrupted leaves the source's path empty, so a glob
@@ -271,8 +270,9 @@ def interrupted_sources(
 
     A file the library holds as a link is swapped where the link leads: the
     staging copy is there, and the link in the library dangles. Those are
-    found by their link, for both shapes. A folder's other sources are not
-    listed: the recovery walk finds them itself.
+    found by their link, for both shapes, and a link that cannot be inspected
+    (no permission, a loop) is warned about once. A folder's other sources are
+    not listed: the recovery walk finds them itself.
 
     Args:
         argument (str): The existing folder or the glob pattern from the CLI.
@@ -280,9 +280,14 @@ def interrupted_sources(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
 
     Returns:
-        list[Path]: The sources (present or not), in their resolved folders.
+        tuple[list[Path], set[str]]: The sources (present or not), in their
+            resolved folders, and the canonical link paths (resolved parent,
+            link name not followed) whose swap could not be checked (already
+            warned about), so the recovery walk does not report the same link
+            a second time.
     """
     sources: set[Path] = set()
+    unchecked: set[str] = set()
     if is_glob_argument(argument):
         links = _pattern_files(argument, extensions, exclude, wanted=_is_dangling_link)
         # a closing `**` matches files at any depth; with a suffix appended it
@@ -302,34 +307,18 @@ def interrupted_sources(
     else:
         found = _walk_movies(Path(argument), extensions, exclude)
         links = [path for path in found if _is_dangling_link(path)]
-    sources.update(target for link in links if (target := _swap_behind_link(link)) is not None)
-    return sorted(sources)
-
-
-def _swap_behind_link(link: Path) -> Path | None:
-    """Finds the interrupted swap a dangling link leads to.
-
-    A link that cannot be followed (no permission, a loop) says nothing about
-    a swap: the resolution passes it over and names it in a warning (#898),
-    and the other files go on.
-
-    Args:
-        link (Path): A link that leads to no file (`_is_dangling_link`).
-
-    Returns:
-        Path | None: The source with an empty path, or None when no
-            interrupted swap is known there.
-    """
-    try:
-        # stat, not exists: it tells a missing target from one that cannot be
-        # inspected on every Python version
-        with contextlib.suppress(FileNotFoundError):
-            link.stat()
-        target = link.resolve()
-        interrupted = swap_interrupted(target) or staging_only(target)
-    except (OSError, RuntimeError):  # resolve: RuntimeError on a loop
-        return None
-    return target if interrupted else None
+    for link in links:
+        try:
+            target = swap_behind_link(link)
+        except (OSError, RuntimeError):  # resolve: RuntimeError on a loop
+            # a link that cannot be followed says nothing about a swap: the
+            # resolution names it once in a warning and the other files go on;
+            # remember it so the recovery walk does not report it again
+            unchecked.add(str(Path(os.path.realpath(link.parent)) / link.name))
+            continue
+        if target is not None:
+            sources.add(target)
+    return sorted(sources), unchecked
 
 
 def _is_dangling_link(path: Path) -> bool:
@@ -393,7 +382,7 @@ def _warn_uninspectable(path: Path, error: OSError) -> None:
     """
     log_warning(
         f"skipped '{db.escaped_text(str(path))}'{_link_target_note(path)}: could not be read: "
-        f"{db.escaped_text(str(error))}"
+        f"{db.escaped_text(str(error))}; {db.escaped_text(unchecked_link_reason(error))}"
     )
 
 
