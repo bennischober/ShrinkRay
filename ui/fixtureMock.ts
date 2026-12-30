@@ -130,6 +130,8 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
     achieved_vmaf: encode.vmaf,
     skipped_reason: null,
     estimated_size: null,
+    tested_size: null,
+    tested_black_bars: null,
     created_at: searchedAt,
     encoder: 'svt_av1',
     encoder_preset: encode.encoder_preset ?? null,

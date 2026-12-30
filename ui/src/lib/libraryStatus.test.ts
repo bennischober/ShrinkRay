@@ -34,6 +34,8 @@ function plan(overrides: Partial<LibraryPlan> = {}): LibraryPlan {
     achieved_vmaf: 96.4,
     skipped_reason: null,
     estimated_size: GIB,
+    tested_size: null,
+    tested_black_bars: null,
     created_at: '2026-11-27T10:00:00Z',
     encoder: 'svt-av1',
     encoder_preset: '6',
@@ -187,6 +189,15 @@ describe('libraryStatus — one test per status', () => {
     )
     expect(status.key).toBe('skipped')
     expect(status.text).toBe('Planned — skipped: HDR — not supported yet')
+  })
+
+  it('a tested size on a skip plan is not a predicted saving', () => {
+    const tested = plan({ skipped_reason: 'saving below minimum', estimated_size: null, tested_size: GIB })
+    const m = movie({ size: 3 * GIB, plan: tested })
+    const status = libraryStatus(m, ctx())
+    expect(status.key).toBe('skipped')
+    expect(savingBytes(m, status)).toBe(0)
+    expect(libraryTotals([m], (movie) => libraryStatus(movie, ctx())).predicted).toBe(0)
   })
 
   it('a STALE plan reads as undecided — its prediction no longer holds', () => {

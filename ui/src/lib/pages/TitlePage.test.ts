@@ -58,6 +58,8 @@ function plan(overrides: Partial<MoviePlan> = {}): MoviePlan {
     achieved_vmaf: 96.03,
     skipped_reason: null,
     estimated_size: GIB,
+    tested_size: null,
+    tested_black_bars: null,
     created_at: '2026-11-27T09:00:00Z',
     encoder: 'svt_av1',
     encoder_preset: '5',

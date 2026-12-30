@@ -7,6 +7,7 @@ import {
   type EncodeRecord,
   type FileFailure,
   type Job,
+  type LibraryPlan,
   type Movie,
   type MovieDetail,
   type RetainedFile,
@@ -24,6 +25,30 @@ export function appliedRecord(detail: MovieDetail | null): EncodeRecord | undefi
 
 export function savedPercent(before: number | null | undefined, after: number | null | undefined): number | null {
   return before && after && after < before ? Math.round((1 - after / before) * 100) : null
+}
+
+export interface TestedSize {
+  /** bytes */
+  size: number
+  /** whole percent smaller, rounded down; 0 means less than 1% */
+  percent: number
+}
+
+/** The tested size of a film left alone after a test (issue #946): the plan
+ * that left it alone measured a smaller output size at a CRF that met the
+ * target. Null when the plan is stale, is not the plan that left the film
+ * alone for the saving threshold, or has no tested size (an older record). */
+export function testedSize(movie: Movie, plan: LibraryPlan | null | undefined): TestedSize | null {
+  if (!plan || plan.stale || plan.skipped_reason !== 'saving below minimum') return null
+  const decision = verdict(movie)
+  if (decision.result !== 'left' || decision.reason !== plan.skipped_reason) return null
+  const before = movie.size
+  const size = plan.tested_size
+  if (!before || size == null || size >= before) return null
+  // rounded down, so "about N%" never reaches the threshold that skipped the
+  // film (a saving of 14.9% under a 15% limit reads "about 14%")
+  const percent = Math.floor(((before - size) / before) * 100 + 1e-9)
+  return { size, percent }
 }
 
 export interface SizeBar {

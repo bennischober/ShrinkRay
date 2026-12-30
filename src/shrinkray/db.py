@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS plans (
     probes TEXT,
     skipped_reason TEXT,
     estimated_size INTEGER,
+    tested_size INTEGER,
     input_mtime REAL NOT NULL,
     input_size INTEGER NOT NULL,
     encoder TEXT NOT NULL,
@@ -590,6 +591,13 @@ MIGRATIONS = {
         # so it cannot say. Older rows keep NULL: unknown, never a guess.
         "ALTER TABLE files ADD COLUMN first_seen TEXT",
     ],
+    28: [
+        # the output size a search measured at a quality-passing CRF when it
+        # left the film alone (issue #946); plans.estimated_size stays the
+        # conversion prediction only, NULL on every skip. Older rows and gate
+        # skips keep NULL: unknown, never a guess.
+        "ALTER TABLE plans ADD COLUMN tested_size INTEGER",
+    ],
 }
 
 
@@ -970,6 +978,7 @@ def save_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    tested_size: int | None = None,
 ) -> int:
     """Stores (upserts) the plan decision for one file — one row per file.
 
@@ -984,8 +993,8 @@ def save_plan(
         crop (tuple | None): The crop rect (None when no bars removed).
         probes (list): The sample probes ([SampleProbe], JSON-serialized).
         skipped_reason (str | None): Skip verdict, e.g. 'no size gain'.
-        estimated_size (int | None): The predicted output size (the plan
-            run's size estimate; None for skips without one).
+        estimated_size (int | None): The predicted output size for a plan that
+            encodes; NULL on every skip (issue #946).
         input_mtime (float): The file's mtime at plan time (fingerprint).
         input_size (int): The file's size at plan time (fingerprint).
         encoder (str): The encoder used (fingerprint).
@@ -1004,6 +1013,10 @@ def save_plan(
             recipe existed.
         min_saving_percent (int): The minimum-saving threshold the verdict
             was decided under (fingerprint, issue #316).
+        tested_size (int | None): The output size a search measured at a
+            quality-passing CRF when it left the film alone (issue #946); None
+            when unknown (a plan that encodes, a gate skip, an unreachable
+            search, an older record).
 
     Returns:
         int: The plan row id.
@@ -1013,10 +1026,11 @@ def save_plan(
         """
         INSERT INTO plans (
             file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
-            estimated_size, input_mtime, input_size, encoder, encoder_preset,
-            target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
-            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            estimated_size, tested_size, input_mtime, input_size, encoder,
+            encoder_preset, target_vmaf, crf_low, crf_high, sample_count,
+            sample_seconds, crop_sample_count, vmaf_statistic, vmaf_recipe,
+            min_saving_percent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1026,6 +1040,7 @@ def save_plan(
             _probes_json(probes),
             skipped_reason,
             estimated_size,
+            tested_size,
             input_mtime,
             input_size,
             encoder,

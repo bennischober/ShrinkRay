@@ -405,6 +405,8 @@ describe('the Overview', () => {
             achieved_vmaf: null,
             skipped_reason: 'saving below minimum',
             estimated_size: null,
+            tested_size: null,
+            tested_black_bars: null,
             created_at: '2099-01-01 00:00:00',
             encoder: null,
             encoder_preset: null,

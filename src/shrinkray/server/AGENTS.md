@@ -96,7 +96,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `chosen.reason` is `null` for a prediction, else the skip reason (`no size gain`,
   `target unreachable`, `saving below minimum`). The search does not compute a
   predicted size per probe, so `probe.predicted_bytes` is always `null`; the plan's
-  `estimated_size` is the whole-file prediction.
+  `estimated_size` is the whole-file prediction for a plan that encodes and `null`
+  on every skip. A search skip carries the tested output size at the chosen
+  quality-passing CRF in `plans.tested_size` (issue #946), and the plan payloads
+  send the measured crop as `tested_black_bars` (`[top, bottom, left, right]`, null
+  when absent) — a tested/would-crop result, not an encode result (that is
+  `history[].black_bars`).
 - `encode.percent`/`fps`/`avg_fps`/`eta_seconds` are parsed from HandBrake's
   own line by `tools/handbrake.parse_progress_line`; a field the line does not
   print is `null`, never a guess. `sample` is the sample-extraction position and
