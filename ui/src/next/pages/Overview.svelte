@@ -166,6 +166,19 @@
 
 <svelte:document onvisibilitychange={lookedAtAgain} />
 
+{#snippet newestSection()}
+  {#if newest.length}
+    <section>
+      <h2>New in your folder</h2>
+      <ul>
+        {#each newest as { movie, copying } (movie.path)}
+          <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
+
 {#snippet hint()}
   <p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>
 {/snippet}
@@ -327,6 +340,7 @@
         </section>
       {/if}
     {/if}
+    {@render newestSection()}
   {:else}
     {#if story}
       <SpaceStorySection {story} failed={originals.failed} />
@@ -354,16 +368,7 @@
       </section>
     {/if}
 
-    {#if newest.length}
-      <section>
-        <h2>New in your folder</h2>
-        <ul>
-          {#each newest as { movie, copying } (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
+    {@render newestSection()}
 
     {#if next.length && kind !== 'done'}
       <section>
