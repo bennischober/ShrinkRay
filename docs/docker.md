@@ -146,11 +146,13 @@ the killed run's encode lock left to its heartbeat.
    to bind a non-loopback address without a token (issue #36). Set `SHRINKRAY_TOKEN`
    to choose it yourself; leave it unset and the server generates one on first start
    into `/data/token` (`SHRINKRAY_TOKEN_FILE`, issue #249): 32 random bytes, file mode
-   0600, reused on every later start, never logged. Read it from the appdata folder
-   (`cat <data folder>/token`) and paste it into the dashboard once. Delete the file
-   to have a new one generated. The healthcheck reads the same source. There is still
-   no TLS: terminate it at a reverse proxy, and do not read the token as making a
-   plain-HTTP port safe.
+   0600, reused on every later start, never logged. A token must be ASCII-only (a
+   token file must be UTF-8): one with a non-ASCII character stops the start with a
+   message that says why. Read it
+   from the appdata folder (`cat <data folder>/token`) and paste it into the dashboard
+   once. Delete the file to have a new one generated. The healthcheck reads the same
+   source. There is still no TLS: terminate it at a reverse proxy, and do not read the
+   token as making a plain-HTTP port safe.
 2. **The library is mounted writable because Mode B encodes in place.** The resident
    app's watch mode rewrites files at their own paths: the encode lands in a staging
    folder inside the library, is verified, and is then swapped in with the original
@@ -501,7 +503,9 @@ The route sits behind the same `SHRINKRAY_TOKEN` gate as the rest of the API, so
 scrape without the bearer token gets a 401. It exposes job counts by state and
 kind, queue depth, whether a job is running, encodes and bytes reclaimed, the
 stall-watchdog count, retained-original totals, the catalog size, the free
-space on the library filesystem, and whether the job worker and the watcher are
+space on the filesystem conversions are written to (`shrinkray_disk_free_bytes`:
+the `SHRINKRAY_WATCH_OUTPUT` folder when it is set, otherwise the first watched
+folder, [#940](https://github.com/bennischober/ShrinkRay/issues/940)), and whether the job worker and the watcher are
 running, whether new work is paused and whether the boot's recovery walk still
 holds both back (`shrinkray_worker_up`, `shrinkray_watcher_up`, `shrinkray_paused`,
 `shrinkray_starting`, issue #773; the two `_up` gauges read 0 while

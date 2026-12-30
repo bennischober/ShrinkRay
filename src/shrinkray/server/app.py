@@ -249,6 +249,29 @@ def _configured_token() -> str | None:
     return token or _file_token
 
 
+def _tokens_match(presented: str, token: str) -> bool:
+    """Whether a presented key matches the configured token, in constant time.
+
+    `hmac.compare_digest` raises `TypeError` for str arguments with non-ASCII
+    characters (issue #943): a header value arrives decoded as latin-1 and a
+    query value as UTF-8, so a mistyped key such as `schlüssel` must be
+    rejected as not matching instead of turning into a 500. A configured token
+    is ASCII-only (`run_app` refuses any other), so a non-ASCII key can never
+    match; the check also keeps a direct middleware call from raising when a
+    non-ASCII token was configured without the boot check.
+
+    Args:
+        presented (str): The key the request sent.
+        token (str): The configured token.
+
+    Returns:
+        bool: True only when both are ASCII and equal.
+    """
+    if not presented.isascii() or not token.isascii():
+        return False
+    return hmac.compare_digest(presented, token)
+
+
 def ensure_token_file(path: Path) -> str:
     """Returns the token stored in `path`, generating it first when missing.
 
@@ -328,7 +351,11 @@ async def require_token(
     stays gated, and the exemption is GET only.
 
     The comparison is constant-time (`hmac.compare_digest`) so a wrong token
-    leaks nothing through timing, and the response never echoes the token.
+    leaks nothing through timing, and the response never echoes the token. A
+    presented key with a character outside ASCII is rejected without comparing
+    (`_tokens_match`, issue #943): `compare_digest` raises `TypeError` for
+    non-ASCII strings, while the configured token is ASCII-only (`run_app`
+    refuses any other at startup).
 
     Args:
         request: The incoming request.
@@ -346,7 +373,7 @@ async def require_token(
         return await call_next(request)
     presented = request.headers.get("authorization", "")
     prefix = "Bearer "
-    if presented.startswith(prefix) and hmac.compare_digest(presented[len(prefix) :], token):
+    if presented.startswith(prefix) and _tokens_match(presented[len(prefix) :], token):
         return await call_next(request)
     # EventSource cannot set a request header, so the SSE stream passes the
     # token as a query parameter instead. It is accepted only here: a token in
@@ -355,7 +382,7 @@ async def require_token(
     if (
         request.url.path == "/api/events"
         and query_token is not None
-        and hmac.compare_digest(query_token, token)
+        and _tokens_match(query_token, token)
     ):
         return await call_next(request)
     return JSONResponse(
@@ -1046,7 +1073,12 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
         Response: The metrics in Prometheus text exposition format.
     """
     s = get_state()
-    root = _allowed_roots[0] if _allowed_roots else None
+    # $SHRINKRAY_WATCH_OUTPUT sends every conversion to the output folder, so
+    # that is the disk whose free space matters; in place it is the first
+    # watched folder (issue #940)
+    root = s.queue.output_folder
+    if root is None and _allowed_roots:
+        root = _allowed_roots[0]
     # the gauges answer the same questions /api/status does (issue #773): is
     # the worker serving, is the watcher watching, is the pause on, is the
     # boot window still open. The window is read FIRST: it closes only after
@@ -2811,6 +2843,10 @@ def run_app(
             must read the same file, issue #58).
 
     Raises:
+        ValueError: If the configured token contains characters outside ASCII
+            (issue #943): HTTP headers carry bytes and arrive decoded as
+            latin-1, so such a token cannot be matched reliably and every
+            request would fail.
         ValueError: If the app is bound to a non-loopback address with no
             token: neither $SHRINKRAY_TOKEN nor $SHRINKRAY_TOKEN_FILE (issue #36,
             #249; the file is read, or generated when missing). An open dashboard on a
@@ -2826,10 +2862,27 @@ def run_app(
             the working directory.
     """
     global _file_token
+    env_token = os.environ.get(AUTH_TOKEN_ENV, "")
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
-    if not os.environ.get(AUTH_TOKEN_ENV) and token_file:
+    if not env_token and token_file:
         _file_token = ensure_token_file(Path(token_file))
-    if not _is_loopback(host) and _configured_token() is None:
+    token = _configured_token()
+    if token is not None and not token.isascii():
+        if env_token:
+            source = f"${AUTH_TOKEN_ENV}"
+            remedy = "set it to an ASCII-only token (for example `openssl rand -hex 24`)."
+        else:
+            source = f"the token file '{token_file}' (${TOKEN_FILE_ENV})"
+            remedy = (
+                "write an ASCII-only token into it (for example `openssl rand -hex 24`), "
+                "or delete it to have a new one generated."
+            )
+        raise StartupRefusal(
+            f"refusing to start: the dashboard token in {source} contains characters "
+            f"outside ASCII. HTTP headers carry bytes, so a token with such characters "
+            f"cannot be matched reliably; {remedy}"
+        )
+    if not _is_loopback(host) and token is None:
         raise StartupRefusal(
             f"refusing to bind {host} without authentication: set "
             f"${AUTH_TOKEN_ENV} to a secret token, or bind 127.0.0.1. "

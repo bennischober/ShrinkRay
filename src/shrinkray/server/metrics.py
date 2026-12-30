@@ -7,9 +7,9 @@ plus `name value` lines per family - so `prometheus-client` would be a dependenc
 bought for a handful of string concatenations.
 
 Nothing here measures a video. Every value is a query over state that already exists
-(the jobs table, the encodes table, the catalog), the library's free space, or whether
-a retained original is still on disk, which is what keeps this surface from changing
-what an encode does.
+(the jobs table, the encodes table, the catalog), the free space on the filesystem
+conversions are written to, or whether a retained original is still on disk, which is
+what keeps this surface from changing what an encode does.
 """
 
 import shutil
@@ -29,7 +29,7 @@ def _family(name: str, kind: str, help_text: str, samples: list[str]) -> list[st
 
 def render_metrics(
     connection: sqlite3.Connection,
-    library_root: Path | None = None,
+    disk_root: Path | None = None,
     liveness: dict[str, int] | None = None,
     retained: list[RetainedState] | None = None,
 ) -> str:
@@ -42,8 +42,10 @@ def render_metrics(
 
     Args:
         connection (sqlite3.Connection): The app's database connection.
-        library_root (Path | None): The filesystem the disk-free gauge reports
-            on. None omits the gauge rather than reporting a misleading zero.
+        disk_root (Path | None): The folder whose filesystem the disk-free
+            gauge reports on - the output folder when conversions are written
+            elsewhere, otherwise a watched library folder. None omits the
+            gauge rather than reporting a misleading zero.
         liveness (dict[str, int] | None): The worker's and the watcher's
             liveness, the pause and the boot window as 0/1 samples
             ("worker", "watcher", "paused", "starting"; issue #773), from the
@@ -207,12 +209,12 @@ def render_metrics(
         [f"shrinkray_library_files {files}"],
     )
 
-    if library_root is not None:
+    if disk_root is not None:
         out += _family(
             "shrinkray_disk_free_bytes",
             "gauge",
-            "Free bytes on the library filesystem.",
-            _disk_free_sample(library_root),
+            "Free bytes on the filesystem conversions are written to.",
+            _disk_free_sample(disk_root),
         )
 
     return "\n".join(out) + "\n"
@@ -242,7 +244,7 @@ def _retained_sample(name: str, value: int, retained: list[RetainedState]) -> li
     return [f"{name} {value}"]
 
 
-def _disk_free_sample(library_root: Path) -> list[str]:
+def _disk_free_sample(root: Path) -> list[str]:
     """Renders the disk-free sample, omitting it when the filesystem cannot be read.
 
     An unreadable filesystem (an offline network share) must not be reported as
@@ -250,13 +252,13 @@ def _disk_free_sample(library_root: Path) -> list[str]:
     mount that is merely absent. The family header stays, the sample does not.
 
     Args:
-        library_root (Path): The filesystem to measure.
+        root (Path): The folder whose filesystem to measure.
 
     Returns:
         list[str]: One sample line, or a comment explaining the omission.
     """
     try:
-        free = shutil.disk_usage(library_root).free
+        free = shutil.disk_usage(root).free
     except OSError as e:
         return [f"# disk free unavailable: {e}"]
     return [f"shrinkray_disk_free_bytes {free}"]
