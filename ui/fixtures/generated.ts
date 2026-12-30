@@ -61,7 +61,7 @@ interface Search {
 
 /** The CRF search that ends on a CRF: the server's own probes, in its order. */
 function searchFor(chosen: keyof typeof crfSearches): Search {
-  const probes = crfSearches[chosen].map(([crf, vmaf]) => ({ crf, vmaf }))
+  const probes = crfSearches[chosen][0].map(([crf, vmaf]) => ({ crf, vmaf }))
   return { ...probes.find((probe) => probe.crf === Number(chosen))!, probes }
 }
 const SEARCH = searchFor('24')

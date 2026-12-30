@@ -311,9 +311,10 @@ once.
 films the best probes reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped as
 `target unreachable`; the default stays 96 (the maintainer's 2026-12-29 decision, issue #820).
 A `target unreachable` skip reports only measured facts — the best probe's VMAF and CRF, built
-from the probes list — in the CLI and the new dashboard, says that no size was measured at that
-CRF, and suggests a lower required VMAF only when the best score is above the refusal floor of 80
-(issue #785). It never prints a saving percentage or a size estimate on that path.
+from the probes list — in the CLI and the new dashboard at `#/next`, says that no size was
+measured at that CRF, and suggests a lower required VMAF (in `shrinkray setup` or with
+`--target-vmaf`) only when the best score is above the refusal floor of 80 (issue #785). It
+never prints a saving percentage or a size estimate on that path.
 
 In practice it fuses two steps an operator would otherwise run by hand per file — an
 `ab-av1`-style CRF search, then the encode at the CRF it found — into one, and applies

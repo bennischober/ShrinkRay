@@ -184,11 +184,12 @@ describe('the page of one film', () => {
     expect(technicalText()).not.toContain(declined)
   })
 
-  it('has a failure’s text while the film’s record cannot be loaded', async () => {
+  it('has a failure’s text while the film’s details cannot be loaded', async () => {
     vi.mocked(api.movie).mockRejectedValue(new Error('API 500: movie'))
     failures = [open_failure]
     await open()
     expect(technicalText()).toContain('HandBrake has exited')
+    expect(main()).toContain('The film’s details could not be loaded.')
   })
 
   it('isolates the whole name in the title of an error', async () => {
@@ -327,9 +328,11 @@ describe('the page of one film', () => {
     expect(main()).toContain(
       'The best test reached quality 95.87 out of 100, and no size was measured for that test.',
     )
+    expect(main()).toContain('The film is unchanged. A required quality below 95.87 (for example 95.8)')
     expect(main()).toContain(
-      'A required quality below 95.87 (for example 95.8) would let ShrinkRay test whether the film can get smaller.',
+      'would let ShrinkRay test whether the film can get smaller; you can change the required quality in the terminal with shrinkray setup, then restart ShrinkRay with “Work the backlog on start” on.',
     )
+    expect(main()).not.toContain('nothing to do')
     expect(main()).not.toContain('%')
     expect(main()).not.toContain('saved')
     const technical = clean(document.querySelector('details')!.textContent!)
@@ -359,8 +362,73 @@ describe('the page of one film', () => {
     retained = []
     await open()
     expect(main()).toContain('The best test reached quality 80.00 out of 100')
+    expect(main()).toContain('The film is unchanged and there is nothing to do.')
     expect(main()).not.toContain('A required quality below')
     expect(main()).not.toContain('for example')
+  })
+
+  it('shows no best-probe facts from a stale plan', async () => {
+    const plan = {
+      crf: 14,
+      achieved_vmaf: 95.5,
+      skipped_reason: 'target unreachable',
+      estimated_size: null,
+      created_at: '2026-12-25 02:00:00',
+      encoder: 'svt_av1',
+      encoder_preset: '5',
+      probe_encoder_preset: '5',
+      target_vmaf: 96,
+      stale: true,
+      estimate_note: null,
+      probes: [
+        { crf: 14, vmaf: 95.5 },
+        { crf: 22, vmaf: 95.87 },
+      ],
+      best_probe_vmaf: 95.87,
+      best_probe_crf: 22,
+    }
+    const skipped = record({
+      outcome: 'skipped',
+      outcome_reason: 'target unreachable',
+      encoded_at: '2026-12-25 01:00:00',
+    })
+    film = row({ encode: skipped, plan })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [skipped], plan }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It can’t get smaller without visibly losing quality.')
+    expect(main()).toContain('No setting reached the required quality of 96.')
+    expect(main()).not.toContain('The best test reached quality')
+    expect(main()).not.toContain('A required quality below')
+    expect(main()).toContain('The film is unchanged and there is nothing to do.')
+    const technical = clean(document.querySelector('details')!.textContent!)
+    expect(technical).not.toContain('Best probe VMAF')
+    expect(technical).not.toContain('Best probe CRF')
+  })
+
+  it('says a restart looks again only when the backlog on start is on', async () => {
+    const skipped = record({
+      outcome: 'skipped',
+      outcome_reason: 'output not smaller',
+      encoded_at: '2026-12-25 01:00:00',
+    })
+    film = row({ encode: skipped, plan: null })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [skipped], plan: null }
+    retained = []
+    await open()
+    expect(events()).toContain(
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
+    )
+    expect(events()).not.toContain(
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which tests every unfinished film again.',
+    )
+    void unmount(app!)
+    document.body.innerHTML = ''
+    vi.mocked(api.config).mockResolvedValue({ app: { auto_backlog: true } })
+    await open()
+    expect(events()).toContain(
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which tests every unfinished film again.',
+    )
   })
 
   it('claims no saving in the history of a film left alone for coming out bigger', async () => {

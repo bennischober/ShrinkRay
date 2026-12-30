@@ -970,11 +970,12 @@ def best_probe(pairs: Iterable[tuple[int, float]]) -> tuple[int, float] | None:
 def unreachable_example_target(best_vmaf: float) -> float | None:
     """Returns a one-decimal required VMAF below `best_vmaf`, or None.
 
-    Only a best probe above the refusal floor (`MIN_TARGET_VMAF`, 80) gets a
-    suggestion (the maintainer's 2026-12-29 decision, issue #820). The
-    example is the largest one-decimal value strictly below the recorded
-    two-decimal score, so setting it really lets the search pass the floor;
-    it is never below the refusal floor.
+    Only a best probe whose displayed two-decimal score is above the refusal
+    floor (`MIN_TARGET_VMAF`, 80) gets a suggestion (the maintainer's
+    2026-12-29 decision, issue #820). The example is the largest one-decimal
+    value strictly below the recorded score, clamped to the floor, so it is
+    never below the refusal floor or self-contradictory with the displayed
+    score.
 
     Args:
         best_vmaf (float): The best probe's recorded VMAF.
@@ -983,10 +984,10 @@ def unreachable_example_target(best_vmaf: float) -> float | None:
         float | None: The suggested one-decimal target, or None when the
             suggestion must be omitted.
     """
-    if best_vmaf <= MIN_TARGET_VMAF:
+    if round(best_vmaf, 2) <= MIN_TARGET_VMAF:
         return None
     cents = round(best_vmaf * 100) - 1
-    return (cents // 10) / 10.0
+    return max(MIN_TARGET_VMAF, (cents // 10) / 10.0)
 
 
 def unreachable_skip_text(target_vmaf: float, best_crf: int, best_vmaf: float) -> str:
@@ -995,9 +996,11 @@ def unreachable_skip_text(target_vmaf: float, best_crf: int, best_vmaf: float) -
     Reports only measured facts from the best probe - its VMAF and CRF and
     that no size was measured at that CRF. The lower-target suggestion is
     included only when the best measured VMAF is above the refusal floor of
-    80 (`MIN_TARGET_VMAF`); a savings percentage or the CRF-70 size factor is
-    never printed here, because the pipeline measured no size at the chosen
-    CRF. The text starts after the "Skipped: " label the CLI prints.
+    80 (`MIN_TARGET_VMAF`), and names the control (`shrinkray setup` or
+    `--target-vmaf`) and the rerun that makes ShrinkRay test the file again;
+    a savings percentage or the CRF-70 size factor is never printed here,
+    because the pipeline measured no size at the chosen CRF. The text starts
+    after the "Skipped: " label the CLI prints.
 
     Args:
         target_vmaf (float): The required VMAF the search aimed at.
@@ -1015,8 +1018,9 @@ def unreachable_skip_text(target_vmaf: float, best_crf: int, best_vmaf: float) -
     example = unreachable_example_target(best_vmaf)
     if example is not None:
         text += (
-            f" Set Required VMAF below {best_vmaf:.2f} (for example {example:.1f}) "
-            "to let ShrinkRay measure whether the file can be encoded."
+            f" Set Required VMAF in shrinkray setup (or pass --target-vmaf) below "
+            f"{best_vmaf:.2f} (for example {example:.1f}), then run shrinkray plan or "
+            "encode again to let ShrinkRay measure whether the file can be encoded."
         )
     return text
 
@@ -1324,6 +1328,12 @@ class SkipEncode(Exception):
             of the probe with the highest recorded VMAF, built from the probes
             list (issue #820).
         best_probe_vmaf (float | None): The recorded VMAF of that best probe.
+        probes (list[SampleProbe]): The probes the search measured, so the
+            encode path can record the skip's plan with them (issue #820).
+        crop (tuple[int, int, int, int] | None): The bars the search detected
+            (the plan fingerprint's crop).
+        vmaf_recipe (str): The measurement recipe's fingerprint (the plan
+            fingerprint's recipe).
     """
 
     def __init__(
@@ -1334,6 +1344,9 @@ class SkipEncode(Exception):
         probe_count: int = 0,
         best_probe_vmaf: float | None = None,
         best_probe_crf: int | None = None,
+        probes: list[SampleProbe] | None = None,
+        crop: tuple[int, int, int, int] | None = None,
+        vmaf_recipe: str = "",
     ) -> None:
         super().__init__(message)
         self.chosen_crf = chosen_crf
@@ -1341,3 +1354,6 @@ class SkipEncode(Exception):
         self.probe_count = probe_count
         self.best_probe_vmaf = best_probe_vmaf
         self.best_probe_crf = best_probe_crf
+        self.probes = list(probes) if probes is not None else []
+        self.crop = crop
+        self.vmaf_recipe = vmaf_recipe

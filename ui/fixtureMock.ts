@@ -120,7 +120,7 @@ function scannedAt(encode: Fixture['library'][number]['encode'], loadedAt: numbe
 /** The plan of a file ShrinkRay made, as the server builds it from the encode's
  * record (issue #804): the search that led to it, without an estimate. */
 function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>) {
-  const searches = crfSearches as unknown as Record<string, [number, number][]>
+  const searches = crfSearches as unknown as Record<string, [number, number][][]>
   const searchedAt =
     encode.encoded_at && encode.encode_seconds != null
       ? stamp(Date.parse(`${encode.encoded_at.replace(' ', 'T')}Z`) - encode.encode_seconds * 1000)
@@ -137,7 +137,7 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
     target_vmaf: 96,
     stale: false,
     estimate_note: null,
-    probes: (searches[String(encode.crf)] ?? []).map(([crf, vmaf]) => ({
+    probes: (searches[String(encode.crf)]?.[0] ?? []).map(([crf, vmaf]) => ({
       crf,
       vmaf,
       measured_at: null,
@@ -146,6 +146,23 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
     best_probe_crf: null,
     best_probe_vmaf: null,
   }
+}
+
+/** The probe with the highest recorded VMAF, the lower CRF on a tie, like the
+ * server's `best_probe` (issue #820): `/api/movie`'s best-probe facts are
+ * derived from the stored probes list, never served from the fixture's own
+ * `best_probe_*` fields. */
+function bestProbe(plan: Fixture['plans'][string]) {
+  let best: { crf: number; vmaf: number } | null = null
+  for (const probe of plan.probes ?? []) {
+    if (
+      best === null ||
+      probe.vmaf > best.vmaf ||
+      (probe.vmaf === best.vmaf && probe.crf < best.crf)
+    )
+      best = probe
+  }
+  return best
 }
 
 /** One title as `/api/movie` answers it, or null for a path the library does
@@ -164,6 +181,9 @@ function movieDetail(
   const applied = listed?.outcome === 'applied'
   // the file at the path is the encode's output, not a source
   const made = applied && !listed.output_elsewhere
+  const stored = made ? null : (plans[file.path] ?? null)
+  const best =
+    stored && stored.skipped_reason === 'target unreachable' ? bestProbe(stored) : null
   return {
     file: { ...file, scanned_at: scannedAt(listed, loadedAt), generation: made ? 1 : 0 },
     history: listed
@@ -185,7 +205,13 @@ function movieDetail(
           },
         ]
       : [],
-    plan: made ? planOfEncode(listed) : (plans[file.path] ?? null),
+    plan: made
+      ? planOfEncode(listed)
+      : stored && {
+          ...stored,
+          best_probe_crf: best?.crf ?? null,
+          best_probe_vmaf: best?.vmaf ?? null,
+        },
   }
 }
 

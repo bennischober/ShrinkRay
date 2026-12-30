@@ -136,6 +136,8 @@ describe('the status line', () => {
     expect(lowerTargetExample(95.87)).toBe(95.8)
     expect(lowerTargetExample(95.8)).toBe(95.7)
     expect(lowerTargetExample(80.01)).toBe(80.0)
+    expect(lowerTargetExample(80.004)).toBeNull()
+    expect(lowerTargetExample(80.001)).toBeNull()
     expect(lowerTargetExample(80)).toBeNull()
     expect(lowerTargetExample(79.5)).toBeNull()
   })

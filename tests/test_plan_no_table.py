@@ -136,8 +136,9 @@ class TestPlanNoTable(unittest.TestCase):
 
         expected = (
             "one.mkv: Skipped: target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
-            "No size was measured at CRF 22. Set Required VMAF below 95.87 (for example 95.8) "
-            "to let ShrinkRay measure whether the file can be encoded."
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded."
         )
         for argv in (("plan", str(self.movie)), ("plan", str(self.movie), "--no-table")):
             with self.subTest(argv=argv):

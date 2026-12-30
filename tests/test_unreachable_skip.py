@@ -46,14 +46,15 @@ class TestBestProbeAndSkipText(unittest.TestCase):
         self.assertEqual(
             text,
             "target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 14. "
-            "No size was measured at CRF 14. Set Required VMAF below 95.87 "
-            "(for example 95.8) to let ShrinkRay measure whether the file can be encoded.",
+            "No size was measured at CRF 14. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded.",
         )
         for fabricated in ("%", "saved", "factor", "0.42"):
             self.assertNotIn(fabricated, text.lower(), "the skip text fabricated a saving")
 
     def test_the_suggestion_is_omitted_at_or_below_the_80_floor(self) -> None:
-        for best in (80.0, 79.99, 50.0):
+        for best in (80.0, 79.99, 80.004, 50.0):
             with self.subTest(best=best):
                 text = engine_search.unreachable_skip_text(96.0, FLOOR, best)
                 self.assertIn("No size was measured at CRF", text)
@@ -62,12 +63,18 @@ class TestBestProbeAndSkipText(unittest.TestCase):
 
     def test_the_suggestion_is_offered_just_above_the_80_floor(self) -> None:
         text = engine_search.unreachable_skip_text(96.0, FLOOR, 80.01)
-        self.assertIn("Set Required VMAF below 80.01 (for example 80.0)", text)
+        self.assertIn(
+            "Set Required VMAF in shrinkray setup (or pass --target-vmaf) below 80.01 "
+            "(for example 80.0)",
+            text,
+        )
 
     def test_the_example_target_is_below_the_best_score_and_above_the_floor(self) -> None:
         self.assertEqual(engine_search.unreachable_example_target(95.87), 95.8)
         self.assertEqual(engine_search.unreachable_example_target(95.8), 95.7)
         self.assertEqual(engine_search.unreachable_example_target(80.01), 80.0)
+        self.assertIsNone(engine_search.unreachable_example_target(80.004))
+        self.assertIsNone(engine_search.unreachable_example_target(80.001))
         self.assertIsNone(engine_search.unreachable_example_target(80.0))
 
 
@@ -90,8 +97,9 @@ class TestUnreachableSkipResults(unittest.TestCase):
         ]
         self.expected_text = (
             "target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
-            "No size was measured at CRF 22. Set Required VMAF below 95.87 "
-            "(for example 95.8) to let ShrinkRay measure whether the file can be encoded."
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded."
         )
 
     def _plan(self, probes: list[SampleProbe], *, target: float = 96.0) -> QualityResult:
@@ -185,6 +193,69 @@ class TestUnreachableSkipResults(unittest.TestCase):
         error = ctx.exception
         self.assertEqual(str(error), self.expected_text)
         self.assertEqual((error.best_probe_crf, error.best_probe_vmaf), (22, 95.87))
+        self.assertEqual([(p.crf, p.vmaf) for p in error.probes], [(FLOOR, 95.5), (22, 95.87)])
+        self.assertIsNone(error.crop)
+        expected_recipe = engine_search.vmaf_recipe(
+            crop=None, width=1920, height=1080, bit_depth=None
+        ).fingerprint()
+        self.assertEqual(error.vmaf_recipe, expected_recipe)
+
+    def test_an_encode_only_target_unreachable_skip_records_a_plan_with_its_probes(self) -> None:
+        """Issue #820: a one-shot encode with a database records the skip's
+        plan (and its probes), so `/api/movie` can show the best probe facts
+        and a later run reuses the verdict."""
+        from shrinkray import db, service
+        from shrinkray.config import load_config
+
+        connection = db.connect(Path(self.tmp.name) / "metadata.db")
+        self.addCleanup(connection.close)
+        mtime = self.movie.stat().st_mtime
+        db.upsert_file(
+            connection,
+            db.MovieRecord(
+                path=self.movie,
+                mtime=mtime,
+                size=1000,
+                name=self.movie.stem,
+                category="Cat",
+                codec="h264",
+            ),
+        )
+        result = QualityResult(
+            input=self.movie,
+            output=self.movie,
+            success=False,
+            target_vmaf=96.0,
+            min_saving_percent=15,
+            chosen_crf=FLOOR,
+            achieved_vmaf=95.5,
+            probes=list(self.probes),
+            input_size=1000,
+            output_size=1000,
+            error=f"skipped: {self.expected_text}",
+            skipped_reason="target unreachable",
+            best_probe_crf=22,
+            best_probe_vmaf=95.87,
+            input_mtime=mtime,
+            encoder_preset="10",
+            probe_encoder_preset="5",
+            crop=(138, 138, 0, 0),
+            crf_range=engine_search.DEFAULT_CRF_RANGE,
+            sample_count=1,
+            sample_seconds=10.0,
+            vmaf_recipe="rcp-test",
+            crf_source="probe",
+            encoder="svt_av1",
+        )
+        outcome = service.record_quality_results(connection, self.movie, result, load_config())
+        self.assertTrue(outcome.skipped)
+        plan = connection.execute(
+            "SELECT skipped_reason, probes FROM plans WHERE file_id = (SELECT id FROM files)"
+        ).fetchone()
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["skipped_reason"], "target unreachable")
+        self.assertIn("95.87", plan["probes"])
+        self.assertIsNotNone(db.recorded_skip(connection, self.movie))
 
     def test_encode_result_carries_the_best_probe_fields(self) -> None:
         out = Path(self.tmp.name) / "out.mkv"
@@ -221,6 +292,9 @@ class TestUnreachableSkipResults(unittest.TestCase):
                         probe_count=2,
                         best_probe_vmaf=95.87,
                         best_probe_crf=22,
+                        probes=self.probes,
+                        crop=(138, 138, 0, 0),
+                        vmaf_recipe="rcp-test",
                     ),
                 )
             )
@@ -229,6 +303,9 @@ class TestUnreachableSkipResults(unittest.TestCase):
             )
         self.assertEqual(result.skipped_reason, "target unreachable")
         self.assertEqual((result.best_probe_crf, result.best_probe_vmaf), (22, 95.87))
+        self.assertEqual([(p.crf, p.vmaf) for p in result.probes], [(FLOOR, 95.5), (22, 95.87)])
+        self.assertEqual(result.crop, (138, 138, 0, 0))
+        self.assertEqual(result.vmaf_recipe, "rcp-test")
         self.assertEqual(result.error, f"skipped: {self.expected_text}")
         self.assertEqual(result.output_size, result.input_size)
         self.assertEqual(result.saved_percent, 0.0)

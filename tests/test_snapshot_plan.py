@@ -223,6 +223,50 @@ class TestTheSnapshotsPlan(unittest.TestCase):
         self.assertIsNone(plan["best_probe_crf"])
         self.assertIsNone(plan["best_probe_vmaf"])
 
+    def test_an_encode_only_target_unreachable_skip_reports_its_best_probe(self) -> None:
+        """Issue #820 round 1: a one-shot `shrinkray encode --db` skip records
+        its plan with the probes, so `/api/movie` carries the best-probe facts
+        even when no plan existed before."""
+        from shrinkray.config import load_config
+
+        movie = self._movie("grainy.mkv")
+        mtime = movie.stat().st_mtime
+        self.assertIsNone(self.client.get("/api/movie", params={"path": str(movie)}).json()["plan"])
+        result = QualityResult(
+            input=movie,
+            output=movie,
+            success=False,
+            target_vmaf=96.0,
+            min_saving_percent=15,
+            chosen_crf=14,
+            achieved_vmaf=95.5,
+            probes=[SampleProbe(crf=14, vmaf=95.5), SampleProbe(crf=22, vmaf=95.87)],
+            input_size=16,
+            output_size=16,
+            error="skipped: target VMAF 96.0 unreachable.",
+            skipped_reason="target unreachable",
+            best_probe_crf=22,
+            best_probe_vmaf=95.87,
+            input_mtime=mtime,
+            encoder_preset="10",
+            probe_encoder_preset="5",
+            crop=(138, 138, 0, 0),
+            sample_count=1,
+            sample_seconds=10.0,
+            vmaf_recipe="rcp-test",
+            crf_source="probe",
+            encoder="svt_av1",
+        )
+        outcome = service.record_quality_results(self.connection, movie, result, load_config())
+        self.assertTrue(outcome.skipped)
+        body = self.client.get("/api/movie", params={"path": str(movie)}).json()
+        self.assertEqual(body["history"][-1]["outcome"], "skipped")
+        self.assertEqual(body["history"][-1]["outcome_reason"], "target unreachable")
+        plan = body["plan"]
+        self.assertEqual(plan["skipped_reason"], "target unreachable")
+        self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
+        self.assertFalse(plan["stale"])
+
     def test_an_av1_file_never_has_a_predicted_saving(self) -> None:
         movie = self._movie("a.mkv")
         self._plan(movie)

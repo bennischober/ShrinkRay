@@ -1712,6 +1712,18 @@ def record_quality_results(
             result.achieved_vmaf,
             result.encode_fingerprint,
         )
+        # issue #820: record the plan of a fresh target-unreachable skip, as
+        # the resident encode job does for its search's skip, so the stored
+        # probes reach `/api/movie` (the dashboard's best-probe facts) and a
+        # later run reuses the verdict. A result from a reused plan already
+        # has its plan row (crf_source 'plan'); recording it here would
+        # overwrite its fingerprint with the encode result's defaults.
+        if (
+            result.skipped_reason == "target unreachable"
+            and result.probes
+            and getattr(result, "crf_source", None) != "plan"
+        ):
+            record_plan(connection, movie, result, config)
         return EncodeOutcome(movie=str(movie), skipped=True, error=result.error)
     return EncodeOutcome(movie=str(movie), error=result.error)
 

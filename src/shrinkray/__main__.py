@@ -131,7 +131,8 @@ def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
     """The CLI line for a target-unreachable skip (issue #820).
 
     Args:
-        name (str): The movie's display name.
+        name (str): The movie's display name (escaped for output here, so
+            control characters and lone surrogates cannot forge the line).
         result (QualityResult): The plan or encode result.
 
     Returns:
@@ -145,7 +146,7 @@ def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
     ):
         return None
     return (
-        f"{name}: Skipped: "
+        f"{db.escaped_text(name)}: Skipped: "
         f"{unreachable_skip_text(result.target_vmaf, result.best_probe_crf, result.best_probe_vmaf)}"
     )
 

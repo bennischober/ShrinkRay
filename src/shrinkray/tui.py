@@ -13,7 +13,8 @@ Rules it keeps:
   raise-only, AV1 is the only output, ...), so an invalid value is shown and
   nothing is written.
 - It names what a change costs before saving: a setting in the stored plan
-  fingerprint re-measures the library.
+  fingerprint invalidates every stored plan, so films are re-measured when next
+  looked at (and after a restart only with `auto_backlog` on).
 - A saved change applies at the next file (issue #247); `idle_priority` and
   `auto_backlog` at the next start.
 - Keys it does not show stay in the file untouched.
@@ -589,8 +590,10 @@ class SetupApp(App[None]):
         except ValueError:
             changed = []
         self.query_one("#warning", Static).update(
-            f"Saving re-measures the whole library: {', '.join(changed)} is part of every "
-            "stored plan."
+            f"Saving invalidates every stored plan: {', '.join(changed)} is part of all of "
+            "them. The resident app re-measures a film the next time it looks at it; films it "
+            "already left alone are tested again when the file changes, or on a restart with "
+            "backlog-on-start on."
             if changed
             else ""
         )
@@ -612,8 +615,9 @@ class SetupApp(App[None]):
         self.data = data
         self._refresh_warning()
         message.update(
-            "Saved. The resident app applies it at the next file "
-            "(priority and backlog-on-start at the next start)."
+            "Saved. The resident app uses it at the next file "
+            "(priority and backlog-on-start at the next start). A film it already left alone is "
+            "tested again when the file changes, or on a restart with backlog-on-start on."
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

@@ -3752,8 +3752,9 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn(
             "x.mkv: Skipped: target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
-            "No size was measured at CRF 22. Set Required VMAF below 95.87 (for example 95.8) "
-            "to let ShrinkRay measure whether the file can be encoded.",
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded.",
             result.output,
         )
         for line in result.output.splitlines():
