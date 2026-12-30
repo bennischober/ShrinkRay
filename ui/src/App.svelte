@@ -3,6 +3,7 @@
   import { onMount } from 'svelte'
   import {
     api,
+    failedJobFiles,
     failedRuns,
     isAuthFailure,
     jobPaths,
@@ -477,6 +478,13 @@
   // failure nothing has settled (the server's list: a run that ends DONE does
   // not say that a file in it failed)
   let dismissedFiles = $state<Set<number>>(new Set())
+  let dismissedOutcomes = $state<Set<string>>(new Set())
+  const jobFailures = $derived(
+    failedJobFiles(history, status?.roots ?? [], {
+      failures: fileFailures.newest,
+      library: movies,
+    }),
+  )
   const failures = $derived<OpenFailure[]>([
     ...failedRuns(history, status?.roots ?? [])
       .filter((job) => job.id !== null && !dismissed.has(job.id))
@@ -484,10 +492,13 @@
     ...fileFailures.newest
       .filter((file) => !dismissedFiles.has(file.id))
       .map((file) => ({ key: `file ${file.id}`, file, error: file.error })),
+    ...jobFailures
+      .filter((outcome) => !dismissedOutcomes.has(outcome.key))
+      .map((outcome) => ({ key: `job ${outcome.key}`, outcome, error: outcome.error })),
   ])
   /** Also the files the server does not name: only the newest have a row. */
   const failureCount = $derived(
-    failures.filter((failure) => failure.run).length +
+    failures.filter((failure) => failure.run || failure.outcome).length +
       fileFailures.ids.filter((id) => !dismissedFiles.has(id)).length
   )
   /** Hides one failure, or all of them, until it fails again. */
@@ -495,6 +506,10 @@
     const gone = failure === 'all' ? failures : [failure]
     const files = failure === 'all' ? fileFailures.ids : gone.flatMap((f) => f.file?.id ?? [])
     dismissed = new Set([...dismissed, ...gone.flatMap((f) => f.run?.id ?? [])])
+    dismissedOutcomes = new Set([
+      ...dismissedOutcomes,
+      ...gone.flatMap((f) => (f.outcome ? [f.outcome.key] : [])),
+    ])
     dismissedFiles = new Set([...dismissedFiles, ...files])
   }
   const runningJob = $derived(runningJobs.find((j) => j.state === 'running') ?? null)
