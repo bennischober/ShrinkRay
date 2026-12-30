@@ -177,7 +177,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 
 - The token comes from `$SHRINKRAY_TOKEN` (`app.py`) — never from `config.json`,
   which is tracked. It is a MIDDLEWARE, not a per-route dependency, so a new route
-  cannot be added unauthenticated. Comparison is `hmac.compare_digest`.
+  cannot be added unauthenticated. Comparison goes through `_tokens_match`
+  (ASCII-only `hmac.compare_digest`, issue #943): a non-ASCII presented key gets
+  401, and a non-ASCII configured token refuses startup (`run_app`); the
+  docstrings explain why.
   `/api/events` additionally accepts `?token=` because `EventSource` cannot set a
   header — only there. The SPA shell (`GET /`, `/assets/*`, the favicon routes) is
   the one path-shape exemption (issue #600): the browser navigation that loads the

@@ -146,11 +146,13 @@ the killed run's encode lock left to its heartbeat.
    to bind a non-loopback address without a token (issue #36). Set `SHRINKRAY_TOKEN`
    to choose it yourself; leave it unset and the server generates one on first start
    into `/data/token` (`SHRINKRAY_TOKEN_FILE`, issue #249): 32 random bytes, file mode
-   0600, reused on every later start, never logged. Read it from the appdata folder
-   (`cat <data folder>/token`) and paste it into the dashboard once. Delete the file
-   to have a new one generated. The healthcheck reads the same source. There is still
-   no TLS: terminate it at a reverse proxy, and do not read the token as making a
-   plain-HTTP port safe.
+   0600, reused on every later start, never logged. A token must be ASCII-only (a
+   token file must be UTF-8): one with a non-ASCII character stops the start with a
+   message that says why. Read it
+   from the appdata folder (`cat <data folder>/token`) and paste it into the dashboard
+   once. Delete the file to have a new one generated. The healthcheck reads the same
+   source. There is still no TLS: terminate it at a reverse proxy, and do not read the
+   token as making a plain-HTTP port safe.
 2. **The library is mounted writable because Mode B encodes in place.** The resident
    app's watch mode rewrites files at their own paths: the encode lands in a staging
    folder inside the library, is verified, and is then swapped in with the original
