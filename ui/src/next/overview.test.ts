@@ -143,7 +143,7 @@ describe('the Overview', () => {
     })
     expect(heading()).toBe('Testing film 1 of 54')
     expect(main()).toContain('ShrinkRay found 54 films')
-    // no "Up next" on the first day, so its three newest waiting films stand here
+    // no "Up next" on the first day, so the two newest waiting films stand here beside the copying film
     expect(rowsIn('New in your folder')).toEqual([
       path,
       '/media/Serien/Titel 1 (2001).mkv',
