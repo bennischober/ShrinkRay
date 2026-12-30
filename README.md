@@ -320,6 +320,14 @@ empty, the original is kept as `<name>.shrinkray-original`, and the summary says
 Any other source that is missing or unreadable at the end of the run, tried or not,
 is named in an error line and counted in the summary.
 
+**Links that cannot be followed:** a movie held as a symbolic link whose target lies in a folder
+you may not enter, or whose link points at itself, is named in a warning (with the link's target)
+and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
+supported Python version, and the other files are processed. A literal file path naming such a
+link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
+a folder you may not enter, is reported as unreadable (`could not be read`) and exits 1
+instead of ending in a traceback.
+
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
@@ -409,6 +417,7 @@ SHRINKRAY_TOKEN='a-long-random-secret' uv run shrinkray serve --root /srv/media 
 ```
 
 The token lives in the environment, never in `config.json` (which is a tracked file).
+It must be ASCII-only (a token file must be UTF-8): a token with a non-ASCII character stops the start with a message that says why.
 With it set, every `/api/*` route and `/metrics` require `Authorization: Bearer <token>`.
 The dashboard's document and its static assets (`GET /`, `/assets/*`, the favicon routes)
 load without the header, so the page can ask for the token once and keep it in the browser

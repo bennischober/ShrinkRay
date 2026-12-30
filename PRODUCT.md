@@ -414,7 +414,9 @@ to its quality** and whether its **frame matches its content**.
   decision can be explained and any run repeated.
 - **Authentication: an opt-in shared-secret token** (issue #36). With a token
   configured (`SHRINKRAY_TOKEN`, or the file named by `SHRINKRAY_TOKEN_FILE`) every
-  `/api/*` route and `/metrics` require it. The dashboard document and its static assets
+  `/api/*` route and `/metrics` require it. The token must be ASCII-only and a token
+  file must be UTF-8: a token with a non-ASCII character stops the start with a message
+  that says why. The dashboard document and its static assets
   load without the header (issue #600), so a browser can open the page and paste the
   token. With no token configured, the dashboard is open, which is allowed only on a
   loopback bind - a non-loopback bind without a token is refused at startup. The
