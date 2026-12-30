@@ -123,7 +123,7 @@ export class DashboardData {
 
   failedRuns = $derived(failedRuns(this.jobs, this.status?.roots ?? []))
 
-  /** Files the newest finished or failed scan, plan or encode run reports
+  /** Files the newest finished (`done`) scan, plan or encode run reports
    * failed that no failure or library row names (issue #966). */
   jobFailures = $derived(
     failedJobFiles(this.jobs, this.status?.roots ?? [], {

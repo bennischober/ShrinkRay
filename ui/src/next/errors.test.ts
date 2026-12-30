@@ -163,11 +163,25 @@ describe('errors', () => {
       'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
     )
     expect(said(result.entries[0])).toContain(
-      'Rename the file or its folder to a valid UTF-8 name, then restart ShrinkRay. If Settings says “After a restart: every unfinished film”, a restart scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, then restart: ShrinkRay then scans your folder again, tests the films and converts the unfinished ones. The error clears when a scan finishes without reporting the file.',
+      'Rename the file or its folder to a valid UTF-8 name. If Settings says “After a restart: every unfinished film”, restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, save, then restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones. The error clears when a scan finishes without reporting the file.',
     )
     expect(said(result.entries[0])).toContain('ShrinkRay did not change the file.')
     expect(said(result.entries[0])).not.toContain('It is still in your folder')
     expect(said(result.entries[0])).toContain('docker restart shrinkray')
+  })
+
+  it('offers docker restart shrinkray in a container for a failed file a run reports', () => {
+    const outcome = { movie: 'A - 1080p.mkv', path, state: 'failed', error: 'boom' }
+    const jobs = [job({ result: { outcomes: [outcome] } })]
+    const inside = list([], { library: [], jobs }).entries[0]
+    expect(inside.extras).toEqual([{ type: 'command', text: 'docker restart shrinkray' }])
+    const outside = list([], { library: [], jobs, container: false }).entries[0]
+    expect(outside.extras).toEqual([])
+    const unstorableJob = job({
+      result: { outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }] },
+    })
+    const unstorableOutside = list([], { library: [], jobs: [unstorableJob], container: false }).entries[0]
+    expect(unstorableOutside.extras).toEqual([])
   })
 
   it('keeps the error when the backlog is off and the renamed file has no newer run, and tells how to start a scan', () => {
@@ -185,6 +199,7 @@ describe('errors', () => {
     const action = kept.entries[0].answers.find((a) => a.label === 'Action')!.text
     expect(action).toContain('open shrinkray setup in a terminal')
     expect(action).toContain('“Work the backlog on start”')
+    expect(action).toContain('save, then restart ShrinkRay')
     expect(action).toContain('“After a restart: every unfinished film”')
     expect(action).toContain('scans your folder again, tests the films and converts the unfinished ones')
     // a newer finished scan over the folder clears it
