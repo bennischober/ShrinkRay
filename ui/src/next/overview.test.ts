@@ -134,17 +134,6 @@ describe('the Overview', () => {
     expect(main()).toContain('See all 58 waiting films')
   })
 
-  it('counts a film still being copied in the first-day found line and heading', async () => {
-    const path = '/media/Copying.mkv'
-    const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
-    await open('overview-first-day', (snapshot) => {
-      snapshot.status.run = { ...snapshot.status.run!, total: snapshot.library!.length }
-      snapshot.status.copying = [{ path, first_seen }]
-    })
-    expect(heading()).toBe('Testing film 1 of 54')
-    expect(main()).toContain('ShrinkRay found 54 films')
-  })
-
   it('lists a film still being copied on the first day and counts it once', async () => {
     const path = '/media/Copying.mkv'
     const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
@@ -154,9 +143,12 @@ describe('the Overview', () => {
     })
     expect(heading()).toBe('Testing film 1 of 54')
     expect(main()).toContain('ShrinkRay found 54 films')
-    const rows = rowsIn('New in your folder')
-    expect(rows[0]).toBe(path)
-    expect(rows.filter((p) => p === path)).toHaveLength(1)
+    // no "Up next" on the first day, so its three newest waiting films stand here
+    expect(rowsIn('New in your folder')).toEqual([
+      path,
+      '/media/Serien/Titel 1 (2001).mkv',
+      '/media/Dokumentationen/Titel 2 (2002).mkv',
+    ])
     const row = [...document.querySelectorAll('main section a')].find(
       (a) => a.getAttribute('data-key') === path,
     )!

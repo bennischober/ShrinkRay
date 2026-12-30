@@ -130,8 +130,9 @@
     ).length,
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
-  /** a film already shown in "Up next" is not repeated in "New in your folder" */
-  const upNextPaths = $derived(new Set(next.map((m) => m.path)))
+  /** a film already shown in "Up next" is not repeated in "New in your folder";
+   * the first day shows no "Up next", so nothing is left out there */
+  const upNextPaths = $derived(firstDay ? new Set<string>() : new Set(next.map((m) => m.path)))
   const newest = $derived(
     newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork, 3, upNextPaths),
   )
