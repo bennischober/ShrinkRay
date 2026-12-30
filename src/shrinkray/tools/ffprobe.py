@@ -863,6 +863,7 @@ def _stream_bytes(
     stream: dict,
     format_duration: float | None,
     *,
+    kind: str,
     matroska: bool = False,
     start_time: float = 0.0,
     total_size: int | None = None,
@@ -878,15 +879,17 @@ def _stream_bytes(
     metadata and is ignored in favour of the bitrate estimate; `use_stored`
     False ignores the stored tags entirely on the one retry a file-level
     inconsistency triggers. A `BPS` statistics tag is an average written
-    beside `NUMBER_OF_BYTES` and can disagree with the stored byte count
-    (sparse subtitle tracks carry inflated BPS tags), so an estimate built
-    from a `BPS` tag does not reject a stored size; the container's own
-    `bit_rate` field still cross-checks a stored size.
+    beside `NUMBER_OF_BYTES` and can disagree with the stored byte count on
+    a sparse subtitle track (inflated BPS tags), so on a subtitle stream an
+    estimate built from a `BPS` tag does not reject a stored size; audio and
+    video stored sizes are still cross-checked against a `BPS` estimate, and
+    the container's own `bit_rate` field cross-checks every stream.
 
     Args:
         stream (dict): The ffprobe stream object.
         format_duration (float | None): The container's playback duration,
             the last fallback when the stream carries none of its own.
+        kind (str): The stream's codec type ('video', 'audio' or 'subtitle').
         matroska (bool): Whether the container is Matroska.
         start_time (float): The container's start timestamp.
         total_size (int | None): The file's total size in bytes, when known.
@@ -924,14 +927,15 @@ def _stream_bytes(
                 # a stream's bitrate estimate cannot exceed the whole file
                 estimate = None
     # a stored statistics tag far off the stream's own bitrate x duration is
-    # stale metadata (a remux can carry tags from an earlier file); a BPS tag
-    # is not trusted to reject the exact byte count beside it
+    # stale metadata (a remux can carry tags from an earlier file); only on a
+    # subtitle stream is a BPS tag not trusted to reject the exact byte count
+    # beside it (sparse subtitle tracks carry inflated BPS tags)
     if (
         stored is not None
         and estimate is not None
         and stored > 0
         and estimate > 0
-        and not bit_rate_from_tag
+        and not (bit_rate_from_tag and kind == "subtitle")
         and (stored > 2 * estimate or stored * 2 < estimate)
     ):
         stored = None
@@ -1143,7 +1147,10 @@ def _measure_missing_streams(
     def read_window(start: float, length: float) -> float:
         """Reads one window and returns the media seconds it actually covered."""
         margin = FFPROBE_PACKET_KEYFRAME_MARGIN if start > 0 else 0.0
-        request_length = min(length + margin, max(movie_duration - start, length))
+        # the over-request is not clipped to movie_duration: ffprobe stops at
+        # EOF, while clipping would let a keyframe-early seek end before the
+        # last window of a short film does (issue #778 review)
+        request_length = length + margin
         packets = run_ffprobe_packets(
             path,
             [(start, request_length)],
@@ -1235,8 +1242,10 @@ def stream_size_breakdown(
     sparse or empty subtitle track no longer blocks an eligible film. A
     stored statistics tag inconsistent with the file (larger than the file,
     or far from its own bitrate x duration) is stale metadata: it is ignored
-    in favour of bitrate x duration or the packet sample, and a file-level
-    sum exceeding the total triggers one retry without stored tags.
+    in favour of bitrate x duration or the packet sample, except that on a
+    subtitle stream an inflated `BPS` tag does not reject the stored byte
+    count beside it; a file-level sum exceeding the total triggers one retry
+    without stored tags.
 
     A probe error (ffprobe missing, timing out, failing, exceeding the packet
     output ceiling or returning invalid json, or an unreadable file) raises
@@ -1305,6 +1314,7 @@ def stream_size_breakdown(
             measured = _stream_bytes(
                 stream,
                 format_duration,
+                kind=kind,
                 matroska=matroska,
                 start_time=start_time,
                 total_size=total_size,
@@ -1336,6 +1346,7 @@ def stream_size_breakdown(
         video_bytes = _stream_bytes(
             video,
             format_duration,
+            kind="video",
             matroska=matroska,
             start_time=start_time,
             total_size=total_size,
@@ -1347,6 +1358,7 @@ def stream_size_breakdown(
                 measured = _stream_bytes(
                     stream,
                     format_duration,
+                    kind=kind,
                     matroska=matroska,
                     start_time=start_time,
                     total_size=total_size,

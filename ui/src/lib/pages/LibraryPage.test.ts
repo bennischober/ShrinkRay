@@ -175,11 +175,26 @@ describe('LibraryPage', () => {
       id: 2,
       kind: 'plan',
       state: 'done',
-      payload: { paths: ['/m/a.mkv'] },
+      // the boot backlog's plan job names the library roots, not the files
+      payload: { paths: ['/m'] },
       result: null,
     }
     renderLibrary({ movies: [movie()], jobs: [cleared, failed], moreFailures: true })
     expect(screen.queryByText(/^Failed — /)).toBeNull()
+  })
+
+  it('does not settle a decision failure outside the roots of a cleared plan job', () => {
+    const [failed] = trail(['encode', searchFailed])
+    const cleared: Job = {
+      ...failedJob('a.mkv'),
+      id: 2,
+      kind: 'plan',
+      state: 'done',
+      payload: { paths: ['/other'] },
+      result: null,
+    }
+    renderLibrary({ movies: [movie()], jobs: [cleared, failed], moreFailures: true })
+    expect(screen.queryByText(/^Failed — /) != null).toBe(true)
   })
 
   it.each<[NonNullable<JobOutcome['failure']>, string, RegExp]>([

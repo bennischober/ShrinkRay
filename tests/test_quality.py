@@ -4514,9 +4514,10 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         that starts later) gets four bounded windows across the film instead
         of blocking the whole film; each later window over-requests a 30 s
         keyframe margin beyond its 15 s window (ffprobe reads a window's
-        length from the keyframe at or before its start), is clipped to the
-        window, and starts after the previous one (no media second sampled
-        twice)."""
+        length from the keyframe at or before its start) without clipping
+        the request to the film's duration (ffprobe stops at EOF), is clipped
+        to the window, and starts after the previous one (no media second
+        sampled twice)."""
         probe = {
             "format": {"duration": "100.0"},
             "streams": [
@@ -4552,8 +4553,8 @@ class TestStreamSizeBreakdown(unittest.TestCase):
                 [(0.0, 30.0)],
                 [(30.0, 45.0)],
                 [(45.0, 45.0)],
-                [(60.0, 40.0)],
-                [(80.0, 20.0)],
+                [(60.0, 45.0)],
+                [(80.0, 45.0)],
             ],
         )
         self.assertEqual(breakdown.copied_bytes, 100_000 + 1000)
@@ -4596,8 +4597,8 @@ class TestStreamSizeBreakdown(unittest.TestCase):
                 [(0.0, 30.0)],
                 [(30.0, 45.0)],
                 [(45.0, 45.0)],
-                [(60.0, 30.0)],
-                [(75.0, 15.0)],
+                [(60.0, 45.0)],
+                [(75.0, 45.0)],
             ],
         )
         # audio 1000 B/s * 90 s = 90 000; subtitle 900 B over 90 unique
@@ -4669,7 +4670,7 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertIsNotNone(breakdown)
         self.assertEqual(
             [requested[0] for requested in calls],
-            [(0.0, 30.0), (40.0, 45.0), (80.0, 45.0), (120.0, 45.0), (160.0, 40.0)],
+            [(0.0, 30.0), (40.0, 45.0), (80.0, 45.0), (120.0, 45.0), (160.0, 45.0)],
         )
         # covered: 30 + 15 + 9.5 + 15 + 15 = 84.5 s
         # subtitle 845 B / 84.5 s = 10 B/s * 200 s = 2000 B
@@ -4711,6 +4712,48 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         # covered 30 + 15 * 4 = 90 s; subtitle 900 B / 90 s * 200 s = 2000 B
         self.assertEqual(breakdown.copied_bytes, 1000 + 2000)
 
+    def test_an_event_in_the_tail_of_the_last_window_of_a_short_film_is_found(self) -> None:
+        """Correctness 23: the keyframe margin is not clipped to the film's
+        remaining duration, so on a 100 s film the last window [80, 95) is
+        over-requested by 30 s. A keyframe seek starting at 70 s still reads
+        through 105 s and keeps a subtitle event at 94.5 s; clipping the
+        request to 100 s asks for 20 s, ends at 90 s and misses it."""
+        probe = {
+            "format": {"duration": "100.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:01:40.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "1000"}},
+                {"index": 2, "codec_type": "subtitle", "tags": {"DURATION": "00:01:40.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            start, read_length = requested[0]
+            keyframe = 70.0 if start == 80.0 else start
+            span = read_length - (start - keyframe)
+            packets = self._span_packets(0, keyframe, span)
+            if start == 80.0 and keyframe + span >= 94.5:
+                packets.append(
+                    {
+                        "stream_index": 2,
+                        "size": "900",
+                        "duration_time": "1.0",
+                        "pts_time": "94.5",
+                    }
+                )
+            return packets
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(
+            [requested[0] for requested in calls],
+            [(0.0, 30.0), (30.0, 45.0), (45.0, 45.0), (60.0, 45.0), (80.0, 45.0)],
+        )
+        # covered 30 + 15 * 4 = 90 s; subtitle 900 B / 90 s * 100 s = 1000 B
+        self.assertEqual(breakdown.copied_bytes, 1000 + 1000)
+
     def test_matroska_subtitle_uses_its_duration_tag_over_container_length(self) -> None:
         """Data and compatibility 10: on a Matroska the subtitle stream's
         DURATION tag is the track's own span while ffprobe's stream duration
@@ -4731,15 +4774,21 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             places=2,
         )
         self.assertEqual(
-            tools_ffprobe._stream_bytes(stream, 7524.5, matroska=True, total_size=21_400_000_000),
+            tools_ffprobe._stream_bytes(
+                stream,
+                7524.5,
+                kind="subtitle",
+                matroska=True,
+                total_size=21_400_000_000,
+            ),
             206025,
         )
 
     def test_a_stale_bps_tag_does_not_override_a_stored_size(self) -> None:
         """Data and compatibility 10: a BPS statistics tag can disagree with
         the NUMBER_OF_BYTES tag beside it (sparse subtitle tracks carry
-        inflated BPS tags); the stored byte count wins over an estimate
-        built from a BPS tag when it fits the file."""
+        inflated BPS tags); on a subtitle stream the stored byte count wins
+        over an estimate built from a BPS tag when it fits the file."""
         stream = {
             "codec_type": "subtitle",
             "tags": {
@@ -4749,9 +4798,51 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             },
         }
         self.assertEqual(
-            tools_ffprobe._stream_bytes(stream, 8973.0, matroska=True, total_size=4_260_000_000),
+            tools_ffprobe._stream_bytes(
+                stream,
+                8973.0,
+                kind="subtitle",
+                matroska=True,
+                total_size=4_260_000_000,
+            ),
             13546,
         )
+
+    def test_a_stale_stored_size_beside_a_bps_tag_is_rejected_for_audio_and_video(self) -> None:
+        """Correctness 24: the BPS-tag exemption is only for subtitle tracks
+        (sparse tracks carry inflated BPS tags). A Matroska audio or video
+        stream whose stored NUMBER_OF_BYTES is far from its own accurate BPS
+        tag x duration is stale metadata and falls back to that estimate,
+        as before the exemption."""
+        probe = {
+            "format": {"format_name": "matroska,webm", "duration": "100.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "tags": {
+                        "DURATION-eng": "00:01:40.000000000",
+                        "BPS-eng": "8000",
+                        "NUMBER_OF_BYTES-eng": "20000",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION-eng": "00:01:40.000000000",
+                        "BPS-eng": "8000",
+                        "NUMBER_OF_BYTES-eng": "20000",
+                    },
+                },
+            ],
+        }
+        breakdown = self._breakdown(probe, total_size=500_000)
+        self.assertIsNotNone(breakdown)
+        # both stored tags are far below the accurate 8000 * 100 / 8 =
+        # 100 000-byte BPS estimate (20 000 < half), so the estimate wins
+        self.assertEqual(breakdown.video_bytes, 100_000)
+        self.assertEqual(breakdown.copied_bytes, 100_000)
 
     def test_offset_matroska_stream_duration_field_subtracts_the_start_time(self) -> None:
         """Correctness 11 / failure 5: ffprobe reports a Matroska subtitle
@@ -5062,7 +5153,7 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         }
         self.assertIsNone(self._breakdown(probe, total_size=1000))
         self.assertIsNone(
-            tools_ffprobe._stream_bytes({"bit_rate": "1e308", "duration": "10"}, 10.0)
+            tools_ffprobe._stream_bytes({"bit_rate": "1e308", "duration": "10"}, 10.0, kind="audio")
         )
         # a bogus DURATION tag alone must not crash the breakdown either
         probe2 = {

@@ -8,7 +8,15 @@
  * (format.ts, the DESIGN.md glossary's one voice).
  */
 
-import { jobPaths, pathKey, type FileFailure, type Job, type JobOutcome, type Movie } from './api'
+import {
+  isCovered,
+  jobPaths,
+  pathKey,
+  type FileFailure,
+  type Job,
+  type JobOutcome,
+  type Movie,
+} from './api'
 import { absolute, bytes, crf, reasonText, recordStands, storedMs, vmaf } from './format'
 import { STAGE_LABELS } from './progress.svelte'
 
@@ -255,14 +263,16 @@ export function jobStatusContexts(
   // without a newer encode record can still read from an old result (#952).
   const newest = new Map<string, TrailFailure | null>()
   const planned = new Set<string>()
+  // migration 28 cleared the results of finished plan jobs (issue #778), so
+  // their per-file outcomes are gone; the payload still names the targets the
+  // job ran over (the boot backlog names the library roots), and a completed
+  // plan settled the files under them
+  const clearedPlanRoots = new Set<string>()
   for (const job of moreFailures ? jobs : []) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
     if (job.kind === 'plan' && job.state === 'done' && r == null) {
-      // migration 28 cleared the result of a finished plan job (issue #778):
-      // its payload still names the files it planned, so an older decision
-      // failure it settled stays settled
-      for (const p of jobPaths(job)) planned.add(pathKey(p))
+      for (const p of jobPaths(job)) clearedPlanRoots.add(pathKey(p))
       continue
     }
     const list = job.kind === 'encode' ? r?.outcomes : r?.plans
@@ -273,7 +283,11 @@ export function jobStatusContexts(
       if (newest.has(key)) continue
       if (o.failure != null) {
         // a later plan settled a failed decision, not a failed encode
-        if (o.failure === 'decision' && planned.has(key)) continue
+        if (
+          o.failure === 'decision' &&
+          (planned.has(key) || isCovered(key, clearedPlanRoots))
+        )
+          continue
         newest.set(key, {
           reason: o.error ?? o.reason ?? 'the encode failed',
           at: job.finished_at ?? null,

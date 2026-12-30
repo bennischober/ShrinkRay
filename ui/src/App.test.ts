@@ -66,6 +66,7 @@ vi.mock('./lib/api', async (importOriginal) => ({
   isFailedOutcome: () => false,
   jobPaths: () => [],
   pathKey: (path: string) => path,
+  isCovered: () => false,
   movieOutcome: () => null,
   humanizeError: (_s: number | null, raw: string) => raw,
   failedOutcomeNote: () => '',
