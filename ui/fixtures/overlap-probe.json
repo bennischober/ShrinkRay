@@ -220,6 +220,7 @@
             "crf": 30,
             "vmaf": 96.3,
             "estimated_size": 1890000000,
+            "tested_size": null,
             "saved_percent": 55.0
           }
         ],
@@ -363,6 +364,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {
@@ -416,6 +418,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {

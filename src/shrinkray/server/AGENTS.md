@@ -101,7 +101,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   quality-passing CRF in `plans.tested_size` (issue #946), and the plan payloads
   send the measured crop as `tested_black_bars` (`[top, bottom, left, right]`, null
   when absent) — a tested/would-crop result, not an encode result (that is
-  `history[].black_bars`).
+  `history[].black_bars`). The plan payloads send `min_saving_percent` (the
+  threshold the verdict was decided under); a plan job's skip entry carries
+  `estimated_size: null` and the measured size in `tested_size` (null when unknown).
 - `encode.percent`/`fps`/`avg_fps`/`eta_seconds` are parsed from HandBrake's
   own line by `tools/handbrake.parse_progress_line`; a field the line does not
   print is `null`, never a guess. `sample` is the sample-extraction position and

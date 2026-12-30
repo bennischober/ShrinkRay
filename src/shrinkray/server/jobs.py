@@ -1700,6 +1700,7 @@ def execute_plan(
                     "crf": None,
                     "vmaf": None,
                     "estimated_size": None,
+                    "tested_size": None,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
                     "undecided": True,
@@ -1780,6 +1781,7 @@ def execute_plan(
                         "crf": None,
                         "vmaf": None,
                         "estimated_size": None,
+                        "tested_size": None,
                         "saved_percent": 0.0,
                         "reason": decision.skipped_reason,
                     }
@@ -1909,10 +1911,10 @@ def execute_plan(
             "state": "skip" if result.skipped_reason else "encode",
             "crf": result.chosen_crf,
             "vmaf": result.achieved_vmaf,
-            # a skip predicts no output size; its tested size lives in the
-            # stored plan the routes send, never in this prediction table
-            # (issue #946)
+            # a skip predicts no output size; its measured size rides only
+            # in tested_size, never in this prediction column (issue #946)
             "estimated_size": result.output_size if result.success else None,
+            "tested_size": None if result.success else result.tested_size,
             "saved_percent": result.saved_percent,
         }
         if result.skipped_reason:

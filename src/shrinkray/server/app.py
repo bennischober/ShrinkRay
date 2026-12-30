@@ -176,6 +176,7 @@ _PLAN_COLUMNS = f"""
                     p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
                     p.tested_size AS plan_tested_size, p.crop AS plan_crop,
                     p.created_at AS plan_created, p.target_vmaf AS plan_target,
+                    p.min_saving_percent AS plan_min_saving,
                     p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
                     p.input_mtime AS plan_mtime, {_PLAN_STALE} AS plan_stale
 """
@@ -196,13 +197,25 @@ _AV1_PLAN_REASON = "already AV1 (the output format)"
 def _bars(raw: str | None) -> list[int] | None:
     """Parses a stored crop rect (``"top,bottom,left,right"``).
 
+    A damaged value reads as unknown, like the engine's `_plan_crop`: one
+    bad row never takes down the library, snapshot or movie route.
+
     Args:
         raw (str | None): The stored crop or bars column.
 
     Returns:
-        list[int] | None: The four values, or None when nothing was recorded.
+        list[int] | None: The four values, or None when nothing recorded or
+            the value is not four integers.
     """
-    return None if raw is None else [int(v) for v in raw.split(",")]
+    if not raw:
+        return None
+    parts = str(raw).split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        return [int(v) for v in parts]
+    except ValueError:
+        return None
 
 
 def _library_plan(row: sqlite3.Row) -> dict | None:
@@ -233,6 +246,7 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
             "encoder": None,
             "encoder_preset": None,
             "target_vmaf": None,
+            "min_saving_percent": None,
             "stale": False,
         }
     return {
@@ -246,6 +260,7 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
         "encoder": row["plan_encoder"],
         "encoder_preset": row["plan_preset"],
         "target_vmaf": row["plan_target"],
+        "min_saving_percent": row["plan_min_saving"],
         "stale": bool(row["plan_stale"]),
     }
 
@@ -1985,13 +2000,15 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         order, ties by id; for a file ShrinkRay made, without the skips
         recorded after the conversion], "plan": {crf, achieved_vmaf, skipped_reason,
         estimated_size, tested_size, tested_black_bars, created_at, encoder,
-        encoder_preset, target_vmaf, stale} | None} — 404 when the path is
-        unknown to the database. `generation` counts the encodes that made the
-        file's content, 0 for a file ShrinkRay did not make. For a file it
-        made, `plan` is the search that led to it (issue #804). `estimated_size`
-        is the prediction of a plan that encodes and null on every skip; a
-        search skip's tested size is `tested_size`, and `tested_black_bars` is
-        the bars the test measured and would crop (issue #946).
+        encoder_preset, target_vmaf, min_saving_percent, stale} | None} — 404
+        when the path is unknown to the database. `generation` counts the
+        encodes that made the file's content, 0 for a file ShrinkRay did not
+        make. For a file it made, `plan` is the search that led to it (issue
+        #804). `estimated_size` is the prediction of a plan that encodes and
+        null on every skip; a search skip's tested size is `tested_size`, and
+        `tested_black_bars` is the bars the test measured and would crop (issue
+        #946). `min_saving_percent` is the saving limit the verdict was decided
+        under (issue #316), null where the record does not carry one.
     """
     p = validate_path(path, "path")
     s = get_state()
@@ -2076,7 +2093,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
             SELECT p.chosen_crf, p.achieved_vmaf, p.skipped_reason,
                    p.estimated_size, p.tested_size, p.crop, p.created_at,
                    p.input_mtime, p.input_size, p.encoder, p.encoder_preset,
-                   p.target_vmaf, p.probes
+                   p.target_vmaf, p.min_saving_percent, p.probes
             FROM plans p JOIN files f ON f.id = p.file_id
             WHERE f.path = ?
             """,
@@ -2114,6 +2131,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "encoder_preset": None,
                 "probe_encoder_preset": None,
                 "target_vmaf": None,
+                "min_saving_percent": None,
                 "stale": False,
                 "estimate_note": None,
                 "probes": [],
@@ -2142,6 +2160,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "encoder_preset": plan_row["encoder_preset"],
                 "probe_encoder_preset": plan_row["encoder_preset"],
                 "target_vmaf": plan_row["target_vmaf"],
+                "min_saving_percent": plan_row["min_saving_percent"],
                 "stale": not file_ok,
                 # the persisted probe trail (issue #631): what the search
                 # measured, so the title page can show it. The search does not
@@ -2249,6 +2268,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "encoder_preset": row["probe_encoder_preset"],
         "probe_encoder_preset": row["probe_encoder_preset"],
         "target_vmaf": row["target_vmaf"],
+        # an encode row does not keep the threshold its search used
+        "min_saving_percent": None,
         "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),

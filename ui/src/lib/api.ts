@@ -66,10 +66,12 @@ export interface JobOutcome {
   vmaf?: number | null
   /** the sizes the server writes on an encode outcome (`jobs.py`); a
    * plan entry carries an estimate for an encoding plan and null for a skip,
-   * and no sizes */
+   * and the measured tested size of a search skip in `tested_size` (issue
+   * #946) */
   input_size?: number | null
   output_size?: number | null
   estimated_size?: number | null
+  tested_size?: number | null
   saved_percent?: number | null
   reason?: string
 }
@@ -354,6 +356,10 @@ export interface LibraryPlan {
   encoder: string | null
   encoder_preset: string | null
   target_vmaf: number | null
+  /** the minimum-saving threshold the verdict was decided under
+   * (`plans.min_saving_percent`, issue #316); null where the record does not
+   * carry one (a file ShrinkRay made, the AV1 rule's plan) */
+  min_saving_percent: number | null
   /** the scanned file is not the one the plan was probed on */
   stale: boolean
 }

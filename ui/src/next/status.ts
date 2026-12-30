@@ -45,12 +45,18 @@ export function reasonWords(
   reason: string | null | undefined,
   config: Config | null,
   target?: number | null,
+  decidedSaving?: number | null,
 ): { line: string; sentence: string } | null {
   const eligibility = config?.eligibility
   const usualLimit =
     (eligibility?.min_source_width ?? 1920) === 1920 &&
     (eligibility?.min_source_height ?? 1080) === 1080
-  const saving = config?.quality?.min_saving_percent ?? 15
+  // the limit the plan was decided under, when it carries one (a stored plan);
+  // the configured limit stands in without a plan or record (issue #946)
+  const saving =
+    decidedSaving != null && decidedSaving > 0
+      ? decidedSaving
+      : (config?.quality?.min_saving_percent ?? 15)
   const quality = target ?? config?.quality?.target_vmaf ?? 96
   const smaller: [string, string] = [
     'It would not get smaller',

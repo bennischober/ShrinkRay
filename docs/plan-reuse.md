@@ -122,7 +122,10 @@ predictions, measurements as measurements. A skip has no conversion
 prediction (`estimated_size` is null); the tested size its search measured is
 `tested_size`, and the crop it measured is `tested_black_bars` (`[top, bottom,
 left, right]`, null when absent) — a tested/would-crop result, not a record
-of an encode's removed bars (`history[].black_bars`). The exception is a
+of an encode's removed bars (`history[].black_bars`). The plan payloads also
+send `min_saving_percent`, the saving limit the verdict was decided under:
+after a setting change a plan's skip keeps its own limit until the film is
+tested again. The exception is a
 file ShrinkRay made: there `plan` is the search that led to the file, taken
 from the encode's record and without an estimate, while `/api/snapshot` and
 `/api/library` still answer the stored plan.

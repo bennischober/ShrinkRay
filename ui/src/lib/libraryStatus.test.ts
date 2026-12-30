@@ -40,6 +40,7 @@ function plan(overrides: Partial<LibraryPlan> = {}): LibraryPlan {
     encoder: 'svt-av1',
     encoder_preset: '6',
     target_vmaf: 96,
+    min_saving_percent: 15,
     stale: false,
     ...overrides,
   }

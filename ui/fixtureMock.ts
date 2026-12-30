@@ -137,6 +137,7 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
     encoder_preset: encode.encoder_preset ?? null,
     probe_encoder_preset: encode.encoder_preset ?? null,
     target_vmaf: 96,
+    min_saving_percent: null,
     stale: false,
     estimate_note: null,
     probes: (searches[String(encode.crf)] ?? []).map(([crf, vmaf]) => ({

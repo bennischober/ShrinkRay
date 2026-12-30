@@ -61,13 +61,18 @@ export interface SizeBar {
   estimate?: boolean
 }
 
-export function sizeBars(before: [string, number], after: [string, number], estimate = false): SizeBar[] {
+export function sizeBars(
+  before: [string, number],
+  after: [string, number],
+  estimate = false,
+  afterValue?: string,
+): SizeBar[] {
   const longest = Math.max(before[1], after[1])
   return [
     { label: before[0], value: fileSize(before[1]), fraction: before[1] / longest, filled: false },
     {
       label: after[0],
-      value: estimate ? `about ${fileSize(after[1])}, estimated` : fileSize(after[1]),
+      value: afterValue ?? (estimate ? `about ${fileSize(after[1])}, estimated` : fileSize(after[1])),
       fraction: after[1] / longest,
       filled: true,
       estimate,

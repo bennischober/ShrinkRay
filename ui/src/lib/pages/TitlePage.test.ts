@@ -64,6 +64,7 @@ function plan(overrides: Partial<MoviePlan> = {}): MoviePlan {
     encoder: 'svt_av1',
     encoder_preset: '5',
     target_vmaf: 96,
+    min_saving_percent: 15,
     stale: false,
     probes: [],
     ...overrides,

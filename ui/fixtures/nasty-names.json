@@ -438,6 +438,7 @@
             "crf": null,
             "vmaf": null,
             "estimated_size": null,
+            "tested_size": null,
             "saved_percent": 0,
             "reason": "hdr not supported"
           }
@@ -704,6 +705,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {
@@ -757,6 +759,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [],
       "estimate_note": null
@@ -773,6 +776,7 @@
       "encoder_preset": null,
       "probe_encoder_preset": null,
       "target_vmaf": null,
+      "min_saving_percent": null,
       "stale": false,
       "probes": [],
       "estimate_note": null
@@ -789,6 +793,7 @@
       "encoder_preset": null,
       "probe_encoder_preset": null,
       "target_vmaf": null,
+      "min_saving_percent": null,
       "stale": false,
       "probes": [],
       "estimate_note": null
@@ -805,6 +810,7 @@
       "encoder_preset": null,
       "probe_encoder_preset": null,
       "target_vmaf": null,
+      "min_saving_percent": null,
       "stale": false,
       "probes": [],
       "estimate_note": null
@@ -821,6 +827,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {

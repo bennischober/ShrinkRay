@@ -411,6 +411,7 @@ describe('the Overview', () => {
             encoder: null,
             encoder_preset: null,
             target_vmaf: 96,
+            min_saving_percent: 15,
             stale,
           }
         : null

@@ -119,6 +119,34 @@ for (const scenario of SCENARIOS) {
   }
 }
 
+/** A film left alone after a test, with its tested size and bars (issue #946):
+ * the box text, the long bar label and the estimate bar at all four widths
+ * in both themes. */
+for (const theme of ['light', 'dark'] as const) {
+  test(`new dashboard · a film left alone after a test · ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(120_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const left = '/media/Filme/Kurz/A B C (2016) 1080p.mkv'
+    await page.goto(`/?fixture=nasty-names${filmHash(left)}`)
+    await expect(page.locator('main h2').first()).toHaveText('Left alone. It would not get enough smaller.')
+    await expect(
+      page.getByText(
+        'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%. The film is unchanged and there is nothing to do.',
+      ),
+    ).toBeVisible()
+    await expect(page.getByText('Smallest size that still looked the same')).toBeVisible()
+    await expect(page.getByText('about 25 GB, estimated')).toBeVisible()
+    await page.evaluate(() => document.fonts.ready)
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.screenshot({
+      path: `test-results/screenshots/next-film-left-alone-${theme}-${testInfo.project.name}.png`,
+    })
+    expect(errors).toEqual([])
+  })
+}
+
 /** Every state of the Overview (issue #902), each with its scenario: laid out
  * soundly and accessible at every width in both themes. */
 const STATES = [

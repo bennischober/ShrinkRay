@@ -6,6 +6,7 @@
   import { untrack } from 'svelte'
   import { api, type MovieDetail } from '../../lib/api'
   import { POLL_IDLE } from '../../lib/connection'
+  import { recordStands } from '../../lib/format'
   import { encodeEta } from '../../lib/progress.svelte'
   import type { DashboardData } from '../data.svelte'
   import { filmError, notUsed, notUsedReason, type ErrorEntry } from '../errors'
@@ -111,7 +112,8 @@
   const original = $derived(originals.list?.find((row) => row.source_path === path))
   const applied = $derived(appliedRecord(detail))
   const result = $derived(movie ? verdict(movie, copying) : null)
-  const tested = $derived(movie ? testedSize(movie, detail?.plan ?? movie.plan) : null)
+  const plan = $derived(detail?.plan ?? movie?.plan ?? null)
+  const tested = $derived(movie ? testedSize(movie, plan) : null)
   const elsewhere = $derived(
     movie?.encode?.outcome === 'applied' && movie.encode.output_elsewhere ? movie.encode : null,
   )
@@ -233,19 +235,46 @@
       }
     }
     if (result!.result === 'left') {
-      const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
-      const minSaving = data.config?.quality?.min_saving_percent ?? 15
-      // a plan from older, stricter settings may have been skipped at a saving
-      // the limit in force allows: only claim the saving when it is below that
+      // the plan that gave the verdict, when the decision came from a plan
+      const leftPlan =
+        plan && !plan.stale && !recordStands(movie, plan) && plan.skipped_reason === result!.reason
+          ? plan
+          : null
+      // the saving limit the plan was decided under; the configured one stands
+      // in without a plan or an older record (issue #946)
+      const decidedSaving =
+        leftPlan?.min_saving_percent != null && leftPlan.min_saving_percent > 0
+          ? leftPlan.min_saving_percent
+          : null
+      const words = reasonWords(
+        result!.reason,
+        data.config,
+        leftPlan?.target_vmaf ?? detail?.plan?.target_vmaf,
+        decidedSaving,
+      )
+      const minSaving = decidedSaving ?? data.config?.quality?.min_saving_percent ?? 15
+      const currentSaving = data.config?.quality?.min_saving_percent ?? null
+      const changedLimit =
+        result!.reason === 'saving below minimum' &&
+        decidedSaving !== null &&
+        currentSaving !== null &&
+        decidedSaving !== currentSaving
       const saving =
         tested && tested.percent < minSaving
           ? tested.percent >= 1
             ? `about ${tested.percent}%`
             : 'less than 1%'
           : null
-      const text = saving
-        ? `It would only get ${saving} smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
-        : `${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`
+      let text: string
+      if (saving && changedLimit) {
+        text = `Its last test found it would only get ${saving} smaller, and ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.`
+      } else if (saving) {
+        text = `It would only get ${saving} smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
+      } else if (changedLimit) {
+        text = `ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.`
+      } else {
+        text = `${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`
+      }
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
         text: [text],
@@ -271,9 +300,14 @@
     }
     if (work || movie.missing) return []
     if (result?.result === 'left') {
-      return tested && movie.size
-        ? sizeBars(['Now', movie.size], ['Smallest size that still looked the same', tested.size], true)
-        : []
+      if (!(tested && movie.size)) return []
+      // a difference below 1% can round to the same text as "Now": name it
+      return sizeBars(
+        ['Now', movie.size],
+        ['Smallest size that still looked the same', tested.size],
+        true,
+        tested.percent === 0 ? 'about the same size, estimated' : undefined,
+      )
     }
     if (result?.result !== 'smaller') return []
     if (!applied?.input_size || !applied.output_size) return []
@@ -504,10 +538,12 @@
   }
   .figure {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 16px;
+    gap: 4px 16px;
     margin-bottom: 4px;
   }
+  .figure strong { white-space: nowrap; }
   ol { list-style: none; }
   li {
     display: grid;

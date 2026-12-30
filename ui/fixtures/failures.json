@@ -377,6 +377,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {
@@ -424,6 +425,7 @@
       "encoder_preset": null,
       "probe_encoder_preset": null,
       "target_vmaf": null,
+      "min_saving_percent": null,
       "stale": false,
       "probes": [],
       "estimate_note": null
@@ -440,6 +442,7 @@
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": true,
       "probes": [
         {

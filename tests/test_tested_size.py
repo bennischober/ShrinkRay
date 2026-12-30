@@ -171,9 +171,10 @@ class TestTheServerStoresAndSendsTheTestedSize(unittest.TestCase):
         movie = self._movie("left-alone.mkv")
         result = self._plan_job(movie, skipped_reason="saving below minimum", tested_size=920)
         self.assertNotIn("error", {entry["state"] for entry in result["plans"]})
-        # the plan job's result table predicts a conversion: a skip has no size
-        # there; the stored plan the routes read carries the tested size
+        # the plan job's result table predicts a conversion: a skip has no
+        # estimate there, its measured size rides in tested_size (issue #946)
         self.assertIsNone(result["plans"][0]["estimated_size"])
+        self.assertEqual(result["plans"][0]["tested_size"], 920)
 
         row = self._plan_row(movie)
         self.assertIsNone(row["estimated_size"])
@@ -184,11 +185,24 @@ class TestTheServerStoresAndSendsTheTestedSize(unittest.TestCase):
             self.assertIsNone(plan["estimated_size"])
             self.assertEqual(plan["tested_size"], 920)
             self.assertIsNone(plan["tested_black_bars"])
+            self.assertEqual(plan["min_saving_percent"], 15)
+
+    def test_the_plan_payload_names_the_threshold_it_was_decided_under(self) -> None:
+        movie = self._movie("stricter.mkv")
+        self._plan_job(
+            movie,
+            skipped_reason="saving below minimum",
+            tested_size=920,
+            min_saving_percent=20,
+        )
+        for plan in self._routes(movie):
+            self.assertEqual(plan["min_saving_percent"], 20)
 
     def test_a_plan_that_encodes_carries_only_a_prediction(self) -> None:
         movie = self._movie("to-encode.mkv")
         result = self._plan_job(movie, success=True, output_size=700)
         self.assertEqual(result["plans"][0]["estimated_size"], 700)
+        self.assertIsNone(result["plans"][0]["tested_size"])
 
         row = self._plan_row(movie)
         self.assertEqual(row["estimated_size"], 700)
@@ -212,12 +226,36 @@ class TestTheServerStoresAndSendsTheTestedSize(unittest.TestCase):
             # a tested/would-crop result, not a record of what an encode did
             self.assertEqual(plan["tested_black_bars"], [140, 140, 0, 0])
 
+    def test_a_damaged_crop_reads_as_unknown_not_a_500(self) -> None:
+        movie = self._movie("damaged-crop.mkv")
+        self._plan_job(
+            movie,
+            skipped_reason="saving below minimum",
+            tested_size=920,
+            crop=(140, 140, 0, 0),
+        )
+        for damaged in ("", "broken", "140,140,0", "1,2,3,4,5", "140,x,0,0"):
+            with self.subTest(crop=damaged):
+                self.connection.execute(
+                    "UPDATE plans SET crop = ? WHERE file_id = "
+                    "(SELECT id FROM files WHERE path = ?)",
+                    (damaged, str(movie)),
+                )
+                self.connection.commit()
+                for route in ("/api/snapshot", "/api/library"):
+                    answer = self.client.get(route)
+                    self.assertEqual(answer.status_code, 200, route)
+                detail = self.client.get("/api/movie", params={"path": str(movie)})
+                self.assertEqual(detail.status_code, 200)
+                self.assertIsNone(detail.json()["plan"]["tested_black_bars"])
+
     def test_a_gate_skip_stays_unknown(self) -> None:
         movie = self._movie("gate-skip.mkv")
         result = self._plan_job(
             movie, skipped_reason="hdr not supported", chosen_crf=None, achieved_vmaf=None
         )
         self.assertIsNone(result["plans"][0]["estimated_size"])
+        self.assertIsNone(result["plans"][0]["tested_size"])
 
         row = self._plan_row(movie)
         self.assertIsNone(row["estimated_size"])
@@ -244,7 +282,8 @@ class TestTheServerStoresAndSendsTheTestedSize(unittest.TestCase):
 
     def test_an_older_record_without_a_tested_size_stays_unknown(self) -> None:
         movie = self._movie("old-record.mkv")
-        self._plan_job(movie, skipped_reason="saving below minimum")
+        result = self._plan_job(movie, skipped_reason="saving below minimum")
+        self.assertIsNone(result["plans"][0]["tested_size"])
 
         for plan in self._routes(movie):
             self.assertEqual(plan["skipped_reason"], "saving below minimum")
@@ -270,6 +309,8 @@ class TestTheServerStoresAndSendsTheTestedSize(unittest.TestCase):
         self.assertIsNone(detail["plan"]["estimated_size"])
         self.assertIsNone(detail["plan"]["tested_size"])
         self.assertIsNone(detail["plan"]["tested_black_bars"])
+        # the encode record does not keep the saving limit its search used
+        self.assertIsNone(detail["plan"]["min_saving_percent"])
 
 
 if __name__ == "__main__":
