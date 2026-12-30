@@ -349,8 +349,10 @@ one-window fallback when it does not — to the video stream's bytes only, and
 adds the bytes of the copied audio and subtitle streams the configured
 `handbrake.audio_languages`/`handbrake.subtitle_languages` filters keep ([#778](https://github.com/bennischober/ShrinkRay/issues/778)).
 Per-stream sizes come from `ffprobe`, or bitrate × duration, or a bounded
-packet sample when the container reports neither; a film whose split cannot
-be measured is skipped as `size unmeasured` and left alone (gate 8 of
+packet sample when the container reports neither; a kept audio stream that
+still cannot be measured skips the film as `size unmeasured` and leaves it
+alone, while a subtitle track the packet sample finds no packet for counts as
+0 bytes (an optimistic bound) (gate 8 of
 [docs/encode-decision.md](docs/encode-decision.md)). So plan and encode no
 longer disagree about the size they measured ([#388](https://github.com/bennischober/ShrinkRay/issues/388)). It is still a prediction: the probe
 runs at the probe preset, the encode at the final one, and the chosen CRF can

@@ -797,9 +797,38 @@ class TestDb(unittest.TestCase):
                 ),
                 "a row without explicit filter keys must miss the unfiltered lookup",
             )
+            self.assertIsNone(
+                db.get_valid_plan(
+                    migrated,
+                    movie,
+                    encoder="svt_av1",
+                    encoder_preset="5",
+                    target_vmaf=96.0,
+                    crf_range=(14, 45),
+                    sample_count=2,
+                    sample_seconds=10.0,
+                    crop_sample_count=3,
+                    vmaf_statistic="min",
+                    vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+                    min_saving_percent=15,
+                    audio_languages=["*"],
+                    subtitle_languages=["*"],
+                ),
+                "no configured value, not even '*', may match the column default",
+            )
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
         self.assertTrue({"audio_languages", "subtitle_languages"} <= columns)
         self.assertEqual(count, 0, "a pre-#778 stored plan must not survive as valid")
+
+    def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
+        """Security 4: keys are prefixed `lang:` so the column default '*'
+        (migration 28) is not producible by any configured value."""
+        self.assertEqual(db._language_filter_key(None), "")
+        self.assertEqual(db._language_filter_key([]), "")
+        self.assertEqual(db._language_filter_key(["  "]), "")
+        self.assertEqual(db._language_filter_key(["DEU", "eng"]), "lang:deu,eng")
+        self.assertEqual(db._language_filter_key(["*"]), "lang:*")
+        self.assertNotEqual(db._language_filter_key(["*"]), "*")
 
     def test_migration_v23_to_v24_keeps_the_recorded_skips(self):
         """Issue #780: a skip from before the upgrade names no encode."""

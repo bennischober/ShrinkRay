@@ -168,6 +168,20 @@ describe('LibraryPage', () => {
     expect(screen.queryByText(/^Failed — /) != null).toBe(failed)
   })
 
+  it('treats a finished plan job whose result migration 28 cleared as settling an older decision failure', () => {
+    const [failed] = trail(['encode', searchFailed])
+    const cleared: Job = {
+      ...failedJob('a.mkv'),
+      id: 2,
+      kind: 'plan',
+      state: 'done',
+      payload: { paths: ['/m/a.mkv'] },
+      result: null,
+    }
+    renderLibrary({ movies: [movie()], jobs: [cleared, failed], moreFailures: true })
+    expect(screen.queryByText(/^Failed — /)).toBeNull()
+  })
+
   it.each<[NonNullable<JobOutcome['failure']>, string, RegExp]>([
     ['decision', '2026-11-27 11:00:00', /^Failed — /],
     ['encode', '2026-11-27 11:00:00', /^Failed — /],

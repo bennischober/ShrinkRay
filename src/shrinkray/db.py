@@ -594,10 +594,10 @@ MIGRATIONS = {
     ],
     28: [
         # the language filters decide which copied tracks the encode keeps, so
-        # they are part of the plan fingerprint (issue #778). The default '*'
-        # is never a valid filter key (empty string means no filter), so a
-        # row an older binary writes without the columns at all misses the
-        # lookup instead of matching the unfiltered fingerprint.
+        # they are part of the plan fingerprint (issue #778). Stored keys are
+        # prefixed `lang:` (empty string means no filter), so the default '*'
+        # is never a valid filter key: a row an older binary writes without
+        # the columns at all misses the lookup even for a config naming '*'.
         "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '*'",
         "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '*'",
         # a plan stored before #778 predicted the output size as the WHOLE
@@ -978,18 +978,21 @@ def _language_filter_key(languages: list[str] | None) -> str:
 
     Order, case and surrounding whitespace do not change which tracks
     HandBrake keeps, so the fingerprint compares the sorted lower-case set;
-    empty means no filter (every track is copied). The column default '*'
-    (migration 28) is deliberately not producible here.
+    empty means no filter (every track is copied). Keys are prefixed with
+    `lang:` so the column default `'*'` (migration 28) can never be produced
+    by any configured value, not even a literal `'*'` (issue #778 review).
 
     Args:
         languages (list[str] | None): The configured ISO 639-2 codes.
 
     Returns:
-        str: Comma-separated sorted codes, '' for no filter.
+        str: `lang:` followed by the comma-separated sorted codes, '' for no
+            filter.
     """
-    if not languages:
+    codes = sorted({lang.strip().lower() for lang in languages or [] if lang.strip()})
+    if not codes:
         return ""
-    return ",".join(sorted({lang.strip().lower() for lang in languages if lang.strip()}))
+    return "lang:" + ",".join(codes)
 
 
 def save_plan(

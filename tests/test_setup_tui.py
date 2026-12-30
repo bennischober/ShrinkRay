@@ -207,6 +207,11 @@ class TestSetupApp(unittest.TestCase):
             self._set(app, "f-handbrake-subtitle_languages", "eng")
             await pilot.pause()
             self.assertIn("Subtitle languages kept", str(warning.render()))
+            # the template must read grammatically for the plural-labelled
+            # fields (interface 4)
+            text = str(warning.render())
+            self.assertIn("Changing ", text)
+            self.assertNotIn(" kept is part of ", text)
 
         run(app, steps)
 

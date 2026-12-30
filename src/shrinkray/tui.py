@@ -591,8 +591,8 @@ class SetupApp(App[None]):
         except ValueError:
             changed = []
         self.query_one("#warning", Static).update(
-            f"Saving re-measures the whole library: {', '.join(changed)} is part of every "
-            "stored plan."
+            f"Changing {', '.join(changed)} re-measures the whole library: the setting is part "
+            "of every stored plan."
             if changed
             else ""
         )

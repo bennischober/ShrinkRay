@@ -233,8 +233,8 @@
     }
     if (result!.result === 'left') {
       const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
-      // `size unmeasured` already names what can be done (remux stale tags), so
-      // the generic "nothing to do" tail would contradict it
+      // `size unmeasured` already names what can be done (remux with
+      // statistics tags), so the generic "nothing to do" tail would contradict it
       const tail =
         result!.reason === 'size unmeasured'
           ? 'The film is unchanged.'

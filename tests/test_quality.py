@@ -21,6 +21,7 @@ from shrinkray.engine.identity import capture_run_identity
 from shrinkray.engine.plan import SOURCE_CODECS
 from shrinkray.tools import ffprobe as tools_ffprobe
 from shrinkray.tools import handbrake as tools_handbrake
+from shrinkray.tools import process as tools_process
 from shrinkray.tools import vmaf as tools_vmaf
 
 
@@ -4337,10 +4338,11 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
 
 class TestStreamSizeBreakdown(unittest.TestCase):
     """Issue #778: the ffprobe parse of per-stream bytes: stored stream sizes
-    first, bitrate x duration when a container reports no size, a bounded
-    packet sample when neither is reported, and None only when a copied audio
-    stream still cannot be measured. A failed probe raises, never reads as
-    unmeasured."""
+    first (a Matroska DURATION tag is the track's span), bitrate x duration
+    when a container reports no size, a bounded packet sample when neither is
+    reported, and None when a copied audio stream still cannot be measured (a
+    kept subtitle stream with no sampled packet counts as 0 bytes, an
+    optimistic bound). A failed probe raises, never reads as unmeasured."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -4374,6 +4376,32 @@ class TestStreamSizeBreakdown(unittest.TestCase):
                 "pts_time": str(i * duration),
             }
             for i in range(count)
+        ]
+
+    @staticmethod
+    def _span_packets(
+        index: int,
+        start: float,
+        length: float,
+        size: int = 500,
+        duration: float = 0.5,
+    ) -> list[dict]:
+        """Packets every `duration` seconds from `start` through `start + length`.
+
+        The shape a real ffprobe read returns for a covered window: frames
+        across the whole requested read (including the endpoint packet, which
+        the window filter drops but which shows the read reached the window's
+        end).
+        """
+        count = round(length / duration)
+        return [
+            {
+                "stream_index": index,
+                "size": str(size),
+                "duration_time": str(duration),
+                "pts_time": str(start + i * duration),
+            }
+            for i in range(count + 1)
         ]
 
     def test_stored_stream_sizes_are_used(self) -> None:
@@ -4484,8 +4512,11 @@ class TestStreamSizeBreakdown(unittest.TestCase):
     def test_a_later_subtitle_stream_is_sampled_across_the_film(self) -> None:
         """A subtitle track with no packet in the first 30 s (an ASS track
         that starts later) gets four bounded windows across the film instead
-        of blocking the whole film; each window is its own call starting
-        after the previous one (no media second sampled twice)."""
+        of blocking the whole film; each later window over-requests a 30 s
+        keyframe margin beyond its 15 s window (ffprobe reads a window's
+        length from the keyframe at or before its start), is clipped to the
+        window, and starts after the previous one (no media second sampled
+        twice)."""
         probe = {
             "format": {"duration": "100.0"},
             "streams": [
@@ -4498,21 +4529,20 @@ class TestStreamSizeBreakdown(unittest.TestCase):
 
         def packets_for(path, requested, **_kwargs):
             intervals.append(list(requested))
-            if len(intervals) == 1:
-                return self._audio_packets()
-            start = requested[0][0]
+            start, read_length = requested[0]
+            packets = self._span_packets(1, start, read_length)
             # 900 bytes in one window over 90 unique sampled seconds
             # = 10 B/s => 1000 bytes / 100 s
-            if start != 30.0:
-                return []
-            return [
-                {
-                    "stream_index": 2,
-                    "size": "900",
-                    "duration_time": "3.0",
-                    "pts_time": str(start + 0.5),
-                }
-            ]
+            if start == 30.0:
+                packets.append(
+                    {
+                        "stream_index": 2,
+                        "size": "900",
+                        "duration_time": "3.0",
+                        "pts_time": str(start + 0.5),
+                    }
+                )
+            return packets
 
         breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
         self.assertIsNotNone(breakdown)
@@ -4520,10 +4550,10 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             intervals,
             [
                 [(0.0, 30.0)],
-                [(30.0, 15.0)],
-                [(45.0, 15.0)],
-                [(60.0, 15.0)],
-                [(80.0, 15.0)],
+                [(30.0, 45.0)],
+                [(45.0, 45.0)],
+                [(60.0, 40.0)],
+                [(80.0, 20.0)],
             ],
         )
         self.assertEqual(breakdown.copied_bytes, 100_000 + 1000)
@@ -4545,19 +4575,18 @@ class TestStreamSizeBreakdown(unittest.TestCase):
 
         def packets_for(path, requested, **_kwargs):
             intervals.append(list(requested))
-            if len(intervals) == 1:
-                return self._audio_packets()
-            start = requested[0][0]
-            if start != 30.0:
-                return []
-            return [
-                {
-                    "stream_index": 2,
-                    "size": "900",
-                    "duration_time": "3.0",
-                    "pts_time": str(start + 0.5),
-                }
-            ]
+            start, read_length = requested[0]
+            packets = self._span_packets(1, start, read_length)
+            if start == 30.0:
+                packets.append(
+                    {
+                        "stream_index": 2,
+                        "size": "900",
+                        "duration_time": "3.0",
+                        "pts_time": str(start + 0.5),
+                    }
+                )
+            return packets
 
         breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
         self.assertIsNotNone(breakdown)
@@ -4565,20 +4594,22 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             intervals,
             [
                 [(0.0, 30.0)],
-                [(30.0, 15.0)],
-                [(45.0, 15.0)],
-                [(60.0, 15.0)],
+                [(30.0, 45.0)],
+                [(45.0, 45.0)],
+                [(60.0, 30.0)],
                 [(75.0, 15.0)],
             ],
         )
-        # audio 10 x 500 B over 5 s = 1000 B/s * 90 s = 90 000; subtitle 900 B
-        # over 90 unique sampled seconds = 10 B/s * 90 s = 900
+        # audio 1000 B/s * 90 s = 90 000; subtitle 900 B over 90 unique
+        # sampled seconds = 10 B/s * 90 s = 900
         self.assertEqual(breakdown.copied_bytes, 90_000 + 900)
 
-    def test_a_subtitle_stream_with_no_packets_is_unmeasured(self) -> None:
-        """Correctness 8 / simplicity 3: a stream with no packet in any
-        sampled window is unmeasured, never guessed as zero (the issue's
-        'unmeasurable is reported as unmeasured, not guessed')."""
+    def test_a_subtitle_stream_with_no_packets_counts_as_zero(self) -> None:
+        """User 11 / failure 3 / correctness 10: a kept subtitle stream with
+        no packet in any sampled window counts as 0 bytes (an explicit
+        optimistic bound) instead of making the whole split unmeasured; a
+        sparse or empty subtitle track stays plannable. A kept audio stream
+        with no sampled packet is still unmeasured (test below)."""
         probe = {
             "format": {"duration": "100.0"},
             "streams": [
@@ -4591,11 +4622,160 @@ class TestStreamSizeBreakdown(unittest.TestCase):
 
         def packets_for(path, requested, **_kwargs):
             calls.append(list(requested))
-            return self._audio_packets()
+            start, read_length = requested[0]
+            return self._span_packets(1, start, read_length)
 
         breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
-        self.assertIsNone(breakdown)
+        self.assertIsNotNone(breakdown)
         self.assertEqual(len(calls), 5, "the unmatched subtitle must trigger the later windows")
+        self.assertEqual(breakdown.copied_bytes, 100_000)
+        self.assertEqual(breakdown.video_bytes, 1_000_000 - 100_000)
+
+    def test_a_keyframe_short_read_counts_only_the_media_it_covered(self) -> None:
+        """Integration 9: ffprobe reads a window's length from the keyframe
+        at or before its start, so a read can end part-way through the window
+        when the GOP is longer than the margin. The window is over-requested,
+        packets outside it are clipped, and the subtitle rate divides by the
+        media seconds actually covered (9.5 s, not the nominal 15 s)."""
+        probe = {
+            "format": {"duration": "200.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:03:20.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "1000"}},
+                {"index": 2, "codec_type": "subtitle", "tags": {"DURATION": "00:03:20.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            start, read_length = requested[0]
+            if start == 80.0:
+                # keyframe 45, 35 s before the window (beyond the 30 s
+                # margin): the read ends at 89.5, covering 80..89.5 only
+                packets = self._span_packets(0, 45.0, 44.5)
+                packets.append(
+                    {
+                        "stream_index": 2,
+                        "size": "845",
+                        "duration_time": "1.0",
+                        "pts_time": "85.0",
+                    }
+                )
+                return packets
+            return self._span_packets(0, start, read_length)
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(
+            [requested[0] for requested in calls],
+            [(0.0, 30.0), (40.0, 45.0), (80.0, 45.0), (120.0, 45.0), (160.0, 40.0)],
+        )
+        # covered: 30 + 15 + 9.5 + 15 + 15 = 84.5 s
+        # subtitle 845 B / 84.5 s = 10 B/s * 200 s = 2000 B
+        self.assertEqual(breakdown.copied_bytes, 1000 + 2000)
+        self.assertEqual(breakdown.video_bytes, 1_000_000 - 3000)
+
+    def test_an_event_in_the_tail_of_a_later_window_is_found(self) -> None:
+        """Integration 9: the keyframe margin makes a later window really
+        cover [start, start + length), so a subtitle event near the end of
+        the window is kept (the plain 15 s read from a keyframe 10 s early
+        would stop at 85 s and drop the 94.5 s event)."""
+        probe = {
+            "format": {"duration": "200.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"DURATION": "00:03:20.000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"NUMBER_OF_BYTES": "1000"}},
+                {"index": 2, "codec_type": "subtitle", "tags": {"DURATION": "00:03:20.000"}},
+            ],
+        }
+
+        def packets_for(path, requested, **_kwargs):
+            start, read_length = requested[0]
+            keyframe = 70.0 if start == 80.0 else start
+            span = read_length - (start - keyframe)
+            packets = self._span_packets(0, keyframe, span)
+            if start == 80.0:
+                packets.append(
+                    {
+                        "stream_index": 2,
+                        "size": "900",
+                        "duration_time": "1.0",
+                        "pts_time": "94.5",
+                    }
+                )
+            return packets
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        # covered 30 + 15 * 4 = 90 s; subtitle 900 B / 90 s * 200 s = 2000 B
+        self.assertEqual(breakdown.copied_bytes, 1000 + 2000)
+
+    def test_matroska_subtitle_uses_its_duration_tag_over_container_length(self) -> None:
+        """Data and compatibility 10: on a Matroska the subtitle stream's
+        DURATION tag is the track's own span while ffprobe's stream duration
+        field is the container length; the tag wins, so a stored
+        NUMBER_OF_BYTES is not rejected against a container-length estimate."""
+        stream = {
+            "codec_type": "subtitle",
+            "duration": "7524.5",
+            "tags": {
+                "DURATION-eng": "00:29:40.170000000",
+                "BPS-eng": "925",
+                "NUMBER_OF_BYTES-eng": "206025",
+            },
+        }
+        self.assertAlmostEqual(
+            tools_ffprobe._stream_duration(stream, 7524.5, matroska=True),
+            1780.17,
+            places=2,
+        )
+        self.assertEqual(
+            tools_ffprobe._stream_bytes(stream, 7524.5, matroska=True, total_size=21_400_000_000),
+            206025,
+        )
+
+    def test_a_stale_bps_tag_does_not_override_a_stored_size(self) -> None:
+        """Data and compatibility 10: a BPS statistics tag can disagree with
+        the NUMBER_OF_BYTES tag beside it (sparse subtitle tracks carry
+        inflated BPS tags); the stored byte count wins over an estimate
+        built from a BPS tag when it fits the file."""
+        stream = {
+            "codec_type": "subtitle",
+            "tags": {
+                "DURATION-eng": "02:29:33.000000000",
+                "BPS-eng": "19681",
+                "NUMBER_OF_BYTES-eng": "13546",
+            },
+        }
+        self.assertEqual(
+            tools_ffprobe._stream_bytes(stream, 8973.0, matroska=True, total_size=4_260_000_000),
+            13546,
+        )
+
+    def test_offset_matroska_stream_duration_field_subtracts_the_start_time(self) -> None:
+        """Correctness 11 / failure 5: ffprobe reports a Matroska subtitle
+        stream's duration field as an end timestamp (7240.023 for a 40 s
+        clip offset by 7200 s); start_time is subtracted like the DURATION
+        tag."""
+        stream = {"codec_type": "subtitle", "duration": "7240.023"}
+        self.assertAlmostEqual(
+            tools_ffprobe._stream_duration(stream, 7240.023, matroska=True, start_time=7200.0),
+            40.023,
+            places=3,
+        )
+        stream_with_tag = {
+            "codec_type": "subtitle",
+            "duration": "7240.023",
+            "tags": {"DURATION": "02:00:23.000000000"},
+        }
+        self.assertAlmostEqual(
+            tools_ffprobe._stream_duration(
+                stream_with_tag, 7240.023, matroska=True, start_time=7200.0
+            ),
+            23.0,
+            places=3,
+        )
 
     def test_a_failed_metadata_probe_raises_not_unmeasured(self) -> None:
         with (
@@ -5058,15 +5238,14 @@ class TestStreamSizeBreakdown(unittest.TestCase):
     def test_packet_read_output_ceiling_and_timeout(self) -> None:
         """Security 2 / user 10: the packet read is bounded in captured bytes
         and has its own timeout; an over-limit read raises instead of reading
-        it all."""
+        it all. The runner's terminate_tree is patched so no test PID can be
+        signalled on Windows either (simplicity 11)."""
         import io
 
         class FakeProc:
             def __init__(self, data: bytes) -> None:
                 self.stdout = io.BytesIO(data)
                 self.stderr = io.BytesIO(b"")
-                # own pid: terminate_tree's POSIX check sees the shared group
-                # and takes the direct-child path without killing anything
                 self.pid = os.getpid()
                 self.returncode: int | None = None
 
@@ -5086,8 +5265,9 @@ class TestStreamSizeBreakdown(unittest.TestCase):
 
         with (
             patch.object(tools_ffprobe, "FFPROBE_PACKET_MAX_BYTES", 100),
+            patch.object(tools_process, "terminate_tree"),
             patch.object(
-                tools_ffprobe.subprocess,
+                tools_process.subprocess,
                 "Popen",
                 return_value=FakeProc(b"x" * 1000),
             ),
@@ -5098,9 +5278,10 @@ class TestStreamSizeBreakdown(unittest.TestCase):
 
         proc = FakeProc(b"{}")
         with (
-            patch.object(tools_ffprobe.subprocess, "Popen", return_value=proc),
-            patch.object(tools_ffprobe.time, "monotonic", side_effect=[0.0, 0.0, 5.0]),
-            patch.object(tools_ffprobe.time, "sleep"),
+            patch.object(tools_process, "terminate_tree"),
+            patch.object(tools_process.subprocess, "Popen", return_value=proc),
+            patch.object(tools_process.time, "monotonic", side_effect=[0.0, 0.0, 5.0]),
+            patch.object(tools_process.time, "sleep"),
             self.assertRaises(RuntimeError) as ctx,
         ):
             tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)], timeout=1.0)
@@ -5111,11 +5292,46 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         cancel = threading.Event()
         proc2 = FakeProc(b"{}")
         with (
-            patch.object(tools_ffprobe.subprocess, "Popen", return_value=proc2),
-            patch.object(tools_ffprobe.time, "sleep", side_effect=lambda _s: cancel.set()),
+            patch.object(tools_process, "terminate_tree"),
+            patch.object(tools_process.subprocess, "Popen", return_value=proc2),
+            patch.object(tools_process.time, "sleep", side_effect=lambda _s: cancel.set()),
             self.assertRaises(tools_ffprobe.Cancelled),
         ):
             tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)], cancel=cancel)
+
+    def test_packet_read_has_headroom_for_multi_track_files(self) -> None:
+        """Integration 10 / failure 4: a 4K remux with ~70 audio/subtitle
+        streams serializes ~8.2 MB for a 30 s window and a 40-audio-track
+        tag-less MKV ~8.9 MB; the 64 MiB ceiling leaves headroom and a valid
+        payload above the old 8 MiB cap is accepted."""
+        import io
+
+        self.assertEqual(tools_ffprobe.FFPROBE_PACKET_MAX_BYTES, 64 * 1024 * 1024)
+
+        class DoneProc:
+            def __init__(self, data: bytes) -> None:
+                self.stdout = io.BytesIO(data)
+                self.stderr = io.BytesIO(b"")
+                self.pid = os.getpid()
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        payload = b'{"packets": [], "padding": "' + b"x" * (9 * 1024 * 1024) + b'"}'
+        self.assertGreater(len(payload), 8 * 1024 * 1024)
+        with patch.object(tools_process.subprocess, "Popen", return_value=DoneProc(payload)):
+            packets = tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)])
+        self.assertEqual(packets, [])
 
 
 if __name__ == "__main__":

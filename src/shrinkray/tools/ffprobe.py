@@ -6,13 +6,11 @@ that turn its output into typed facts (durations, resolution, HDR markers,
 codec info).
 """
 
-import contextlib
 import json
 import math
 import re
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -20,18 +18,26 @@ from typing import Any, cast
 
 from shrinkray.config import Conf, load_config
 from shrinkray.logger import log
-from shrinkray.tools.process import Cancelled, session_kwargs, terminate_tree
+from shrinkray.tools.process import Cancelled, run_captured
 
 FFPROBE_TIMEOUT = 60  # seconds
 # one bounded packet window has its own budget: the split reads up to five
-# windows (30 s at the start, then four 15 s windows when a copied stream had
-# no packet there), each in its own ffprobe call, so a slow mount cannot add
+# windows per pass (30 s at the start, then four 15 s windows when a copied
+# stream had no packet there; a stale-tag retry repeats the pass once, so at
+# most ten reads), each in its own ffprobe call, so a slow mount cannot add
 # them up into one shared FFPROBE_TIMEOUT failure (issue #778)
 FFPROBE_PACKET_TIMEOUT = 120  # seconds per packet window
 # hard ceiling on the json one packet read may capture: a crafted file can
-# pack a huge number of tiny packets into a window, and the old metadata probe
-# was bounded only by stream count (issue #778 security review)
-FFPROBE_PACKET_MAX_BYTES = 8 * 1024 * 1024
+# pack a huge number of tiny packets into a window. Multi-track remuxes need
+# real headroom: a 4K remux with 70 audio/subtitle streams serializes ~8 MB
+# for a 30 s window, and a 40-audio-track tag-less MKV ~9 MB (issue #778
+# security and integration review)
+FFPROBE_PACKET_MAX_BYTES = 64 * 1024 * 1024
+# `-read_intervals start%+length` seeks to the keyframe at or before `start`
+# and reads `length` seconds from there, so a window that must cover
+# [start, start + length) is over-requested by a GOP margin and the returned
+# packets are clipped to the window (issue #778 integration review)
+FFPROBE_PACKET_KEYFRAME_MARGIN = 30.0
 
 
 def probe_duration_seconds(path: Path) -> float | None:
@@ -77,6 +83,35 @@ def probe_duration_seconds(path: Path) -> float | None:
     return duration
 
 
+def _ffprobe_exec_error(path: Path, error: BaseException) -> RuntimeError:
+    """Maps an ffprobe spawn/exec failure to its operator-facing error.
+
+    One error shape for every ffprobe runner: an absent binary is named as
+    such (the interpreter's error for an absent binary is errno-13 on WSL:
+    its /init interop turns the failed execve into EACCES, and naming the
+    raw OSError sent the operator to chmod a file that does not exist, issue
+    #195), a permission error says the binary is not executable, and any
+    other failure carries ffprobe's own message.
+
+    Args:
+        path (Path): The media file the command reads.
+        error (BaseException): The failure raised while spawning the child.
+
+    Returns:
+        RuntimeError: The error to raise.
+    """
+    if isinstance(error, FileNotFoundError):
+        return RuntimeError(
+            f"ffprobe not found! Install ffmpeg (https://ffmpeg.org/download.html) "
+            f"so '{path}' can be probed."
+        )
+    if isinstance(error, PermissionError):
+        return RuntimeError(
+            "ffprobe could not be executed: check that the binary is executable, or install ffmpeg"
+        )
+    return RuntimeError(f"ffprobe failed for '{path}': {error}")
+
+
 def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
     """Runs one ffprobe command with the shared timeout and error shape.
 
@@ -97,21 +132,10 @@ def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
             capture_output=True,
             timeout=FFPROBE_TIMEOUT,
         )
-    except FileNotFoundError:
-        # the interpreter's error for an absent binary is errno-13 on WSL
-        # (its /init interop turns the failed execve into EACCES) - naming
-        # the raw OSError sent the operator to chmod a file that does not
-        # exist (issue #195)
-        raise RuntimeError(
-            f"ffprobe not found! Install ffmpeg (https://ffmpeg.org/download.html) "
-            f"so '{path}' can be probed."
-        ) from None
-    except PermissionError:
-        raise RuntimeError(
-            "ffprobe could not be executed: check that the binary is executable, or install ffmpeg"
-        ) from None
     except (OSError, subprocess.SubprocessError) as e:
-        raise RuntimeError(f"ffprobe failed for '{path}': {e}") from e
+        raise _ffprobe_exec_error(path, e) from (
+            None if isinstance(e, (FileNotFoundError, PermissionError)) else e
+        )
 
     if proc.returncode != 0:
         stderr = proc.stderr.decode(errors="replace").strip()
@@ -162,10 +186,10 @@ def _run_ffprobe_packets_json(
 
     Unlike `_run_ffprobe_json` (metadata, bounded by the stream count), a
     packet read's output grows with the packet count, which a crafted file
-    controls. The child's stdout is read by a draining thread with a hard
-    byte ceiling: exceeding it kills the child and raises. The poll loop
-    honours the timeout and the caller's cancel event, killing the child
-    tree on either.
+    controls. The child runs through `tools.process.run_captured`, whose
+    stdout drainer enforces the hard byte ceiling and whose poll loop honours
+    the timeout and the caller's cancel event, killing the child tree on
+    either.
 
     Args:
         arguments (list[str]): The full argument list, including 'ffprobe'.
@@ -185,95 +209,27 @@ def _run_ffprobe_packets_json(
     if cancel is not None and cancel.is_set():
         raise Cancelled("cancelled by user")
     try:
-        proc = subprocess.Popen(
+        code, stdout, stderr_bytes = run_captured(
             arguments,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **session_kwargs(),
+            cancel=cancel,
+            timeout=timeout,
+            max_stdout_bytes=max_stdout_bytes,
         )
-    except FileNotFoundError:
-        # the interpreter's error for an absent binary is errno-13 on WSL
-        # (its /init interop turns the failed execve into EACCES) - naming
-        # the raw OSError sent the operator to chmod a file that does not
-        # exist (issue #195)
-        raise RuntimeError(
-            f"ffprobe not found! Install ffmpeg (https://ffmpeg.org/download.html) "
-            f"so '{path}' can be probed."
-        ) from None
-    except PermissionError:
-        raise RuntimeError(
-            "ffprobe could not be executed: check that the binary is executable, or install ffmpeg"
-        ) from None
     except OSError as e:
-        raise RuntimeError(f"ffprobe failed for '{path}': {e}") from e
-    stdout_pipe = proc.stdout
-    stderr_pipe = proc.stderr
-    assert stdout_pipe is not None and stderr_pipe is not None
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_total = [0]
-    overflow = threading.Event()
-
-    def drain_stdout() -> None:
-        try:
-            while True:
-                chunk = stdout_pipe.read(65536)
-                if not chunk:
-                    break
-                stdout_total[0] += len(chunk)
-                if stdout_total[0] > max_stdout_bytes:
-                    overflow.set()
-                    break
-                stdout_chunks.append(chunk)
-        except (ValueError, OSError):
-            pass  # pipe closed during shutdown (cancellation race)
-
-    def drain_stderr() -> None:
-        try:
-            for chunk in iter(lambda: stderr_pipe.read(4096), b""):
-                stderr_chunks.append(chunk)
-        except (ValueError, OSError):
-            pass
-
-    stdout_reader = threading.Thread(target=drain_stdout, daemon=True)
-    stderr_reader = threading.Thread(target=drain_stderr, daemon=True)
-    stdout_reader.start()
-    stderr_reader.start()
-    cancelled = False
-    timed_out = False
-    deadline = time.monotonic() + timeout
-    try:
-        while proc.poll() is None:
-            if cancel is not None and cancel.is_set():
-                terminate_tree(proc)
-                cancelled = True
-                break
-            if overflow.is_set():
-                terminate_tree(proc)
-                break
-            if time.monotonic() > deadline:
-                terminate_tree(proc)
-                timed_out = True
-                break
-            time.sleep(0.05)
-        stdout_reader.join(timeout=5)
-        stderr_reader.join(timeout=5)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5)
-    finally:
-        stdout_pipe.close()
-        stderr_pipe.close()
-    if cancelled:
+        raise _ffprobe_exec_error(path, e) from (
+            None if isinstance(e, (FileNotFoundError, PermissionError)) else e
+        )
+    if code == -1:
         raise Cancelled("cancelled by user")
-    if timed_out:
+    if code == -2:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {timeout:.0f}s")
-    if overflow.is_set():
+    if code == -3:
         raise RuntimeError(f"ffprobe packet read for '{path}' exceeded {max_stdout_bytes} bytes")
-    if proc.returncode != 0:
-        stderr = b"".join(stderr_chunks).decode(errors="replace").strip()
+    if code != 0:
+        stderr = stderr_bytes.decode(errors="replace").strip()
         raise RuntimeError(f"ffprobe error for '{path}': {stderr}")
     try:
-        return cast("dict[str, Any]", json.loads(b"".join(stdout_chunks)))
+        return cast("dict[str, Any]", json.loads(stdout))
     except json.JSONDecodeError as e:
         raise RuntimeError(f"ffprobe returned invalid json for '{path}'") from e
 
@@ -294,11 +250,14 @@ def run_ffprobe_packets(
     without decoding, so a copied stream's average bitrate can be measured
     from a bounded part of the file. `-read_intervals` takes absolute
     timestamps, so the playback-relative intervals are shifted by the
-    container's `start_time`.
+    container's `start_time`. It also seeks to the keyframe at or before a
+    start and reads its length from that keyframe, so a caller that needs a
+    window covered over-requests it and clips the returned packets to the
+    window (see `_measure_missing_streams`).
 
     Args:
         path (Path): The source media file.
-        intervals (list[tuple[float, float]]): (start_seconds, length_seconds)
+        intervals (list[tuple[float, float]]): (start_seconds, read_seconds)
             pairs, relative to the start of playback; each must be
             non-negative.
         time_offset (float): The container's start timestamp (format
@@ -861,25 +820,40 @@ def _stream_duration(
 ) -> float | None:
     """Returns a stream's full playback duration in seconds.
 
+    For Matroska the stream's own `DURATION` tag is the track's span and is
+    preferred over ffprobe's `duration` field, which on a subtitle stream is
+    the container's length even when the track ends earlier (mkvmerge writes
+    both). Both values are end timestamps relative to a possibly non-zero
+    start, so `start_time` is subtracted from either; other containers report
+    the stream's length directly.
+
     Args:
         stream (dict): The ffprobe stream object.
         format_duration (float | None): The container's playback duration,
             the last fallback when the stream carries none of its own.
         matroska (bool): Whether the container is Matroska (its DURATION tag
-            is an end timestamp relative to a possibly non-zero start).
+            and stream duration are end timestamps relative to a possibly
+            non-zero start).
         start_time (float): The container's start timestamp.
 
     Returns:
         float | None: The positive playback duration in seconds, or None
             when unknown.
     """
+    tag_duration = _parse_duration_tag(_tag_value(stream, "DURATION"))
+    if tag_duration is not None and matroska and start_time > 0 and tag_duration > start_time:
+        tag_duration -= start_time
+        if tag_duration <= 0:
+            tag_duration = None
     duration = _positive_float(stream.get("duration"))
-    if duration is None:
-        duration = _parse_duration_tag(_tag_value(stream, "DURATION"))
-        if duration is not None and matroska and start_time > 0 and duration > start_time:
-            duration -= start_time
-            if duration <= 0:
-                duration = None
+    if duration is not None and matroska and start_time > 0 and duration > start_time:
+        duration -= start_time
+        if duration <= 0:
+            duration = None
+    if matroska:
+        duration = tag_duration if tag_duration is not None else duration
+    elif duration is None:
+        duration = tag_duration
     if duration is None:
         duration = format_duration
     return duration
@@ -903,7 +877,11 @@ def _stream_bytes(
     whole file, or far from the stream's own bitrate x duration) is stale
     metadata and is ignored in favour of the bitrate estimate; `use_stored`
     False ignores the stored tags entirely on the one retry a file-level
-    inconsistency triggers.
+    inconsistency triggers. A `BPS` statistics tag is an average written
+    beside `NUMBER_OF_BYTES` and can disagree with the stored byte count
+    (sparse subtitle tracks carry inflated BPS tags), so an estimate built
+    from a `BPS` tag does not reject a stored size; the container's own
+    `bit_rate` field still cross-checks a stored size.
 
     Args:
         stream (dict): The ffprobe stream object.
@@ -929,8 +907,10 @@ def _stream_bytes(
             # a stream cannot be larger than its own file: stale tag
             stored = None
     bit_rate = _non_negative_float(stream.get("bit_rate"))
+    bit_rate_from_tag = False
     if bit_rate is None and use_stored:
         bit_rate = _non_negative_float(_tag_value(stream, "BPS"))
+        bit_rate_from_tag = bit_rate is not None
     estimate: float | None = None
     if bit_rate is not None:
         duration = _stream_duration(
@@ -943,13 +923,15 @@ def _stream_bytes(
             elif total_size is not None and estimate > total_size:
                 # a stream's bitrate estimate cannot exceed the whole file
                 estimate = None
-    # a statistics tag far off the stream's own bitrate x duration is stale
-    # metadata (a remux can carry tags from an earlier file)
+    # a stored statistics tag far off the stream's own bitrate x duration is
+    # stale metadata (a remux can carry tags from an earlier file); a BPS tag
+    # is not trusted to reject the exact byte count beside it
     if (
         stored is not None
         and estimate is not None
         and stored > 0
         and estimate > 0
+        and not bit_rate_from_tag
         and (stored > 2 * estimate or stored * 2 < estimate)
     ):
         stored = None
@@ -1058,16 +1040,17 @@ def _sampled_stream_bytes(
     durations are absent) times its full duration is an estimate of the same
     kind as the container's bit_rate x duration. A subtitle stream is bursty
     and its packet durations are display times, not bandwidth, so its bytes
-    per sampled media second times the duration are used instead. A stream
-    with no packet in any sampled window is unmeasured (None), never guessed
-    as zero.
+    per covered media second times the duration are used instead. A stream
+    with no packet in any sampled window is unmeasured (None); the caller
+    decides whether that is unmeasured (audio) or an optimistic zero
+    (subtitle, issue #778).
 
     Args:
         sample (_PacketSample): The accumulated sample of the stream.
         kind (str): The stream's codec_type ('audio' or 'subtitle').
         stream_duration (float): The stream's full duration in seconds.
-        sampled_seconds (float): Unique media seconds read by the packet
-            probes.
+        sampled_seconds (float): Unique media seconds actually covered by the
+            packet probes.
 
     Returns:
         int | None: The estimated bytes, or None when the stream carried no
@@ -1114,9 +1097,15 @@ def _measure_missing_streams(
     spread across the film, each its own ffprobe read with its own timeout and
     cancellation. The windows never overlap, so a media second is sampled
     once, and every interval is shifted by the container's `start_time` to the
-    absolute timestamps ffprobe's `-read_intervals` seeks to. A stream with no
-    packet in any window stays unmeasured (absent from the returned map): it
-    is never guessed as zero. A failed or cancelled read raises.
+    absolute timestamps ffprobe's `-read_intervals` seeks to. Because ffprobe
+    seeks to the keyframe at or before a window start and reads its length
+    from there, each later window over-requests a GOP margin beyond its end
+    and the returned packets are clipped to the window; the subtitle
+    denominator counts only the media seconds a read actually covered (a
+    packet's pts shows where the read ended). A stream with no packet in any
+    window stays unmeasured (absent from the returned map); the caller
+    decides whether that is a `size unmeasured` skip (audio) or an optimistic
+    zero (subtitle). A failed or cancelled read raises.
 
     Args:
         path (Path): The source media file.
@@ -1151,10 +1140,13 @@ def _measure_missing_streams(
         movie_duration = max(duration for _kind, duration in wanted.values())
     samples: dict[int, _PacketSample] = {}
 
-    def read_window(start: float, length: float) -> None:
+    def read_window(start: float, length: float) -> float:
+        """Reads one window and returns the media seconds it actually covered."""
+        margin = FFPROBE_PACKET_KEYFRAME_MARGIN if start > 0 else 0.0
+        request_length = min(length + margin, max(movie_duration - start, length))
         packets = run_ffprobe_packets(
             path,
-            [(start, length)],
+            [(start, request_length)],
             time_offset=start_time,
             cancel=cancel,
         )
@@ -1165,12 +1157,25 @@ def _measure_missing_streams(
             window=(start, start + length),
             time_offset=start_time,
         )
+        # a keyframe seek starts before the window; the last packet's pts
+        # shows where the read ended (the over-request covers the window when
+        # the GOP fits the margin, otherwise only the read part was sampled)
+        pts_values = [
+            pts
+            for pts in (_finite_float(packet.get("pts_time")) for packet in packets)
+            if pts is not None
+        ]
+        if not pts_values:
+            return 0.0
+        window_start_abs = start_time + start
+        window_end_abs = window_start_abs + length
+        covered_end = min(window_end_abs, max(pts_values))
+        return max(0.0, covered_end - window_start_abs)
 
     sampled_seconds = 0.0
     first_length = min(30.0, movie_duration)
     if first_length > 0:
-        read_window(0.0, first_length)
-        sampled_seconds += first_length
+        sampled_seconds += read_window(0.0, first_length)
     still_missing = [
         index
         for index, (_kind, _duration) in wanted.items()
@@ -1188,8 +1193,7 @@ def _measure_missing_streams(
                 length = min(window_length, movie_duration - start)
                 if length <= 0:
                     continue
-                read_window(start, length)
-                sampled_seconds += length
+                sampled_seconds += read_window(start, length)
                 cursor = start + length
     measured: dict[int, int] = {}
     for index, (kind, duration) in wanted.items():
@@ -1222,7 +1226,14 @@ def stream_size_breakdown(
     carries no size of its own, its bytes are the file's total size minus
     every measured audio and subtitle stream — the tracks the filters drop
     leave the output too and are not charged to the shrinking video (#778).
-    A stored statistics tag inconsistent with the file (larger than the file,
+    A kept audio stream that still has no measured bytes after the packet
+    sample leaves the split unmeasured (None, `size unmeasured`): guessing a
+    large audio track as zero would make the prediction optimistic. A kept
+    subtitle stream with no packet in any sampled window counts as 0 bytes —
+    an explicit optimistic bound (subtitles are a small share and the film is
+    re-encoded only when the video-sized saving clears the threshold), so a
+    sparse or empty subtitle track no longer blocks an eligible film. A
+    stored statistics tag inconsistent with the file (larger than the file,
     or far from its own bitrate x duration) is stale metadata: it is ignored
     in favour of bitrate x duration or the packet sample, and a file-level
     sum exceeding the total triggers one retry without stored tags.
@@ -1245,8 +1256,9 @@ def stream_size_breakdown(
 
     Returns:
         StreamSizeBreakdown | None: The split, or None when it cannot be
-            measured (no video stream, a kept stream with no duration, no
-            packet size and no bitrate, or streams exceeding the file).
+            measured (no video stream, a kept audio stream with no duration,
+            no packet size, no bitrate or no sampled packet, or streams
+            exceeding the file).
 
     Raises:
         Cancelled: When the cancel event fires.
@@ -1305,6 +1317,15 @@ def stream_size_breakdown(
                 stream, format_duration, matroska=matroska, start_time=start_time
             )
             if duration is None:
+                if kind == "subtitle":
+                    # a subtitle track is a small share of the film: count it
+                    # as 0 (an optimistic bound) instead of blocking the split
+                    log(
+                        f"Stream sizes for '{path}': subtitle stream "
+                        f"{stream.get('index', '?')} reports no size, bitrate or "
+                        "duration; counted as 0 (optimistic bound)"
+                    )
+                    continue
                 log(
                     f"Stream sizes unmeasured for '{path}': "
                     f"{kind} stream {stream.get('index', '?')} reports no size, "
@@ -1351,6 +1372,17 @@ def stream_size_breakdown(
             value = sampled.get(index) if index is not None else None
             if id(stream) in kept_ids:
                 if value is None:
+                    if kind == "subtitle":
+                        # an unsampled subtitle track is small: count it as 0
+                        # (an explicit optimistic bound, documented in
+                        # docs/encode-decision.md) instead of leaving the whole
+                        # film alone (issue #778 review)
+                        log(
+                            f"Stream sizes for '{path}': subtitle stream "
+                            f"{stream.get('index', '?')} carried no packet in the "
+                            "sampled windows; counted as 0 (optimistic bound)"
+                        )
+                        continue
                     log(
                         f"Stream sizes unmeasured for '{path}': "
                         f"{kind} stream {stream.get('index', '?')} carried no "

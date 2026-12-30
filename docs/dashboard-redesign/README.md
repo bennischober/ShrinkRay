@@ -420,12 +420,12 @@ When several lines fit, the first of these wins, in the list and on the film's p
 
 Between `encode` and a `plan` that is not `stale`, as `recordStands` in `ui/src/lib/format.ts` decides it: a `discarded` record counts. An `applied` record counts while `size` is its `input_size` or `output_size`. A `skipped` record counts when it is as new as the plan (`encoded_at` against `created_at`), names the plan's `skipped_reason`, or is `output not smaller` at the plan's `crf`. Otherwise the plan counts: with a `skipped_reason` the film is Left alone, without one it is waiting to be tested. Without a record the plan counts in the same way.
 
-The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do." (`size unmeasured` follows with "The film is unchanged." instead, because its second sentence names remuxing stale size tags as something to try).
+The reasons. The second sentence is shown on the film's page, followed by "The film is unchanged and there is nothing to do." (`size unmeasured` follows with "The film is unchanged." instead, because its second sentence names remuxing with stream statistics tags as something to try).
 
 | Reason from the server | Line | On its page |
 |---|---|---|
 | `saving below minimum` | It would not get enough smaller | ShrinkRay replaces a film only when that saves at least 15%. |
-| `size unmeasured` | ShrinkRay could not measure how much of it is audio and subtitles | Without that it cannot tell how much space a conversion would save, so it leaves the film alone. If another tool wrote stale size tags into the file, remuxing it (for example with mkvmerge) rewrites them. |
+| `size unmeasured` | ShrinkRay could not measure how much of it is audio and subtitles | Without that it cannot tell how much space a conversion would save, so it leaves the film alone. If the file is missing per-stream size or bitrate information, or its stream statistics tags are stale or inconsistent, remuxing it with a tool that writes stream statistics tags (for example mkvmerge) can make it measurable. |
 | `no size gain`, `output not smaller` | It would not get smaller | A new version would be at least as big as this one. |
 | `target unreachable` | It can’t get smaller without visibly losing quality | No setting reached the required quality of 96. |
 | `hdr not supported` | It is an HDR film, which ShrinkRay can’t handle yet | ShrinkRay can’t measure the quality of an HDR film yet, so it leaves it alone. |

@@ -1910,8 +1910,6 @@ def execute_plan(
                         audio_languages=config.handbrake_audio_languages,
                         subtitle_languages=config.handbrake_subtitle_languages,
                     )
-            except Cancelled:
-                raise
             except (RuntimeError, FileNotFoundError) as e:
                 _raise_if_cancelled(cancel)
                 failed(movie, e)

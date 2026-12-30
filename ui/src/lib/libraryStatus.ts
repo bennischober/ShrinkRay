@@ -258,6 +258,13 @@ export function jobStatusContexts(
   for (const job of moreFailures ? jobs : []) {
     if (job.kind !== 'encode' && job.kind !== 'plan') continue
     const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
+    if (job.kind === 'plan' && job.state === 'done' && r == null) {
+      // migration 28 cleared the result of a finished plan job (issue #778):
+      // its payload still names the files it planned, so an older decision
+      // failure it settled stays settled
+      for (const p of jobPaths(job)) planned.add(pathKey(p))
+      continue
+    }
     const list = job.kind === 'encode' ? r?.outcomes : r?.plans
     if (!list) continue
     for (const o of list) {
