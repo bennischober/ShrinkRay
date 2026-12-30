@@ -230,9 +230,20 @@ class TestTheSnapshotsPlan(unittest.TestCase):
         from shrinkray.config import load_config
 
         movie = self._movie("grainy.mkv")
-        mtime = movie.stat().st_mtime
         self.assertIsNone(self.client.get("/api/movie", params={"path": str(movie)}).json()["plan"])
-        result = QualityResult(
+        result = self._unreachable_result(movie)
+        outcome = service.record_quality_results(self.connection, movie, result, load_config())
+        self.assertTrue(outcome.skipped)
+        body = self.client.get("/api/movie", params={"path": str(movie)}).json()
+        self.assertEqual(body["history"][-1]["outcome"], "skipped")
+        self.assertEqual(body["history"][-1]["outcome_reason"], "target unreachable")
+        plan = body["plan"]
+        self.assertEqual(plan["skipped_reason"], "target unreachable")
+        self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
+        self.assertFalse(plan["stale"])
+
+    def _unreachable_result(self, movie: Path) -> QualityResult:
+        return QualityResult(
             input=movie,
             output=movie,
             success=False,
@@ -247,7 +258,7 @@ class TestTheSnapshotsPlan(unittest.TestCase):
             skipped_reason="target unreachable",
             best_probe_crf=22,
             best_probe_vmaf=95.87,
-            input_mtime=mtime,
+            input_mtime=movie.stat().st_mtime,
             encoder_preset="10",
             probe_encoder_preset="5",
             crop=(138, 138, 0, 0),
@@ -257,15 +268,42 @@ class TestTheSnapshotsPlan(unittest.TestCase):
             crf_source="probe",
             encoder="svt_av1",
         )
-        outcome = service.record_quality_results(self.connection, movie, result, load_config())
-        self.assertTrue(outcome.skipped)
+
+    def test_a_failed_skip_write_after_the_plan_leaves_the_best_probe_facts(self) -> None:
+        """Round 2: the plan row is written before the skip row, so a crash or
+        database error between them leaves `/api/movie` showing the measured
+        facts instead of a skip row without its plan."""
+        from shrinkray.config import load_config
+
+        movie = self._movie("grainy.mkv")
+        result = self._unreachable_result(movie)
+        with (
+            patch.object(service, "save_skip", side_effect=RuntimeError("disk full")),
+            self.assertRaises(RuntimeError),
+        ):
+            service.record_quality_results(self.connection, movie, result, load_config())
         body = self.client.get("/api/movie", params={"path": str(movie)}).json()
-        self.assertEqual(body["history"][-1]["outcome"], "skipped")
-        self.assertEqual(body["history"][-1]["outcome_reason"], "target unreachable")
+        self.assertEqual(body["history"], [])
         plan = body["plan"]
         self.assertEqual(plan["skipped_reason"], "target unreachable")
         self.assertEqual((plan["best_probe_crf"], plan["best_probe_vmaf"]), (22, 95.87))
-        self.assertFalse(plan["stale"])
+
+    def test_a_failed_plan_write_leaves_no_skip_row_without_its_plan(self) -> None:
+        """Round 2: recording the plan first means a failed plan write leaves
+        neither row, so the next run re-decides instead of trusting a skip
+        without its plan."""
+        from shrinkray.config import load_config
+
+        movie = self._movie("grainy.mkv")
+        result = self._unreachable_result(movie)
+        with (
+            patch.object(service, "record_plan", side_effect=RuntimeError("disk full")),
+            self.assertRaises(RuntimeError),
+        ):
+            service.record_quality_results(self.connection, movie, result, load_config())
+        body = self.client.get("/api/movie", params={"path": str(movie)}).json()
+        self.assertEqual(body["history"], [])
+        self.assertIsNone(body["plan"])
 
     def test_an_av1_file_never_has_a_predicted_saving(self) -> None:
         movie = self._movie("a.mkv")

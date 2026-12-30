@@ -592,8 +592,8 @@ class SetupApp(App[None]):
         self.query_one("#warning", Static).update(
             f"Saving invalidates every stored plan: {', '.join(changed)} is part of all of "
             "them. The resident app re-measures a film the next time it looks at it; films it "
-            "already left alone are tested again when the file changes, or on a restart with "
-            "backlog-on-start on."
+            "already left alone are looked at again when the file changes, or on a restart "
+            "with “Work the backlog on start” on."
             if changed
             else ""
         )
@@ -616,8 +616,9 @@ class SetupApp(App[None]):
         self._refresh_warning()
         message.update(
             "Saved. The resident app uses it at the next file "
-            "(priority and backlog-on-start at the next start). A film it already left alone is "
-            "tested again when the file changes, or on a restart with backlog-on-start on."
+            "(priority and “Work the backlog on start” at the next start). A film it already "
+            "left alone is looked at again when the file changes, or on a restart with "
+            "“Work the backlog on start” on."
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

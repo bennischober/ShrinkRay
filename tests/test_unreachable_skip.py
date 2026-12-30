@@ -257,6 +257,66 @@ class TestUnreachableSkipResults(unittest.TestCase):
         self.assertIn("95.87", plan["probes"])
         self.assertIsNotNone(db.recorded_skip(connection, self.movie))
 
+    def test_a_search_shaped_skip_does_not_rewrite_the_plan_the_job_recorded(self) -> None:
+        """Round 2: the resident encode job records its search prediction
+        before `record_quality_results`; a search result carries no
+        `crf_source == 'probe'` (only `encode_with_quality` sets it), so the
+        service write must not run a second time."""
+        from shrinkray import db, service
+        from shrinkray.config import load_config
+
+        connection = db.connect(Path(self.tmp.name) / "metadata.db")
+        self.addCleanup(connection.close)
+        mtime = self.movie.stat().st_mtime
+        db.upsert_file(
+            connection,
+            db.MovieRecord(
+                path=self.movie,
+                mtime=mtime,
+                size=1000,
+                name=self.movie.stem,
+                category="Cat",
+                codec="h264",
+            ),
+        )
+        result = QualityResult(
+            input=self.movie,
+            output=self.movie,
+            success=False,
+            target_vmaf=96.0,
+            min_saving_percent=15,
+            chosen_crf=FLOOR,
+            achieved_vmaf=95.5,
+            probes=list(self.probes),
+            input_size=1000,
+            output_size=1000,
+            error=f"skipped: {self.expected_text}",
+            skipped_reason="target unreachable",
+            best_probe_crf=22,
+            best_probe_vmaf=95.87,
+            input_mtime=mtime,
+            encoder_preset="10",
+            probe_encoder_preset="5",
+            crop=(138, 138, 0, 0),
+            crf_range=engine_search.DEFAULT_CRF_RANGE,
+            sample_count=1,
+            sample_seconds=10.0,
+            vmaf_recipe="rcp-test",
+            crf_source=None,
+            encoder="svt_av1",
+        )
+        service.record_plan(connection, self.movie, result, load_config())
+        with patch.object(service, "record_plan", wraps=service.record_plan) as record:
+            outcome = service.record_quality_results(connection, self.movie, result, load_config())
+        self.assertTrue(outcome.skipped)
+        self.assertEqual(record.call_count, 0, "the skip rewrote its already stored plan")
+        plan = connection.execute(
+            "SELECT skipped_reason, probes FROM plans WHERE file_id = (SELECT id FROM files)"
+        ).fetchone()
+        self.assertEqual(plan["skipped_reason"], "target unreachable")
+        self.assertIn("95.87", plan["probes"])
+        self.assertIsNotNone(db.recorded_skip(connection, self.movie))
+
     def test_encode_result_carries_the_best_probe_fields(self) -> None:
         out = Path(self.tmp.name) / "out.mkv"
         with contextlib.ExitStack() as stack:

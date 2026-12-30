@@ -199,7 +199,11 @@ class TestSetupApp(unittest.TestCase):
             await pilot.pause()
             self.assertIn("invalidates every stored plan", str(warning.render()))
             self.assertIn("Required VMAF", str(warning.render()))
-            self.assertIn("backlog-on-start on", str(warning.render()))
+            self.assertIn("“Work the backlog on start” on", str(warning.render()))
+            await pilot.press("ctrl+s")
+            message = str(app.query_one("#message", Static).render())
+            self.assertIn("“Work the backlog on start” on", message)
+            self.assertIn("looked at again", message)
 
         run(app, steps)
 

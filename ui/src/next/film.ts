@@ -181,7 +181,7 @@ export function history(input: HistoryInput): HistoryLine[] {
       add(
         at,
         input.autoBacklog
-          ? 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which tests every unfinished film again.'
+          ? 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.'
           : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
       )
     }

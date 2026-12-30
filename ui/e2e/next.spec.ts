@@ -27,7 +27,11 @@ const SCENARIOS = [
     overview: /^Idle, /,
     film: '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
   },
-  { name: 'unreachable', film: '/media/Filme/Grainy Film (2015) 1080p WEB-DL.mkv' },
+  {
+    name: 'unreachable',
+    overview: /^Idle, /,
+    film: '/media/Filme/Grainy Film (2015) 1080p WEB-DL.mkv',
+  },
   { name: 'locked', film: null },
 ]
 

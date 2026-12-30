@@ -420,14 +420,14 @@ describe('the page of one film', () => {
       'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
     )
     expect(events()).not.toContain(
-      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which tests every unfinished film again.',
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.',
     )
     void unmount(app!)
     document.body.innerHTML = ''
     vi.mocked(api.config).mockResolvedValue({ app: { auto_backlog: true } })
     await open()
     expect(events()).toContain(
-      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which tests every unfinished film again.',
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.',
     )
   })
 

@@ -805,8 +805,16 @@ def _record_encodes(
         bytes_before = 0
         bytes_after = 0
         # measured-facts lines for target-unreachable skips (issue #820):
-        # printed after the progress bar so the bar cannot swallow them
+        # printed after the progress bar so the bar cannot swallow them, or
+        # flushed in the cancellation/failure handlers so completed skips are
+        # not lost when a later file stops the run
         unreachable_notes: list[str] = []
+
+        def print_unreachable_notes() -> None:
+            for note in unreachable_notes:
+                console.print(escape(note), emoji=False, soft_wrap=True)
+            unreachable_notes.clear()
+
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing: set[Path] = set()
@@ -1182,17 +1190,18 @@ def _record_encodes(
             # the disk watchdog fired (free space hit the floor mid-encode)
             # or the job/user cancel event set in - the partial output is
             # already removed by the engine, so exit honestly
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
         except (RuntimeError, FileNotFoundError) as e:
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
 
         # the closing line is printed AFTER the Progress context: its transient
         # bar would swallow a line printed inside it. markup=False keeps an output
         # directory's brackets literal in the console output.
-        for note in unreachable_notes:
-            console.print(escape(note), emoji=False, soft_wrap=True)
+        print_unreachable_notes()
         if bytes_before:
             saved_percent = round((1 - bytes_after / bytes_before) * 100, 1)
             totals = (
@@ -1383,6 +1392,16 @@ def plan(
             log_error(problem)
         raise typer.Exit(1)
     connection = db.connect(db_file) if db_file is not None else None
+    # measured-facts lines for target-unreachable skips (issue #820): printed
+    # with the table, or flushed in the cancellation handler so completed
+    # skips are not lost when a later file stops the run
+    unreachable_notes: list[str] = []
+
+    def print_unreachable_notes() -> None:
+        for note in unreachable_notes:
+            console.print(escape(note), emoji=False, soft_wrap=True)
+        unreachable_notes.clear()
+
     # the probes are the expensive part: closing the terminal cancels them
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
@@ -1411,7 +1430,6 @@ def plan(
         total_input = total_output = 0
         skipped_n = 0
         plans: list = []
-        unreachable_notes: list[str] = []
         errors = 0
         waits = 0
         wait_rows: list[tuple[str, str]] = []
@@ -1565,8 +1583,7 @@ def plan(
                     emoji=False,
                     soft_wrap=True,
                 )
-        for note in unreachable_notes:
-            console.print(escape(note), emoji=False, soft_wrap=True)
+        print_unreachable_notes()
         if waits:
             # a wait row is not an error row, but a scripted run (--no-table)
             # during a copy must still say WHAT it did not decide, with the
@@ -1609,6 +1626,7 @@ def plan(
     except _EncodeCancelled as e:
         # the plan is cut short: no table and no totals for a partial run,
         # and a nonzero exit, the same contract as an encode's cancel
+        print_unreachable_notes()
         log_error(str(e))
         raise typer.Exit(1) from e
     finally:
