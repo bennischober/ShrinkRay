@@ -38,9 +38,10 @@ from shrinkray.server.app import app as fast_app
 def _scandir_refusing(blocked: Path | None) -> Any:
     """Mocks `os.scandir` to refuse one folder while it is the blocked one."""
     real = os.scandir
+    blocked = blocked.resolve() if blocked is not None else None
 
     def scandir(path: Any = ".") -> Any:
-        if blocked is not None and not isinstance(path, int) and Path(path) == blocked:
+        if blocked is not None and not isinstance(path, int) and Path(path).resolve() == blocked:
             raise PermissionError(13, "Permission denied", str(path))
         return real(path)
 
@@ -50,9 +51,10 @@ def _scandir_refusing(blocked: Path | None) -> Any:
 def _scandir_failing(failed: Path, error: OSError) -> Any:
     """Mocks `os.scandir` to fail one folder with a non-permission error."""
     real = os.scandir
+    failed = failed.resolve()
 
     def scandir(path: Any = ".") -> Any:
-        if not isinstance(path, int) and Path(path) == failed:
+        if not isinstance(path, int) and Path(path).resolve() == failed:
             raise OSError(error.errno, error.strerror, str(path))
         return real(path)
 
@@ -739,6 +741,10 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
                 _scandir_refusing(nested),
                 mock.patch.object(scan_mod, "log_error") as logged,
             ):
+                # the refusing mock catches a walk that reaches the nested
+                # folder, so the bare-glob assertion is not vacuous
+                _, walked_unreadable = scan_mod.discover_movie_files(Path("."), [".mkv"])
+                self.assertEqual([folder.resolve() for folder in walked_unreadable], [nested])
                 _root, found, walked = scan_mod.resolve_input_paths(
                     "*.mkv", [".mkv"], unreadable=unreadable
                 )
