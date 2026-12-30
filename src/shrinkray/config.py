@@ -13,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -112,9 +113,9 @@ WARN_BELOW_TARGET_VMAF = 93.0
 MAX_TARGET_VMAF = 100.0
 # the plain-language hint the setup field shows (issue #785)
 TARGET_VMAF_HINT = (
-    "VMAF measures visual similarity to the source, 0-100 "
-    f"(higher = closer and larger). Default {DEFAULT_TARGET_VMAF:g}. "
-    f"Values below {WARN_BELOW_TARGET_VMAF:g} warn; "
+    "VMAF measures how close the output looks to the source, 0-100: "
+    "a higher value looks closer to the source and makes a larger file. "
+    f"Default {DEFAULT_TARGET_VMAF:g}. Values below {WARN_BELOW_TARGET_VMAF:g} warn; "
     f"values below {MIN_TARGET_VMAF:g} are refused."
 )
 # eligibility: sources below this size are never re-encoded (0 = gate off).
@@ -238,6 +239,34 @@ class FileSection(BaseModel):
     output: OutputSection = Field(default_factory=OutputSection)
 
 
+class ConfigError(ValueError):
+    """A config file that cannot be validated, as one operator-readable line
+    naming the file, the rule and the remedy (issues #596, #785).
+
+    Raised by load_config() instead of pydantic's multi-line ValidationError so
+    a fresh start or one-shot CLI run reports the refusal in one line rather
+    than a traceback.
+    """
+
+
+def _validation_error_message(error: ValidationError) -> str:
+    """Flattens pydantic's validation errors into one rule-naming line."""
+    parts: list[str] = []
+    for item in error.errors():
+        loc = ".".join(str(part) for part in item["loc"])
+        message = str(item["msg"]).removeprefix("Value error, ")
+        if loc and not message.startswith(loc.rsplit(".", 1)[-1] + " "):
+            message = f"{loc}: {message}"
+        parts.append(message)
+    return "; ".join(parts)
+
+
+def _config_problem(error: ValidationError) -> str:
+    """One sentence naming the broken rule, ending in a full stop."""
+    detail = _validation_error_message(error)
+    return detail if detail.endswith(".") else f"{detail}."
+
+
 class TargetVmafError(ValueError):
     """The requested VMAF target breaks one of the quality.target_vmaf rules
     (issues #596, #785).
@@ -278,8 +307,8 @@ def validate_target_vmaf(value: float) -> float:
     if value < MIN_TARGET_VMAF:
         raise TargetVmafError(
             f"target_vmaf {value:g} is below the minimum {MIN_TARGET_VMAF:g}: "
-            f"values below {MIN_TARGET_VMAF:g} are refused because they "
-            f"visibly degrade the library (default {DEFAULT_TARGET_VMAF:g})."
+            "values this low are refused because they visibly degrade the "
+            f"library (default {DEFAULT_TARGET_VMAF:g})."
         )
     if value > MAX_TARGET_VMAF:
         raise TargetVmafError(
@@ -793,10 +822,13 @@ def refresh_config() -> Conf:
             if signature is None:
                 raise FileNotFoundError("the file no longer exists")
             data = json.loads(path.read_text(encoding="utf-8"))
-            fresh = Conf(data)
+            try:
+                fresh = Conf(data)
+            except ValidationError as e:
+                raise ConfigError(_config_problem(e)) from None
         except (OSError, ValueError) as e:
-            # ValueError covers json's decode error and pydantic's
-            # ValidationError (a ValueError subclass)
+            # ValueError covers json's decode error and ConfigError (a
+            # ValueError subclass) with the validation rule flattened to one line
             config_error = f"'{path}' was not applied, the previous settings stay in effect: {e}"
             log_error(config_error)
             return _config
@@ -876,6 +908,8 @@ def seed_config_from_env() -> None:
 def load_config(
     root: str | Path | None = None,
     config_file: str | Path | None = None,
+    *,
+    warn_target: bool = True,
 ) -> Conf:
     """Loads the config.json file and returns the settings.
 
@@ -893,9 +927,16 @@ def load_config(
             (the app passes its db directory; tests pass temp dirs).
         config_file (str | Path | None): Explicit config FILE path (the
             CLI's --config option; wins over everything else).
+        warn_target (bool): Whether to log the 80-92.9 warning for the
+            configured target. The one-shot CLI passes False so its own
+            single stderr warning is the only one (issue #785).
 
     Returns:
         Conf: The config settings.
+
+    Raises:
+        ConfigError: The file fails validation; the one-line message names the
+            file, the rule and the remedy (issues #596, #785).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:
@@ -922,11 +963,18 @@ def load_config(
     # file, and assigning config_file_used first would leave the cache pointing at
     # a file whose settings are not in effect (refresh_config would then watch the
     # rejected file, and a retry would silently return the stale settings).
-    fresh = Conf(data)
+    try:
+        fresh = Conf(data)
+    except ValidationError as e:
+        raise ConfigError(
+            f"cannot load config file '{path}': {_config_problem(e)} "
+            "Fix the value in the file or run shrinkray setup."
+        ) from None
     config_file_used = path
     _config = fresh
     _config_signature = signature
-    warning = target_vmaf_warning(fresh.target_vmaf)
-    if warning is not None:
-        log_warning(warning)
+    if warn_target:
+        warning = target_vmaf_warning(fresh.target_vmaf)
+        if warning is not None:
+            log_warning(warning)
     return _config

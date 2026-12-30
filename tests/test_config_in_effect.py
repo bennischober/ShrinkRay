@@ -84,6 +84,29 @@ class TestTargetVmafBounds(_ConfigCase):
         self.assertIn("below the minimum 80", message)
         self.assertIn("refused", message)
 
+    def test_a_below_80_load_error_is_one_line_naming_file_rule_and_remedy(self) -> None:
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            self._load('{"quality": {"target_vmaf": 40}}')
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("below the minimum 80", message)
+        self.assertIn("shrinkray setup", message)
+        self.assertNotIn("pydantic", message.lower())
+
+    def test_refresh_config_keeps_last_good_and_names_below_80_in_one_line(self) -> None:
+        self._load('{"quality": {"target_vmaf": 95}}')
+        self.path.write_text('{"quality": {"target_vmaf": 40.0}}', encoding="utf-8")
+        kept = config_module.refresh_config()
+        self.assertEqual(kept.target_vmaf, 95)
+        error = config_module.config_error or ""
+        self.assertIn(str(self.path), error)
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn("target_vmaf 40 is below the minimum 80", error)
+        self.assertNotIn("\n", error)
+        self.assertNotIn("pydantic", error.lower())
+
     def test_79_9_is_refused_and_80_and_100_are_accepted(self) -> None:
         with self.assertRaises(Exception) as ctx:
             self._load('{"quality": {"target_vmaf": 79.9}}')

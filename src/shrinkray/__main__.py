@@ -28,6 +28,11 @@ from shrinkray import db
 from shrinkray.config import (
     DEFAULT_ENCODER_PRESET,
     DEFAULT_PROBE_ENCODER_PRESET,
+    DEFAULT_TARGET_VMAF,
+    MAX_TARGET_VMAF,
+    MIN_TARGET_VMAF,
+    WARN_BELOW_TARGET_VMAF,
+    ConfigError,
     load_config,
     seed_config_from_env,
     target_vmaf_warning,
@@ -55,7 +60,6 @@ from shrinkray.engine.scan import (
     resolve_input_paths,
     scan_movies,
 )
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
 from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
@@ -287,6 +291,13 @@ def _totals(movies_by_category: dict) -> tuple:
     return total_time, total_size
 
 
+_TARGET_VMAF_HELP = (
+    f"The required VMAF ({MIN_TARGET_VMAF:g}-{MAX_TARGET_VMAF:g}, at most one decimal; "
+    f"below {WARN_BELOW_TARGET_VMAF:g} warns). "
+    f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed)."
+)
+
+
 def _target_vmaf_option(value: float | None) -> float | None:
     """The --target-vmaf flag's callback: the shared target rules (issues
     #596, #785).
@@ -308,6 +319,24 @@ def _target_vmaf_option(value: float | None) -> float | None:
     if warning is not None:
         typer.echo(warning, err=True)
     return checked
+
+
+def _config_for_cli(config_file: Path | None) -> "Conf":
+    """Loads the config for a one-shot run, or exits on a refused file.
+
+    The loader's 80-92.9 warning is suppressed here: the command prints one
+    warning for its effective target (the flag's value or, without the flag,
+    the configured one), so a run never shows the sentence twice (issue #785).
+
+    Raises:
+        typer.Exit: The config file fails validation (exit code 1); the
+            one-line error names the file, the rule and the remedy.
+    """
+    try:
+        return load_config(config_file=config_file, warn_target=False)
+    except ConfigError as error:
+        log_error(str(error))
+        raise typer.Exit(1) from None
 
 
 @app.command()
@@ -348,8 +377,7 @@ def encode(
         None,
         "--target-vmaf",
         callback=_target_vmaf_option,
-        help="The required VMAF (80-100, at most one decimal; below 93 warns). "
-        f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -447,10 +475,11 @@ def encode(
     least one file failed or the run was cancelled or aborted.
     """
 
-    config = load_config(config_file=config_file)
+    config = _config_for_cli(config_file)
     # the flag wins; without it the config's required VMAF applies (issue #252).
-    # A configured target in the warning band announces itself on every run
-    # (issue #785); the flag's own callback already warned for a flag value.
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
     if target_vmaf is None:
         target_vmaf = config.target_vmaf
         warning = target_vmaf_warning(target_vmaf)
@@ -1232,8 +1261,7 @@ def plan(
         None,
         "--target-vmaf",
         callback=_target_vmaf_option,
-        help="The required VMAF (80-100, at most one decimal; below 93 warns). "
-        f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -1309,10 +1337,11 @@ def plan(
     from shrinkray.engine.plan import plan_quality
     from shrinkray.engine.watch import check_stability
 
-    config = load_config(config_file=config_file)
+    config = _config_for_cli(config_file)
     # the flag wins; without it the config's required VMAF applies (issue #252).
-    # A configured target in the warning band announces itself on every run
-    # (issue #785); the flag's own callback already warned for a flag value.
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
     if target_vmaf is None:
         target_vmaf = config.target_vmaf
         warning = target_vmaf_warning(target_vmaf)

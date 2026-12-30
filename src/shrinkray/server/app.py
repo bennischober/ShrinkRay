@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 from shrinkray import __version__, db
 from shrinkray.config import (
     Conf,
+    ConfigError,
     encode_window_open,
     load_config,
     refresh_config,
@@ -2877,6 +2878,15 @@ def run_app(
     # every refusal of the output folder happens before the database opens,
     # before swap recovery, the worker, the backlog and the watcher
     watch_output_path = _watch_output_folder()
+    # the process policy is applied EXPLICITLY at the entry point (issue #97
+    # phase 2): loading config.py no longer mutates process state as a side
+    # effect. A refused config is a deliberate startup refusal naming the file
+    # and the rule (issue #785), not a pydantic traceback, and it happens
+    # before the database opens.
+    try:
+        apply_config(load_config(config_file=config_file))
+    except ConfigError as error:
+        raise StartupRefusal(f"refusing to start: {error}") from None
     # the consent line: the operator reads where encodes go before anything
     # runs. With $SHRINKRAY_WATCH_OUTPUT set the encodes go there, mirrored,
     # instead of swapping the source (issue #775), so "in place" would be false
@@ -2889,10 +2899,6 @@ def run_app(
                 f"into '{watch_output_path}' (from ${WATCH_OUTPUT_ENV}), not in place."
             )
     state = AppState(db_file, output_folder=watch_output_path)
-    # the process policy is applied EXPLICITLY at the entry point (issue #97
-    # phase 2): loading config.py no longer mutates process state as a side
-    # effect
-    apply_config(load_config(config_file=config_file))
     # the watched folders only change with a start
     state.with_lock(lambda c: db.drop_unwatched_failures(c, _allowed_roots))
     # the resume runs before the worker and before the backlog (issue #622):

@@ -83,6 +83,7 @@ class TestSetupApp(unittest.TestCase):
             hint = next(note for note in notes if "Required VMAF" not in note and "VMAF" in note)
             self.assertIn("Default 96. Values below 93 warn; values below 80 are refused.", hint)
             self.assertIn("0-100", hint)
+            self.assertIn("how close the output looks to the source", hint)
 
         run(app, steps)
 
@@ -183,13 +184,58 @@ class TestSetupApp(unittest.TestCase):
         async def steps(pilot: Pilot[None]) -> None:
             self._set(app, "f-quality-target_vmaf", "40")
             await pilot.press("ctrl+s")
-            message = str(app.query_one("#message", Static).render())
+            widget = app.query_one("#message", Static)
+            message = str(widget.render())
+            self.assertIn("Not saved", message)
             self.assertIn("Required VMAF", message)
             self.assertIn("below the minimum 80", message)
             self.assertNotIn("is not a float", message)
+            self.assertNotIn("target_vmaf 40", message)
+            self.assertTrue(widget.has_class("error"))
 
         run(app, steps)
         self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+
+    def test_a_stored_value_below_80_is_flagged_when_the_screen_opens(self) -> None:
+        self.config.write_text('{"quality": {"target_vmaf": 40}}', encoding="utf-8")
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            widget = app.query_one("#message", Static)
+            message = str(widget.render())
+            self.assertIn("Stored value refused", message)
+            self.assertIn("Required VMAF", message)
+            self.assertIn("below the minimum 80", message)
+            self.assertTrue(widget.has_class("error"))
+
+        run(app, steps)
+
+    def test_the_save_message_is_pinned_outside_the_scrolling_form(self) -> None:
+        from textual.containers import VerticalScroll
+
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            scroll = app.query_one(VerticalScroll)
+            self.assertEqual(list(scroll.query("#message")), [])
+            self.assertEqual(list(scroll.query("#warning")), [])
+            self.assertEqual(list(scroll.query("#buttons")), [])
+
+        run(app, steps)
+
+    def test_a_narrow_terminal_stacks_each_note_under_its_field(self) -> None:
+        app = SetupApp(self.config, None)
+
+        async def steps() -> None:
+            async with app.run_test(size=(60, 20)) as pilot:
+                await pilot.pause()
+                self.assertTrue(app.screen.has_class("narrow"))
+                note = next(
+                    n for n in app.query(".note") if "how close the output looks" in str(n.render())
+                )
+                self.assertGreaterEqual(note.region.width, 40)
+
+        asyncio.run(steps())
 
     def test_a_target_in_the_warning_band_saves_without_confirmation(self) -> None:
         app = SetupApp(self.config, None)
@@ -197,7 +243,11 @@ class TestSetupApp(unittest.TestCase):
         async def steps(pilot: Pilot[None]) -> None:
             self._set(app, "f-quality-target_vmaf", "85")
             await pilot.press("ctrl+s")
-            self.assertIn("Saved", str(app.query_one("#message", Static).render()))
+            message = str(app.query_one("#message", Static).render())
+            self.assertIn("Saved", message)
+            self.assertIn("target_vmaf 85 is below 93", message)
+            self.assertIn("lower targets trade visual quality", message)
+            self.assertFalse(app.query_one("#message", Static).has_class("error"))
 
         run(app, steps)
         self.assertEqual(self._saved()["quality"]["target_vmaf"], 85.0)
