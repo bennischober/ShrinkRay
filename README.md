@@ -332,18 +332,33 @@ empty, the original is kept as `<name>.shrinkray-original`, and the summary says
 Any other source that is missing or unreadable at the end of the run, tried or not,
 is named in an error line and counted in the summary.
 
+**Links that cannot be followed:** a movie held as a symbolic link whose target lies in a folder
+you may not enter, or whose link points at itself, is named in a warning (with the link's target)
+and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
+supported Python version, and the other files are processed. A literal file path naming such a
+link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
+a folder you may not enter, is reported as unreadable (`could not be read`) and exits 1
+instead of ending in a traceback.
+
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
 restored and takes part in the run. For a glob the recovery covers everything below the
-folder in front of the first wildcard, not only what the pattern matches. A movie the
-folder or glob holds as a symbolic link is recovered in the folder the link leads to. A
-folder another encoder is working in is named and left alone, a source with only its
-staging copy left is named and never discarded, and `--dry-run` reports what a real run
-would resolve without taking a lock or touching a file. A folder left alone or a recovery
-that failed does not change the exit code, which is about the files the run itself
-encoded (a glob left with no file to match still exits 1): the error is printed, and the
-summary line counts and names every source whose path is still empty.
+folder in front of the first wildcard, not only what the pattern matches. A movie held as
+a symbolic link — named directly as `encode <link>`, or in a folder or a glob — is
+recovered at the file the link leads to, under that target folder's encode lock;
+`--dry-run` names its swap without touching anything. When the link leads outside the
+folder or glob being recovered, only the linked source is restored, not another
+interrupted swap beside it — `shrinkray retained recover --dir <target folder>` recovers
+the rest. A link that cannot be inspected is reported (a warning for a movie link the
+scan matches, an error line for a link the scan does not match) and the run goes on
+with the other files. A folder another encoder is working
+in is named and left alone, a source with only its staging copy left is named and never
+discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
+touching a file. A folder left alone or a recovery that failed does not change the exit
+code, which is about the files the run itself encoded (a glob left with no file to match
+still exits 1): the error is printed, and the summary line counts and names every source
+whose path is still empty.
 
 ### `plan` — look before you leap
 
@@ -445,14 +460,21 @@ nothing, so its originals are found by that suffix on disk. Its total covers the
 that are still on disk; it says separately how many recorded swaps have no original left,
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
-swap a crash interrupted; a folder another encoder is working in is left alone and named,
-and the command then exits 1 (as it does when a folder could not be read or locked, or a
-file could not be moved). The resident app runs the same walk over its folders in the
-background at every start, and every encode first resolves an interrupted swap in the
-folder it works in; a one-shot `encode` of a folder or glob first runs this
-walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
-renames is renamed back, and the unfinished copy of an interrupted staging step beside a
-present file is removed. Each folder is resolved while holding its encode lock; on a full
+swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
+file the link leads to, under that target folder's encode lock (when the target folder
+lies outside the walked folder, only the linked source is recovered there, not another
+swap beside it), and a link that cannot be inspected is reported (the command exits 1); a
+folder another encoder is working in is
+left alone and named, and the command then exits 1 (as it does when a folder could not be
+read or locked, or a file could not be moved). The resident app runs the same walk over
+its allowed roots in the background at every start, staying inside those roots: a link
+whose target folder lies outside them is not written to, and the log names the
+`shrinkray retained recover --dir <target folder>` command that restores it. Every encode
+first resolves an interrupted swap in the folder it works in; a one-shot `encode` of a
+folder or glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)).
+Resolving means: an original whose swap stopped between its two renames is renamed back,
+and the unfinished copy of an interrupted staging step beside a present file is removed.
+Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to

@@ -34,6 +34,7 @@ let failuresPayload: { ids: number[]; newest: { id: number; path: string; error:
 }
 
 vi.mock('./lib/api', async (importOriginal) => ({
+  failedJobFiles: (await importOriginal<typeof import('./lib/api')>()).failedJobFiles,
   failedRuns: (await importOriginal<typeof import('./lib/api')>()).failedRuns,
   api: {
     snapshot: () => {
@@ -172,6 +173,60 @@ describe('the shell data states (issue #629)', () => {
       vi.useRealTimers()
       jobsPayload = []
       failuresPayload = { ids: [], newest: [] }
+    }
+  })
+
+  it('shows a file a finished run reports failed without a failure row, until a newer run settles it (issue #966)', async () => {
+    mode = 'live'
+    const odd = '/media/caf\\udce9.mkv'
+    const failed = {
+      id: 5,
+      kind: 'encode',
+      payload: { paths: ['/media'] },
+      state: 'done',
+      result: {
+        outcomes: [
+          {
+            movie: 'caf\\udce9.mkv',
+            path: odd,
+            state: 'failed',
+            error: `'${odd}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`,
+          },
+        ],
+      },
+      error: null,
+    }
+    jobsPayload = [failed]
+    failuresPayload = { ids: [], newest: [] }
+    vi.useFakeTimers()
+    try {
+      const { container } = render(App)
+      await vi.waitFor(() => expect(container.textContent).toContain('1 need you'))
+      expect(container.querySelector('.fail-row .bad')?.textContent).toBe('caf\\udce9.mkv')
+      expect(container.textContent).not.toContain('no open failures')
+      expect(container.querySelector('.rail-badge.bad')?.textContent).toBe('1')
+      jobsPayload = [
+        {
+          id: 6,
+          kind: 'encode',
+          payload: { paths: ['/media'] },
+          state: 'done',
+          result: {
+            outcomes: [
+              { movie: 'Legend.mkv', path: LIBRARY[0].path, state: 'encoded' },
+            ],
+          },
+          error: null,
+        },
+        failed,
+      ]
+      await vi.advanceTimersByTimeAsync(POLL_IDLE)
+      expect(container.textContent).toContain('no open failures')
+      expect(container.textContent).not.toContain('need you')
+      expect(container.querySelector('.rail-badge.bad')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      jobsPayload = []
     }
   })
 

@@ -1,7 +1,17 @@
 /** The errors of the specification: per film what happened, what it means for
  * the file and what to do (issues #764, #808). The server's own text is never
  * in these sentences; it stands under Technical details. */
-import { failedRuns, type FileFailure, type Job, jobPaths, type Movie, type RetainedFile, type Status } from '../lib/api'
+import {
+  failedJobFiles,
+  failedRuns,
+  type FileFailure,
+  type Job,
+  type JobFileFailure,
+  jobPaths,
+  type Movie,
+  type RetainedFile,
+  type Status,
+} from '../lib/api'
 import { fileName, folderName, splitName } from './names'
 import { clockTime, counted, fileSize, listed, quoted, serverTime } from './words'
 
@@ -100,6 +110,69 @@ function spaceExtras(input: ErrorInput, container: boolean): { action: string; e
 }
 
 const AGAIN = 'ShrinkRay tries again when the file changes or after a restart.'
+const FAILED_ACTION =
+  'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
+const JOB_NO_CHANGE = 'ShrinkRay did not change the file.'
+const BACKLOG_RESTART =
+  'If Settings says “After a restart: every unfinished film”, restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, save, then restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones.'
+const JOB_FAILED_ACTION =
+  `Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries it again when the file changes. ${BACKLOG_RESTART} The error clears when a scan finishes without reporting the file.`
+const UNSTORABLE_ERROR =
+  'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.'
+const UNSTORABLE_ACTION =
+  `Rename the file or its folder to a valid UTF-8 name. ${BACKLOG_RESTART} The error clears when a scan finishes without reporting the file.`
+
+const JOB_FAILURES: Record<
+  'scan' | 'plan' | 'encode',
+  { heading: string; error: string }
+> = {
+  scan: {
+    heading: 'Could not read',
+    error: 'ShrinkRay could not read the file, so it is not in your list.',
+  },
+  plan: { heading: 'Could not test', error: 'The file could not be tested.' },
+  encode: { heading: 'Conversion failed', error: 'The file could not be converted.' },
+}
+
+const ODD_ESCAPE = /^\\ud[89a-f][0-9a-f]{2}/i
+const ODD_ANYWHERE = /\\ud[89a-f][0-9a-f]{2}/i
+
+/** The last part of an escaped path. A backslash that starts a `\udcXX`
+ * escape of a lone surrogate is part of the name, not a separator. */
+function lastSegment(path: string): string {
+  let at = -1
+  for (let i = 0; i < path.length; i += 1) {
+    if (path[i] !== '/' && path[i] !== '\\') continue
+    if (path[i] === '\\' && ODD_ESCAPE.test(path.slice(i))) continue
+    at = i
+  }
+  return path.slice(at + 1)
+}
+
+function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
+  const name = failure.movie ? splitName(failure.movie).head : ''
+  const unstorable = failure.unstorable
+  const said = JOB_FAILURES[failure.kind]
+  let heading = said.heading
+  if (unstorable) {
+    heading = ODD_ANYWHERE.test(lastSegment(failure.path))
+      ? 'File name not valid'
+      : 'Folder name not valid'
+  }
+  const title = name ? `${heading}: ${name}` : heading
+  return {
+    key: `job ${failure.key}`,
+    heading,
+    ...(name ? { name } : {}),
+    title,
+    answers: unstorable
+      ? answers(UNSTORABLE_ERROR, JOB_NO_CHANGE, UNSTORABLE_ACTION)
+      : answers(said.error, JOB_NO_CHANGE, JOB_FAILED_ACTION),
+    extras: container ? [{ type: 'command', text: RESTART }] : [],
+    path: null,
+    details: failure.error || null,
+  }
+}
 
 /** Why a new version was not used, read from the server's text. */
 export function notUsedReason(error: string): string {
@@ -261,9 +334,7 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
     default: {
       // only "failed" says that the file is as it was: an older record, or an
       // interrupted swap, proves nothing about it
-      const action =
-        'Look at the cause under Technical details first. If it is about the film itself, check that the film plays to the end, and replace it if it is damaged. ShrinkRay tries again when the file changes or after a restart.'
-      const all = answers('The file could not be converted.', 'Original unchanged.', action)
+      const all = answers('The file could not be converted.', 'Original unchanged.', FAILED_ACTION)
       return {
         ...entry,
         ...titled('Conversion failed', name),
@@ -349,6 +420,11 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     // without a row there is no film page, so the server's text stays here
     entries.push(movie ? entry : { ...entry, path: null })
   }
+  const jobFailures = failedJobFiles(input.jobs, input.status.roots ?? [], {
+    failures: input.failures.newest,
+    library: input.library,
+  })
+  for (const failure of jobFailures) entries.push(jobFailureEntry(failure, container))
   const unlisted = input.failures.ids.length - input.failures.newest.length
   let gone = 0
   for (const movie of input.library) {
@@ -360,6 +436,6 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     entries,
     runs: runs.length,
     unlisted: Math.max(0, unlisted),
-    count: runs.length + input.failures.ids.length + gone,
+    count: runs.length + input.failures.ids.length + jobFailures.length + gone,
   }
 }
