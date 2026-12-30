@@ -2154,9 +2154,9 @@ def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     A crash during `replace.stage` - which puts the verified output next to
     the source, a rename on one filesystem and a copy across filesystems or
     for the two-folder `--replace` form - or the two-folder `--replace`
-    form's refused swap (issue #915) leaves a `<name>.shrinkray-staging`
-    beside a present source: complete after a rename, possibly partial while
-    a copy stopped. A live copy writes
+    form's swap refused after staging (issue #915) leave a
+    `<name>.shrinkray-staging` beside a present source: complete after a
+    rename, possibly partial while a copy stopped. A live copy writes
     continuously and the swap follows it at once, so its mtime is a heartbeat:
     past the probe scratch's floor
     (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
