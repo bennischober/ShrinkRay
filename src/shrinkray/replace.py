@@ -844,11 +844,14 @@ def _staged_names_in(folder: Path) -> list[str]:
     Raises:
         OSError: The folder cannot be listed.
     """
-    return sorted(
-        entry.name
-        for entry in os.scandir(folder)
-        if not entry.is_dir() and _is_recovery_sibling(folder, entry.name)
-    )
+    with os.scandir(folder) as entries:
+        return sorted(
+            entry.name
+            for entry in entries
+            if entry.name.endswith((STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX))
+            and not entry.is_dir()
+            and _is_recovery_sibling(folder, entry.name)
+        )
 
 
 def recover_folder(folder: Path) -> RecoveryReport:
