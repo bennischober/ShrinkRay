@@ -154,7 +154,7 @@ describe('the page of one film', () => {
     expect(main()).toContain('Now10 GB')
     expect(commands()).toEqual([
       `${path}.shrinkray-original`,
-      `docker exec shrinkray mv '/media/Night'\\''s Train (2009) - 1080p.mkv.shrinkray-original' '/media/Night'\\''s Train (2009) - 1080p.mkv'`,
+      `docker exec shrinkray shrinkray retained restore '/media/Night'\\''s Train (2009) - 1080p.mkv'`,
     ])
     const technical = clean(document.querySelector('details')!.textContent!)
     for (const line of ['h264, 27 GB, 30.0 Mbps', 'VMAF 96.1 (target 96)', 'Black bars none', 'Last looked at'])
@@ -211,7 +211,7 @@ describe('the page of one film', () => {
     await open()
     expect(document.querySelector('button[aria-disabled="true"]')).toBeNull()
     expect(main()).toContain('this may be the only copy of the film. Do not delete it.')
-    expect(commands()[1]).toMatch(/^docker exec shrinkray mv -n /)
+    expect(commands()[1]).toMatch(/^docker exec shrinkray shrinkray retained restore /)
     void unmount(app!)
     document.body.innerHTML = ''
     retained = [{ ...original, new_version: 'other' }]

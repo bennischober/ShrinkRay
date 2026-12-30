@@ -120,12 +120,12 @@
     return 'ShrinkRay could not check the smaller version. Do not delete this original before you have.'
   }
 
-  /** `mv -n` overwrites nothing, should the smaller version be back. Null
-   * where no command can be written. */
+  /** Restores the original and records that the operator kept it; the
+   * smaller version is kept beside it, never deleted. Null where no command
+   * can be written. */
   function restore(row: RetainedFile): string | null {
-    const from = quoted(row.retained_path)
-    const to = quoted(row.source_path)
-    return container && from && to ? `docker exec shrinkray mv -n ${from} ${to}` : null
+    const source = quoted(row.source_path)
+    return container && source ? `docker exec shrinkray shrinkray retained restore ${source}` : null
   }
 
   let items = $state<HTMLElement>()
@@ -174,8 +174,8 @@
     {/if}
     {#if restorable}
       <p>
-        {#if deletable.length}To bring one back, on the server, give the original its old name in place of the smaller version.{/if}
-        For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart.
+        To bring one back, on the server, run <code>shrinkray retained restore</code> with the film’s path.
+        It puts the original back and keeps the smaller version beside it as <strong>.shrinkray-previous</strong>; ShrinkRay leaves the film alone until its bytes change.
       </p>
     {/if}
   </div>
@@ -226,7 +226,7 @@
                   <p>To bring it back:</p>
                   <Command text={command} />
                 {:else}
-                  <p>To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name.</p>
+                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. Do not replace a file that has that name.</p>
                 {/if}
               </div>
             {/if}

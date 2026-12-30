@@ -28,8 +28,7 @@ const movie = (name: string, size: number, encodedAt: string) => ({
   encode: { outcome: 'applied', vmaf: 96.42, encoded_at: encodedAt },
 })
 
-const AGAIN =
-  'For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart.'
+const KEPT = 'ShrinkRay leaves the film alone until its bytes change.'
 
 describe('the Originals page', () => {
   let app: Record<string, unknown> | null = null
@@ -99,8 +98,8 @@ describe('the Originals page', () => {
     expect(rows()[0].querySelector('.tail')!.textContent).toBe('2160p.mkv')
     expect(commands()).toEqual(['docker exec shrinkray shrinkray retained list'])
     expect(text()).toContain('If your container has another name')
-    expect(text()).toContain('To bring one back, on the server, give the original its old name')
-    expect(text()).toContain(AGAIN)
+    expect(text()).toContain('To bring one back, on the server, run shrinkray retained restore with the film’s path.')
+    expect(text()).toContain(KEPT)
   })
 
   it('shows disabled delete buttons that say why and send nothing', async () => {
@@ -156,20 +155,20 @@ describe('the Originals page', () => {
       expect(row.querySelector('button[aria-disabled]')).toBeNull()
     }
     expect(commands().slice(1)).toEqual([
-      "docker exec shrinkray mv -n '/media/Gone.mkv.shrinkray-original' '/media/Gone.mkv'",
-      "docker exec shrinkray mv -n '/media/It'\\''s unknown.mkv.shrinkray-original' '/media/It'\\''s unknown.mkv'",
+      "docker exec shrinkray shrinkray retained restore '/media/Gone.mkv'",
+      "docker exec shrinkray shrinkray retained restore '/media/It'\\''s unknown.mkv'",
     ])
   })
 
-  it('says that a restored film may be converted again wherever it offers a way back', async () => {
+  it('says the restored film is left alone wherever it offers a way back', async () => {
     retained.mockResolvedValue([original('Gone', { new_version: 'gone' })])
     await open()
-    expect(text()).toContain(AGAIN)
+    expect(text()).toContain(KEPT)
     expect(text()).not.toContain('in place of the smaller version')
     void unmount(app!)
     retained.mockResolvedValue([original('Other', { new_version: 'other' })])
     await open()
-    expect(text()).not.toContain(AGAIN)
+    expect(text()).not.toContain(KEPT)
   })
 
   it('shows no docker command outside a container, or for a name it cannot write', async () => {
@@ -179,14 +178,14 @@ describe('the Originals page', () => {
     expect(commands()).toEqual([])
     expect(text()).not.toContain('docker')
     expect(text()).toContain('Each original sits beside its film')
-    expect(text()).toContain('take .shrinkray-original off the end of its name. Do not replace')
+    expect(text()).toContain('run shrinkray retained restore with the film’s path. Do not replace')
   })
 
   it('offers no command for a path that is not valid UTF-8', async () => {
     retained.mockResolvedValue([original('broken \\udcff', { new_version: 'gone' })])
     await open()
     expect(commands()).toEqual(['docker exec shrinkray shrinkray retained list'])
-    expect(text()).toContain('take .shrinkray-original off the end of its name.')
+    expect(text()).toContain('run shrinkray retained restore with the film’s path.')
   })
 
   it('says "No originals" only when the server said there are none', async () => {

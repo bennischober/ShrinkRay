@@ -55,7 +55,7 @@ from shrinkray.engine.search import (
     sample_count_for,
     target_unreachable,
 )
-from shrinkray.logger import log
+from shrinkray.logger import log, log_error
 from shrinkray.tools.ffprobe import get_data, probe_duration_seconds
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
 from shrinkray.tools.vmaf import vmaf_recipe
@@ -76,6 +76,39 @@ CANDIDATE_CODECS = SOURCE_CODECS
 
 # files shorter than this are not treated as encodable movies
 MIN_ENCODE_SECONDS = 90.0
+
+# the skip reason for a restored original the operator explicitly kept (issue
+# #776): it is left alone until its bytes change, in plan and encode alike
+KEPT_ORIGINAL_REASON = "operator kept original"
+
+
+def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
+    """Returns the kept-original skip reason while the file's bytes match one.
+
+    Args:
+        input_file (Path): The movie file being decided.
+        db_file (Path | None): The database file, or None for a stateless run.
+
+    Returns:
+        str | None: KEPT_ORIGINAL_REASON when the operator kept these bytes,
+            otherwise None. A database that cannot be read is logged and
+            treated as no record (the file goes through the ordinary gates).
+    """
+    if db_file is None or not db_file.is_file():
+        return None
+    from shrinkray import db as _db
+
+    connection = None
+    try:
+        connection = _db.connect(db_file)
+        if _db.kept_original_active(connection, input_file) is not None:
+            return KEPT_ORIGINAL_REASON
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Looking up whether '{input_file.name}' is a kept original failed: {e}")
+    finally:
+        if connection is not None:
+            connection.close()
+    return None
 
 
 def _plan_crop(plan: sqlite3.Row) -> tuple[int, int, int, int] | None:
@@ -524,6 +557,7 @@ def decide_quality(
     min_source_width: int = DEFAULT_MIN_SOURCE_WIDTH,
     min_source_size_gb: float = 0.0,
     candidate_codecs: tuple[str, ...] = CANDIDATE_CODECS,
+    db_file: Path | None = None,
 ) -> Decision:
     """Runs the eligibility gates for one file, measuring nothing.
 
@@ -550,6 +584,8 @@ def decide_quality(
         min_source_size_gb (float): Skip sources below this size (0 = off).
         candidate_codecs (tuple[str, ...]): Source codecs accepted beyond the
             product whitelist SOURCE_CODECS (issue #271).
+        db_file (Path | None): The database file, used to look up whether the
+            operator kept these bytes (issue #776); None for a stateless run.
 
     Returns:
         Decision: eligible=False with the gate's reason, or eligible=True
@@ -566,6 +602,22 @@ def decide_quality(
     # record-time rechecks below compare against this capture - not against
     # an ad hoc stat per stage
     identity = capture_run_identity(input_file)
+
+    kept = kept_original_skip(input_file, db_file)
+    if kept is not None:
+        log(f"Plan for '{input_file.name}': skip ({kept})")
+        return Decision(
+            input=input_file,
+            eligible=False,
+            error=(
+                "the operator kept the original of this file; "
+                "ShrinkRay leaves it alone until its bytes change"
+            ),
+            skipped_reason=kept,
+            identity=identity,
+            crf_range=crf_range,
+            sample_seconds=sample_seconds,
+        )
 
     hdr = is_hdr_file(input_file)
     # The encoder follows the SOURCE's bit depth (issue #234): a 10-bit
@@ -1276,6 +1328,7 @@ def plan_quality(
         min_source_width=min_source_width,
         min_source_size_gb=min_source_size_gb,
         candidate_codecs=candidate_codecs,
+        db_file=db_file,
     )
     if not decision.eligible:
         return skipped_result(decision, target_vmaf)

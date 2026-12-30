@@ -236,6 +236,21 @@ describe('libraryStatus — one test per status', () => {
     )
     expect(status.key).toBe('skipped')
     expect(status.text).toBe('Skipped — HDR — not supported yet')
+    const kept = libraryStatus(
+      movie({
+        encode: encode({
+          preset: 'skipped (operator kept original)',
+          outcome: 'skipped',
+          outcome_reason: 'operator kept original',
+          input_size: null,
+          output_size: null,
+          saved_percent: null,
+        }),
+      }),
+      ctx(),
+    )
+    expect(kept.key).toBe('skipped')
+    expect(kept.text).toBe('Skipped — Operator kept original')
   })
 
   it('a title nobody looked at reads "Not yet decided"', () => {

@@ -86,6 +86,7 @@ Every gate is a cheap question asked before the expensive next step.
 
 | # | Gate | Question | If it fails |
 |---|---|---|---|
+| 0 | **Kept original** | Did the operator restore this original through `shrinkray retained restore`, and do the file's bytes still match the recorded path, size and mtime? (`kept_original_skip`, `engine/plan.py` + `engine/pipeline.py`; the record is `kept_originals`, schema v28) | skip — `operator kept original`: the file is left alone until its bytes change |
 | 1 | **HDR** | Is the source's TRANSFER characteristic HDR (PQ `smpte2084` or HLG `arib-std-b67`) — fixed in code (`HDR_TRANSFERS`, `tools/ffprobe.py:is_hdr`; no config reaches it)? (`is_hdr_file`, `engine/plan.py` + `engine/pipeline.py`) | skip — `hdr not supported`: the tone-mapped SDR measurement is not valid for HDR (the maintainer's #340 decision, 2026-10-31; support returns with libvmaf's HDR models, #519). A bt2020nc SDR master and a 10-bit SDR source stay eligible — bit depth is not the problem, the HDR transfer is. |
 | 2 | Duration | At least 90 s? (`MIN_ENCODE_SECONDS` in `engine/plan.py`) | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width >= 1920 OR height >= 1080? (`is_1080p_class` in `engine/plan.py`; the floors may be raised, never lowered — issue #246; the width arm is issue #233) | skip — too few pixels to save |
@@ -331,10 +332,12 @@ path, until it stands at that path. When a run is killed right after the move, t
 run to the same output path that comes to the file completes the row, provided the file
 there has the recorded size and was last written during that encode (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
-the source path: without it, a restored original — the documented recovery path,
-delete the AV1 output and rename the retained `<name>.shrinkray-original` back —
-passes a bare existence check, the surfaces keep claiming savings that are no
-longer on disk, and the file silently drops out of the pipeline for good.
+the source path: without it, a restored original — the operator's undo, done through
+`shrinkray retained restore <path>` (which puts the original back, keeps the smaller
+version as `<name>.shrinkray-previous` and records that the operator kept it) or by
+putting the retained `<name>.shrinkray-original` back by hand — passes a bare existence
+check, the surfaces keep claiming savings that are no longer on disk, and the file
+silently drops out of the pipeline for good.
 
 An encode job also leaves a file alone that an earlier job **skipped** (outcome
 `skipped`, "already decided: <reason>", issue #780): the newest record is a skip, the
@@ -372,8 +375,7 @@ output-directory run), and rows with no path claim (`output_file` IS NULL).
 still corroborate it: an in-place row while the file's recorded size matches
 the record, an output-directory row always (its artifact lives outside the
 library and the database cannot verify it), a legacy row with no path claim
-(`output_file` IS NULL) always, and never a file the scans report missing. A restored original is re-decided by the watcher and, if
-eligible, encoded again: a new row, the old one staying in the history.
+(`output_file` IS NULL) always, and never a file the scans report missing. An original restored through `shrinkray retained restore` is recorded as kept for its restored bytes (path, size and modification time, schema v28); the running watcher re-scans it within one poll, the decision reports `operator kept original` (gate 0), and the file is not re-encoded until its bytes change — the record is cleared when its stat no longer matches. A restored original put back by hand, with no record, is re-decided by the watcher within one poll and, if eligible, encoded again: a new row, the old one staying in the history. `doctor` names the kept original as `operator kept original`, and the watcher tracks one current identity per path so a restored version is never hidden behind an old identity it carried before its encode.
 
 The dashboard's RECLAIMED figure (issue #646) is a different, deliberately named quantity: the true per-title library delta plus output-directory savings. For a title whose applied in-place row claims the file's own path AND its recorded output size matches the file's current size (both halves of the #647 identity predicate), the library delta is the chain's first applied in-place row's `input_size` minus the file's current size; every applied output-directory/legacy row adds its own `input_size - output_size`; every term clamps at 0, and a missing title contributes nothing. The two totals therefore intentionally differ on a multi-hop in-place chain - the dashboard reports the whole library delta, `/metrics` the corroborated row sum - and agree on output-directory rows. The RECLAIMED stat and the category bars read that server field; the client keeps only the missing-file guard, and a discarded latest row no longer zeroes the corroborated chain delta (#625 applies to the row, not the title).
 

@@ -27,13 +27,10 @@
   const other = $derived(original?.new_version === 'other')
   const command = $derived.by(() => {
     if (!container || !original || other) return null
-    const from = quoted(original.retained_path)
-    const to = quoted(original.source_path)
-    // `mv -n` overwrites nothing, should the smaller version be back
-    return from && to ? `docker exec shrinkray mv ${only ? '-n ' : ''}${from} ${to}` : null
+    const source = quoted(original.source_path)
+    return source ? `docker exec shrinkray shrinkray retained restore ${source}` : null
   })
-  const AGAIN =
-    'For now, ShrinkRay may convert the film again within a few minutes, at the latest after its next restart.'
+  const KEPT = 'ShrinkRay leaves the film alone until its bytes change.'
 
   const text = $derived.by(() => {
     const row = original
@@ -45,8 +42,8 @@
     const before = fileSize(row.size_before)
     if (!only) {
       return command
-        ? `It takes up ${before} beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. ${AGAIN}`
-        : `It takes up ${before} beside the new version. To bring it back, on the server, give the original its old name in place of the smaller version. ${AGAIN}`
+        ? `It takes up ${before} beside the new version. To bring it back, paste this in a terminal on your server. It puts the original back in the film’s place and keeps the smaller version beside it as .shrinkray-previous. ${KEPT}`
+        : `It takes up ${before} beside the new version. To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps the smaller version beside it as .shrinkray-previous. ${KEPT}`
     }
     const warning =
       row.new_version === 'gone'
@@ -54,7 +51,7 @@
         : `It takes up ${before}. ShrinkRay could not check the smaller version, so do not delete it before you have.`
     return command
       ? `${warning} To bring it back, paste this in a terminal on your server.`
-      : `${warning} To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name.`
+      : `${warning} To bring it back, on the server, run shrinkray retained restore with the film’s path. Do not replace a file that has that name.`
   })
 </script>
 

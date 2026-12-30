@@ -129,6 +129,8 @@ describe('the status line', () => {
     expect(line(movie('a', { encode: encode('applied', '2026-12-20 10:00:00') }))).toBe('Made smaller yesterday, from 27 GB to 10 GB')
     const plan = { skipped_reason: 'target unreachable', created_at: '2026-12-20 10:00:00', stale: false } as LibraryPlan
     expect(line(movie('a', { plan }))).toBe('Left alone. It can’t get smaller without visibly losing quality.')
+    const kept = { ...plan, skipped_reason: 'operator kept original' } as LibraryPlan
+    expect(line(movie('a', { plan: kept }))).toBe('Left alone. The operator kept the original.')
     expect(line(movie('a', { plan: { ...plan, skipped_reason: 'something new' } }))).toBe('Left alone.')
   })
 

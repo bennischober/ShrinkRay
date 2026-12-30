@@ -432,6 +432,7 @@ the next start.
 ```bash
 uv run shrinkray retained                          # list every retained original (reads metadata.db, or --db)
 uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an interrupted swap
+uv run shrinkray retained restore 'D:\Movies\Some Film\film.mkv'   # put the original back and keep it
 ```
 
 ShrinkRay never deletes a source: a replaced original is renamed to
@@ -457,6 +458,16 @@ rename that is refused names the one to do by hand: `<name>.shrinkray-original` 
 copy may be the file's only content, so `recover` and `doctor` name it and leave the
 rename to you. Deleting an original is your own action, once you are satisfied with the
 result.
+
+`restore <path>` is the undo: it names the path of the film or its `.shrinkray-original` path,
+takes the folder's encode lock, puts the original back at the film's path and renames the
+smaller version aside as `<name>.shrinkray-previous` instead of deleting it (delete that
+file yourself when you are satisfied). It records the restored bytes (path, size and
+modification time) as an operator-kept original in the database, which the command needs
+in order to record it; the running watcher re-scans the file within one poll and leaves it
+alone until its bytes change. A restore a crash stopped between its two renames is
+completed by `recover` or by running `restore` again. `doctor` names a kept original as
+`operator kept original`.
 
 ### `doctor` — check the toolchain and the library
 
@@ -491,9 +502,10 @@ For a swap recorded in the database, once a scan has read the encode, `doctor` a
 the file's size with the catalog. It reports when they differ because you put the original
 back by hand, or replaced or edited the encode. The next scan that can read the file corrects
 the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
-of its next passes (at its next start at the latest), which encodes the file again if it is
-still eligible. After that, further changes to a replaced or edited file are ordinary ones
-and are not reported.
+of its next passes (at its next start at the latest), which decides the file again if it is
+still eligible; an original restored with `shrinkray retained restore` reads `operator kept
+original` in `doctor` and is left alone until its bytes change. After that, further changes
+to a replaced or edited file are ordinary ones and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless

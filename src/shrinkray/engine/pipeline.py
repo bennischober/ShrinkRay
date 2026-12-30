@@ -65,6 +65,9 @@ from shrinkray.engine.plan import (
     CANDIDATE_CODECS as CANDIDATE_CODECS,
 )
 from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_REASON as KEPT_ORIGINAL_REASON,
+)
+from shrinkray.engine.plan import (
     MIN_ENCODE_SECONDS as MIN_ENCODE_SECONDS,
 )
 from shrinkray.engine.plan import (
@@ -87,6 +90,9 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
+)
+from shrinkray.engine.plan import (
+    kept_original_skip as kept_original_skip,
 )
 from shrinkray.engine.plan import (
     plan_quality as plan_quality,
@@ -1346,6 +1352,22 @@ def encode_with_quality(
     # #436): the encode-start recheck below compares against THIS capture,
     # so a CRF chosen from bytes-A is never encoded against bytes-B
     identity = capture_run_identity(input_file)
+    kept = kept_original_skip(input_file, db_file)
+    if kept is not None:
+        log(f"Encode for '{input_file.name}': skip ({kept})")
+        return QualityResult(
+            input=input_file,
+            output=output_file,
+            success=False,
+            target_vmaf=target_vmaf,
+            error=(
+                "the operator kept the original of this file; "
+                "ShrinkRay leaves it alone until its bytes change"
+            ),
+            skipped_reason=kept,
+            input_size=identity.size,
+            input_mtime=identity.mtime,
+        )
     snapshot = _source_snapshot(input_file)
     from shrinkray.engine.plan import is_hdr_file as _is_hdr_file
 

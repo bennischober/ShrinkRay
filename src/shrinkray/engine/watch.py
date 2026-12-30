@@ -39,7 +39,11 @@ from shrinkray.engine.pipeline import (
     disk_free_bytes,
     encode_with_quality,
 )
-from shrinkray.engine.plan import MIN_ENCODE_SECONDS, QualityResult
+from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_REASON,
+    MIN_ENCODE_SECONDS,
+    QualityResult,
+)
 from shrinkray.engine.samples import ProgressCallback
 from shrinkray.engine.scan import find_movies, process_movie
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF
@@ -270,6 +274,120 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
     finally:
         connection.close()
     return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+
+
+def _remember_identity(known: set[str], movie: Path) -> None:
+    """Records a file's current identity, forgetting older ones at its path.
+
+    The watcher's filter asks "is this path at this size and mtime already
+    decided?". Keeping every identity a path ever had let a restored original
+    match the identity it carried before its encode and be filtered out
+    (issue #776), so only the current one is kept per path.
+
+    Args:
+        known (set[str]): The watcher's identity keys.
+        movie (Path): The file whose current identity is remembered.
+
+    Raises:
+        OSError: The file cannot be stat'ed.
+    """
+    identity = _identity(movie)
+    path = identity.rsplit(":", 2)[0]
+    for old in [key for key in known if key.rsplit(":", 2)[0] == path]:
+        known.discard(old)
+    known.add(identity)
+
+
+def _sync_known_from_db(known: set[str], db_file: Path) -> None:
+    """Reconciles the in-process known set with the catalog each pass.
+
+    The catalog is the watcher's memory (issue #231): an encode job rewrites a
+    file's row to its output, and a stale in-process identity for the same path
+    would hide the original if it is restored before the watcher sees the
+    output (issue #776). Current catalog rows replace that path's identity;
+    in-memory skips with no row stay known.
+
+    Args:
+        known (set[str]): The watcher's identity keys.
+        db_file (Path): The sqlite database file.
+    """
+    try:
+        current = {
+            identity.rsplit(":", 2)[0]: identity for identity in _known_identities_from_db(db_file)
+        }
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Reading the known files from the database failed: {e} => retried next pass.")
+        return
+    # Only paths this watcher already tracks are reconciled: a row another
+    # process wrote for a newly scanned file is still a question for the
+    # watcher, whose contract is to decide new and changed files (issue #574).
+    for key in list(known):
+        path = key.rsplit(":", 2)[0]
+        fresh = current.get(path)
+        if fresh is not None and fresh != key:
+            known.discard(key)
+            known.add(fresh)
+
+
+def _is_kept_original(movie: Path, db_file: Path) -> bool:
+    """Whether the operator kept these exact bytes of the file (issue #776).
+
+    Args:
+        movie (Path): The candidate file.
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        bool: True for an active kept-original record matching the file's stat.
+            False when there is none or the lookup fails (logged): the file is
+            decided normally then.
+    """
+    try:
+        connection = db.connect(db_file)
+        try:
+            return db.kept_original_active(connection, movie) is not None
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Looking up whether '{movie.name}' is a kept original failed: {e}")
+        return False
+
+
+def _record_kept_skip(
+    movie: Path,
+    record: Callable[[Path, QualityResult, Path | None], int | None] | None,
+    db_file: Path,
+) -> None:
+    """Records the skip verdict for a kept original through the caller's seam.
+
+    The skip row and its reason are what the dashboard shows as "operator kept
+    original"; a caller without a record callback still has a failure cleared.
+
+    Args:
+        movie (Path): The kept file.
+        record (Callable | None): The persistence callback watch() received.
+        db_file (Path): The sqlite database file.
+    """
+    if record is not None:
+        try:
+            found = movie.stat()
+            result = QualityResult(
+                input=movie,
+                output=movie,
+                success=False,
+                target_vmaf=DEFAULT_TARGET_VMAF,
+                skipped_reason=KEPT_ORIGINAL_REASON,
+                error=(
+                    "the operator kept the original of this file; "
+                    "ShrinkRay leaves it alone until its bytes change"
+                ),
+                input_size=found.st_size,
+                input_mtime=found.st_mtime,
+            )
+            record(movie, result, None)
+            return
+        except (OSError, RuntimeError, sqlite3.Error) as e:
+            log_error(f"Recording the kept original '{movie.name}' failed: {e}")
+    _set_failure(movie, None, db_file)
 
 
 def _is_own_output(movie: Path, db_file: Path) -> bool:
@@ -1372,6 +1490,8 @@ def watch(
                         return
                     _wait_or_stop(sleep_interval, stop_event, waiter=waiter)
                     continue
+                if db_file is not None:
+                    _sync_known_from_db(known, db_file)
                 candidates = [
                     (root, movie)
                     for root in roots
@@ -1386,11 +1506,11 @@ def watch(
                     if db_file is not None and not db.is_storable_path(movie):
                         log_error(f"Skipping {db.unstorable_message(movie)}.")
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     if db_file is not None and _is_own_output(movie, db_file):
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     try:
                         stability = check_stability(movie)
@@ -1429,7 +1549,7 @@ def watch(
                             "=> re-decided when it changes."
                         )
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     # a manual encode, a pause, or the encode window can begin
                     # mid-pass: hold this file and the rest back; the next pass
@@ -1443,9 +1563,19 @@ def watch(
                         copying_now = {}
                         break
                     try:
-                        known.add(_identity(movie))
+                        _remember_identity(known, movie)
                     except OSError:
                         # the file vanished mid-pass (issue #427): skip it
+                        continue
+
+                    if db_file is not None and _is_kept_original(movie, db_file):
+                        # a restored original the operator kept (issue #776):
+                        # the catalog is refreshed now (within this poll), and
+                        # the file is recorded as left alone rather than
+                        # encoded while its bytes are unchanged
+                        if _scan_into_db(movie, movie_root, db_file, sighting):
+                            _record_kept_skip(movie, record, db_file)
+                        log(f"Skipping '{movie.name}': {KEPT_ORIGINAL_REASON}.")
                         continue
 
                     if settings is not None:
@@ -1579,6 +1709,11 @@ def watch(
                                         f"(VMAF {result.achieved_vmaf}), "
                                         f"{result.saved_percent:.1f}% saved (original retained)."
                                     )
+                                    # the file now is the output; remembering its
+                                    # identity drops the original's stale one, so
+                                    # a restored original is seen again (#776)
+                                    with suppress(OSError):
+                                        _remember_identity(known, movie)
                                 else:
                                     log(
                                         f"Done: '{movie.name}' -> CRF {result.chosen_crf} "

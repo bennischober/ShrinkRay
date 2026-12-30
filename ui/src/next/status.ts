@@ -93,6 +93,10 @@ export function reasonWords(
       'It is smaller than the limit in your settings',
       'ShrinkRay leaves films below that size alone.',
     ],
+    'operator kept original': [
+      'The operator kept the original',
+      'ShrinkRay leaves the film alone until its bytes change.',
+    ],
   }
   const found = words[reason ?? '']
   return found ? { line: found[0], sentence: found[1] } : null

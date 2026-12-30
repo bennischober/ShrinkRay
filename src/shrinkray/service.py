@@ -34,7 +34,16 @@ from shrinkray.engine.identity import (
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
 from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
-from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
+from shrinkray.replace import (
+    FolderClaim,
+    RestoreError,
+    SwapError,
+    resolve_restore_paths,
+    retained_path_for,
+    staging_only_reason,
+    staging_path_for,
+)
+from shrinkray.replace import restore_original as restore_in_place
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
@@ -2087,6 +2096,99 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
         newest[path] = state
         states.append(state)
     return states
+
+
+@dataclass(frozen=True)
+class RestoreOutcome:
+    """What `restore_retained` put back and what it kept aside.
+
+    Attributes:
+        source_path (Path): The library file that now holds the original.
+        smaller_path (Path | None): Where the displaced file was kept, or None
+            when the source path was already empty.
+    """
+
+    source_path: Path
+    smaller_path: Path | None
+
+
+def restore_retained(
+    connection: sqlite3.Connection,
+    path: Path,
+    *,
+    claim_folder: FolderClaim,
+) -> RestoreOutcome:
+    """Restores a retained original and records that the operator kept it.
+
+    The original goes back to the film's path; a file that stood there (the
+    smaller version) is renamed aside under `RESTORE_ASIDE_SUFFIX`, never
+    deleted (invariant 1). The folder's encode slot is held for the renames.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The film's path or its `.shrinkray-original` sibling.
+        claim_folder (FolderClaim): Holds the folder's encode slot
+            (`engine.lock.try_encode_slot`).
+
+    Returns:
+        RestoreOutcome: The restored path and the file kept aside, if any.
+
+    Raises:
+        RestoreError: The original is missing, the slot is busy, a rename was
+            refused, or the aside name is occupied.
+        OSError: The restored file could not be stat'ed.
+    """
+    source, retained = resolve_restore_paths(path)
+    if not retained.exists():
+        raise RestoreError(f"no retained original at '{retained}'")
+    original = retained.stat()
+    # record before the renames (invariant 4): a crash right after the
+    # original takes the path must still find it kept; a record that does not
+    # match the source is inert and cleared when its stat is checked
+    db.record_kept_original(connection, source, original.st_mtime, original.st_size)
+    try:
+        with claim_folder(source.parent) as refused:
+            if refused is not None:
+                raise RestoreError(f"cannot restore '{source}': {refused.reason}")
+            smaller = restore_in_place(source)
+    except BaseException:
+        db.drop_kept_original(connection, source)
+        raise
+    return RestoreOutcome(source_path=source, smaller_path=smaller)
+
+
+@dataclass(frozen=True)
+class KeptOriginal:
+    """One active `operator kept original` record (issue #776).
+
+    Attributes:
+        path (str): The library file, as stored.
+        size (int): The bytes of the kept version.
+    """
+
+    path: str
+    size: int
+
+
+def kept_originals(connection: sqlite3.Connection) -> list[KeptOriginal]:
+    """Lists kept originals whose file's stat still matches (issue #776).
+
+    A record whose file changed or moved is cleared by
+    `db.kept_original_active`; a missing or unreadable file is left out of the
+    result without deleting the record.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        list[KeptOriginal]: One entry per active record.
+    """
+    active: list[KeptOriginal] = []
+    for row in db.list_kept_originals(connection):
+        path = Path(row["path"])
+        if db.kept_original_active(connection, path) is not None:
+            active.append(KeptOriginal(path=row["path"], size=int(row["size"])))
+    return active
 
 
 FileState = Literal["there", "other", "gone"]

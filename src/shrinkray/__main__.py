@@ -61,6 +61,7 @@ from shrinkray.replace import (
     STAGING_DIR_PREFIX,
     ClaimRefused,
     RecoveryReport,
+    RestoreError,
     preview_folder,
     preview_recovery,
     recover_claimed_folder,
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
     from shrinkray.config import Conf
 
 from shrinkray.service import (
+    KeptOriginal,
     MirroredLayout,
     TargetOccupied,
     TargetUnreadable,
@@ -91,6 +93,7 @@ from shrinkray.service import (
     clear_interrupted,
     clear_stale_partial,
     finished_movies,
+    kept_originals,
     occupied_reason,
     output_slots,
     partial_output_path,
@@ -98,6 +101,7 @@ from shrinkray.service import (
     record_plan,
     record_quality_results,
     removing_empty_folders,
+    restore_retained,
     retained_states,
     settle_partial,
 )
@@ -1723,7 +1727,12 @@ def _print_recovery_report(report: RecoveryReport) -> None:
 def retained(
     action: str = typer.Argument(
         "list",
-        help="'list' (default) shows every retained original, or 'recover' to resolve an interrupted swap.",
+        help="'list' (default) shows every retained original, 'recover' resolves "
+        "an interrupted swap, or 'restore' puts an original back and keeps it.",
+    ),
+    target: Path | None = typer.Argument(
+        None,
+        help="restore: the film's path (or its .shrinkray-original path).",
     ),
     directory: Path = typer.Option(
         None,
@@ -1739,12 +1748,52 @@ def retained(
         "instance's own, beside $SHRINKRAY_CONFIG; else ./metadata.db).",
     ),
 ) -> None:
-    """Lists the originals a swap retained, or resolves an interrupted swap.
+    """Lists retained originals, restores one, or resolves an interrupted swap.
 
     ShrinkRay never deletes a source. A replaced original is renamed aside and
     listed here; deleting it is the operator's own action, in their own file
-    manager, once they are satisfied with the result.
+    manager, once they are satisfied with the result. `restore` puts the
+    original back, keeps the smaller version aside instead of deleting it, and
+    records that the operator kept it: ShrinkRay then leaves the file alone
+    until its bytes change.
     """
+    if action == "restore":
+        if target is None:
+            log_error("restore needs a path: the film to restore.")
+            raise typer.Exit(1)
+        db_file = _resolve_cli_db(db_file)
+        if not db_file.is_file():
+            log_error(
+                f"Database '{db_file}' not found. It is created by the resident app"
+                " (shrinkray serve) or by an encode or plan run given --db; restoring"
+                " records the kept original in it."
+            )
+            raise typer.Exit(1)
+        connection = db.connect(db_file)
+        try:
+            outcome = restore_retained(
+                connection,
+                target,
+                claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+            )
+        except (RestoreError, OSError, ValueError) as error:
+            log_error(str(error))
+            raise typer.Exit(1) from error
+        finally:
+            connection.close()
+        kept = (
+            f"the smaller version is kept as '{outcome.smaller_path}'"
+            if outcome.smaller_path is not None
+            else "the source's place was empty"
+        )
+        console.print(
+            f"Restored '{outcome.source_path}': the original is back in place; {kept}. "
+            "ShrinkRay leaves it alone until its bytes change (operator kept original).",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
+        return
     if action == "recover":
         if directory is None:
             log_error("recover needs --dir: the folder to inspect.")
@@ -1770,7 +1819,7 @@ def retained(
             )
         return
     if action != "list":
-        log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
+        log_error(f"Unknown action '{action}': use 'list', 'recover' or 'restore'.")
         raise typer.Exit(1)
     db_file = _resolve_cli_db(db_file)
     if not db_file.is_file():
@@ -1826,6 +1875,26 @@ def retained(
         )
     finally:
         connection.close()
+
+
+def _print_kept_originals(kept: list[KeptOriginal]) -> None:
+    """Prints the restored originals the operator kept, verbatim.
+
+    Args:
+        kept (list[KeptOriginal]): Active kept-original records.
+    """
+    if not kept:
+        return
+    console.print(
+        "Restored originals the operator kept: ShrinkRay leaves them alone until their bytes change."
+    )
+    for item in kept:
+        console.print(
+            f"  {item.path}  operator kept original  {human_size(item.size)}",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
 
 
 @app.command()
@@ -1933,11 +2002,13 @@ def doctor(
     connection = db.connect(db_file)
     try:
         findings = run_doctor(connection, probe_all=probe_all)
+        kept = kept_originals(connection)
     finally:
         connection.close()
 
     if not findings and not problems:
         console.print("[green]Library is healthy: no findings.[/green]")
+        _print_kept_originals(kept)
         return
     if not findings:
         console.print(
@@ -1945,6 +2016,7 @@ def doctor(
             "toolchain above cannot do the one thing this tool does, so this is "
             "not a usable host."
         )
+        _print_kept_originals(kept)
         raise typer.Exit(1)
     table = Table(title=f"Doctor findings ({len(findings)})", title_justify="left")
     table.add_column("File", overflow="fold")
@@ -1963,6 +2035,7 @@ def doctor(
         console.print("Commands that resolve the findings above, one per line:")
         for command in commands:
             console.print(command, markup=False, emoji=False, soft_wrap=True, highlight=False)
+    _print_kept_originals(kept)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
 

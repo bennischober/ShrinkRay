@@ -250,6 +250,7 @@ const REASON_WORDS: Record<string, string> = {
   'saving below minimum': 'Predicted saving below the minimum',
   // not in DESIGN.md's glossary table — plain operator wording
   'output not smaller': 'Output not smaller',
+  'operator kept original': 'Operator kept original',
 }
 
 /** The screen wording for an engine skip/outcome reason (DESIGN.md
@@ -278,6 +279,8 @@ const GATE_EXPLANATIONS: Record<string, string> = {
   'target unreachable': 'No setting reached the VMAF quality target.',
   'saving below minimum': 'The predicted saving is below the minimum worth an encode.',
   'output not smaller': 'The encode did not produce a smaller file, so nothing was swapped.',
+  'operator kept original':
+    'The operator brought the original back, so ShrinkRay leaves the file alone until its bytes change.',
 }
 
 export function gateExplanation(reason: string): string {
