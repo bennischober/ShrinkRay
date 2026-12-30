@@ -417,6 +417,7 @@ SHRINKRAY_TOKEN='a-long-random-secret' uv run shrinkray serve --root /srv/media 
 ```
 
 The token lives in the environment, never in `config.json` (which is a tracked file).
+It must be ASCII-only (a token file must be UTF-8): a token with a non-ASCII character stops the start with a message that says why.
 With it set, every `/api/*` route and `/metrics` require `Authorization: Bearer <token>`.
 The dashboard's document and its static assets (`GET /`, `/assets/*`, the favicon routes)
 load without the header, so the page can ask for the token once and keep it in the browser
