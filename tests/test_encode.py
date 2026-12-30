@@ -2377,8 +2377,9 @@ class TestSubtitleFlags(unittest.TestCase):
 
     def test_tracks_survived_matches_handbrake_normalized_languages(self):
         """HandBrake resolves a source tag through libhb's lang_for_code2:
-        only ISO 639-2/T and /B codes are known, 2-letter/BCP 47/unknown tags
-        become 'und', and the deprecated Croatian 'scr' becomes 'hrv'."""
+        2-letter tags, BCP 47 tags whose first three characters are not a
+        639-2 code, and unknown codes become 'und'; a 639-2 prefix resolves
+        to its language, and the deprecated Croatian 'scr' becomes 'hrv'."""
         from shrinkray.engine.pipeline import tracks_survived
 
         with tempfile.TemporaryDirectory() as tmp:
