@@ -188,6 +188,16 @@ ShrinkRay's measurement, so the passing-path saving is not yet measured on real 
 
 **What a revisit needs:** animated sources that are not already low-bitrate copies (for example disc sources above the size floor), in several styles (cel, grain or gradient-heavy, CGI); a blind A/B comparison on more than one viewer; and a quality floor calibrated from those viewings, or a model or statistic that scores static content without the motion penalty. PR [#588](https://github.com/bennischober/ShrinkRay/pull/588) holds a working, tested implementation of the self-score fallback to start from.
 
+## The required VMAF target: 80 is the floor, below 93 warns (issue #785)
+
+**Decision** (the maintainer's, 2026-12-29): `quality.target_vmaf` stays 96 by default and accepts 80.0 to 100.0 with at most one decimal place. A target below 80 is refused everywhere with one rule-naming error; a target from 80 to 92.9 is accepted and warns; there is no interactive confirmation. The bounds, the default, the rationale and the sentences live in one place, `config.py`'s `validate_target_vmaf()` and `target_vmaf_warning()`; the config loader's `QualitySection` and the server's `JobRequest` call the validator through pydantic.
+
+- **Refusal below 80** (issue #785): `target_vmaf 40 is below the minimum 80: values below 80 are refused because they visibly degrade the library (default 96).` The message is the same in the config loader, `shrinkray setup`, the CLI `--target-vmaf` flag and `JobRequest`. A target above 100 is also refused by the same helper: `target_vmaf 101 is above the maximum 100: VMAF is scored from 0 to 100.` The `#596` one-decimal rule still applies.
+- **Warning for 80 to 92.9** (issue #785): `target_vmaf 90 is below 93: lower targets trade visual quality for smaller files (default 96; values below 80 are refused).` The config loader logs it whenever it loads or reloads a config in the band, the CLI `--target-vmaf` callback prints it to stderr, `plan` and `encode` print it on every run whose effective target is in the band, and the server's request validation uses the same helper.
+- **The setup field** (`shrinkray setup`) shows the hint `VMAF measures visual similarity to the source, 0-100 (higher = closer and larger). Default 96. Values below 93 warn; values below 80 are refused.` and refuses a value below 80 before saving with the same validator, so `setup`, the CLI option and the config loader enforce the same bounds with the same sentence.
+
+**Why.** The product's default 96 sits in Netflix's "visually transparent" zone, and 93 is their common top-tier floor. A typo (9.6, 69) or a guess (40) would otherwise silently turn ShrinkRay into a tool that visibly degrades a whole library, and AGENTS.md's invariant 10 says the control surface edits settings and never loosens a product rule. Values in the warning band remain an explicit choice for an operator who prefers smaller files: a lower target lets the CRF search pick a higher CRF and a smaller output. That is a **quality trade-off**, not a guarantee: VMAF is measured on sampled windows, and "no worse than the source" is not a promise the target makes at any value.
+
 ## The prior art this matches
 
 `Find_CRF_for_folder_V4.ps1` walks the directory, filters by size (`-MinFileSizeGB`) and height

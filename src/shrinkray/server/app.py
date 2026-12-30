@@ -540,13 +540,14 @@ class JobRequest(BaseModel):
     # defaulted True (issue #375 review): the measured quality path is the
     # only encode mode; jobs.py rejects an explicit false payload regardless
     quality: bool = True
-    target_vmaf: float = Field(DEFAULT_TARGET_VMAF, ge=1.0, le=100.0)
+    target_vmaf: float = Field(DEFAULT_TARGET_VMAF)
 
     @field_validator("target_vmaf")
     @classmethod
-    def _target_takes_one_decimal(cls, v: float) -> float:
-        """One decimal at most (issue #596): the same rule the config's loader
-        enforces, so the server cannot accept what the config would refuse."""
+    def _target_follows_the_rules(cls, v: float) -> float:
+        """The same bounds and precision rules the config's loader enforces
+        (issues #596, #785), so the server cannot accept what the config would
+        refuse."""
         return validate_target_vmaf(v)
 
     overwrite: bool = False

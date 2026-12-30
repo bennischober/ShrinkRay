@@ -33,7 +33,12 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Label, Static, Switch
 
-from shrinkray.config import Conf, TargetVmafPrecisionError, validate_target_vmaf
+from shrinkray.config import (
+    TARGET_VMAF_HINT,
+    Conf,
+    TargetVmafError,
+    validate_target_vmaf,
+)
 from shrinkray.engine.pause import (
     operator_paused,
     pause_reason,
@@ -167,6 +172,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "Required VMAF",
             "float",
             defaults.target_vmaf,
+            TARGET_VMAF_HINT,
             remeasures=True,
         ),
         Field(
@@ -332,9 +338,9 @@ def parse(field: Field, text: str) -> Any:
     if field.kind == "float":
         value = float(text)
         if field.key == "quality.target_vmaf":
-            # one decimal at most (issue #596): the shared validator's message
-            # names the rule and the editor shows it, so the config never gets
-            # a value the loader would refuse
+            # bounds and precision (issues #785, #596): the shared validator's
+            # message names the rule and the editor shows it, so the config
+            # never gets a value the loader would refuse
             validate_target_vmaf(value)
         return value
     if field.kind == "list":
@@ -565,9 +571,10 @@ class SetupApp(App[None]):
                 text = self.query_one(f"#{field.widget_id}", Input).value
                 try:
                     value = parse(field, text)
-                except TargetVmafPrecisionError as e:
-                    # the rule's message names the fix (issue #596) - pass it
-                    # through with the field's label, not as a not-a-float wrap
+                except TargetVmafError as e:
+                    # the rule's message names the fix (issues #596, #785) -
+                    # pass it through with the field's label, not as a
+                    # not-a-float wrap
                     raise ValueError(f"{field.label}: {e}") from None
                 except ValueError:
                     raise ValueError(f"{field.label}: '{text}' is not a {field.kind}") from None

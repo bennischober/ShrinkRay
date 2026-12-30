@@ -174,6 +174,51 @@ class TestTargetVmafFlag(unittest.TestCase):
             self.assertNotIn("more than one decimal place", result.output)
 
 
+class TestTargetVmafBoundsCli(unittest.TestCase):
+    """Issue #785: the CLI refuses below 80, warns for 80-92.9 on stderr, and
+    plan/encode warn on every run whose configured target is in the band."""
+
+    def setUp(self) -> None:
+        config_helper.reset_config()
+
+    def tearDown(self) -> None:
+        config_helper.reset_config()
+
+    def test_plan_and_encode_refuse_a_target_below_80(self) -> None:
+        runner = CliRunner()
+        for command in ("encode", "plan"):
+            with self.subTest(command=command):
+                result = runner.invoke(app, [command, "/nonexistent/x.mkv", "--target-vmaf", "40"])
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn("below the minimum 80", result.output)
+                self.assertIn("refused", result.output)
+                self.assertIn("40", result.output)
+
+    def test_a_target_in_the_warning_band_warns_on_stderr(self) -> None:
+        runner = CliRunner()
+        for command in ("encode", "plan"):
+            with self.subTest(command=command):
+                result = runner.invoke(app, [command, "/nonexistent/x.mkv", "--target-vmaf", "85"])
+                self.assertNotEqual(result.exit_code, 2, result.output)
+                self.assertIn("below 93", result.stderr)
+                self.assertIn("lower targets trade visual quality", result.stderr)
+
+    def test_plan_and_encode_warn_on_every_configured_run_in_the_band(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 85}}', encoding="utf-8")
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                for attempt in range(2):
+                    with self.subTest(command=command, attempt=attempt):
+                        result = runner.invoke(
+                            app,
+                            [command, str(root / "missing.mkv"), "--config", str(cfg)],
+                        )
+                        self.assertIn("target_vmaf 85 is below 93", result.stderr)
+
+
 class TestDoctorCli(unittest.TestCase):
     """The doctor command's CLI surface (service logic tested in TestDb)."""
 

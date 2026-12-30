@@ -102,6 +102,21 @@ DEFAULT_SAMPLE_SECONDS = 4.0
 # file. It lives here, below the engine, so the config can default to it; the
 # engine re-exports it, so there is still one home (issue #252)
 DEFAULT_TARGET_VMAF = 96.0
+# the decided target bounds (the maintainer's #785 decision, 2026-12-29):
+# values below MIN_TARGET_VMAF are refused (a typo or a guess would silently
+# degrade a whole library); values below WARN_BELOW_TARGET_VMAF are accepted
+# with one warning as an explicit quality trade-off. MAX_TARGET_VMAF is the
+# top of VMAF's 0-100 scale.
+MIN_TARGET_VMAF = 80.0
+WARN_BELOW_TARGET_VMAF = 93.0
+MAX_TARGET_VMAF = 100.0
+# the plain-language hint the setup field shows (issue #785)
+TARGET_VMAF_HINT = (
+    "VMAF measures visual similarity to the source, 0-100 "
+    f"(higher = closer and larger). Default {DEFAULT_TARGET_VMAF:g}. "
+    f"Values below {WARN_BELOW_TARGET_VMAF:g} warn; "
+    f"values below {MIN_TARGET_VMAF:g} are refused."
+)
 # eligibility: sources below this size are never re-encoded (0 = gate off).
 # Probe cost is roughly constant per file while the payoff scales with size,
 # so the smallest files have the worst cost/benefit ratio
@@ -223,23 +238,32 @@ class FileSection(BaseModel):
     output: OutputSection = Field(default_factory=OutputSection)
 
 
-class TargetVmafPrecisionError(ValueError):
-    """The requested VMAF target has more than one decimal place (issue #596).
+class TargetVmafError(ValueError):
+    """The requested VMAF target breaks one of the quality.target_vmaf rules
+    (issues #596, #785).
 
     A distinct type so the terminal UI's editor can pass the rule-naming
     message through instead of wrapping it as a not-a-float error.
     """
 
 
-def validate_target_vmaf(value: float) -> float:
-    """Rejects a VMAF target with more than one decimal place.
+class TargetVmafPrecisionError(TargetVmafError):
+    """The requested VMAF target has more than one decimal place (issue #596)."""
 
-    The score is measured on sampled windows and shown with two decimals;
-    its run-to-run spread is believed to be tenths. A finer target promises a
-    distinction the measurement does not have (issue #596, the maintainer's
-    decision in the #595 discussion). The check is decimal-exact on purpose:
-    `round(v, 1)` of a one-decimal float is that float, so 95.1 and 99.9 pass
-    and binary representation never rejects a valid value.
+
+def validate_target_vmaf(value: float) -> float:
+    """Validates a VMAF target against the bounds and precision rules.
+
+    Values below ``MIN_TARGET_VMAF`` are refused (issue #785): a typo or a
+    guess would silently degrade a whole library. Values from
+    ``MIN_TARGET_VMAF`` to below ``WARN_BELOW_TARGET_VMAF`` are accepted and
+    ``target_vmaf_warning`` explains the trade-off. The score is measured on
+    sampled windows and shown with two decimals; its run-to-run spread is
+    believed to be tenths. A finer target promises a distinction the
+    measurement does not have (issue #596, the maintainer's decision in the
+    #595 discussion). The check is decimal-exact on purpose: `round(v, 1)` of
+    a one-decimal float is that float, so 95.1 and 99.9 pass and binary
+    representation never rejects a valid value.
 
     Args:
         value (float): The requested target.
@@ -248,8 +272,20 @@ def validate_target_vmaf(value: float) -> float:
         float: The value, unchanged.
 
     Raises:
-        ValueError: More than one decimal place; the message names the rule.
+        TargetVmafError: A bound is broken; the message names the rule.
+        TargetVmafPrecisionError: More than one decimal place.
     """
+    if value < MIN_TARGET_VMAF:
+        raise TargetVmafError(
+            f"target_vmaf {value:g} is below the minimum {MIN_TARGET_VMAF:g}: "
+            f"values below {MIN_TARGET_VMAF:g} are refused because they "
+            f"visibly degrade the library (default {DEFAULT_TARGET_VMAF:g})."
+        )
+    if value > MAX_TARGET_VMAF:
+        raise TargetVmafError(
+            f"target_vmaf {value:g} is above the maximum {MAX_TARGET_VMAF:g}: "
+            "VMAF is scored from 0 to 100."
+        )
     if round(value, 1) != value:
         raise TargetVmafPrecisionError(
             f"target_vmaf {value} has more than one decimal place: the "
@@ -259,21 +295,43 @@ def validate_target_vmaf(value: float) -> float:
     return value
 
 
+def target_vmaf_warning(value: float) -> str | None:
+    """Returns the warning for a VMAF target in the 80-92.9 band (issue #785).
+
+    Args:
+        value (float): The requested or configured target.
+
+    Returns:
+        str | None: The one-sentence warning naming the trade-off and the
+        default, or None when the target is 93 or above.
+    """
+    if MIN_TARGET_VMAF <= value < WARN_BELOW_TARGET_VMAF:
+        return (
+            f"target_vmaf {value:g} is below {WARN_BELOW_TARGET_VMAF:g}: lower "
+            "targets trade visual quality for smaller files "
+            f"(default {DEFAULT_TARGET_VMAF:g}; values below "
+            f"{MIN_TARGET_VMAF:g} are refused)."
+        )
+    return None
+
+
 class QualitySection(BaseModel):
     """quality: the probe density knobs (issue #14)."""
 
     model_config = ConfigDict(extra="forbid")
 
     # the required VMAF every entry point uses unless a --target-vmaf flag
-    # says otherwise (issue #252); part of the stored plan fingerprint
-    target_vmaf: float = Field(DEFAULT_TARGET_VMAF, ge=1.0, le=100.0)
+    # says otherwise (issue #252); part of the stored plan fingerprint. The
+    # bounds and precision rules live in validate_target_vmaf (issues #596,
+    # #785), so the loader, CLI, setup and server share one sentence.
+    target_vmaf: float = Field(DEFAULT_TARGET_VMAF)
 
     @field_validator("target_vmaf")
     @classmethod
-    def _target_takes_one_decimal(cls, v: float) -> float:
-        """A finer target fails the load loudly (issue #596): silent rounding
-        would be a silent fallback and would change the plan fingerprint
-        without the operator knowing."""
+    def _target_follows_the_rules(cls, v: float) -> float:
+        """A finer target or one outside the bounds fails the load loudly
+        (issues #596, #785): silent rounding would be a silent fallback, and a
+        low target would silently degrade a whole library."""
         return validate_target_vmaf(v)
 
     # the minimum predicted saving (percent of the source size) the decision
@@ -744,6 +802,9 @@ def refresh_config() -> Conf:
             return _config
         _config = fresh
         config_error = None
+        warning = target_vmaf_warning(fresh.target_vmaf)
+        if warning is not None:
+            log_warning(warning)
         log(f"Config reloaded from {path}")
         return _config
 
@@ -865,4 +926,7 @@ def load_config(
     config_file_used = path
     _config = fresh
     _config_signature = signature
+    warning = target_vmaf_warning(fresh.target_vmaf)
+    if warning is not None:
+        log_warning(warning)
     return _config

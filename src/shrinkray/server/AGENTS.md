@@ -257,7 +257,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - Do not make `db_access` yield a lock — a generator-yielded lock is released by a
   different threadpool thread (`app.py`).
 - `JobRequest` (`app.py`) is dead: no route and no production importer (tests pin its
-  `target_vmaf` validator). Do not wire it up
+  `target_vmaf` validator, issues #596 and #785). Do not wire it up
   without a product decision; job creation today is the boot backlog
   (`auto_backlog`, when `app.auto_backlog` is on) and the watcher's
   discovered-file enqueue (`submit_watch_candidate`, `app.py`). Both may queue

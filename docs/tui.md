@@ -39,7 +39,10 @@ window.
   in `config.json` stays a hand edit (the field list is `tui.fields_for`, one source
   of truth). It names the cost of a change before saving it (a setting in
   the plan fingerprint re-measures the library). A saved change applies at the next
-  file; priority, backlog-on-start and the file extensions at the next start. On a native install it edits that install's config.
+  file; priority, backlog-on-start and the file extensions at the next start. The required VMAF
+  field says what the value means and carries the hint `Default 96. Values below 93 warn; values
+  below 80 are refused.`, and a value below 80 is refused before saving with the same rule the
+  config loader enforces (issue #785). On a native install it edits that install's config.
 - **`shrinkray encode <path>`** — the existing Mode A command, unchanged, as the
   single-file path. By path for now; a file picker inside the TUI may come later. It
   warns at start that closing the terminal cancels the encode, and the resident

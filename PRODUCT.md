@@ -300,9 +300,11 @@ encode — an encode whose quality is not measured would miss the point of the t
 
 The CRF search always runs against the required quality floor — **VMAF 96** by default, which
 is `DEFAULT_TARGET_VMAF` in `config.py` (re-exported by `engine/search.py`). The operator may
-set another floor as `quality.target_vmaf` (issue #252, the terminal UI's quality setting);
-every `--target-vmaf` option, the job payload and the watcher default to that setting, and an
-explicit flag wins. There is still one constant, so there is no second place to drift.
+set another floor as `quality.target_vmaf` (issue #252, the terminal UI's quality setting):
+80 to 100, at most one decimal place, with values below 93 accepted with a warning and values
+below 80 refused (issue #785); every `--target-vmaf` option, the job payload and the watcher
+default to that setting, and an explicit flag wins. There is still one constant, so there is no
+second place to drift.
 The target participates in the stored plan fingerprint: raising it from the 95.0 the code shipped
 before deliberately invalidated every cached plan, so a library planned under the old default re-probes
 once.
@@ -319,8 +321,9 @@ of its properties), writes the result to ShrinkRay's own database, and decides a
 from the fresh scan whether a re-encode is needed. A changed file is a new question:
 its earlier verdict no longer applies.
 
-Success = the library is smaller, every re-encoded file is provably no worse than its
-source, every untouched file has a recorded reason, and nothing was ever lost.
+Success = the library is smaller, every re-encoded file meets the configured quality target
+(VMAF 96 by default, a visually transparent target; a lower target is a quality trade-off),
+every untouched file has a recorded reason, and nothing was ever lost.
 
 **This is not a hobby project.** It is meant to be given to the community: installed
 by strangers on their own servers, pointed at libraries they cannot re-acquire, and run

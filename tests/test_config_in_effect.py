@@ -73,6 +73,59 @@ class TestTargetVmafPrecision(_ConfigCase):
             )
 
 
+class TestTargetVmafBounds(_ConfigCase):
+    """Issue #785: the target below 80 is refused everywhere and 80-92.9 warns."""
+
+    def test_a_target_below_80_is_refused_with_the_rule(self) -> None:
+        with self.assertRaises(Exception) as ctx:
+            self._load('{"quality": {"target_vmaf": 40}}')
+        message = str(ctx.exception)
+        self.assertIn("target_vmaf 40", message)
+        self.assertIn("below the minimum 80", message)
+        self.assertIn("refused", message)
+
+    def test_79_9_is_refused_and_80_and_100_are_accepted(self) -> None:
+        with self.assertRaises(Exception) as ctx:
+            self._load('{"quality": {"target_vmaf": 79.9}}')
+        self.assertIn("below the minimum 80", str(ctx.exception))
+        for value in ("80", "100"):
+            reset_config()
+            with self.subTest(value=value):
+                self._load(f'{{"quality": {{"target_vmaf": {value}}}}}')
+                self.assertEqual(
+                    config_module.load_config(config_file=self.path).target_vmaf,
+                    float(value),
+                )
+
+    def test_a_target_above_100_is_refused_with_the_rule(self) -> None:
+        with self.assertRaises(Exception) as ctx:
+            self._load('{"quality": {"target_vmaf": 101}}')
+        self.assertIn("above the maximum 100", str(ctx.exception))
+
+    def test_the_loader_warns_in_the_band_and_silent_from_93(self) -> None:
+        for value, warns in ((80, True), (92.9, True), (93, False), (96, False)):
+            reset_config()
+            with self.subTest(value=value), mock.patch("shrinkray.config.log_warning") as warn:
+                self._load(f'{{"quality": {{"target_vmaf": {value}}}}}')
+                if warns:
+                    warn.assert_called_once()
+                    message = warn.call_args.args[0]
+                    self.assertIn(f"target_vmaf {value:g}", message)
+                    self.assertIn("below 93", message)
+                    self.assertIn("default 96", message)
+                    self.assertIn("below 80 are refused", message)
+                else:
+                    warn.assert_not_called()
+
+    def test_refresh_config_warns_when_a_reloaded_target_enters_the_band(self) -> None:
+        self._load('{"quality": {"target_vmaf": 95.0}}')
+        self.path.write_text('{"quality": {"target_vmaf": 85}}', encoding="utf-8")
+        with mock.patch("shrinkray.config.log_warning") as warn:
+            config_module.refresh_config()
+        warn.assert_called_once()
+        self.assertIn("target_vmaf 85 is below 93", warn.call_args.args[0])
+
+
 def _leaves(value: object, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], object]:
     """Every setting of a config dump, by its key path."""
     if isinstance(value, dict) and value:

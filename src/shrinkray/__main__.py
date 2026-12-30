@@ -30,6 +30,7 @@ from shrinkray.config import (
     DEFAULT_PROBE_ENCODER_PRESET,
     load_config,
     seed_config_from_env,
+    target_vmaf_warning,
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
@@ -287,20 +288,26 @@ def _totals(movies_by_category: dict) -> tuple:
 
 
 def _target_vmaf_option(value: float | None) -> float | None:
-    """The --target-vmaf flag's callback: one decimal at most (issue #596).
+    """The --target-vmaf flag's callback: the shared target rules (issues
+    #596, #785).
 
-    The rule lives in the config's shared validator; the flag rejects at parse
-    time with exit code 2 and the message naming the rule.
+    The rules live in the config's shared validator; a refused target rejects
+    at parse time with exit code 2 and the message naming the rule. A target
+    in the warning band prints the shared warning to stderr.
 
     Raises:
-        typer.BadParameter: More than one decimal place.
+        typer.BadParameter: More than one decimal place or outside the bounds.
     """
     if value is None:
         return value
     try:
-        return validate_target_vmaf(value)
+        checked = validate_target_vmaf(value)
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
+    warning = target_vmaf_warning(checked)
+    if warning is not None:
+        typer.echo(warning, err=True)
+    return checked
 
 
 @app.command()
@@ -340,11 +347,9 @@ def encode(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help="The required VMAF (80-100, at most one decimal; below 93 warns). "
+        f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed).",
     ),
     crop_samples: int = typer.Option(
         10,
@@ -443,8 +448,14 @@ def encode(
     """
 
     config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # A configured target in the warning band announces itself on every run
+    # (issue #785); the flag's own callback already warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys
     # (handbrake.probe_encoder_preset / handbrake.encoder_preset - what the
     # TUI saves and the resident app honours) are the defaults, an explicit
@@ -1220,11 +1231,9 @@ def plan(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help="The required VMAF (80-100, at most one decimal; below 93 warns). "
+        f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed).",
     ),
     crop_samples: int = typer.Option(
         10,
@@ -1301,8 +1310,14 @@ def plan(
     from shrinkray.engine.watch import check_stability
 
     config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # A configured target in the warning band announces itself on every run
+    # (issue #785); the flag's own callback already warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys are the
     # defaults, an explicit flag wins (the TUI saves them; the resident app
     # and now the CLI honour them alike)
