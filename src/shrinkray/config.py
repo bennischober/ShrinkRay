@@ -270,6 +270,20 @@ def _config_problem(error: ValidationError) -> str:
     return detail if detail.endswith(".") else f"{detail}."
 
 
+def _config_advice(error: ValidationError) -> str:
+    """The remedy for a validation failure, matching what can fix it.
+
+    Only the target VMAF rule names ``shrinkray setup`` (it edits that field,
+    issue #252); an unknown key or another setting is fixed in the file itself.
+    """
+    items = error.errors()
+    if all(item["type"] == "extra_forbidden" for item in items):
+        return "Remove the unknown key from the file."
+    if all(tuple(item["loc"]) == ("quality", "target_vmaf") for item in items):
+        return "Fix the value in the file or run shrinkray setup."
+    return "Fix the value in the file."
+
+
 class TargetVmafError(ValueError):
     """The requested VMAF target breaks one of the quality.target_vmaf rules
     (issues #596, #785).
@@ -281,6 +295,18 @@ class TargetVmafError(ValueError):
 
 class TargetVmafPrecisionError(TargetVmafError):
     """The requested VMAF target has more than one decimal place (issue #596)."""
+
+
+def _format_target(value: float) -> str:
+    """Formats a target so the printed value never contradicts the rule.
+
+    ``:g`` keeps whole numbers short ("40", not "40.0") but rounds a value
+    like 79.99999999 to "80"; fall back to ``repr`` when that happens so the
+    message reads "target_vmaf 79.99999999 is below the minimum 80", not
+    "target_vmaf 80 is below the minimum 80" (issue #785).
+    """
+    text = f"{value:g}"
+    return text if float(text) == value else repr(value)
 
 
 def validate_target_vmaf(value: float) -> float:
@@ -309,13 +335,13 @@ def validate_target_vmaf(value: float) -> float:
     """
     if value < MIN_TARGET_VMAF:
         raise TargetVmafError(
-            f"target_vmaf {value:g} is below the minimum {MIN_TARGET_VMAF:g}: "
+            f"target_vmaf {_format_target(value)} is below the minimum {MIN_TARGET_VMAF:g}: "
             "values this low are refused because they visibly degrade the "
             f"library (default {DEFAULT_TARGET_VMAF:g})."
         )
     if value > MAX_TARGET_VMAF:
         raise TargetVmafError(
-            f"target_vmaf {value:g} is above the maximum {MAX_TARGET_VMAF:g}: "
+            f"target_vmaf {_format_target(value)} is above the maximum {MAX_TARGET_VMAF:g}: "
             "VMAF is scored from 0 to 100."
         )
     if round(value, 1) != value:
@@ -339,7 +365,7 @@ def target_vmaf_warning(value: float) -> str | None:
     """
     if MIN_TARGET_VMAF <= value < WARN_BELOW_TARGET_VMAF:
         return (
-            f"target_vmaf {value:g} is below {WARN_BELOW_TARGET_VMAF:g}: lower "
+            f"target_vmaf {_format_target(value)} is below {WARN_BELOW_TARGET_VMAF:g}: lower "
             "targets trade visual quality for smaller files "
             f"(default {DEFAULT_TARGET_VMAF:g}; values below "
             f"{MIN_TARGET_VMAF:g} are refused)."
@@ -970,8 +996,7 @@ def load_config(
         fresh = Conf(data)
     except ValidationError as e:
         raise ConfigError(
-            f"cannot load config file '{path}': {_config_problem(e)} "
-            "Fix the value in the file or run shrinkray setup."
+            f"cannot load config file '{path}': {_config_problem(e)} {_config_advice(e)}"
         ) from None
     config_file_used = path
     _config = fresh

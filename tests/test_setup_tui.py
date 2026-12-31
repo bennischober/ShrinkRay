@@ -237,6 +237,23 @@ class TestSetupApp(unittest.TestCase):
 
         asyncio.run(steps())
 
+    def test_shrinking_while_jobs_is_open_keeps_the_form_stacked(self) -> None:
+        app = SetupApp(self.config, self.data, self.data / "metadata.db")
+
+        async def steps(pilot: Pilot[None]) -> None:
+            self.assertFalse(app.screen.has_class("narrow"))
+            app.action_open_jobs()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, JobsScreen)
+            await pilot.resize_terminal(60, 24)
+            await pilot.pause()
+            app.pop_screen()
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, JobsScreen)
+            self.assertTrue(app.screen.has_class("narrow"))
+
+        run(app, steps)
+
     def test_a_target_in_the_warning_band_saves_without_confirmation(self) -> None:
         app = SetupApp(self.config, None)
 

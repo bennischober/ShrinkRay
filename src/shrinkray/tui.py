@@ -564,8 +564,12 @@ class SetupApp(App[None]):
         self._fit_width(event.size.width)
 
     def _fit_width(self, width: int) -> None:
-        """Stacks each note under its field on narrow terminals (issue #785)."""
-        self.screen.set_class(width < self.NARROW_WIDTH, "narrow")
+        """Stacks each note under its field on narrow terminals (issue #785).
+
+        Applies to the settings screen (the bottom of the stack), not a pushed
+        job list: resizing while Jobs is open must still update the form.
+        """
+        self.screen_stack[0].set_class(width < self.NARROW_WIDTH, "narrow")
 
     def _set_message(self, text: str, *, error: bool = False) -> None:
         """Shows the save result above the buttons, style distinct on refusal."""

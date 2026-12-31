@@ -120,6 +120,33 @@ class TestTargetVmafBounds(_ConfigCase):
                     float(value),
                 )
 
+    def test_a_value_just_below_80_is_printed_honestly(self) -> None:
+        with self.assertRaises(config_module.TargetVmafError) as ctx:
+            config_module.validate_target_vmaf(79.99999999)
+        message = str(ctx.exception)
+        self.assertIn("target_vmaf 79.99999999 is below the minimum 80", message)
+
+    def test_a_warning_just_below_93_is_printed_honestly(self) -> None:
+        warning = config_module.target_vmaf_warning(92.99999999)
+        self.assertIsNotNone(warning)
+        self.assertIn("target_vmaf 92.99999999 is below 93", warning or "")
+
+    def test_an_unknown_key_is_fixed_in_the_file_not_by_setup(self) -> None:
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            self._load('{"quality": {"bogus": 1}}')
+        message = str(ctx.exception)
+        self.assertIn("quality.bogus", message)
+        self.assertNotIn("shrinkray setup", message)
+        self.assertIn("Remove the unknown key", message)
+
+    def test_a_rule_setup_cannot_edit_is_fixed_in_the_file_not_by_setup(self) -> None:
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            self._load('{"ffmpeg": {"crop_sample_count": 0}}')
+        message = str(ctx.exception)
+        self.assertIn("crop_sample_count", message)
+        self.assertNotIn("shrinkray setup", message)
+        self.assertIn("Fix the value in the file", message)
+
     def test_a_target_above_100_is_refused_with_the_rule(self) -> None:
         with self.assertRaises(Exception) as ctx:
             self._load('{"quality": {"target_vmaf": 101}}')
