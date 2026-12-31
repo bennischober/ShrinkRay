@@ -564,27 +564,60 @@ def staging_only_reason(source: Path) -> str:
     )
 
 
+def _aside_matches_interrupted_restore(source: Path) -> bool:
+    """Tells whether the aside sibling belongs to a restore stopped mid-way.
+
+    `restore_original` renames the source to the aside name after the retained
+    original already exists, so the aside's metadata change time
+    (`st_ctime_ns`, which a rename advances on POSIX) is not older than the
+    retained original's. A later re-encode renames its original into place
+    after an old aside from an earlier restore exists, making that old aside
+    older than the retained original; that state is a missing source with the
+    old aside, not an interrupted restore (issue #1034). Equal times count as
+    a match for filesystems with coarse timestamps; an uninspectable file is
+    not taken for one.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when the aside exists and is not older than the retained
+            original.
+    """
+    try:
+        aside = os.stat(restore_aside_path_for(source))
+        retained = os.stat(retained_path_for(source))
+    except OSError:
+        return False
+    return aside.st_ctime_ns >= retained.st_ctime_ns
+
+
 def restore_interrupted(source: Path) -> bool:
     """Tells whether a restore stopped between its two renames.
 
     A staging copy beside the retained original means `recover` takes the
     interrupted-swap branch first (restores the original and discards the
     staging copy), whatever an older restore-aside file says, so the state is
-    not a restore interrupted between its renames (issue #776 review).
+    not a restore interrupted between its renames (issue #776 review). The
+    aside must also belong to that restore (`_aside_matches_interrupted_restore`,
+    issue #1034): an old aside left beside a later re-encode's retained
+    original is not taken for an interrupted restore.
 
     Args:
         source (Path): The library file.
 
     Returns:
         bool: True when its path is empty while its retained original and the
-            smaller version put aside by `restore_original` are both beside
-            it, and no staging copy is present.
+            smaller version put aside by `restore_original` (created after the
+            retained original) are both beside it, and no staging copy is
+            present.
     """
     return (
         not os.path.exists(source)
         and not os.path.exists(staging_path_for(source))
         and os.path.exists(retained_path_for(source))
         and os.path.exists(restore_aside_path_for(source))
+        and _aside_matches_interrupted_restore(source)
     )
 
 
@@ -797,9 +830,15 @@ def recover(source: Path) -> str:
       succeeded and the second did not. Restore the original: an interrupted
       swap must not lose a source, and the staged file was never verified
       as being in place.
-    - source absent, retained present, aside present: a restore stopped
-      between its two renames. Put the original back and keep the aside file
-      (it is the displaced smaller version, never discarded).
+    - source absent, retained present, aside present created after the
+      retained original: a restore stopped between its two renames. Put the
+      original back and keep the aside file (it is the displaced smaller
+      version, never discarded).
+    - source absent, retained present, aside present older than the retained
+      original: the aside is left from an earlier restore and the retained
+      original from a later re-encode whose new file is gone (issue #1034).
+      It is reported like the missing-source state below; the original is
+      not renamed back over a deliberate delete.
     - source absent, retained present, no staging: the second rename
       succeeded but the ledger row is missing. Report it so the caller can
       record it; the library is consistent either way.
@@ -852,7 +891,7 @@ def recover(source: Path) -> str:
                 "removed (logged above)"
             )
         return "restored the original"
-    if retained_exists and aside_exists:
+    if retained_exists and aside_exists and restore_interrupted(source):
         try:
             os.rename(retained, source)
         except OSError as error:

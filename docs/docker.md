@@ -437,7 +437,10 @@ as an operator-kept original in `/data/metadata.db`: the running watcher re-scan
 within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
-again. The command needs the database and refuses when none exists; a stateless one-shot
+again. Recovery only takes a `<name>.shrinkray-previous` aside for that interrupted restore
+when the restore created it; an old aside left from an earlier restore beside a later
+re-encode's `<name>.shrinkray-original` does not bring a deleted film back. The command
+needs the database and refuses when none exists; a stateless one-shot
 run records nothing, so there is no watcher to keep the file from. Without a database, put
 the original back by hand: move the smaller version in the film's place aside and rename the
 film's `.shrinkray-original` back to the film's name; nothing records a kept original then.

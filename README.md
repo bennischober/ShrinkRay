@@ -550,10 +550,12 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   stopped between its two renames; the finding names the recover command
   (`shrinkray retained recover --dir <folder>`) that restores the original.
 - **source missing, original retained**, without a staging copy: the swap completed and
-  the new file is gone since (or a restore stopped between its two renames, with the
-  smaller version at `<name>.shrinkray-previous`: that case names the recover/restore
-  command and says the kept record stands); the finding names where the original is, and
-  restoring it is your decision (no command otherwise).
+  the new file is gone since, or a restore stopped between its two renames, with the
+  smaller version at `<name>.shrinkray-previous` created by that restore (an old aside
+  left from an earlier restore beside a later re-encode's original is not taken for an
+  interrupted restore): the restore case names the recover/restore command and says the
+  kept record stands; the finding names where the original is, and restoring it is your
+  decision (no command otherwise).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).

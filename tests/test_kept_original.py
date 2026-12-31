@@ -770,6 +770,125 @@ class TestRestoreCommand(unittest.TestCase):
             connection.close()
 
 
+class TestStaleRestoreAsideDoesNotResurrect(unittest.TestCase):
+    """Issue #1034: an old `.shrinkray-previous` beside a later re-encode's
+    `.shrinkray-original` is not an interrupted restore."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_file = self.root / "meta.db"
+        self.movie = self.root / "movie.mkv"
+        self.movie.write_bytes(b"S" * 400)
+        old = time.time() - 7200
+        os.utime(self.movie, (old, old))
+        self.retained = retained_path_for(self.movie)
+        self.retained.write_bytes(b"O" * 1000)
+        os.utime(self.retained, (old - 10, old - 10))
+        small = self.movie.stat()
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection,
+                self.movie,
+                self.retained,
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie,
+                    mtime=small.st_mtime,
+                    size=small.st_size,
+                    name="movie",
+                    category="C",
+                ),
+            )
+        finally:
+            connection.close()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _restore_then_reencode_then_delete(self) -> Path:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        connection = db.connect(self.db_file)
+        try:
+            service.restore_retained(
+                connection,
+                self.movie,
+                claim_folder=lambda folder: try_encode_slot(folder, "test-restore"),
+            )
+        finally:
+            connection.close()
+        aside = restore_aside_path_for(self.movie)
+        staged = self.root / "encoded.mkv"
+        staged.write_bytes(b"N" * 300)
+        replace.swap(self.movie, staged)
+        # the later re-encode renamed its original aside after the old aside
+        # existed; make sure the filesystem records that order
+        deadline = time.monotonic() + 2.0
+        while self.retained.stat().st_ctime_ns <= aside.stat().st_ctime_ns:
+            if time.monotonic() > deadline:
+                self.skipTest("the filesystem does not advance st_ctime on metadata changes")
+            time.sleep(0.002)
+            os.chmod(self.retained, 0o644)
+        self.movie.unlink()
+        return aside
+
+    def test_an_old_aside_and_a_later_retained_original_do_not_resurrect_a_deleted_film(
+        self,
+    ) -> None:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        aside = self._restore_then_reencode_then_delete()
+        self.assertFalse(replace.restore_interrupted(self.movie))
+        self.assertEqual(replace.recover(self.movie), "source missing with its original retained")
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
+        self.assertEqual(replace.recover_folder(self.root).resolved, {})
+        report = replace.recover_directory(
+            self.root, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        self.assertEqual(report.resolved, {})
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+        connection = db.connect(self.db_file)
+        try:
+            with patch("shrinkray.service.stale_scratch_findings", return_value=[]):
+                findings = service.doctor(connection)
+        finally:
+            connection.close()
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.issue, "source missing, original retained")
+        self.assertIsNone(finding.command)
+        self.assertNotIn("restore stopped between its two renames", finding.detail or "")
+        self.assertFalse(self.movie.exists())
+
+    def test_a_genuine_interrupted_restore_with_its_aside_still_recovers(self) -> None:
+        from shrinkray import replace
+
+        aside = restore_aside_path_for(self.movie)
+        self.movie.rename(aside)  # crash after the first restore rename
+        if aside.stat().st_ctime_ns < self.retained.stat().st_ctime_ns:
+            self.skipTest("the filesystem does not advance st_ctime on metadata changes")
+        self.assertTrue(replace.restore_interrupted(self.movie))
+        self.assertEqual(
+            replace.recover_folder(self.root).resolved.get(str(self.movie)),
+            "restored the original",
+        )
+        self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
+        self.assertFalse(self.retained.exists())
+
+
 class TestEngineRespectsKeptOriginal(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
