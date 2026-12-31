@@ -82,20 +82,44 @@ class TestKeptOriginalRecord(unittest.TestCase):
         }
         self.assertEqual(columns, {"path", "mtime", "size", "created_at"})
 
-    def test_a_record_matches_the_bytes_it_was_made_for_and_clears_on_change(self) -> None:
+    def test_a_record_matches_the_bytes_it_was_made_for_and_is_inactive_on_change(self) -> None:
         stat = self.movie.stat()
         db.record_kept_original(self.connection, self.movie, stat.st_mtime, stat.st_size)
         active = db.kept_original_active(self.connection, self.movie)
         self.assertIsNotNone(active)
         self.assertEqual(int(active["size"]), 1000)
 
-        # same path, different bytes (and mtime): stale and cleared
+        # same path, different bytes (and mtime): stale, so the record is
+        # inactive; the read-only lookup does not delete it, the next scan of
+        # the changed bytes clears it (`upsert_file`)
         self.movie.write_bytes(b"N" * 800)
         new_old = time.time() - 3600
         os.utime(self.movie, (new_old, new_old))
         self.assertIsNone(db.kept_original_active(self.connection, self.movie))
         rows = self.connection.execute("SELECT * FROM kept_originals").fetchall()
-        self.assertEqual(rows, [])
+        self.assertEqual(len(rows), 1)
+
+    def test_the_readonly_lookup_reads_an_existing_database_without_migrating(self) -> None:
+        import sqlite3
+
+        stat = self.movie.stat()
+        db.record_kept_original(self.connection, self.movie, stat.st_mtime, stat.st_size)
+        self.connection.close()
+        self.assertTrue(db.kept_original_active_in(self.db_file, self.movie))
+        corrupt = self.root / "corrupt.db"
+        corrupt.write_bytes(b"not a sqlite database")
+        with self.assertRaises(sqlite3.Error):
+            db.kept_original_active_in(corrupt, self.movie)
+        # a database that predates the table has no record, no error
+        old = self.root / "old.db"
+        raw = sqlite3.connect(old)
+        try:
+            raw.execute("CREATE TABLE schema_version (version INTEGER)")
+            raw.commit()
+        finally:
+            raw.close()
+        self.assertFalse(db.kept_original_active_in(old, self.movie))
+        self.connection = db.connect(self.db_file)
 
     def test_a_scan_of_changed_bytes_clears_the_record_but_a_matching_scan_keeps_it(self) -> None:
         stat = self.movie.stat()
@@ -244,12 +268,280 @@ class TestRestoreCommand(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_a_lookup_between_record_and_rename_does_not_drop_the_record(self) -> None:
+        """The record is written inside the slot before the renames; a
+        concurrent lookup in that window is read-only and must not delete it."""
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        real = replace.restore_original
+        lookups: list[object] = []
+
+        def restore_with_lookup(source: Path) -> Path | None:
+            connection = db.connect(self.db_file)
+            try:
+                lookups.append(db.kept_original_active(connection, source))
+            finally:
+                connection.close()
+            return real(source)
+
+        connection = db.connect(self.db_file)
+        try:
+            with patch("shrinkray.service.restore_in_place", side_effect=restore_with_lookup):
+                outcome = service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertEqual(outcome.source_path, self.movie)
+            self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+            # during the window the record was not active (the source still
+            # held the smaller version) and the lookup left it in place
+            self.assertEqual(lookups, [None])
+            active = db.kept_original_active(connection, self.movie)
+            self.assertIsNotNone(active)
+            self.assertEqual(int(active["size"]), 1000)
+        finally:
+            connection.close()
+
+    def test_a_refused_restore_leaves_an_existing_active_record_intact(self) -> None:
+        from shrinkray import service
+        from shrinkray.engine.lock import try_encode_slot
+
+        connection = db.connect(self.db_file)
+        try:
+            old = time.time() - 7200
+            self.movie.write_bytes(b"O" * 1000)
+            os.utime(self.movie, (old, old))
+            stat = self.movie.stat()
+            db.record_kept_original(connection, self.movie, stat.st_mtime, stat.st_size)
+            before = db.kept_original_for(connection, self.movie)
+            assert before is not None
+            restore_aside_path_for(self.movie).write_bytes(b"S" * 400)
+            with self.assertRaises(RestoreError):
+                service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            after = db.kept_original_for(connection, self.movie)
+            assert after is not None
+            self.assertEqual(
+                (float(after["mtime"]), int(after["size"]), str(after["created_at"])),
+                (float(before["mtime"]), int(before["size"]), str(before["created_at"])),
+            )
+            self.assertIsNotNone(db.kept_original_active(connection, self.movie))
+            self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        finally:
+            connection.close()
+
+    def test_an_overlapping_restore_refused_by_the_slot_keeps_the_record(self) -> None:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        real = replace.restore_original
+
+        def restore_while_second_attempt(source: Path) -> Path | None:
+            connection = db.connect(self.db_file)
+            try:
+                with self.assertRaises(RestoreError):
+                    service.restore_retained(
+                        connection,
+                        self.movie,
+                        claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                    )
+            finally:
+                connection.close()
+            return real(source)
+
+        connection = db.connect(self.db_file)
+        try:
+            with patch(
+                "shrinkray.service.restore_in_place", side_effect=restore_while_second_attempt
+            ):
+                outcome = service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertEqual(outcome.source_path, self.movie)
+            self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+            self.assertIsNotNone(db.kept_original_active(connection, self.movie))
+        finally:
+            connection.close()
+
+    def test_a_half_restored_state_keeps_the_new_record_for_recovery(self) -> None:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        aside = restore_aside_path_for(self.movie)
+
+        def fail_after_first_rename(source: Path) -> Path | None:
+            os.rename(source, aside)
+            raise RestoreError("could not put the original back")
+
+        connection = db.connect(self.db_file)
+        try:
+            with (
+                patch("shrinkray.service.restore_in_place", side_effect=fail_after_first_rename),
+                self.assertRaises(RestoreError),
+            ):
+                service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertFalse(self.movie.exists())
+            row = db.kept_original_for(connection, self.movie)
+            assert row is not None
+            self.assertEqual(int(row["size"]), 1000)
+            report = replace.recover_folder(self.root)
+            self.assertEqual(report.resolved.get(str(self.movie)), "restored the original")
+            self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+            self.assertIsNotNone(db.kept_original_active(connection, self.movie))
+        finally:
+            connection.close()
+
+    def test_restore_refuses_a_directory_or_non_regular_original(self) -> None:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        folder = self.root / "director"
+        folder.mkdir()
+        (folder / "keep.txt").write_bytes(b"x")
+        replace.retained_path_for(folder).write_bytes(b"O" * 1000)
+        connection = db.connect(self.db_file)
+        try:
+            with self.assertRaises(RestoreError):
+                service.restore_retained(
+                    connection,
+                    folder,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertTrue(folder.is_dir())
+            self.assertTrue((folder / "keep.txt").exists())
+            self.assertTrue(replace.retained_path_for(folder).exists())
+
+            other = self.root / "other.mkv"
+            other.write_bytes(b"S" * 400)
+            replace.retained_path_for(other).mkdir()
+            with self.assertRaises(RestoreError):
+                service.restore_retained(
+                    connection,
+                    other,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertEqual(other.read_bytes(), b"S" * 400)
+            self.assertTrue(replace.retained_path_for(other).is_dir())
+            self.assertIsNone(db.kept_original_for(connection, other))
+        finally:
+            connection.close()
+
+    def test_restore_follows_a_symbolic_link_to_its_target(self) -> None:
+        from shrinkray import replace
+
+        library = self.root / "library"
+        target_dir = self.root / "target"
+        library.mkdir()
+        target_dir.mkdir()
+        target = target_dir / "film.mkv"
+        target.write_bytes(b"S" * 400)
+        old = time.time() - 7200
+        os.utime(target, (old, old))
+        target_retained = retained_path_for(target)
+        target_retained.write_bytes(b"O" * 1000)
+        os.utime(target_retained, (old - 10, old - 10))
+        link = library / "film.mkv"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are not available")
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection,
+                target,
+                target_retained,
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+        finally:
+            connection.close()
+        self.assertEqual(replace.resolve_restore_paths(link), (target, target_retained))
+        self.assertEqual(
+            replace.resolve_restore_paths(library / "film.mkv.shrinkray-original"),
+            (target, target_retained),
+        )
+        result, text = self._invoke("retained", "restore", str(link), "--db", str(self.db_file))
+        self.assertEqual(result.exit_code, 0, text)
+        self.assertEqual(target.read_bytes(), b"O" * 1000)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(target_retained.exists())
+        self.assertEqual(restore_aside_path_for(target).read_bytes(), b"S" * 400)
+        connection = db.connect(self.db_file)
+        try:
+            self.assertIsNotNone(db.kept_original_active(connection, target))
+            self.assertIsNotNone(db.kept_original_active(connection, link))
+        finally:
+            connection.close()
+
+    def test_restore_without_a_database_names_the_manual_fallback(self) -> None:
+        from loguru import logger
+
+        missing = self.root / "none.db"
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+        try:
+            result, _text = self._invoke(
+                "retained", "restore", str(self.movie), "--db", str(missing)
+            )
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(result.exit_code, 1)
+        message = "".join(captured)
+        self.assertIn("not found", message)
+        self.assertIn("by hand", message)
+        self.assertIn(".shrinkray-original", message)
+        self.assertFalse(missing.exists())
+
+    def test_restore_reports_a_failed_kept_record_write(self) -> None:
+        import sqlite3
+
+        from loguru import logger
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+        try:
+            with patch(
+                "shrinkray.service.db.record_kept_original",
+                side_effect=sqlite3.OperationalError("database or disk is full"),
+            ):
+                result, _text = self._invoke(
+                    "retained", "restore", str(self.movie), "--db", str(self.db_file)
+                )
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(result.exit_code, 1)
+        message = "".join(captured)
+        self.assertIn("could not be written", message)
+        self.assertIn("database or disk is full", message)
+        self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+        self.assertTrue(self.retained.exists())
+        connection = db.connect(self.db_file)
+        try:
+            self.assertIsNone(db.kept_original_for(connection, self.movie))
+        finally:
+            connection.close()
+
 
 class TestEngineRespectsKeptOriginal(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
-        self.db_file = self.root / "meta.db"
+        # named as the instance database the stateless CLI resolves beside
+        # $SHRINKRAY_CONFIG (else ./metadata.db)
+        self.db_file = self.root / "metadata.db"
         self.movie = self.root / "movie.mkv"
         self.movie.write_bytes(b"O" * 1000)
         old = time.time() - 7200
@@ -286,6 +578,62 @@ class TestEngineRespectsKeptOriginal(unittest.TestCase):
             decision = engine_plan.decide_quality(self.movie, db_file=self.db_file)
         self.assertFalse(decision.eligible)
         self.assertEqual(decision.skipped_reason, "too short")
+
+    def test_plan_and_encode_without_db_check_the_existing_instance_database(self) -> None:
+        from shrinkray.engine.pipeline import encode_with_quality
+
+        with patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.root / "config.json")}):
+            plan = engine_plan.plan_quality(self.movie)
+            self.assertFalse(plan.success)
+            self.assertEqual(plan.skipped_reason, engine_plan.KEPT_ORIGINAL_REASON)
+            encoded = encode_with_quality(self.movie, self.root / "out.mkv")
+            self.assertFalse(encoded.success)
+            self.assertEqual(encoded.skipped_reason, engine_plan.KEPT_ORIGINAL_REASON)
+        self.assertFalse((self.root / "out.mkv").exists())
+
+    def test_the_cli_plan_without_db_leaves_a_kept_original_alone(self) -> None:
+        import io
+
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray.__main__ import app
+
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.root / "config.json")}),
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch("shrinkray.__main__.scan_movies", return_value=({}, [self.movie], [])),
+            patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)),
+        ):
+            result = CliRunner().invoke(app, ["plan", str(self.movie)])
+        self.assertEqual(result.exit_code, 0, out.getvalue())
+        self.assertIn(engine_plan.KEPT_ORIGINAL_REASON, out.getvalue())
+
+    def test_an_unreadable_database_leaves_the_file_alone(self) -> None:
+        from shrinkray.engine.pipeline import encode_with_quality
+
+        corrupt = self.root / "corrupt.db"
+        corrupt.write_bytes(b"not a sqlite database")
+        self.assertEqual(
+            engine_plan.kept_original_skip(self.movie, corrupt),
+            engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+        )
+        with patch.object(engine_plan, "is_hdr_file", side_effect=AssertionError("probed")):
+            plan = engine_plan.plan_quality(self.movie, db_file=corrupt)
+        self.assertFalse(plan.success)
+        self.assertEqual(plan.skipped_reason, engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        self.assertIn("could not be read", plan.error)
+        encoded = encode_with_quality(self.movie, self.root / "out.mkv", db_file=corrupt)
+        self.assertFalse(encoded.success)
+        self.assertEqual(encoded.skipped_reason, engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        with patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.root / "config.json")}):
+            # the same fail-closed rule for the stateless fallback database
+            (self.root / "metadata.db").write_bytes(b"not a sqlite database")
+            self.assertEqual(
+                engine_plan.kept_original_skip(self.movie, None),
+                engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+            )
 
 
 class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
@@ -418,6 +766,114 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertTrue(aside.exists())
         self.assertEqual(aside.read_bytes(), b"S" * 400)
 
+    def test_a_changed_too_short_file_is_decided_once_across_passes(self) -> None:
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie, mtime=self.old, size=1000, name="movie", category="C"
+                ),
+            )
+        finally:
+            connection.close()
+        # the file is replaced by a clip below the minimum: a changed identity
+        self.movie.write_bytes(b"S" * 400)
+        changed = self.old - 100.0
+        os.utime(self.movie, (changed, changed))
+        stop = threading.Event()
+        sleeps = 0
+
+        def fake_sleep(interval, stop_event=None, **kwargs):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps >= 3 and stop_event is not None:
+                stop_event.set()
+
+        submitted: list[Path] = []
+        stack = ExitStack()
+        with (
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=10.0) as probe,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=fake_sleep),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            with stack:
+                watch_mod.watch(
+                    [self.root],
+                    None,
+                    once=False,
+                    poll_interval=0.01,
+                    stop_event=stop,
+                    db_file=self.db_file,
+                    submit=submitted.append,
+                )
+        self.assertEqual(probe.call_count, 1, "the too-short decision ran once, not every pass")
+        self.assertEqual(submitted, [])
+
+    def test_sync_adopts_a_catalog_row_only_when_the_row_itself_changed(self) -> None:
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=self.movie, mtime=1.0, size=1000, name="movie", category="C"),
+            )
+        finally:
+            connection.close()
+        path = str(self.movie.resolve())
+        old_catalog = f"{path}:1.0:1000"
+        changed = f"{path}:2.0:500"
+        known = {changed}
+        reconciled = {path: old_catalog}
+        # the catalog row is unchanged: the watcher's own identity for the
+        # skipped changed file is not reset
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, {changed})
+        self.assertEqual(reconciled, {path: old_catalog})
+        # another process rewrites the row: its identity is adopted
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=self.movie, mtime=3.0, size=400, name="movie", category="C"),
+            )
+        finally:
+            connection.close()
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, {f"{path}:3.0:400"})
+
+    def test_a_failed_kept_lookup_holds_the_file_for_the_next_pass(self) -> None:
+        stop = threading.Event()
+        sleeps = 0
+
+        def fake_sleep(interval, stop_event=None, **kwargs):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps >= 2 and stop_event is not None:
+                stop_event.set()
+
+        submitted: list[Path] = []
+        stack = ExitStack()
+        with (
+            mock.patch.object(watch_mod, "_is_kept_original", side_effect=[None, False]) as lookup,
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=10.0) as probe,
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=fake_sleep),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            with stack:
+                watch_mod.watch(
+                    [self.root],
+                    None,
+                    once=False,
+                    poll_interval=0.01,
+                    stop_event=stop,
+                    db_file=self.db_file,
+                    submit=submitted.append,
+                )
+        self.assertEqual(lookup.call_count, 2)
+        # the first pass held the file without deciding it; the second decided
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(submitted, [])
+
 
 class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
     def setUp(self) -> None:
@@ -471,9 +927,216 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
             self.assertEqual(
                 [k.path for k in service.kept_originals(connection)], [str(self.movie)]
             )
-            # the stat no longer matches: the record is gone from the report
+            # the stat no longer matches: the record is inactive and the
+            # read-only lookup leaves it for the scan to clear
             self.movie.write_bytes(b"N" * 800)
             self.assertEqual(service.kept_originals(connection), [])
+            self.assertIsNone(db.kept_original_active(connection, self.movie))
+            self.assertIsNotNone(db.kept_original_for(connection, self.movie))
+            stat = self.movie.stat()
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie,
+                    mtime=stat.st_mtime,
+                    size=stat.st_size,
+                    name="movie",
+                    category="C",
+                ),
+            )
             self.assertIsNone(db.kept_original_for(connection, self.movie))
         finally:
             connection.close()
+
+    def test_doctor_is_healthy_right_after_a_kept_restore(self) -> None:
+        """The catalog still describes the encode when the restore finishes;
+        the active kept record must not make doctor exit 1 (issue #776)."""
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import service
+        from shrinkray.__main__ import app
+        from shrinkray.engine.lock import try_encode_slot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db_file = root / "meta.db"
+            movie = root / "movie.mkv"
+            old = time.time() - 7200
+            movie.write_bytes(b"S" * 400)
+            os.utime(movie, (old, old))
+            small_stat = movie.stat()
+            retained = retained_path_for(movie)
+            retained.write_bytes(b"O" * 1000)
+            os.utime(retained, (old - 10, old - 10))
+            connection = db.connect(db_file)
+            try:
+                db.upsert_file(
+                    connection,
+                    db.MovieRecord(
+                        path=movie,
+                        mtime=small_stat.st_mtime,
+                        size=small_stat.st_size,
+                        name="movie",
+                        category="C",
+                    ),
+                )
+                db.add_retained(connection, movie, retained, None, 1000, 400)
+                service.restore_retained(
+                    connection,
+                    movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "test-restore"),
+                )
+                with patch("shrinkray.service.stale_scratch_findings", return_value=[]):
+                    self.assertEqual(service.doctor(connection), [])
+                self.assertEqual([k.path for k in service.kept_originals(connection)], [str(movie)])
+            finally:
+                connection.close()
+            out = io.StringIO()
+            with (
+                patch("shrinkray.service.all_problems", return_value=[]),
+                patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+                patch(
+                    "shrinkray.__main__.console",
+                    Console(file=out, width=200, color_system=None),
+                ),
+            ):
+                result = CliRunner().invoke(app, ["doctor", "--db", str(db_file)])
+            text = out.getvalue()
+            self.assertEqual(result.exit_code, 0, text)
+            self.assertIn("operator kept original", text)
+            self.assertNotIn("original restored, catalog not updated yet", text)
+
+    def test_doctor_names_recovery_for_a_restore_stopped_between_its_renames(self) -> None:
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db_file = root / "meta.db"
+            movie = root / "film.mkv"
+            original = replace.retained_path_for(movie)
+            aside = replace.restore_aside_path_for(movie)
+            original.write_bytes(b"O" * 1000)
+            aside.write_bytes(b"S" * 400)
+            connection = db.connect(db_file)
+            try:
+                db.upsert_file(
+                    connection,
+                    db.MovieRecord(path=movie, mtime=1.0, size=400, name="film", category="C"),
+                )
+                with patch("shrinkray.service.stale_scratch_findings", return_value=[]):
+                    findings = service.doctor(connection)
+            finally:
+                connection.close()
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.issue, "source missing, original retained")
+        self.assertIsNotNone(finding.command)
+        assert finding.command is not None
+        self.assertIn("retained recover --dir", finding.command)
+        self.assertIn("kept-original record stands", finding.detail or "")
+        self.assertIn("shrinkray retained restore", finding.detail or "")
+
+
+class TestRetainedListRestoredRow(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_file = self.root / "meta.db"
+        self.movie = self.root / "movie.mkv"
+        old = time.time() - 7200
+        self.movie.write_bytes(b"O" * 1000)
+        os.utime(self.movie, (old, old))
+        self.aside = restore_aside_path_for(self.movie)
+        self.aside.write_bytes(b"S" * 400)
+        os.utime(self.aside, (old, old))
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection,
+                self.movie,
+                retained_path_for(self.movie),
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+        finally:
+            connection.close()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_restored_row_names_the_aside_and_is_not_called_removed(self) -> None:
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray import service
+        from shrinkray.__main__ import app
+
+        connection = db.connect(self.db_file)
+        try:
+            states = service.retained_states(db.list_retained(connection))
+            self.assertEqual([(s.status, s.size) for s in states], [("restored", 400)])
+        finally:
+            connection.close()
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)):
+            result = CliRunner().invoke(app, ["retained", "list", "--db", str(self.db_file)])
+        text = out.getvalue()
+        self.assertEqual(result.exit_code, 0, text)
+        self.assertIn("restored; the smaller version is kept as", text)
+        self.assertIn(str(self.aside), text)
+        self.assertNotIn("already removed", text)
+        self.assertNotIn("have no file on disk", text)
+        self.assertIn("1 restored original(s)", text)
+        self.assertIn("400 B", text)
+
+    def test_a_gone_original_without_the_aside_stays_gone(self) -> None:
+        from shrinkray import service
+
+        self.aside.unlink()
+        connection = db.connect(self.db_file)
+        try:
+            states = service.retained_states(db.list_retained(connection))
+            self.assertEqual([s.status for s in states], ["gone"])
+        finally:
+            connection.close()
+
+
+class TestEscapedKeptOutput(unittest.TestCase):
+    def test_kept_original_console_and_log_lines_escape_controls(self) -> None:
+        from loguru import logger
+        from rich.console import Console
+
+        from shrinkray import service
+        from shrinkray.__main__ import _print_kept_originals
+
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)):
+            _print_kept_originals(
+                [service.KeptOriginal(path="/media/bad\nINJECTED\x1b[31m.mkv", size=1)]
+            )
+        text = out.getvalue()
+        self.assertNotIn("\x1b", text)
+        self.assertIn("/media/bad\\x0aINJECTED\\x1b[31m.mkv", text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt = Path(tmp) / "corrupt.db"
+            corrupt.write_bytes(b"not a sqlite database")
+            captured: list[str] = []
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                reason = engine_plan.kept_original_skip(
+                    Path("/media/bad\nINJECTED\x1b[31m.mkv"), corrupt
+                )
+                self.assertEqual(reason, engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+                lookup = watch_mod._is_kept_original(
+                    Path("/media/bad\nINJECTED\x1b[31m.mkv"), corrupt
+                )
+                self.assertIsNone(lookup)
+            finally:
+                logger.remove(sink_id)
+        for entry in captured:
+            self.assertNotIn("\x1b", entry)
+            self.assertNotIn("\n", entry.rstrip("\n"))
+        self.assertIn("bad\\x0aINJECTED\\x1b[31m", "".join(captured))

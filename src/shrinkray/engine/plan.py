@@ -80,34 +80,103 @@ MIN_ENCODE_SECONDS = 90.0
 # the skip reason for a restored original the operator explicitly kept (issue
 # #776): it is left alone until its bytes change, in plan and encode alike
 KEPT_ORIGINAL_REASON = "operator kept original"
+# a database that exists for the keep lookup but cannot be read: the file is
+# left alone and reported, never encoded on a failed lookup (invariant 5)
+KEPT_ORIGINAL_UNREADABLE_REASON = "kept-original check failed"
+KEPT_ORIGINAL_ERROR = (
+    "the operator kept the original of this file; ShrinkRay leaves it alone until its bytes change"
+)
+KEPT_ORIGINAL_UNREADABLE_ERROR = (
+    "the kept-original record could not be read; "
+    "ShrinkRay leaves the file alone until the database can be checked"
+)
+
+
+def kept_original_error(reason: str) -> str:
+    """Returns the result error text for a kept-original skip reason.
+
+    Args:
+        reason (str): The skip reason returned by `kept_original_skip`.
+
+    Returns:
+        str: The operator-facing explanation.
+    """
+    if reason == KEPT_ORIGINAL_REASON:
+        return KEPT_ORIGINAL_ERROR
+    return KEPT_ORIGINAL_UNREADABLE_ERROR
+
+
+def _instance_kept_db() -> Path | None:
+    """Returns the instance database the keep lookup may read, when it exists.
+
+    A stateless run creates no database, but a restore records its keep in the
+    instance database - the folder of `$SHRINKRAY_CONFIG`, else `metadata.db` in
+    the working directory, the way `retained` and `doctor` resolve it. The
+    lookup is read-only; an absent database is simply no record.
+
+    Returns:
+        Path | None: The existing instance database, or None.
+    """
+    from shrinkray.engine.pause import state_dir_for_cli
+
+    state_dir = state_dir_for_cli(None)
+    candidate = state_dir / "metadata.db" if state_dir is not None else Path("metadata.db")
+    return candidate if candidate.is_file() else None
 
 
 def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
     """Returns the kept-original skip reason while the file's bytes match one.
 
+    An explicit `db_file` is used when it exists (opened with schema setup as
+    before). Without one the run creates and writes no database, but an
+    existing instance database is still consulted read-only for a keep
+    recorded by `shrinkray retained restore`. A database that exists but
+    cannot be read is logged and reported as KEPT_ORIGINAL_UNREADABLE_REASON:
+    the file is left alone (invariant 5) rather than encoded on a failed
+    lookup. A database that is absent is no record.
+
     Args:
         input_file (Path): The movie file being decided.
-        db_file (Path | None): The database file, or None for a stateless run.
+        db_file (Path | None): The database file; None for a stateless run.
 
     Returns:
         str | None: KEPT_ORIGINAL_REASON when the operator kept these bytes,
-            otherwise None. A database that cannot be read is logged and
-            treated as no record (the file goes through the ordinary gates).
+            KEPT_ORIGINAL_UNREADABLE_REASON when the record could not be read,
+            otherwise None.
     """
-    if db_file is None or not db_file.is_file():
-        return None
     from shrinkray import db as _db
 
-    connection = None
+    if db_file is not None:
+        if not db_file.is_file():
+            return None
+        connection = None
+        try:
+            connection = _db.connect(db_file)
+            if _db.kept_original_active(connection, input_file) is not None:
+                return KEPT_ORIGINAL_REASON
+        except (OSError, sqlite3.Error) as e:
+            log_error(
+                f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+                f"failed: {e} => leaving the file alone until the database can be checked."
+            )
+            return KEPT_ORIGINAL_UNREADABLE_REASON
+        finally:
+            if connection is not None:
+                connection.close()
+        return None
+    lookup = _instance_kept_db()
+    if lookup is None:
+        return None
     try:
-        connection = _db.connect(db_file)
-        if _db.kept_original_active(connection, input_file) is not None:
+        if _db.kept_original_active_in(lookup, input_file):
             return KEPT_ORIGINAL_REASON
     except (OSError, sqlite3.Error) as e:
-        log_error(f"Looking up whether '{input_file.name}' is a kept original failed: {e}")
-    finally:
-        if connection is not None:
-            connection.close()
+        log_error(
+            f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+            f"in '{_db.escaped_text(str(lookup))}' failed: {e}"
+            " => leaving the file alone until the database can be checked."
+        )
+        return KEPT_ORIGINAL_UNREADABLE_REASON
     return None
 
 
@@ -585,7 +654,8 @@ def decide_quality(
         candidate_codecs (tuple[str, ...]): Source codecs accepted beyond the
             product whitelist SOURCE_CODECS (issue #271).
         db_file (Path | None): The database file, used to look up whether the
-            operator kept these bytes (issue #776); None for a stateless run.
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only); None for a stateless run.
 
     Returns:
         Decision: eligible=False with the gate's reason, or eligible=True
@@ -605,14 +675,13 @@ def decide_quality(
 
     kept = kept_original_skip(input_file, db_file)
     if kept is not None:
-        log(f"Plan for '{input_file.name}': skip ({kept})")
+        from shrinkray import db as _db
+
+        log(f"Plan for '{_db.escaped_text(input_file.name)}': skip ({kept})")
         return Decision(
             input=input_file,
             eligible=False,
-            error=(
-                "the operator kept the original of this file; "
-                "ShrinkRay leaves it alone until its bytes change"
-            ),
+            error=kept_original_error(kept),
             skipped_reason=kept,
             identity=identity,
             crf_range=crf_range,
@@ -1282,8 +1351,10 @@ def plan_quality(
             setting, issue #22); plan never encodes, so this is recorded
             on the result for provenance only.
         cancel (threading.Event | None): Cooperative cancellation.
-        db_file (Path | None): The database file, used to locate the logs
-            directory for failure evidence (None => cwd metadata.db).
+        db_file (Path | None): The database file, used to check whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only) and to locate the logs directory for
+            failure evidence (None => cwd metadata.db).
         encoder_threads (int | None): Thread limit for the probe encodes
             (None = no limit; must match a later encode's cap).
         progress (callable | None): Callback progress(dict) for live step

@@ -24,7 +24,8 @@ file is the module map plus the rules that bind the whole package. `engine/`,
 beside `$SHRINKRAY_CONFIG` when set (the instance database — they work in the
 container without flags, #789), else `metadata.db` in the cwd; `serve` defaults
 to `metadata.db` in the cwd, `encode` and `plan` are stateless without `--db` (no
-database is created or read), and `setup` works in the state folder
+database is created or recorded in; an existing instance database is still checked
+read-only for an operator-kept original), and `setup` works in the state folder
 (`state_dir_for_cli`). The Typer callback seeds `$SHRINKRAY_CONFIG` from
 `$SHRINKRAY_CONFIG_SEED` before every command (#247). `py.typed` (PEP 561, forced into the wheel) and the two VMAF model
 JSONs (`models/vmaf_v0.6.1.json`, `models/vmaf_4k_v0.6.1.json`) ship as package

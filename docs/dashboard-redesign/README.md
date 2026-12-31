@@ -363,7 +363,7 @@ While the list of originals is not loaded, or one of these films’ originals co
 |---|---|---|---|
 | Heading and bar | 555 films done, 2,444 still waiting; at the end "412 of 412 films done" | `library` plus `status.copying`: done is every film that is not under Waiting (see Films); every film whose file is still being copied counts as waiting, whether or not it has a library row, so a film copied again leaves its earlier result until the copy is done | computed |
 | Split | 214 films were made smaller and 341 were left alone. | `library[].encode.outcome` | sent |
-| Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted. | as above | sent |
+| Split at the end | 159 were made smaller. 253 were left alone, because they would not have gained enough or can’t be converted, or because the operator kept the original. | as above | sent |
 
 #### First day
 
@@ -535,7 +535,7 @@ The box: "Delete all originals", "Would free 4.6 TB. Deleting from the dashboard
 - It counts in the heading, because it does take up the space, but not in "Would free", nor in the number and size on the button. With such an original the button reads "Delete 181 originals (4.5 TB)" instead of "all", and the box adds "Not counted: 1 original that may be the only copy." and, before the command, "The list also contains originals that may be the only copy."
 - It is left out of the Overview's advice under "Too little space" and out of the space story.
 
-A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals"; where no other original is counted, the `h1` is "Originals". Unless its `new_version` is `there`, it stands in the group of those that may be the only copy. A row whose `present` is false is not listed. Below that group the other rows stand under "The others". The 30 rows of a list count both together.
+A row whose `present` is empty counts nowhere. Its line is "ShrinkRay could not check this original.", with no "New version" and no "Delete", and with such a row the page never says "No originals"; where no other original is counted, the `h1` is "Originals". Unless its `new_version` is `there`, it stands in the group of those that may be the only copy. A row whose `present` is false is not listed, so after a restore through `shrinkray retained restore` the page shows no original for that film, and the smaller version the restore keeps as `.shrinkray-previous` is not listed anywhere on the dashboard; `shrinkray retained list` marks the row `restored` and names that file, which the operator deletes in their file manager. Below that group the other rows stand under "The others". The 30 rows of a list count both together.
 
 While the list is loading the page says "Loading the list." under the `h1` "Originals". Without contact with the server it shows no list and says "The originals show once there is contact with the server."
 

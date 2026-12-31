@@ -473,15 +473,25 @@ copy may be the file's only content, so `recover` and `doctor` name it and leave
 rename to you. Deleting an original is your own action, once you are satisfied with the
 result.
 
-`restore <path>` is the undo: it names the path of the film or its `.shrinkray-original` path,
-takes the folder's encode lock, puts the original back at the film's path and renames the
-smaller version aside as `<name>.shrinkray-previous` instead of deleting it (delete that
-file yourself when you are satisfied). It records the restored bytes (path, size and
-modification time) as an operator-kept original in the database, which the command needs
-in order to record it; the running watcher re-scans the file within one poll and leaves it
-alone until its bytes change. A restore a crash stopped between its two renames is
-completed by `recover` or by running `restore` again. `doctor` names a kept original as
-`operator kept original`.
+`restore <path>` is the undo in a database-backed setup: it names the path of the film or its
+`.shrinkray-original` path, takes the folder’s encode lock, puts the original back at the
+film’s path and renames the smaller version aside as `<name>.shrinkray-previous` instead of
+deleting it (delete that file yourself when you are satisfied). It records the restored bytes
+(path, size and modification time) as an operator-kept original in the database, which the
+command needs in order to record it; the running watcher re-scans the file within one poll and
+leaves it alone until its bytes change. `plan` and `encode` without `--db` create and record
+nothing, but an existing instance database (beside `$SHRINKRAY_CONFIG`, else
+`./metadata.db`) is still checked read-only for a kept original, so the one-shot commands
+leave it alone too. A stateless run (`encode`/`plan` without `--db`) records nothing, and
+`restore` refuses without a database: without one, put the original back by hand - move the
+smaller version in the film’s place aside and rename the film’s `.shrinkray-original` back to
+its name; nothing records a kept original then, so the next run decides the file normally. A
+restore a crash stopped between its two renames is completed by `recover` or by running
+`restore` again. `doctor` names a kept original as `operator kept original` without making it
+a finding, and `retained list` marks a restored row `restored` and names the
+`.shrinkray-previous` file; the dashboard’s Originals page lists only originals still at
+their `.shrinkray-original` path (the older Retained page marks a restored row `already
+removed`), so delete the aside file in your file manager.
 
 ### `doctor` — check the toolchain and the library
 
@@ -503,8 +513,10 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   stopped between its two renames; the finding names the recover command
   (`shrinkray retained recover --dir <folder>`) that restores the original.
 - **source missing, original retained**, without a staging copy: the swap completed and
-  the new file is gone since; the finding names where the original is, and restoring it
-  is your decision (no command).
+  the new file is gone since (or a restore stopped between its two renames, with the
+  smaller version at `<name>.shrinkray-previous`: that case names the recover/restore
+  command and says the kept record stands); the finding names where the original is, and
+  restoring it is your decision (no command otherwise).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
@@ -517,9 +529,9 @@ the file's size with the catalog. It reports when they differ because you put th
 back by hand, or replaced or edited the encode. The next scan that can read the file corrects
 the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
 of its next passes (at its next start at the latest), which decides the file again if it is
-still eligible; an original restored with `shrinkray retained restore` reads `operator kept
-original` in `doctor` and is left alone until its bytes change. After that, further changes
-to a replaced or edited file are ordinary ones and are not reported.
+still eligible. An original restored with `shrinkray retained restore` reads `operator kept
+original` in `doctor` without a finding, and is left alone until its bytes change. After that,
+further changes to a replaced or edited file are ordinary ones and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless

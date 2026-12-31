@@ -172,21 +172,40 @@ def restore_aside_path_for(source: Path) -> Path:
 def resolve_restore_paths(path: Path) -> tuple[Path, Path]:
     """Accepts either the library file or its retained name for a restore.
 
+    A library file held as a symbolic link is restored where the link leads:
+    the scan and swap put the original beside the target (issue #896), so the
+    source is the target path and its retained original is the target's
+    sibling.
+
     Args:
         path (Path): The film's path or its `.shrinkray-original` sibling.
 
     Returns:
-        tuple[Path, Path]: The source path and its retained original path.
+        tuple[Path, Path]: The resolved source path and its retained original
+            path.
 
     Raises:
-        RestoreError: The path is only a suffix, naming no file.
+        RestoreError: The path is only a suffix, naming no file, or the film's
+            symbolic link cannot be resolved.
     """
     if path.name.endswith(RETAINED_SUFFIX):
         name = path.name[: -len(RETAINED_SUFFIX)]
         if not name:
             raise RestoreError(f"'{path}' names no film to restore")
-        return path.with_name(name), path
-    return path, retained_path_for(path)
+        film = path.with_name(name)
+        try:
+            source = swap_source_for(film)
+        except (OSError, RuntimeError) as error:
+            raise RestoreError(f"cannot resolve '{film}': {error}") from error
+        if source == film:
+            # the named retained sibling itself (the film is not a link)
+            return film, path
+        return source, retained_path_for(source)
+    try:
+        source = swap_source_for(path)
+    except (OSError, RuntimeError) as error:
+        raise RestoreError(f"cannot resolve '{path}': {error}") from error
+    return source, retained_path_for(source)
 
 
 def swap_source_for(path: Path) -> Path:
@@ -485,6 +504,61 @@ def restore_interrupted(source: Path) -> bool:
     )
 
 
+def _regular_or_missing(path: Path, *, what: str) -> os.stat_result | None:
+    """Returns a regular file's lstat, None when absent, refusing other kinds.
+
+    Args:
+        path (Path): The path to inspect.
+        what (str): The role in the restore, for the error message.
+
+    Returns:
+        os.stat_result | None: The lstat, or None when the path is missing.
+
+    Raises:
+        RestoreError: The path is a folder, a symbolic link or another
+            non-regular kind, or cannot be inspected.
+    """
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        raise RestoreError(f"could not inspect {what} '{path}': {error}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise RestoreError(f"{what} '{path}' is not a regular file; refusing to restore it")
+    return info
+
+
+def check_restore(source: Path) -> os.stat_result:
+    """Checks that a restore may run and returns the retained original's stat.
+
+    Nothing is renamed or recorded. Refuses a missing or non-regular retained
+    original, a source path holding something other than a regular file, and
+    an occupied aside name while a source is present, so a refused restore
+    never touches the disk or the kept record (issue #776 review).
+
+    Args:
+        source (Path): The resolved library file.
+
+    Returns:
+        os.stat_result: The retained original's lstat (size and mtime).
+
+    Raises:
+        RestoreError: The restore cannot run; the source is untouched.
+    """
+    retained = retained_path_for(source)
+    original = _regular_or_missing(retained, what="the retained original")
+    if original is None:
+        raise RestoreError(f"no retained original at '{retained}'")
+    if _regular_or_missing(source, what="the file at the source path") is not None:
+        aside = restore_aside_path_for(source)
+        if _is_present(aside):
+            raise RestoreError(
+                f"'{aside.name}' already exists; move or delete it before restoring '{source.name}'"
+            )
+    return original
+
+
 def restore_original(source: Path) -> Path | None:
     """Puts the retained original back, keeping the displaced file beside it.
 
@@ -495,19 +569,19 @@ def restore_original(source: Path) -> Path | None:
     puts the displaced file back and raises.
 
     Args:
-        source (Path): The library file.
+        source (Path): The resolved library file.
 
     Returns:
         Path | None: Where the displaced file was kept, or None when the source
             path was already empty.
 
     Raises:
-        RestoreError: No retained original exists, the aside name is occupied,
+        RestoreError: No regular retained original exists, the source or
+            retained path is not a regular file, the aside name is occupied,
             or a rename failed. The source is left as it was found.
     """
+    check_restore(source)
     retained = retained_path_for(source)
-    if not _is_present(retained):
-        raise RestoreError(f"no retained original at '{retained}'")
     aside = restore_aside_path_for(source)
     aside_exists = _is_present(aside)
     if not _is_present(source):
@@ -516,10 +590,6 @@ def restore_original(source: Path) -> Path | None:
         except OSError as error:
             raise RestoreError(f"could not put the original back: {error}") from error
         return aside if aside_exists else None
-    if aside_exists:
-        raise RestoreError(
-            f"'{aside.name}' already exists; move or delete it before restoring '{source.name}'"
-        )
     try:
         os.rename(source, aside)
     except OSError as error:
@@ -530,9 +600,13 @@ def restore_original(source: Path) -> Path | None:
         try:
             os.rename(aside, source)
         except OSError as restore_error:
+            # lazy: db imports this module for its swap helpers
+            from shrinkray.db import escaped_text
+
             log_error(
-                f"restore left '{source.name}' missing: putting it back failed "
-                f"({restore_error}); it is at '{aside}' and the original at '{retained}'"
+                f"restore left '{escaped_text(source.name)}' missing: putting it back failed "
+                f"({escaped_text(str(restore_error))}); it is at '{escaped_text(str(aside))}' "
+                f"and the original at '{escaped_text(str(retained))}'"
             )
             raise RestoreError(
                 f"could not put the original back ({error}); the file that was in its "

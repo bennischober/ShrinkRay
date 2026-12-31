@@ -27,7 +27,7 @@ from shrinkray.config import (
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
 )
-from shrinkray.db import OUTPUT_NOT_SMALLER
+from shrinkray.db import OUTPUT_NOT_SMALLER, escaped_text
 from shrinkray.engine.crop import (
     CROP_DETECT_LIMIT as CROP_DETECT_LIMIT,
 )
@@ -87,6 +87,7 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     encode_fingerprint,
+    kept_original_error,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
@@ -1311,8 +1312,10 @@ def encode_with_quality(
             of the running encode's percentage.
         cancel (threading.Event | None): Cooperative cancellation (checked
             between probe steps; the final encode aborts by termination).
-        db_file (Path | None): The database file, used to locate the logs
-            directory for failure evidence (None => cwd metadata.db).
+        db_file (Path | None): The database file, used to check whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only) and to locate the logs directory for
+            failure evidence (None => cwd metadata.db).
         encoder_threads (int | None): Thread limit for the probe encodes
             AND the final encode (None = no limit).
         min_source_height (int): Skip sources whose height AND width are both
@@ -1354,16 +1357,13 @@ def encode_with_quality(
     identity = capture_run_identity(input_file)
     kept = kept_original_skip(input_file, db_file)
     if kept is not None:
-        log(f"Encode for '{input_file.name}': skip ({kept})")
+        log(f"Encode for '{escaped_text(input_file.name)}': skip ({kept})")
         return QualityResult(
             input=input_file,
             output=output_file,
             success=False,
             target_vmaf=target_vmaf,
-            error=(
-                "the operator kept the original of this file; "
-                "ShrinkRay leaves it alone until its bytes change"
-            ),
+            error=kept_original_error(kept),
             skipped_reason=kept,
             input_size=identity.size,
             input_mtime=identity.mtime,

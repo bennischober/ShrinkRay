@@ -8,6 +8,7 @@ options and the console presentation.
 import contextlib
 import os
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -66,6 +67,7 @@ from shrinkray.replace import (
     preview_recovery,
     recover_claimed_folder,
     recover_directory,
+    restore_aside_path_for,
     retained_path_for,
     staging_only,
     staging_only_reason,
@@ -137,7 +139,8 @@ def _resolve_cli_db(db_file: Path | None) -> Path:
     $SHRINKRAY_CONFIG is used, so doctor and retained work in the container
     without flags (issue #789) - the same resolution setup already applies
     (state_dir_for_cli). With the variable unset the working directory's
-    metadata.db stays the default, as before.
+    metadata.db stays the default, as before. The kept-original lookup in
+    plan/encode resolves an existing database the same way, read-only.
 
     Args:
         db_file (Path | None): The command's --db, when given.
@@ -433,7 +436,9 @@ def encode(
         "--db",
         help=(
             "Path of the sqlite database file (scan cache/history). Omit it and "
-            "the run stays stateless: no database is created or read."
+            "the run records nothing (no database is created); an existing instance "
+            "database (beside $SHRINKRAY_CONFIG, else ./metadata.db) is still checked "
+            "read-only for an operator-kept original."
         ),
     ),
     config_file: Path = typer.Option(
@@ -1308,7 +1313,9 @@ def plan(
         "--db",
         help=(
             "Path of the sqlite database file (scan cache/history). Omit it and "
-            "the run stays stateless: no database is created or read."
+            "the run records nothing (no database is created); an existing instance "
+            "database (beside $SHRINKRAY_CONFIG, else ./metadata.db) is still checked "
+            "read-only for an operator-kept original."
         ),
     ),
     config_file: Path = typer.Option(
@@ -1786,31 +1793,50 @@ def retained(
         db_file = _resolve_cli_db(db_file)
         if not db_file.is_file():
             log_error(
-                f"Database '{db_file}' not found. It is created by the resident app"
-                " (shrinkray serve) or by an encode or plan run given --db; restoring"
-                " records the kept original in it."
+                f"Database '{db.escaped_text(str(db_file))}' not found. It is created by the"
+                " resident app (shrinkray serve) or by an encode or plan run given --db;"
+                " restoring records the kept original in it. A run without a database records"
+                " nothing: put the original back by hand instead - move the smaller"
+                " version in the film's place aside and rename the film's"
+                " .shrinkray-original file back to the film's name (nothing records a"
+                " kept original then)."
             )
             raise typer.Exit(1)
-        connection = db.connect(db_file)
+        try:
+            connection = db.connect(db_file)
+        except (OSError, sqlite3.Error) as error:
+            log_error(
+                f"Database '{db_file}' could not be opened: {db.escaped_text(str(error))};"
+                " nothing was restored."
+            )
+            raise typer.Exit(1) from error
         try:
             outcome = restore_retained(
                 connection,
                 target,
                 claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
             )
+        except sqlite3.Error as error:
+            log_error(
+                f"Restoring '{db.escaped_text(str(target))}' failed: the kept-original"
+                f" record could not be written to '{db.escaped_text(str(db_file))}'"
+                f" ({db.escaped_text(str(error))}); the file was left untouched."
+            )
+            raise typer.Exit(1) from error
         except (RestoreError, OSError, ValueError) as error:
-            log_error(str(error))
+            log_error(db.escaped_text(str(error)))
             raise typer.Exit(1) from error
         finally:
             connection.close()
         kept = (
-            f"the smaller version is kept as '{outcome.smaller_path}'"
+            f"the smaller version is kept as '{db.escaped_text(str(outcome.smaller_path))}'"
             if outcome.smaller_path is not None
             else "the source's place was empty"
         )
         console.print(
-            f"Restored '{outcome.source_path}': the original is back in place; {kept}. "
-            "ShrinkRay leaves it alone until its bytes change (operator kept original).",
+            f"Restored '{db.escaped_text(str(outcome.source_path))}': the original is back"
+            f" in place; {kept}. ShrinkRay leaves it alone until its bytes change (operator"
+            " kept original).",
             markup=False,
             emoji=False,
             soft_wrap=True,
@@ -1860,17 +1886,24 @@ def retained(
             return
         for state in states:
             row = state.row
-            note = {
-                "held": "",
-                "gone": " (already removed)",
-                "superseded": " (an earlier swap of the same file)",
-                "unchecked": f" (could not be checked: {state.error})",
-            }[state.status]
+            if state.status == "restored":
+                aside = restore_aside_path_for(Path(row["source_path"]))
+                note = (
+                    " (restored; the smaller version is kept as "
+                    f"'{db.escaped_text(str(aside))}' ({human_size(state.size)}))"
+                )
+            else:
+                note = {
+                    "held": "",
+                    "gone": " (already removed)",
+                    "superseded": " (an earlier swap of the same file)",
+                    "unchecked": f" (could not be checked: {db.escaped_text(str(state.error))})",
+                }[state.status]
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
             console.print(
-                f"{row['retained_path']}  "
+                f"{db.escaped_text(str(row['retained_path']))}  "
                 f"{human_size(int(row['size_before']))} -> "
                 f"{human_size(int(row['size_after']))}  "
                 f"{row['created_at']}{note}",
@@ -1881,6 +1914,7 @@ def retained(
         # the ledger keeps every swap; the total covers only what the disk
         # still holds, and what is left out of it is said (issue #790)
         held = [state.size for state in states if state.status == "held"]
+        restored = [state.size for state in states if state.status == "restored"]
         gone = sum(state.status == "gone" for state in states)
         unchecked = sum(state.status == "unchecked" for state in states)
         if gone:
@@ -1889,6 +1923,12 @@ def retained(
             console.print(
                 f"{unchecked} of {len(states)} ledger rows could not be checked "
                 "and are not in the total."
+            )
+        if restored:
+            console.print(
+                f"{len(restored)} restored original(s): the smaller version(s) kept aside "
+                f"as .shrinkray-previous take {human_size(sum(restored))} and can be "
+                "deleted in your file manager when you are satisfied."
             )
         console.print(
             f"\n[green]{len(held)} retained original(s), "
@@ -1912,7 +1952,7 @@ def _print_kept_originals(kept: list[KeptOriginal]) -> None:
     )
     for item in kept:
         console.print(
-            f"  {item.path}  operator kept original  {human_size(item.size)}",
+            f"  {db.escaped_text(item.path)}  operator kept original  {human_size(item.size)}",
             markup=False,
             emoji=False,
             soft_wrap=True,

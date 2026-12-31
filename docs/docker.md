@@ -431,7 +431,15 @@ within one poll and leaves it alone until its bytes change, and `shrinkray docto
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
 again. The command needs the database and refuses when none exists; a stateless one-shot
-run records nothing, so there is no watcher to keep the file from.
+run records nothing, so there is no watcher to keep the file from. Without a database, put
+the original back by hand: move the smaller version in the film's place aside and rename the
+film's `.shrinkray-original` back to the film's name; nothing records a kept original then.
+A one-shot `shrinkray plan` or `shrinkray encode` without `--db` still checks an existing
+instance database read-only for a kept original, so it leaves the kept film alone too.
+`shrinkray retained list` marks a restored row `restored` and names the smaller version
+kept as `<name>.shrinkray-previous`; the dashboard's Originals page lists only originals
+still at their `.shrinkray-original` path (the older Retained page marks a restored row
+`already removed`), so delete the aside file in your file manager.
 
 ## Files that disappear from the library
 

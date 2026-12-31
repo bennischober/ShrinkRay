@@ -441,6 +441,14 @@ describe('the Overview', () => {
     expect(main()).toMatch(/were made smaller\. \d+ (was|were) left alone, because/)
   })
 
+  it('names an operator-kept film in the left-alone explanation', async () => {
+    await open('overview-done', (snapshot) => {
+      const film = snapshot.library!.find((m) => m.encode?.outcome === 'applied')!
+      film.encode = { ...film.encode!, outcome: 'skipped', outcome_reason: 'operator kept original' }
+    })
+    expect(main()).toContain('the operator kept the original')
+  })
+
   it('does not turn a missing film into an all-clear', async () => {
     await open('overview-idle-errors')
     expect(heading()).toBe('Idle, 1 error')
