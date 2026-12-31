@@ -2671,10 +2671,11 @@ def _encode_measured(
                     subtitle_languages=config.handbrake_subtitle_languages,
                 )
                 # the ledger write and the swap stay INSIDE the slot
-                # (issue #230): stage() copies into the deterministic
-                # '<source>.shrinkray-staging' and swap() renames it over
-                # the source - unguarded, a concurrent writer keyed on the
-                # same root could interleave both writers on one path
+                # (issue #230): stage() puts the output at the deterministic
+                # '<source>.shrinkray-staging' (a rename on the same
+                # filesystem, a copy across) and swap() renames it over the
+                # source - unguarded, a concurrent writer keyed on the same
+                # root could interleave both writers on one path
                 outcome = record_quality_results(
                     connection,
                     movie,
@@ -2683,7 +2684,7 @@ def _encode_measured(
                     # in place the artifact's real location is the source's own
                     # path once the swap succeeds (issue #232); the row records it
                     # up front and a DECLINED swap clears it, because the encode is
-                    # then discarded with its staging directory
+                    # then discarded
                     final_output=movie if in_place else None,
                     unmoved=partial_output is not None,
                 )
@@ -2732,6 +2733,7 @@ def _encode_measured(
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
                         on_placed=at_work.place,
+                        in_place=True,
                     )
                     declined = not swap.replaced
                     if declined:
