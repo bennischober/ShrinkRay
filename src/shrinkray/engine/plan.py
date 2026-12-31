@@ -484,7 +484,7 @@ class Decision:
     """The eligibility gates' verdict for one file (issue #602).
 
     A decision is the first stage of the per-file pipeline and a job kind of
-    its own: nothing here measures or encodes, so the Jobs page can show whether
+    its own: nothing here measures or encodes, so the dashboard can show whether
     a file is a candidate before the expensive work starts.
 
     Attributes:

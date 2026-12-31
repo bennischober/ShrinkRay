@@ -1,452 +1,902 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
-import { readFileSync } from 'node:fs'
 
-/** Cases that fail today and belong to a page issue (#632-#635). The list is
- * in the repository, not in CI settings, so it is reviewable and can only
- * shrink: a case that starts passing fails the run and must be removed. Each
- * entry names the failure it allowlists (`expected`) and how to reproduce it
- * (`repro`) — a case that fails for a DIFFERENT reason is not allowlisted. */
-const KNOWN = JSON.parse(
-  readFileSync(new URL('./known-failures.json', import.meta.url), 'utf8'),
-) as Record<string, { expected: string; repro: string }>
+/** The dashboard at `#/` (issues #901-#906): every page at the four widths in
+ * both themes, the promises of its frame about place, Back, unknown links,
+ * titles, the phone bar and the keyboard, and the saved addresses of the
+ * dashboard it replaced. */
 
-/** Every page, against every scenario, at every configured width, in both
- * themes (issue #628). A page that scrolls sideways on a phone, that draws
- * text over other text, or that logs an error is a failure here — those are
- * the defects happy-dom cannot see. */
+const FILM = '/media/Filme/Titel 0 (2000).mkv'
+const filmHash = (path: string) => `#/film/${encodeURIComponent(path)}`
 
 const PAGES = [
-  { hash: '', name: 'overview' },
-  { hash: '#/library', name: 'library' },
-  { hash: '#/jobs', name: 'jobs' },
-  { hash: '#/retained', name: 'retained' },
-  { hash: '#/config', name: 'config' },
+  // the state of the `busy` scenario, which most checks open
+  { hash: '#/', heading: /^Converting, \d+ errors$/ },
+  { hash: '#/films', heading: 'Films' },
+  // says what the originals take up (issue #904)
+  { hash: '#/originals', heading: /^(No originals|[\d,]+ originals? takes? up \d[\d,.]*\s[GT]B)$/ },
+  { hash: '#/settings', heading: 'Settings' },
+  { hash: '#/nowhere', heading: 'Page not found' },
+  { hash: filmHash('/media/not there.mkv'), heading: 'Film not found' },
 ]
 
-/** The title page opens a library title's detail; it is part of the matrix
- * only where the scenario has a library to open a title from (the deep link
- * resolves the movie from the snapshot's library by exact path), and its hash
- * carries THAT scenario's own title. */
 const SCENARIOS = [
-  { name: 'empty', title: null, ready: 'page' as const },
-  {
-    name: 'busy',
-    title: '/media/Filme/Titel 0 (2000).mkv',
-    ready: 'page' as const,
-  },
+  { name: 'busy', film: FILM },
+  { name: 'empty', film: null, overview: 'No films listed' },
   {
     name: 'nasty-names',
-    title:
-      '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
-    ready: 'page' as const,
+    overview: /^Idle, /,
+    film: '/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv',
   },
   {
-    name: 'failures',
-    title: '/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv',
-    ready: 'page' as const,
+    name: 'unreachable',
+    overview: /^Idle, /,
+    film: '/media/Filme/Grainy Film (2015) 1080p WEB-DL.mkv',
   },
-  // the API answers 503: the shell never gets a snapshot and stays in its
-  // loading state — that state IS the scenario's expected rendering
-  { name: 'offline', title: null, ready: 'loading' as const },
-  // the API answers 401: the shell shows the token prompt instead of a page
-  { name: 'locked', title: null, ready: 'locked' as const },
+  { name: 'locked', film: null },
 ]
 
-const THEMES = ['dark', 'light']
+const phone = (page: Page) => (page.viewportSize()?.width ?? 0) < 760
 
-/** The document must not scroll sideways: a page wider than the phone is the
- * defect #628 exists to catch. One pixel of slack absorbs subpixel rounding. */
-async function expectNoHorizontalOverflow(page: Page): Promise<void> {
-  const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-  )
-  // a thrown message, not expect(): the known-failures allowlist matches the
-  // failure string, so the width the defect measures must be part of it
-  if (overflow > 1) throw new Error(`the page scrolls sideways: ${overflow} px over`)
+/** Collects console errors; the 401 of the locked scenario is the scenario. */
+function watchErrors(page: Page, expected?: string): string[] {
+  const errors: string[] = []
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return
+    if (expected && message.text().includes(`status of ${expected}`)) return
+    errors.push(message.text())
+  })
+  page.on('pageerror', (error) => errors.push(String(error)))
+  return errors
 }
 
-/** No element may draw outside the viewport's right edge. */
-async function expectNothingEscapes(page: Page): Promise<void> {
-  const escaped = await page.evaluate(() => {
+async function expectSoundLayout(page: Page): Promise<void> {
+  const problems = await page.evaluate(() => {
     const out: string[] = []
-    // `main > *` and `main > * > *`, never `main *`: the busy scenario has
-    // thousands of rows, and reading a rect for each of them took longer than
-    // the test's own 30 s timeout
-    for (const el of Array.from(document.querySelectorAll<HTMLElement>('main > *, main > * > *'))) {
+    const width = document.documentElement.clientWidth
+    if (document.documentElement.scrollWidth > width + 1) out.push('scrolls sideways')
+    for (const el of document.querySelectorAll('main *, nav a, header *')) {
       const rect = el.getBoundingClientRect()
-      if (rect.width === 0 || rect.height === 0) continue
-      // clientWidth, not innerWidth: under mobile emulation innerWidth follows
-      // an expanding layout viewport (see the viewport gate)
-      if (rect.right > document.documentElement.clientWidth + 1) {
-        out.push(`${el.tagName.toLowerCase()}.${el.className} right=${Math.round(rect.right)}`)
-      }
+      // the text for screen readers is clipped to a pixel on purpose
+      if (rect.width <= 1 || rect.height === 0) continue
+      if (rect.right > width + 1) out.push(`${el.tagName} ${el.className} ends at ${rect.right}`)
+    }
+    // the children of a row, of the navigation and of the header never overlap
+    for (const row of document.querySelectorAll('nav, nav a, header, main a, main li, .command')) {
+      const rects = [...row.children]
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 1 && r.height > 0)
+      rects.forEach((a, i) => {
+        for (const b of rects.slice(i + 1)) {
+          if (
+            Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+          )
+            out.push(`overlap in ${row.tagName} ${row.className}`)
+        }
+      })
+    }
+    for (const el of document.querySelectorAll('[aria-labelledby]')) {
+      for (const id of el.getAttribute('aria-labelledby')!.split(/\s+/))
+        if (!document.getElementById(id)) out.push(`aria-labelledby names a missing #${id}`)
     }
     return out.slice(0, 5)
   })
-  expect(escaped, `elements draw outside the viewport: ${escaped.join(', ')}`).toHaveLength(0)
+  expect(problems).toEqual([])
 }
 
-/** No two boxes in a table row or a card row may overlap (issue #628): the
- * defect this check exists for is text drawn over neighbouring text — the
- * Jobs page's row #4, whose filename wrapped out of its narrow KIND column
- * into the start-time column (#632's fourth bullet). That cause is fixed in
- * the page's own file cell (#632), and no current fixture reproduces an
- * overlap on Jobs (measured 2026-11-23: every jobs case passes, including
- * nasty-names rows carrying a 200-character name and Windows-style paths) —
- * the check stays as the class's regression gate. One pixel of slack absorbs
- * subpixel rounding; merely touching edges are not an overlap. The finding
- * list is the shared seam: the matrix gate asserts it empty, and the
- * synthetic probe test (below) asserts it names the mock's labeled pair. */
-async function findOverlappingBoxes(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const out: string[] = []
-    const overlaps = (a: DOMRect, b: DOMRect) =>
-      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
-      Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
-    // a row's own children: table cells (`tr`), the library's role-based
-    // rows (`.lib-row`, issue #698), and the card-like rows (the jobs page's
-    // `.row`, the overview's `.fail-row`, `.plan-row`, `.bar-row` and `.stat`)
-    const rows = document.querySelectorAll<HTMLElement>(
-      'main tr, main .lib-row, main .entry .row, main .fail-row, main .plan-row, main .bar-row, main .stat',
-    )
-    for (const row of rows) {
-      const rects = Array.from(row.children)
-        .map((el) => el.getBoundingClientRect())
-        .filter((r) => r.width > 0 && r.height > 0)
-      for (let i = 0; i < rects.length; i += 1) {
-        for (let j = i + 1; j < rects.length; j += 1) {
-          if (overlaps(rects[i], rects[j])) {
-            out.push(`${row.className || row.tagName.toLowerCase()}: child ${i} over child ${j}`)
-            if (out.length >= 5) return out
-          }
-        }
-      }
-    }
-    return out
-  })
-}
-
-/** The matrix's gate on the finding above: zero overlapping pairs. */
-async function expectNoOverlappingText(page: Page): Promise<void> {
-  const overlapping = await findOverlappingBoxes(page)
-  expect(overlapping, `overlapping text boxes: ${overlapping.join(', ')}`).toHaveLength(0)
+async function expectAccessible(page: Page): Promise<void> {
+  const axe = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+    .analyze()
+  const serious = axe.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')
+  expect(serious.map((v) => `${v.id}: ${v.nodes[0]?.target}`)).toEqual([])
 }
 
 for (const scenario of SCENARIOS) {
-  const pages = scenario.title
-    ? [...PAGES, { hash: `#/title/${encodeURIComponent(scenario.title)}`, name: 'title' }]
-    : PAGES
-  for (const { hash, name } of pages) {
-    for (const theme of THEMES) {
-      test(`${name} · ${scenario.name} · ${theme}`, async ({ page }, testInfo) => {
-        // the busy and huge scenarios render thousands of rows, which is more
-        // than the 30 s default per test
-        test.setTimeout(120_000)
-        const key = `${name} · ${scenario.name} · ${testInfo.project.name} · ${theme}`
-        const known = KNOWN[key]
-        const errors: string[] = []
-        page.on('console', (message) => {
-          if (message.type() !== 'error') return
-          // offline and locked ARE the scenario: the browser logs the failed
-          // resource load (503/401) that the app then reports in its UI. That
-          // expected log is not a defect; any other console error is.
-          const expectedStatus = scenario.name === 'offline' ? '503' : scenario.name === 'locked' ? '401' : null
-          if (expectedStatus !== null && message.text().includes(`status of ${expectedStatus}`)) return
-          // the request URL rides along, so a leaked status code names the
-          // route it hit
-          errors.push(`${message.text()} (${message.location()?.url ?? 'no url'})`)
-        })
-        page.on('pageerror', (error) => errors.push(String(error)))
-
-        // the theme rides in localStorage before the app boots: App.svelte
-        // reads `ms.theme` once on startup, so a later toggle would not be
-        // the page's own first render
-        await page.addInitScript((t) => localStorage.setItem('ms.theme', t), theme)
-
-        // `load`, never `networkidle`: the event stream stays open like the
-        // real one, so `networkidle` never settles and the whole run times out
-        console.log(`[${key}] goto`)
-        await page.goto(`/?fixture=${scenario.name}${hash}`, { waitUntil: 'load' })
-        // the viewport must be the project's width before anything is measured:
-        // the page renders its desktop sidebar whenever the emulated width has not
-        // applied yet, which is why the same phone case passed and failed
-        // a scrollbar makes the viewport a few pixels narrower than the
-        // emulated width, so an exact match never settles and the gate hung
-        console.log(`[${key}] viewport`)
-        // `clientWidth`, never `innerWidth`: under mobile emulation a page
-        // that overflows horizontally EXPANDS the layout viewport
-        // (innerWidth follows the content — measured 474 on a 390 px phone),
-        // so an innerWidth gate never settles exactly when the defect this
-        // check exists for is present. clientWidth stays pinned to the
-        // emulated width; a scrollbar makes it a few pixels narrower, so the
-        // match keeps its slack.
-        const projectWidth = testInfo.project.use.viewport?.width ?? 0
-        await page.waitForFunction(
-          (width) => width > 0 && Math.abs(document.documentElement.clientWidth - width) <= 20,
-          projectWidth,
-        )
-
-        // measure after the fonts settle: a swap changes text widths, which is
-        // what made two runs of the same commit disagree about the same page
-        console.log(`[${key}] fonts`)
+  for (const theme of ['light', 'dark'] as const) {
+    test(`dashboard · ${scenario.name} · ${theme}`, async ({ page }, testInfo) => {
+      test.setTimeout(120_000)
+      await page.emulateMedia({ colorScheme: theme })
+      const errors = watchErrors(page, scenario.name === 'locked' ? '401' : undefined)
+      const pages = scenario.film
+        ? [...PAGES, { hash: filmHash(scenario.film), heading: null }]
+        : PAGES
+      await page.goto(`/?fixture=${scenario.name}#/`)
+      for (const { hash, heading } of pages) {
+        await page.evaluate((h) => (location.hash = h), hash)
+        await expect(page.locator('h1')).toHaveCount(1)
+        const h1 =
+          scenario.name === 'locked'
+            ? 'Enter your access key'
+            : hash === '#/' && scenario.overview
+              ? scenario.overview
+              : heading
+        if (h1) await expect(page.locator('h1')).toHaveText(h1)
         await page.evaluate(() => document.fonts.ready)
-
-        // the picture is taken before the assertions: a failing case must leave
-        // an artifact too, and this one is the evidence for its page issue
-        await page.screenshot({
-          path: `test-results/screenshots/${name}-${scenario.name}-${theme}-${testInfo.project.name}.png`,
-          // never `fullPage` for `busy` or `huge`: the busy library page is
-          // 68 000 px tall, and the screenshot alone outlasted the test budget
-          fullPage: scenario.name === 'empty' || scenario.name === 'nasty-names' || scenario.name === 'failures',
-        })
-
-        // The check runs whether or not the case is allowlisted: a case that
-        // starts passing while it is still in the list is a stale entry and
-        // fails the run, so the list can only shrink.
-        console.log(`[${key}] assertions`)
-        let failure: string | null = null
-        try {
-          // the shell's readiness depends on the scenario: a page needs its
-          // snapshot (its own heading), offline never gets one (loading), and
-          // locked renders the token prompt instead of a page. `:visible`
-          // matters: every page stays mounted, so the DOM's FIRST h1 is the
-          // hidden overview's — the current page's heading is the visible one.
-          // A readiness failure (e.g. a heading collapsed to zero width at
-          // 320 px) is a defect like any other and lands in `failure`, so it
-          // can be allowlisted like the rest.
-          if (scenario.ready === 'page') {
-            if (name === 'title') {
-              // the detail page has no PageHeader h1; its hero names the movie
-              await expect(page.locator('main .hero h2')).toBeVisible()
-            } else {
-              // the brand h1 lives in the rail and is hidden at phone widths by
-              // design; the page's own h1 is what must be visible everywhere
-              await expect(page.locator('main h1:visible').first()).toBeVisible()
-            }
-          } else if (scenario.ready === 'loading') {
-            await expect(page.locator('main .loading')).toContainText('Loading')
-          } else {
-            await expect(page.locator('main form h2')).toContainText('token')
-          }
-          await expectNoHorizontalOverflow(page)
-          await expectNothingEscapes(page)
-          await expectNoOverlappingText(page)
-          expect(errors, `console errors: ${errors.join(' | ')}`).toHaveLength(0)
-          // axe walks every node and does not return on the busy fixture: every
-          // page stays mounted, so one view holds the others (~31 000 nodes), and
-          // the library's own 2 000 rows do not finish within the test budget.
-          // The checks above already measured the full document. The scan keeps
-          // the shell and the first rows of each repeated list, which is the
-          // template a later row is another copy of.
-          await page.evaluate(() => {
-            document.querySelectorAll('.pages.hidden').forEach((el) => el.remove())
-            document.querySelectorAll('tbody tr:nth-child(n+3), .lib-body .lib-row:nth-child(n+3)').forEach((el) => el.remove())
-            document.querySelectorAll('.log > :nth-child(n+5)').forEach((el) => el.remove())
-          })
-          // the entrance animations (page-fade 200 ms) leave text mid-fade:
-          // color-contrast would measure blended colours that exist for a
-          // fifth of a second — settle every animation before the scan
-          await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)))
-          const axe = await new AxeBuilder({ page })
-            .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
-            .analyze()
-          const serious = axe.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')
-          // a thrown message, not expect(): the allowlist matches the failure
-          // string, so the violation ids the page actually has must be part of it
-          if (serious.length > 0) {
-            throw new Error(`serious axe violations: ${serious.map((v) => v.id).join(', ')}`)
-          }
-        } catch (error) {
-          // Playwright's expect errors carry ANSI styling; the list reporter
-          // strips it, `includes` does not — so the allowlist would never
-          // match a styled message. Strip it before the first line is taken.
-          const message = error instanceof Error ? error.message.replace(/\u001B\[[0-9;]*[A-Za-z]/g, '') : String(error)
-          failure = message.split('\n')[0].trim()
-        }
-
-        if (known != null) {
-          expect(
-            failure,
-            `allowlisted as "${known.expected}" but the page now passes — remove it from known-failures.json`,
-          ).not.toBeNull()
-          // a manual compare, not expect().toContain(): a mismatch must quote
-          // BOTH strings, or an invisible-character mismatch is undebuggable
-          if (!(failure ?? '').includes(known.expected)) {
-            throw new Error(
-              `the failure changed — the entry allowlists ${JSON.stringify(known.expected)} (${known.repro}) but the page failed with ${JSON.stringify(failure)}`,
-            )
-          }
-          testInfo.annotations.push({ type: 'known failure', description: known.expected })
-        } else {
-          expect(failure, `this case is not in known-failures.json: ${failure}`).toBeNull()
-        }
-
+        await expectSoundLayout(page)
+        await expectAccessible(page)
+      }
+      await page.screenshot({
+        path: `test-results/screenshots/dashboard-${scenario.name}-${theme}-${testInfo.project.name}.png`,
       })
-    }
+      expect(errors).toEqual([])
+    })
   }
 }
 
-/** The phone layer (issue #636): below 900px the rail is the bottom tab bar
- * — five icon+label tabs, every tab inside the viewport, the keyboard legend
- * gone — and the card modes are the RENDERED layout, not just CSS that exists.
- * The desktop projects pin the inverse, so the pins fail if the breakpoint
- * moves or the rules are deleted. The `failures` fixture carries jobs rows,
- * plan entries, a title with related jobs and retained originals, so every
- * pinned surface renders. */
-test('the bottom tab bar and the card modes (issue #636)', async ({ page }, testInfo) => {
-  const width = testInfo.project.use.viewport?.width ?? 0
-  const phone = width <= 900
-  await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
-  await page.goto('/?fixture=failures', { waitUntil: 'load' })
-  await page.evaluate(() => document.fonts.ready)
+/** Every state of the Overview (issue #902), each with its scenario: laid out
+ * soundly and accessible at every width in both themes. */
+const STATES = [
+  { name: 'overview', heading: 'Converting' },
+  { name: 'overview-errors', heading: /^Converting, \d+ errors$/ },
+  { name: 'overview-testing', heading: 'Testing' },
+  { name: 'overview-first-day', heading: /^Testing film 1 of \d+$/ },
+  { name: 'overview-finishing', heading: 'Finishing' },
+  { name: 'overview-pausing', heading: 'Pausing after this film' },
+  { name: 'overview-paused', heading: /^Paused since / },
+  { name: 'overview-manual', heading: 'Waiting for a conversion you started yourself' },
+  { name: 'overview-window', heading: 'Waiting until 22:00' },
+  { name: 'overview-disk-full', heading: 'Stopped: disk almost full' },
+  { name: 'overview-scanning', heading: 'Looking through your folder' },
+  { name: 'overview-preparing', heading: 'Preparing' },
+  { name: 'overview-not-working', heading: 'Stopped' },
+  { name: 'overview-waiting', heading: /^Idle, \d+ of \d+ done$/ },
+  { name: 'overview-copying', heading: 'Being copied' },
+  { name: 'overview-done', heading: /^Idle, \d+ of \d+ done$/ },
+  { name: 'overview-idle-errors', heading: 'Idle, 1 error' },
+  { name: 'overview-interrupted', heading: 'Converting' },
+  { name: 'starting', heading: 'Starting' },
+  { name: 'failures', heading: /./ },
+  { name: 'offline', heading: 'The server answers with an error' },
+  { name: 'lost', heading: 'No connection to server' },
+]
 
-  // five tabs, and the active one is marked beyond colour in the DOM
-  const tabs = page.locator('.rail-nav .rail-item')
-  await expect(tabs).toHaveCount(5)
-  await expect(tabs.locator('.rail-icon')).toHaveCount(5)
-  await expect(page.locator('.rail-item[aria-current="page"]')).toHaveCount(1)
-
-  if (phone) {
-    // every tab inside the viewport, none clipped by the right edge
-    const boxes = await tabs.evaluateAll((els) =>
-      els.map((el) => {
-        const r = el.getBoundingClientRect()
-        return { left: r.left, right: r.right, top: r.top, vh: window.innerHeight, vw: window.innerWidth }
-      }),
-    )
-    for (const b of boxes) {
-      expect(b.right, 'a tab is clipped by the viewport').toBeLessThanOrEqual(b.vw + 1)
-      expect(b.left).toBeGreaterThanOrEqual(-1)
-      // the tab bar hugs the bottom edge (thumb reach)
-      expect(b.top).toBeGreaterThan(b.vh * 0.6)
-    }
-    // a keyboard legend is meaningless on a touch device (hover: none)
-    await expect(page.locator('.rail-foot .shortcut-hint')).toBeHidden()
-    // the card modes are the rendered layout
-    await page.goto('/?fixture=failures#/jobs', { waitUntil: 'load' })
-    await page.evaluate(() => document.fonts.ready)
-    expect(await page.locator('.log-head').first().evaluate((el) => getComputedStyle(el).display)).toBe('none')
-    expect(await page.locator('.entry .row').first().evaluate((el) => getComputedStyle(el).display)).toBe('grid')
-    // the title page's job trail stacks
-    await page.goto(`/?fixture=failures#/title/${encodeURIComponent('/media/Filme/Da/Anderer Titel (2021) 2160p WEB-DL.mkv')}`, { waitUntil: 'load' })
-    await page.evaluate(() => document.fonts.ready)
-    const trail = page.locator('.job-list .job-row').first()
-    await expect(trail).toBeVisible()
-    expect(await trail.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
-    // the retained rows are cards
-    await page.goto('/?fixture=failures#/retained', { waitUntil: 'load' })
-    await page.evaluate(() => document.fonts.ready)
-    const retainedRow = page.locator('.rt-body .rt-row').first()
-    await expect(retainedRow).toBeVisible()
-    expect(await retainedRow.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
-    // the column heads stay in the accessibility tree, clipped to a 1px box
-    // (the library's pattern): hidden, not removed
-    const head = await page.locator('.rt-head').evaluate((el) => {
-      const s = getComputedStyle(el)
-      return { position: s.position, height: s.height }
+for (const state of STATES) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`Overview · ${state.name} · ${theme}`, async ({ page }, testInfo) => {
+      test.setTimeout(120_000)
+      await page.emulateMedia({ colorScheme: theme })
+      await page.goto(`/?fixture=${state.name}#/`)
+      await expect(page.locator('h1')).toHaveText(state.heading, { timeout: 20_000 })
+      if (state.name === 'overview-interrupted')
+        await expect(page.getByText('Live progress is interrupted.')).toBeVisible({ timeout: 20_000 })
+      await page.evaluate(() => document.fonts.ready)
+      await expectSoundLayout(page)
+      await expectAccessible(page)
+      await page.screenshot({
+        fullPage: true,
+        path: `test-results/screenshots/state-${state.name}-${theme}-${testInfo.project.name}.png`,
+      })
     })
-    expect(head.position).toBe('absolute')
-    expect(parseInt(head.height)).toBeLessThanOrEqual(1)
-  } else {
-    // desktop keeps the side rail and the table/grid layouts
-    await expect(page.locator('.rail-foot .shortcut-hint')).toBeVisible()
-    await page.goto('/?fixture=failures#/jobs', { waitUntil: 'load' })
+  }
+}
+
+/** A file the watcher is still copying, on its page and in the Films list
+ * (issue #945): the box and the status line say why it waits. */
+test('a film that is still being copied shows why it waits', async ({ page }) => {
+  const copying = '/media/Filme/Being Copied (2026).mkv'
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto(`/?fixture=overview-copying${filmHash(copying)}`)
+    await expect(page.locator('main h2').first()).toHaveText('Still being copied')
+    await expect(
+      page.getByText('The file is still growing. ShrinkRay waits until the copy is complete.'),
+    ).toBeVisible()
+    await expect(page.getByText('Noticed in the folder.')).toBeVisible()
     await page.evaluate(() => document.fonts.ready)
-    expect(await page.locator('.log-head').first().evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.goto('/?fixture=overview-copying#/films')
+    const row = page.locator('main li a[title="Being Copied (2026).mkv"]')
+    await expect(row).toContainText(
+      /still being copied\. Its turn comes once the copy is complete\./,
+    )
+    await expectSoundLayout(page)
+    await expectAccessible(page)
   }
 })
 
-/** The overview's last-plan card (issue #636): the `failures` fixture has no
- * plan job, so this pin runs on `busy` — and only on the phone projects, so
- * the two heavy renders stay on the widths the card mode belongs to. */
-test('the last-plan table is a card stack on a phone (issue #636)', async ({ page }, testInfo) => {
-  const width = testInfo.project.use.viewport?.width ?? 0
-  test.skip(width > 900, 'the card mode is the phone layout')
-  await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
-  await page.goto('/?fixture=busy', { waitUntil: 'load' })
+test('the typeface is loaded and the theme follows the device', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.goto('/?fixture=busy#/')
+  await expect(page.locator('h1')).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
-  const planHead = page.locator('.plan-head').first()
-  await expect(planHead).toBeAttached()
-  expect(await planHead.evaluate((el) => getComputedStyle(el).display)).toBe('none')
-  const planRow = page.locator('.plan-row:not(.plan-head)').first()
-  await expect(planRow).toBeVisible()
-  expect(await planRow.evaluate((el) => getComputedStyle(el).display)).toBe('grid')
+  expect(
+    await page.evaluate(() => document.fonts.check("700 26px 'Atkinson Hyperlegible Next'")),
+  ).toBe(true)
+  const ground = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor)
+  expect(await ground()).toBe('rgb(20, 26, 32)')
+  await page.emulateMedia({ colorScheme: 'light' })
+  expect(await ground()).toBe('rgb(255, 255, 255)')
 })
 
-/** A release name is long enough to push everything beside it out of the row:
- * the error had no width left, and on a phone its letters stood in a column a
- * whole screen high. */
-test('a failure shows its error however long the file name is (issue #799)', async ({ page }) => {
-  await page.goto('/?fixture=failures', { waitUntil: 'load' })
-  const errors = page.locator('.fail-text .err')
-  await expect(errors).toHaveCount(3)
-  for (const box of await errors.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()))) {
-    expect(box.width).toBeGreaterThan(100)
-    expect(box.height).toBeLessThan(100)
+test('each page has its title, its entry and the focus on its heading', async ({ page }) => {
+  await page.goto('/?fixture=failures#/')
+  await expect(page).toHaveTitle('Overview · ShrinkRay')
+  const nav = page.getByRole('navigation', { name: 'Main menu' })
+  for (const name of ['Films', 'Originals', 'Settings', 'Overview']) {
+    await nav.getByRole('link', { name }).click()
+    await expect(page).toHaveTitle(`${name} · ShrinkRay`)
+    await expect(page.locator('h1')).toBeFocused()
+    await expect(nav.locator('[aria-current="page"]')).toContainText(name)
+    await expect(nav.locator('[aria-current="page"]')).toHaveCount(1)
   }
+  await nav.getByRole('link', { name: 'Films' }).click()
+  const row = page.locator('main li a').first()
+  const file = await row.getAttribute('title')
+  await row.click()
+  await expect(page).toHaveTitle(`${file} · ShrinkRay`)
+  await expect(nav.locator('[aria-current="page"]')).toContainText('Films')
 })
 
-/** The overlap check's firing proof (issue #628, review round 5 B3): the real
- * Jobs row #4 overlap is NOT reproducible on any fixture — #632 fixed its
- * cause before this harness existed — so the check's sensitivity is proven
- * synthetically, in the shape of a mutation test. The mock's `overlap-probe`
- * fixture renders a clearly-labeled two-box overlap over a Jobs row (see
- * fixtureMock.ts), and this test EXPECTS the overlap finding, naming the
- * intersecting boxes: it passes while the check works and fails the moment
- * the check is removed or blinded. A real page whose own layout overlaps
- * fails a matrix run with the same finding. This is deliberately NOT in
- * known-failures.json: the allowlist is for real page defects only. */
-test('the overlap check catches an overlap (synthetic probe)', async ({ page }) => {
-  test.setTimeout(60_000)
-  await page.addInitScript((t) => localStorage.setItem('ms.theme', t), 'dark')
-  await page.goto('/?fixture=overlap-probe#/jobs', { waitUntil: 'load' })
-  // the mock injects the labeled pair once a Jobs row has rendered; the wait
-  // IS the proof the overlay is the mock's work, not this test's
-  await expect(page.locator('.synthetic-overlap-probe')).toHaveCount(2)
-  await page.evaluate(() => document.fonts.ready)
-  // the evidence artifact: the two labeled boxes visible over the row
-  await page.screenshot({ path: 'test-results/screenshots/overlap-probe-synthetic.png' })
+test('a page opened by its address, or reloaded, has the focus on its heading', async ({
+  page,
+}) => {
+  for (const { hash, heading } of PAGES) {
+    // from another document, so that each address is a first load
+    await page.goto('about:blank')
+    await page.goto(`/?fixture=busy${hash}`)
+    await expect(page.locator('h1'), hash).toHaveText(heading)
+    await expect(page.locator('h1'), hash).toBeFocused()
+    await page.reload()
+    await expect(page.locator('h1'), hash).toHaveText(heading)
+    await expect(page.locator('h1'), hash).toBeFocused()
+  }
+  // the key's page replaces the first one when the server answers 401
+  await page.goto('about:blank')
+  await page.goto('/?fixture=locked#/')
+  await expect(page.locator('h1')).toHaveText('Enter your access key')
+  await expect(page.getByLabel('Access key')).toBeFocused()
+})
 
-  // the labeled pair must actually intersect before the check is judged
-  const probe = await page.evaluate(() => {
-    const row = document.querySelector<HTMLElement>('main .entry .row')
-    if (row == null) throw new Error('no Jobs row rendered')
-    const children = Array.from(row.children)
-    const index = (cls: string) => children.findIndex((el) => el.classList.contains(cls))
-    const a = index('overlap-probe-a')
-    const b = index('overlap-probe-b')
-    const ra = children[a].getBoundingClientRect()
-    const rb = children[b].getBoundingClientRect()
-    return {
-      a,
-      b,
-      rowClass: row.className,
-      x: Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left),
-      y: Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top),
+test('"Film not found" takes the focus from the heading it replaces', async ({ page }) => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await page.route('**/api/snapshot*', async (route) => {
+    await held
+    await route.continue()
+  })
+  await page.goto(`/?fixture=busy${filmHash('/media/not there.mkv')}`)
+  await expect(page.getByText('Waiting for the server.')).toBeVisible()
+  await expect(page.locator('h1')).toBeFocused()
+  release()
+  await expect(page.locator('h1')).toHaveText('Film not found')
+  await expect(page.locator('h1')).toBeFocused()
+})
+
+test('the phone bar is low, and the computer has a sidebar', async ({ page }) => {
+  const narrow = phone(page)
+  if (narrow) await page.setViewportSize({ width: 320, height: 568 })
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('/?fixture=failures#/films')
+    await expect(page.locator('main li a').first()).toBeVisible()
+    const nav = page.getByRole('navigation', { name: 'Main menu' })
+    const box = (await nav.boundingBox())!
+    if (narrow) {
+      // the whole fixed chrome at the bottom, its top line included
+      const top = await nav.evaluate((el) => el.parentElement!.getBoundingClientRect().top)
+      expect(568 - top).toBeLessThanOrEqual(57)
+      await expect(nav.locator('svg').first()).toBeHidden()
+      for (const link of await nav.getByRole('link').all()) {
+        const target = (await link.boundingBox())!
+        expect(target.height).toBeGreaterThanOrEqual(44)
+      }
+    } else {
+      expect(box.width).toBe(220)
     }
-  })
-  expect(probe.x, 'the synthetic boxes do not intersect — the probe fixture is broken').toBeGreaterThan(1)
-  expect(probe.y, 'the synthetic boxes do not intersect — the probe fixture is broken').toBeGreaterThan(1)
-
-  // the finding, the way a real page's overlap would be named. The overlay
-  // covers the row's own cells too (that is what "drawn over the row" means),
-  // so the check reports every pair a labeled box takes part in — the proof
-  // is that (1) EVERY finding involves one of the two labeled boxes (the
-  // page's own layout contributes none) and (2) the labeled pair itself is
-  // among them, named with the row and the two child indexes.
-  const findings = await findOverlappingBoxes(page)
-  const synthetic = new Set([probe.a, probe.b])
-  const otherFindings = findings.filter((f) => {
-    const m = /child (\d+) over child (\d+)$/.exec(f)
-    return m == null || ![Number(m[1]), Number(m[2])].some((i) => synthetic.has(i))
-  })
-  expect(
-    otherFindings,
-    `the check reported overlaps the synthetic overlay does not explain: ${otherFindings.join(', ')}`,
-  ).toHaveLength(0)
-  expect(
-    findings,
-    `the overlap check missed the synthetic overlap (findings: ${findings.join(', ')})`,
-  ).toContain(`${probe.rowClass}: child ${probe.a} over child ${probe.b}`)
+  }
 })
+
+test('Back, "All films" and Escape restore the list and focus the row', async ({ page }) => {
+  await page.goto('/?fixture=busy#/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  await expect(rows).toHaveCount(60)
+  const row = rows.nth(44)
+  await row.scrollIntoViewIfNeeded()
+  const before = await page.evaluate(() => scrollY)
+  expect(before).toBeGreaterThan(500)
+
+  const ways: [string, () => Promise<unknown>][] = [
+    ['Back', () => page.goBack()],
+    ['All films', () => page.getByRole('link', { name: 'All films' }).click()],
+    ['Escape', () => page.keyboard.press('Escape')],
+  ]
+  for (const [way, back] of ways) {
+    await row.click()
+    // a page opens at its top
+    await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+    expect(await page.evaluate(() => scrollY), way).toBe(0)
+    await back()
+    await expect(rows, way).toHaveCount(60)
+    await expect(row, way).toBeFocused()
+    await expect(row, way).toBeInViewport()
+    await expect.poll(() => page.evaluate(() => scrollY), { message: way }).toBeCloseTo(before, -1)
+  }
+  // "All films" and Escape went back in history: the film is still ahead
+  await page.goForward()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+})
+
+// with the list held back, going back happens before there is a row to restore
+for (const list of ['there', 'still on its way'] as const) {
+  test(`after a reload on a film, going back restores the place, the list ${list}`, async ({
+    page,
+  }) => {
+    await page.goto('/?fixture=busy#/films')
+    const rows = page.locator('main li a')
+    await expect(rows).toHaveCount(30)
+    await page.getByRole('button', { name: 'Show 30 more' }).click()
+    const row = rows.nth(44)
+    await row.scrollIntoViewIfNeeded()
+    const before = await page.evaluate(() => scrollY)
+    await row.click()
+    let release = () => {}
+    if (list === 'still on its way') {
+      const held = new Promise<void>((resolve) => (release = resolve))
+      await page.route('**/api/snapshot*', async (route) => {
+        await held
+        await route.continue()
+      })
+    }
+    await page.reload()
+    const all = page.getByRole('link', { name: 'All films' })
+    if (list === 'there') await expect(page.locator('h1')).not.toHaveText('Films')
+    await all.click()
+    if (list === 'still on its way') {
+      await expect(page.getByText('Waiting for the server.')).toBeVisible()
+      release()
+    }
+    await expect(rows).toHaveCount(60)
+    await expect(row).toBeFocused()
+    await expect(row).toBeInViewport()
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
+  })
+}
+
+// the list's entry already holds an older place: the newer one has to win
+test('after browser Forward and a reload, going back restores the newer place', async ({
+  page,
+}) => {
+  await page.goto('/?fixture=busy#/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  await rows.nth(2).click()
+  await page.goBack()
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  const row = rows.nth(44)
+  await row.scrollIntoViewIfNeeded()
+  await row.focus()
+  const before = await page.evaluate(() => scrollY)
+  await page.goForward()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('link', { name: 'All films' })).toBeVisible()
+  await page.getByRole('link', { name: 'All films' }).click()
+  await expect(rows).toHaveCount(60)
+  await expect(row).toBeFocused()
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
+})
+
+test('the last "Show 30 more" hands the focus to the first new row', async ({ page }) => {
+  await page.goto('/?fixture=busy#/films')
+  const rows = page.locator('main li a')
+  await expect(rows).toHaveCount(30)
+  const more = page.getByRole('button', { name: 'Show 30 more' })
+  let before = 0
+  while (await more.isVisible()) {
+    before = await rows.count()
+    await more.press('Enter')
+    await expect.poll(() => rows.count()).toBeGreaterThan(before)
+  }
+  await expect(rows.nth(before)).toBeFocused()
+})
+
+test('the access-key page is dark in both themes and says what a container name changes', async ({
+  page,
+}) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('/?fixture=locked#/')
+    await expect(page.locator('h1')).toHaveText('Enter your access key')
+    await expect(
+      page.getByText('If your container has another name, use that in place of the first “shrinkray”.'),
+    ).toBeVisible()
+    const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
+    expect(ground, theme).toBe('rgb(20, 26, 32)')
+    await expect(page.locator('main .brand')).toHaveCSS('font-size', '22px')
+    await expect(page.getByRole('button', { name: 'Copy' })).toHaveCSS(
+      'border-top-color',
+      'rgb(102, 113, 123)',
+    )
+  }
+})
+
+test('switching pages starts at the top', async ({ page }) => {
+  await page.goto('/?fixture=busy#/films')
+  await expect(page.locator('main li a')).toHaveCount(30)
+  await page.evaluate(() => scrollTo(0, 600))
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.getByRole('link', { name: 'Films' }).click()
+  await expect(page.locator('main li a')).toHaveCount(30)
+  expect(await page.evaluate(() => scrollY)).toBe(0)
+})
+
+test('an unknown link and an unknown film say so, with a way back', async ({ page }) => {
+  await page.goto('/?fixture=busy#/nowhere/5')
+  await expect(page.locator('h1')).toHaveText('Page not found')
+  await expect(page).toHaveTitle('Page not found · ShrinkRay')
+  await page.getByRole('link', { name: 'Go to the Overview' }).click()
+  await expect(page.locator('h1')).toHaveText(PAGES[0].heading)
+
+  await page.goto(`/?fixture=busy${filmHash('/media/not there.mkv')}`)
+  await expect(page.locator('h1')).toHaveText('Film not found')
+  await page.getByRole('link', { name: 'All films' }).click()
+  await expect(page.locator('h1')).toHaveText('Films')
+})
+
+test('a row is one tab stop', async ({ page }) => {
+  await page.goto('/?fixture=nasty-names#/films')
+  const rows = page.locator('main li a')
+  await rows.first().focus()
+  const count = await rows.count()
+  for (let i = 1; i < count; i += 1) {
+    await page.keyboard.press('Tab')
+    await expect(rows.nth(i)).toBeFocused()
+  }
+})
+
+test('saved addresses of the old dashboard lead to the page that took their place (issue #906)', async ({
+  page,
+}) => {
+  const path = '/media/Filme/Titel 0 (2000).mkv'
+  const cases: [string, string, string][] = [
+    ['#/overview', '#/', 'Converting'],
+    ['#/library', '#/films', 'Films'],
+    ['#/library?status=skipped&sort=size', '#/films', 'Films'],
+    ['#/jobs', '#/', 'Converting'],
+    ['#/jobs/5', '#/', 'Converting'],
+    ['#/retained', '#/originals', 'originals take up'],
+    ['#/config', '#/settings', 'Settings'],
+    ['#/title', '#/films', 'Films'],
+    [`#/title/${encodeURIComponent(path)}`, `#/film/${encodeURIComponent(path)}`, 'Titel 0 (2000).mkv'],
+  ]
+  for (const [old, settled, heading] of cases) {
+    await page.goto(`/?fixture=busy${old}`)
+    await expect(page.locator('h1'), old).toContainText(heading)
+    expect(await page.evaluate(() => location.hash), old).toBe(settled)
+  }
+})
+
+test('the preview address `#/next` is gone and links to nothing (issue #906)', async ({ page }) => {
+  for (const hash of ['#/next', '#/next/films']) {
+    await page.goto(`/?fixture=busy${hash}`)
+    await expect(page.locator('h1'), hash).toHaveText('Page not found')
+    await expect(page.locator('a[href*="#/next"]')).toHaveCount(0)
+  }
+})
+
+test('the live stream is opened again after a 502 (issue #811)', async ({ page }) => {
+  let requests = 0
+  await page.route('**/api/events*', (route) =>
+    ++requests === 1 ? route.fulfill({ status: 502 }) : route.continue(),
+  )
+  await page.goto('/?fixture=busy#/')
+  await expect.poll(() => requests).toBeGreaterThan(1)
+  await expect(page.locator('h1')).toHaveText(/^Converting, \d+ errors$/)
+  await expect(page.getByText('Live progress is interrupted.')).toHaveCount(0)
+})
+
+/** A decomposed accent stays on its letter, and a right-to-left name keeps its
+ * year and extension behind its title (issue #817). */
+test('a name is shown as written: decomposed accents and right-to-left', async ({ page }) => {
+  const accented = 'La vie de Jose\u0301 (2001).mkv'
+  const hebrew = '\u05e9\u05dc\u05d5\u05dd \u05d7\u05d1\u05e8\u05d9\u05dd (2001) 1080p.mkv'
+  const long = `${'\u05d0\u05d1\u05d2\u05d3 '.repeat(14)}\u05ea (2001).mkv`
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    ;[accented, hebrew, long].forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+
+  const parts = await page.locator(`main li a[title="${accented}"] .head > span span`).count()
+  expect(parts).toBe(0)
+  const halves = await page.locator(`main li a[title="${accented}"] .head[aria-hidden] > span`).allTextContents()
+  expect(halves.join('')).toBe(accented)
+  for (const half of halves) expect(half).not.toMatch(/^\p{M}/u)
+
+  // a title wider than the row loses its logical end, never its beginning
+  const cutTitle = await page.locator(`main li a[title="${long}"] .head bdi`).first().evaluate((bdi) => {
+    const text = document.createTreeWalker(bdi, NodeFilter.SHOW_TEXT).nextNode() as Text
+    const range = document.createRange()
+    range.setStart(text, 0)
+    range.setEnd(text, 1)
+    return { first: range.getBoundingClientRect(), box: bdi.getBoundingClientRect() }
+  })
+  expect(cutTitle.first.right).toBeLessThanOrEqual(cutTitle.box.right + 1)
+  expect(cutTitle.first.left).toBeGreaterThanOrEqual(cutTitle.box.left - 1)
+
+  /** where the first character of each word is painted */
+  const places = (selector: string) =>
+    page.locator(selector).evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return ['\u05e9', '2001', '1080p', '.mkv'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        const { top, left } = range.getBoundingClientRect()
+        return { top, left }
+      })
+    })
+  const inOrder = async (selector: string) => {
+    const found = await places(selector)
+    // each word on a later line than the one before it, or to its right
+    for (const [i, at] of found.slice(1).entries()) {
+      const before = found[i]
+      expect(at.top > before.top + 8 || (Math.abs(at.top - before.top) <= 8 && at.left > before.left)).toBe(true)
+    }
+  }
+  const link = `main li a[title="${hebrew}"]`
+  await inOrder(`${link} .head[aria-hidden], ${link} .head:not([aria-hidden])`)
+  await page.locator(link).click()
+  await inOrder('main h1')
+})
+
+/** A number or a bracket inside a right-to-left title stays inside it: the
+ * words are read from the right (issue #817). */
+test('a right-to-left title with a number or a bracket reads in its own order', async ({ page }) => {
+  const titles = [
+    { name: '\u05de\u05dc\u05d7\u05de\u05d4 1948 \u05d5\u05e9\u05dc\u05d5\u05dd (2001).mkv', words: ['\u05de', '1948', '\u05d5\u05e9'] },
+    { name: '\u05d4\u05dc\u05d1 (\u05d7\u05dc\u05e7 \u05d1) (2001).mkv', words: ['\u05d4', '\u05d7', '\u05d1)'] },
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    titles.forEach(({ name }, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/films')
+  await page.getByLabel('Part of the file name').fill('2001')
+  for (const { name, words } of titles) {
+    const lefts = await page.locator(`main li a[title="${name}"] .top > span:not(.spoken, .size)`).evaluate((head, words) => {
+      const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT)
+      const texts: Text[] = []
+      while (walker.nextNode()) texts.push(walker.currentNode as Text)
+      return [...words, '2001'].map((word) => {
+        const text = texts.find((node) => node.data.includes(word))!
+        const range = document.createRange()
+        range.setStart(text, text.data.indexOf(word))
+        range.setEnd(text, text.data.indexOf(word) + 1)
+        return range.getBoundingClientRect().left
+      })
+    }, words)
+    const [first, second, third, year] = lefts
+    expect(first, name).toBeGreaterThan(second)
+    expect(second, name).toBeGreaterThan(third)
+    expect(year, name).toBeGreaterThan(first)
+  }
+})
+
+/** Names that differ only at their end, and names of wide characters, must
+ * show that end and stay inside the row at every width (issues #814, #817). */
+test('a list shows the end of a name that does not fit, inside its row', async ({ page }) => {
+  const names = [
+    'The Extraordinary Adventures Part 1.mkv',
+    'The Extraordinary Adventures Part 2.mkv',
+    `${'長い映画の題名'.repeat(7)}後編.mkv`,
+    'WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM WWWWMMMM.mkv',
+    `${'漢'.repeat(17)}.mkv`,
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 1.mkv',
+    'The Extraordinary Adventures of the Band (\u05dc\u05d4\u05e7\u05d4) Part 2.mkv',
+  ]
+  await page.route('**/api/snapshot', async (route) => {
+    const snapshot = await (await route.fetch()).json()
+    names.forEach((name, i) => (snapshot.library[i].path = `/media/Filme/${name}`))
+    await route.fulfill({ json: snapshot })
+  })
+  await page.goto('/?fixture=busy#/films')
+  await page.getByLabel('Part of the file name').fill('.mkv')
+  for (const name of names) {
+    await page.getByLabel('Part of the file name').fill(name)
+    const link = page.locator(`main li a[title="${name}"]`)
+    await expect(link).toHaveAccessibleName(new RegExp(name.replace(/[.()]/g, '\\$&')))
+    const boxes = await link.evaluate((a) => {
+      const head = a.querySelector('.head')!
+      const end = head.querySelector('.end') ?? head.querySelector('.start')!
+      // where the last character of the name is painted
+      const text = document.createTreeWalker(end, NodeFilter.SHOW_TEXT).nextNode() as Text
+      const range = document.createRange()
+      range.setStart(text, text.length - 1)
+      range.setEnd(text, text.length)
+      return {
+        last: range.getBoundingClientRect(),
+        head: head.getBoundingClientRect(),
+        sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }
+    })
+    expect(boxes.sideways, name).toBeLessThanOrEqual(0)
+    expect(boxes.last.right, name).toBeLessThanOrEqual(boxes.head.right + 1)
+    expect(boxes.last.left, name).toBeGreaterThanOrEqual(boxes.head.left - 1)
+  }
+})
+
+/** The originals of the busy fixture, with each way the server can answer for
+ * one of them mixed in, and a name too long for a line. */
+async function mixedOriginals(page: Page): Promise<void> {
+  await page.route('**/api/retained', async (route) => {
+    const list = await (await route.fetch()).json()
+    const longName = `/media/Filme/${'Ein sehr langer Filmtitel '.repeat(8)}(2019).mkv`
+    const odd = [
+      { new_version: 'gone' },
+      { new_version: 'other' },
+      { new_version: null },
+      { present: null, new_version: null },
+    ].map((more, i) => ({
+      ...list[i],
+      size_before: 90e9,
+      source_path: i ? list[i].source_path : longName,
+      retained_path: `${i ? list[i].source_path : longName}.shrinkray-original`,
+      ...more,
+    }))
+    await route.fulfill({ json: [...odd, ...list.slice(odd.length)] })
+  })
+}
+
+// the Originals page, with each way the server can answer for one original
+for (const theme of ['light', 'dark'] as const) {
+  test(`the Originals page, with what may be the only copy · ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const requests: string[] = []
+    page.on('request', (r) => r.url().includes('/api/') && requests.push(`${r.method()} ${r.url()}`))
+    const shot = (name: string) =>
+      page.screenshot({
+        path: `test-results/screenshots/904-${name}-${theme}-${testInfo.project.name}.png`,
+      })
+    await page.goto('/?fixture=busy#/originals')
+    await expect(page.locator('h1')).toContainText('originals take up')
+    await page.evaluate(() => document.fonts.ready)
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await shot('list')
+
+    const all = page.getByRole('button', { name: /^Delete all originals/ })
+    await expect(all).toBeDisabled()
+    await expect(all).toHaveAccessibleDescription(/Deleting from the dashboard isn’t available yet/)
+    const one = page.getByRole('button', { name: /^Delete the original of/ }).first()
+    await expect(one).toBeDisabled()
+    await expect(one).toHaveAccessibleDescription(/Deleting from the dashboard isn’t available yet/)
+    // focusable, so that the keyboard reaches the reason; using it does nothing
+    await one.focus()
+    await expect(one).toBeFocused()
+    const sent = () => requests.filter((r) => !/\/api\/(snapshot|events)/.test(r))
+    const before = sent().length
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Space')
+    await one.click({ force: true })
+    await all.click({ force: true })
+    expect(sent().length).toBe(before)
+    expect(requests.filter((r) => !r.startsWith('GET '))).toEqual([])
+
+    await mixedOriginals(page)
+    await page.reload()
+    await expect(page.getByRole('heading', { name: 'These may be the only copy' })).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.getByRole('heading', { name: 'These may be the only copy' }).scrollIntoViewIfNeeded()
+    await shot('only-copy')
+    expect(errors).toEqual([])
+  })
+}
+
+// plain http on a LAN address has no clipboard: the text is shown and selected
+test('without a clipboard, a shown path leaves its row readable and keeps every space', async ({
+  page,
+}) => {
+  const path = '/media/A  double   space (2001).mkv'
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }))
+  await page.route('**/api/retained', async (route) => {
+    const [first] = await (await route.fetch()).json()
+    const row = {
+      ...first,
+      source_path: path,
+      retained_path: `${path}.shrinkray-original`,
+      present: true,
+    }
+    await route.fulfill({ json: [{ ...row, new_version: 'gone' }] })
+  })
+  await page.goto('/?fixture=busy#/originals')
+  const row = page.locator('main li')
+  const width = async () => (await row.locator('.text').boundingBox())!.width
+  const before = await width()
+  const selected = () => page.evaluate(() => getSelection()!.toString())
+  await row.getByRole('button', { name: /^Copy path/ }).click()
+  await expect.poll(selected).toBe(`${path}.shrinkray-original`)
+  expect(await width()).toBeGreaterThanOrEqual(before - 1)
+  await expectSoundLayout(page)
+  await row.getByRole('button', { name: 'Copy', exact: true }).click()
+  await expect.poll(selected).toContain(`'${path}.shrinkray-original' '${path}'`)
+})
+
+test('thousands of originals are listed 30 at a time, and Back finds the place', async ({ page }) => {
+  await page.route('**/api/retained', async (route) => {
+    const list = await (await route.fetch()).json()
+    const many = Array.from({ length: 3000 }, (_, i) => ({
+      ...list[i % list.length],
+      source_path: `/media/Filme/Film ${i}.mkv`,
+      retained_path: `/media/Filme/Film ${i}.mkv.shrinkray-original`,
+    }))
+    await route.fulfill({ json: many })
+  })
+  await page.goto('/?fixture=busy#/originals')
+  await expect(page.locator('h1')).toContainText('3,000 originals take up')
+  const rows = page.locator('main li')
+  await expect(rows).toHaveCount(30)
+  await page.getByRole('button', { name: 'Show 30 more' }).click()
+  await expect(rows).toHaveCount(60)
+  await rows.nth(44).scrollIntoViewIfNeeded()
+  const before = await page.evaluate(() => scrollY)
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.goBack()
+  await expect(rows).toHaveCount(60)
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeCloseTo(before, -1)
+})
+
+test('a wrong key is refused, and the right one opens the dashboard (issue #818)', async ({
+  page,
+}) => {
+  await page.route('**/api/{snapshot,events}*', (route) => {
+    const request = route.request()
+    const sent =
+      request.headers().authorization?.replace('Bearer ', '') ??
+      new URL(request.url()).searchParams.get('token')
+    return sent === 'right' ? route.continue() : route.fulfill({ status: 401 })
+  })
+  await page.goto('/?fixture=busy#/films')
+  const field = page.getByLabel('Access key')
+  await expect(field).toBeFocused()
+  expect(await field.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16)
+  await field.fill('wrong')
+  await field.press('Enter')
+  await expect(page.getByRole('status')).toHaveText(
+    'This key was not accepted. Check that you copied all of it.',
+  )
+  await expect(field).toHaveValue('wrong')
+  await expect(field).toBeFocused()
+  expect(await page.evaluate(() => localStorage.getItem('shrinkray.token'))).toBeNull()
+  await expectAccessible(page)
+  await field.fill('right')
+  await page.getByRole('button', { name: 'Open the dashboard' }).click()
+  await expect(page.locator('main li a')).toHaveCount(30)
+  await expect(page.locator('h1')).toBeFocused()
+})
+
+for (const [way, answer, heading] of [
+  ['an error answer', 502, 'The server answers with an error'],
+  ['no answer', 0, 'No connection to server'],
+] as const) {
+  test(`a first load that fails with ${way} says so, then recovers (issue #811)`, async ({
+    page,
+  }) => {
+    let up = false
+    await page.route('**/api/snapshot*', (route) =>
+      up
+        ? route.continue()
+        : answer
+          ? route.fulfill({ status: answer })
+          : route.abort('connectionrefused'),
+    )
+    await page.goto('/?fixture=empty#/')
+    await expect(page.locator('h1')).toHaveText(heading)
+    await expect(page.getByText('Current status unknown.')).toBeVisible()
+    await expect(page.getByText('This page tries again by itself.')).toBeVisible()
+    await expect(page.getByText('What to check')).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    up = true
+    await expect(page.locator('h1')).toHaveText('No films listed')
+  })
+}
+
+test('pictures of the Settings, key, lost and empty pages', async ({ page }, testInfo) => {
+  test.setTimeout(120_000)
+  const shot = (name: string) =>
+    page.screenshot({
+      path: `test-results/screenshots/905-${name}-${testInfo.project.name}.png`,
+      fullPage: true,
+    })
+  await page.clock.install()
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.goto('about:blank')
+    await page.goto('/?fixture=empty#/settings')
+    await expect(page.getByRole('heading', { name: /^Quality/ })).toBeVisible()
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await shot(`settings-${theme}`)
+    await page.evaluate(() => (location.hash = '#/'))
+    await expect(page.locator('h1')).toHaveText('No films listed')
+    await shot(`nofilms-${theme}`)
+    // a server that goes away after it answered: the page still knows it runs
+    // in a container, and names the command
+    await page.route('**/api/snapshot*', (route) => route.abort('connectionrefused'))
+    await page.clock.fastForward(30_000)
+    await expect(page.locator('h1')).toHaveText('No connection to server')
+    await expect(page.getByText('docker start shrinkray')).toBeVisible()
+    await expectSoundLayout(page)
+    await shot(`lost-${theme}`)
+    await page.unroute('**/api/snapshot*')
+    await page.goto('about:blank')
+    await page.goto('/?fixture=locked#/')
+    await expect(page.getByLabel('Access key')).toBeVisible()
+    await shot(`key-${theme}`)
+  }
+})
+
+/** The Films list and the page of one film (issue #903) in each of the states
+ * it asks for, found through the filters as an operator finds them. */
+for (const theme of ['light', 'dark'] as const) {
+  test(`Films and one film of each kind · ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(180_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const shot = (name: string) =>
+      page.screenshot({
+        path: `test-results/screenshots/903-${name}-${theme}-${testInfo.project.name}.png`,
+        fullPage: true,
+      })
+    const sound = async (name: string) => {
+      await page.evaluate(() => document.fonts.ready)
+      await expectSoundLayout(page)
+      await expectAccessible(page)
+      await shot(name)
+    }
+    await page.goto('/?fixture=busy#/films')
+    const rows = page.locator('main li a')
+    await expect(rows).toHaveCount(30)
+    await sound('films')
+    const kinds: [string, RegExp, RegExp][] = [
+      ['smaller', /^Made smaller /, /% smaller, replaced/],
+      ['left', /^Left alone /, /Left alone\./],
+      ['errors', /^Errors /, /Conversion failed|New version not used/],
+      ['waiting', /^Waiting /, /Waiting to be tested|Being |Left alone|New version/],
+    ]
+    for (const [kind, filter, heading] of kinds) {
+      await page.getByRole('button', { name: filter }).click()
+      // the film at work leads "Waiting"; the next one waits
+      await rows.nth(kind === 'waiting' ? 1 : 0).click()
+      await expect(page.locator('main h2').first()).toHaveText(heading)
+      await sound(`film-${kind}`)
+      await page.getByRole('link', { name: 'All films' }).click()
+      await expect(page.getByRole('button', { name: filter })).toHaveAttribute('aria-pressed', 'true')
+    }
+    await page.getByRole('button', { name: /^All / }).click()
+    await page.getByLabel('Part of the file name').fill('titel 1')
+    await expect(page.getByText(/films? of 2,000\./)).toBeVisible()
+    await sound('search')
+    await page.goto(
+      `/?fixture=nasty-names${filmHash('/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv')}`,
+    )
+    await expect(page.locator('main h2').first()).toBeVisible()
+    await sound('film-long-name')
+    // in the list a long name keeps its end in sight and reads as one name
+    // (issues #814 and #817)
+    await page.getByRole('link', { name: 'All films' }).click()
+    const long = page.locator('main li a[title*="10bit HDR DTS-HD MA 7.1-GRP"]')
+    await long.scrollIntoViewIfNeeded()
+    await expect(long.locator('.end').last()).toBeInViewport({ ratio: 1 })
+    await expect(long).toHaveAccessibleName(/10bit HDR DTS-HD MA 7\.1-GRP\.mkv/)
+    await expect(long).toHaveAccessibleName(/^Ein sehr langer Filmtitel mit Untertitel und Jahreszahl \(2019\) \[EN\+FR\+DE\+ES\+IT\+JA\+KO\+ZH\] 2160p UHD BluRay x265 10bit/)
+    expect(errors).toEqual([])
+  })
+}

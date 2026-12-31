@@ -1,4 +1,4 @@
-"""The commands the new dashboard shows exist (issue #905)."""
+"""The commands the dashboard shows exist (issue #905)."""
 
 import re
 import unittest
@@ -7,12 +7,12 @@ from pathlib import Path
 from shrinkray.__main__ import app
 
 REPO = Path(__file__).resolve().parents[1]
-NEXT = REPO / "ui" / "src" / "next"
+SRC = REPO / "ui" / "src"
 
 
 def shown() -> str:
-    """The source of the new pages, without its tests."""
-    return "\n".join(path.read_text(encoding="utf-8") for path in sorted(NEXT.rglob("*.svelte")))
+    """The source of the pages, without its tests."""
+    return "\n".join(path.read_text(encoding="utf-8") for path in sorted(SRC.rglob("*.svelte")))
 
 
 class CommandsOnScreenTest(unittest.TestCase):

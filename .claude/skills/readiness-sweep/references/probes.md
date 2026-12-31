@@ -60,7 +60,7 @@ Exploitable findings are reported through `SECURITY.md`, never as a public issue
 - A measurement that cannot be made (a stub ffmpeg whose VMAF run fails): reported as unmeasured, the file untouched - not encoded on a guess, not counted as "already efficient".
 - Exit codes of the one-shot CLI after each failure.
 - A failure in the middle of a long run: visible while the run continues, or only at the end?
-- Dismiss a failure on the dashboard: is it gone from everywhere, and should it be?
+- A failure that leaves the open list after the server settles it (the file changes and is re-decided): is it gone from everywhere it showed, and should it be?
 
 ## 6-8. One encode mode, the gates, size is the only permission
 

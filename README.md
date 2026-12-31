@@ -48,8 +48,8 @@ is re-encoded in place. The original is renamed aside and kept; nothing is delet
 It scans the collection into its own sqlite database, detects black bars for every file,
 runs the CRF search for the ones that pass the gates, works through the backlog on its
 own, and keeps a watchdog on the folder so new and changed files are picked up within
-seconds. The dashboard is its status window — what is running, what is planned, what is
-left, what was reclaimed — not a control panel. Configuration and control belong to the
+seconds. The dashboard is its status window — what is running, what was made smaller or
+left alone, what is left and which originals are kept — not a control panel. Configuration and control belong to the
 terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 
 > [!IMPORTANT]
@@ -104,8 +104,7 @@ measured, and the 8-window sweep in
 [docs/av1-encoder-rate-quality.md](docs/av1-encoder-rate-quality.md) read differently
 (96.6621 at CRF 14, a 63.8 % saving over its sampled windows). A `target unreachable`
 skip reports the best measured probe — its VMAF and CRF — in the `plan` output, the
-`encode` output and the new dashboard at `#/next` (the current dashboard shows only the
-existing reason until the new one replaces it), says that no size was measured at that
+`encode` output and the dashboard, says that no size was measured at that
 CRF, and when the best score is above 80 suggests a lower required VMAF (for example
 95.8 below 95.87), to be set in `shrinkray setup` or with `--target-vmaf`, that lets
 ShrinkRay measure whether the file can be encoded. At a required VMAF of 94 the second
@@ -423,13 +422,17 @@ files under them in place, or into `$SHRINKRAY_WATCH_OUTPUT` when that is set, s
 [docs/docker.md](docs/docker.md)), plus the **web dashboard** (open the printed URL).
 Terminal and browser are just two consumers of the same engine and database:
 
-- the dashboard shows live job status (running/queued with progress and
-  elapsed time), the scanned library with decision chips, plan/encode results
-  and job history
-- the dashboard is read-only: it starts, cancels and reconfigures nothing
-  (issue #134). The resident app plans and encodes its backlog and watches
-  for changes on its own; settings and pause/resume live in the terminal
-  (`shrinkray setup`)
+- the dashboard has four pages: **Overview** (one sentence on what ShrinkRay
+  is doing, the film at work with its progress and time left, errors with
+  what they mean and what to do, the space the smaller versions and originals
+  take, how far the collection is, what comes next and what finished last),
+  **Films** (search, filters and a page per film with its result, sizes,
+  measured quality, original and history), **Originals** and **Settings** (the
+  settings in effect and the command that changes them)
+- the dashboard is read-only: it starts, cancels, reconfigures and deletes
+  nothing (issue #134). The resident app plans and encodes its backlog and
+  watches for changes on its own; settings and pause/resume live in the
+  terminal (`shrinkray setup`)
 - jobs survive restarts; a job a shutdown interrupted is re-queued as the
   same row on the next start (issue #622), while a job the operator
   cancelled stays cancelled
@@ -607,12 +610,12 @@ package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
 that fails validation is not applied, is logged, and is shown on the dashboard
-while the previous settings stay in effect (issue #247). The dashboard's Config
-page shows the settings **in effect** — the loader's own values, never a second
-parse of the file (issue #541): a broken `config.json` renders as a banner naming
-the reason (the same sentence `docker logs` carries) above those values, and the
-open dashboard's poll notices a broken edit within seconds rather than waiting for
-the watcher's next file boundary. There is deliberately no fall-back to the code
+while the previous settings stay in effect (issue #247). The dashboard's
+Settings page shows the settings **in effect** — the loader's own values, never a
+second parse of the file (issue #541): a broken `config.json` renders as a
+"Settings not applied" block naming the reason (the same sentence `docker logs`
+carries) above those values, and the open dashboard's poll notices a broken edit
+within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
 defaults on a broken file: the defaults can widen what gets encoded. A file that
 fails validation on a fresh start or a one-shot command stops it with one line naming
 the file, the rule and the remedy (`shrinkray setup`).
@@ -803,6 +806,7 @@ npm ci             # once (the locked dependencies)
 npm run dev        # dev server with hot reload (API proxied to :8420)
 npm run check      # svelte-check (type checking)
 npm run test       # the UI tests
+npm run test:e2e   # the browser checks (Playwright, fixture mock)
 npm run build      # production build to ui/dist (served by the app)
 ```
 
@@ -830,8 +834,9 @@ gets it there.
 The concrete target is an **Unraid Community App** (issue #244), built on two surfaces
 with separate jobs:
 
-- **The dashboard observes.** The WebUI button opens it: what is running, planned,
-  remaining, reclaimed and retained. It cannot start, stop or reconfigure anything.
+- **The dashboard observes.** The WebUI button opens it: what is running, what was
+  made smaller or left alone, how far it is, the space smaller versions and originals
+  take, and which originals are kept. It cannot start, stop or reconfigure anything.
 - **The terminal controls.** The Console button opens a shell in the container that
   prints what to type: `shrinkray setup`, a terminal UI that configures everything
   (required VMAF, thread caps, eligibility gates) and pauses or resumes the backlog;
@@ -874,7 +879,8 @@ The behaviour, per file:
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding
 replaces a file in place — the original is renamed aside and kept, and the
-dashboard lists it for manual deletion. ShrinkRay never deletes a source file.
+dashboard's Originals page lists it for manual deletion in the operator's file
+manager. ShrinkRay never deletes a source file.
 Everything else — naming, moving, organizing, matching, deduplicating, acquiring —
 belongs to the tooling that already built the collection, and is out of scope here.
 
@@ -905,7 +911,7 @@ on your `PATH` (the tool also checks the default install locations).
 
 - [Changelog](CHANGELOG.md) — what shipped in each release
 - **Project docs**: [PRODUCT.md](PRODUCT.md) (the contract) ·
-  [DESIGN.md](DESIGN.md) (the dashboard's design system) ·
+  [DESIGN.md](DESIGN.md) (the dashboard specification) ·
   [docs/docker.md](docs/docker.md) (deployment) ·
   [docs/encode-decision.md](docs/encode-decision.md) (every decision gate,
   walked through) · [docs/plan-reuse.md](docs/plan-reuse.md) (the plan

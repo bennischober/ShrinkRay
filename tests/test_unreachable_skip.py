@@ -3,7 +3,7 @@
 The maintainer's 2026-12-29 decision keeps the default required VMAF at 96 and
 asks a `target unreachable` skip to carry the best probe's VMAF and CRF
 (`best_probe_vmaf`, `best_probe_crf`) built from the probes list, rendered in
-the CLI and the new dashboard. The lower-target suggestion is offered only
+the CLI and the dashboard. The lower-target suggestion is offered only
 above the refusal floor of 80, and the path never fabricates a saving: no
 percentage and no size factor, because no size was measured at the chosen CRF.
 """

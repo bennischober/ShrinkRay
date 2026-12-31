@@ -129,10 +129,16 @@ next, what still needs doing. It is a status surface. The operator starts the co
 once and the machine decides; the dashboard answers "where does it stand?" without
 becoming another way to drive the library.
 
-That means the dashboard's job is to show, not to do: the collection and its state, the
-running job with live progress, the plan (what is queued, at which CRF, for how much
-predicted saving), what has been reclaimed, what failed and why, and the retained
-originals waiting for manual deletion. Read-only by intent.
+That means the dashboard's job is to show, not to do. It has four pages: the
+**Overview** (one sentence on what ShrinkRay is doing, the film at work with its
+progress and time left, errors with what they mean and what to do, the space the smaller
+versions and originals take, how far the collection is, what comes next and what finished
+last), **Films** (search, filters and a page per film with its result, sizes, measured
+quality, original, history and technical details), **Originals** (how much they take up,
+which may be the only copy, and how to bring one back) and **Settings** (the settings in
+effect and the command that changes them). There is no Jobs page: the Overview says what
+is running, what comes next and what finished last, and a film's page says what happened
+to it. Read-only by intent; the delete buttons on Originals are shown disabled.
 
 This is a deliberate boundary, and it is the honest one for a fire-and-forget tool: a
 control surface implies an operator watching, which is the thing Mode B exists to
@@ -144,9 +150,11 @@ accident.
 enqueue/cancel/retry buttons, the watchdog start/stop toggle and the `config.json` editor
 are gone, and so are the routes behind them: `POST /api/jobs`, `POST /api/jobs/{id}/cancel`,
 `POST /api/watch/{action}` and `PUT /api/config` no longer exist. What remains is reads —
-the collection, the running job with live progress, the plan, what was reclaimed, what
-failed and why, and the retained originals. The app starts the backlog and the watcher
-itself, so a container needs no browser to make progress.
+the collection, the running job with live progress, the plan, the space story, what
+failed and why, and the originals — shown by the Overview, Films (with a page per film),
+Originals and Settings. The app starts the backlog and the watcher itself, so a container
+needs no browser to make progress. The dashboard deletes nothing: the delete buttons on
+Originals are disabled, and the operator deletes originals in their file manager.
 
 ### The terminal is where the operator configures and controls
 
@@ -202,8 +210,8 @@ The resident mode's intended home is a home server, and the concrete target is a
 pointed at a share, left running. The shape follows the established "open the console and
 follow the steps" pattern of Unraid apps:
 
-- **WebUI button → the dashboard.** Read-only: what is running, planned, remaining,
-  reclaimed and retained.
+- **WebUI button → the dashboard.** Read-only: Overview, Films with a page per film,
+  Originals and Settings.
 - **Console button → a shell in the container that prints what to type.** The banner is
   the operator's manual. Every line is computed from the container's state and names only
   commands that exist (issue #251); today it reads:
@@ -313,7 +321,7 @@ once.
 films the best probes reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped as
 `target unreachable`; the default stays 96 (the maintainer's 2026-12-29 decision, issue #820).
 A `target unreachable` skip reports only measured facts — the best probe's VMAF and CRF, built
-from the probes list — in the CLI and the new dashboard at `#/next`, says that no size was
+from the probes list — in the CLI and the dashboard, says that no size was
 measured at that CRF, and suggests a lower required VMAF (in `shrinkray setup` or with
 `--target-vmaf`) only when the best score is above the refusal floor of 80 (issue #785). It
 never prints a saving percentage or a size estimate on that path.
@@ -371,7 +379,8 @@ to its quality** and whether its **frame matches its content**.
 - Encodes run for hours. The service must be a polite guest: idle priority, thread
   caps, and a stall watchdog, so playback on the same box keeps its cores.
 - The dashboard is reached over the LAN and is **read-only in intent**: it reports
-  Mode B's state (running, planned, remaining, reclaimed, retained) and does not start
+  Mode B's state (what is running, what was made smaller or left alone, how far it is,
+  the space taken and the originals kept) and does not start
   work. The terminal is the control surface: `shrinkray setup` configures, pauses
   and cancels a queued or running job, `shrinkray encode` runs a single file. The CLI
   is a first-class product: every
@@ -386,8 +395,8 @@ to its quality** and whether its **frame matches its content**.
   file / folder / glob, and a resident container that scans a mounted tree, detects
   bars and CRF for the whole collection, encodes the backlog, and watches for changes.
 - **The dashboard observes, it does not steer**: it shows the collection's state, the
-  running job, the plan, what remains and what was reclaimed. It is Mode B's status
-  window; it is not a second control path into the library.
+  running job, what was made smaller or left alone, what remains and how much space is
+  used. It is Mode B's status window; it is not a second control path into the library.
 - **The terminal configures and controls** (issue #244): `shrinkray setup` edits
   every setting, pauses or resumes the backlog, and cancels a queued or running job;
   a manual `shrinkray encode` pauses the resident watcher while it runs. No network
@@ -463,7 +472,8 @@ decoration per user preference).
   matches ab-av1") — until it lands, skip verdicts on plans that would encode to AV1 are not
   trustworthy, and that is stated here rather than hidden.
 - An already-efficient HEVC source is correctly *skipped* rather than re-encoded.
-- Working dashboard (Svelte 5, dark/light) and a per-concern test suite as
+- Working dashboard (Svelte 5; Overview, Films with a page per film, Originals and
+  Settings; light and dark themes that follow the device) and a per-concern test suite as
   implementation evidence.
 - Engine modules: `src/shrinkray/` is layered, among its subsystems `tools/` (the
   subprocess boundary: ffprobe, HandBrake, VMAF, the process runner), `engine/`
@@ -497,5 +507,5 @@ decoration per user preference).
 ## Accessibility & Inclusion
 
 No specific requirements recorded yet; the dashboard is a single-operator LAN
-surface. Baseline: keyboard-operable controls, readable contrast, and the dark/light
-theme pair already implemented.
+surface. Baseline: keyboard-operable controls, readable contrast, light and dark themes
+that follow the device, and the WCAG 2.2 AA checks in the browser suite.

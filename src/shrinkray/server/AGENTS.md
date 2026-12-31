@@ -103,7 +103,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   never rides `run.done`/`run.total`.
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
-  title page renders that trail. For a `target unreachable` plan it also sends
+  film page reads that trail. For a `target unreachable` plan it also sends
   `best_probe_vmaf` and `best_probe_crf`, built from that probes list (issue #820);
   both are null for every other plan and absent from the list routes' plan shape.
 - Every per-file entry of a plan job's `plans` and an encode job's `outcomes` names its file twice (#801): `movie` is the file name, for display, and `path` is spelled as the library row's, which is what a page joins on (`jobs._file_of`). A row's `name` is the stem or the folder's name, so it never matches `movie`. Entries stored before this have no `path`. Neither have the entries that decide about no file: the `*` entry of a job that names no file, and those of a job refused for a stale output folder, whose `movie` is the payload's target (a file or a folder) in full.
@@ -159,9 +159,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   No log path is sent: the running log goes to standard error only, and the
   failure reports are in `logs/` inside `data_folder` (`telemetry.logs_dir`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
-  applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
-  this recency list; `/api/library` is category/name-ordered and must never be the
-  pace source.
+  applied encodes ordered by `encoded_at DESC`. `/api/library` is
+  category/name-ordered and must never be the pace source. No dashboard page
+  reads `recent_encodes` today.
 
 - What can change on disk without a row changing is read when asked, outside the
   database lock (#925): `/api/retained` sends one row per retained path (the

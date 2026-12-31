@@ -11,7 +11,7 @@
 //
 //   node capture.mjs --base http://127.0.0.1:8431 --token-file <instance>/data/token \
 //        --out <sweep>/evidence/dashboard/<label> [--title "<library path>"]
-//        [--pages overview,library] [--widths 1440,1024,390] [--schemes dark,light]
+//        [--pages overview,films] [--widths 1440,1024,390] [--schemes dark,light]
 //        [--settle 2000] [--no-axe]
 //
 // The page list is read from the dashboard's own navigation, so a page added
@@ -96,7 +96,7 @@ if (title) {
 const browser = await chromium.launch()
 
 // The pages the dashboard itself links to, unioned with the ones asked for.
-const routes = new Set(String(args.get('pages') ?? 'overview,library,jobs,retained,config').split(','))
+const routes = new Set(String(args.get('pages') ?? 'overview,films,originals,settings').split(','))
 if (!args.get('pages')) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   await seed(context)
@@ -106,12 +106,12 @@ if (!args.get('pages')) {
   const linked = await page.$$eval('a[href^="#/"]', (links) => links.map((link) => link.getAttribute('href')))
   for (const href of linked) {
     const route = href.slice(2).split('?')[0].split('/')[0]
-    if (route && route !== 'title') routes.add(route)
+    if (route && route !== 'film') routes.add(route)
   }
   await context.close()
 }
-const targets = [...routes].map((route) => ({ name: route, hash: `#/${route}` }))
-if (title) targets.push({ name: 'title', hash: `#/title/${encodeURIComponent(String(title))}` })
+const targets = [...routes].map((route) => ({ name: route, hash: route === 'overview' ? '#/' : `#/${route}` }))
+if (title) targets.push({ name: 'film', hash: `#/film/${encodeURIComponent(String(title))}` })
 
 let authenticated = false
 for (const scheme of schemes) {
