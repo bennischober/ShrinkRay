@@ -541,13 +541,9 @@ class TestTheWatcherAfterASwap(unittest.TestCase):
         from shrinkray.config import load_config
         from shrinkray.engine import scan as scan_mod
 
-        rescanned = [False]
-
         def between() -> None:
             if not self._swapped():
                 self._swap()
-            elif not rescanned[0]:
-                rescanned[0] = True
                 with mock.patch(
                     "shrinkray.engine.scan.process_movie",
                     side_effect=AssertionError("a cached scan must not probe"),
