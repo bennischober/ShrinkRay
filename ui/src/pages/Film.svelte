@@ -6,7 +6,6 @@
   import { untrack } from 'svelte'
   import { api, type MovieDetail } from '../lib/api'
   import { POLL_IDLE } from '../lib/connection'
-  import { recordStands } from '../lib/format'
   import { encodeEta } from '../lib/progress.svelte'
   import type { DashboardData } from '../data.svelte'
   import { filmError, notUsed, notUsedReason, type ErrorEntry } from '../errors'
@@ -235,9 +234,11 @@
       }
     }
     if (result!.result === 'left') {
-      // the plan that gave the verdict, when the decision came from a plan
+      // the plan behind the verdict: either the plan gave it, or the resident
+      // encode job wrote a skipped encode row with the same reason right after
+      // storing the plan (issue #946) - its stored settings still word the box
       const leftPlan =
-        plan && !plan.stale && !recordStands(movie, plan) && plan.skipped_reason === result!.reason
+        plan && !plan.stale && plan.skipped_reason != null && plan.skipped_reason === result!.reason
           ? plan
           : null
       // the saving limit the plan was decided under; the configured one stands

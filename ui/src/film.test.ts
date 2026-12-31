@@ -544,6 +544,40 @@ describe('the page of one film', () => {
     expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
   })
 
+  it('honours the plan’s limit when the resident encode job also wrote the skipped row', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan()
+    // what execute_encode writes after record_plan: save_skip/add_skip records
+    // a skipped encode row with the same reason, dated after the plan
+    const skipped = record({
+      preset: 'skipped (saving below minimum)',
+      outcome: 'skipped',
+      outcome_reason: 'saving below minimum',
+      input_size: 0,
+      output_size: 0,
+      saved_percent: 0,
+      vmaf: 96.4,
+      crf: 24,
+      encoded_at: '2026-12-25 02:00:05',
+      encode_seconds: null,
+    })
+    film = row({ encode: skipped, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [skipped],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(main()).toContain(
+      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.',
+    )
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+  })
+
   it('falls back to the configured limit when an older plan carries none', async () => {
     vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
     const plan = leftAlonePlan({ min_saving_percent: null })
