@@ -1960,8 +1960,9 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 elif restore_aside_path_for(path).exists():
                     detail = (
                         f"the original is retained at '{retained}'; the source path is empty "
-                        "- restore it by hand if wanted, or finish an interrupted restore "
-                        f"from an earlier version with: {retained_restore_command(path)}"
+                        "- restore it by hand if wanted, or with "
+                        f"{retained_restore_command(path)} (which also finishes a restore "
+                        "a crash stopped under an earlier version)"
                     )
                 else:
                     detail = (

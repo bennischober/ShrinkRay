@@ -55,9 +55,12 @@ from shrinkray.replace import (
     ClaimRefused,
     RecoveryReport,
     recover_folder,
+    restore_aside_path_for,
+    restore_marker_path_for,
     retained_path_for,
     staging_only,
     staging_only_reason,
+    staging_path_for,
     swap_interrupted,
     swap_source_for,
     unchecked_link_reason,
@@ -589,6 +592,8 @@ def _recover_held_folder(folder: Path) -> RecoveryReport:
     report = recover_folder(folder)
     for source, outcome in report.resolved.items():
         log(f"swap recovery: '{source}' {outcome}")
+    for path, reason in report.unchecked.items():
+        log_error(f"swap recovery: '{path}' {reason}")
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
     for path, reason in report.unreadable.items():
@@ -706,9 +711,19 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
         report = _recover_held_folder(target.parent)
     if target.exists():
         return None
+    siblings = {
+        target,
+        staging_path_for(target),
+        retained_path_for(target),
+        restore_aside_path_for(target),
+        restore_marker_path_for(target),
+    }
     error = next(
         (reason for path, reason in report.failed.items() if Path(path) == target),
-        "its path is still empty after the swap recovery (see the log)",
+        next(
+            (reason for path, reason in report.unchecked.items() if Path(path) in siblings),
+            "its path is still empty after the swap recovery (see the log)",
+        ),
     )
     retained = retained_path_for(target)
     if retained.exists():

@@ -926,7 +926,9 @@ class TestStaleRestoreAsideDoesNotResurrect(unittest.TestCase):
         finding = findings[0]
         self.assertEqual(finding.issue, "source missing, original retained")
         self.assertIsNone(finding.command)
-        self.assertNotIn("restore stopped between its two renames", finding.detail or "")
+        detail = finding.detail or ""
+        self.assertNotIn("restore stopped between its two renames", detail)
+        self.assertNotIn("finish an interrupted restore", detail)
         self.assertFalse(self.movie.exists())
 
     def test_a_genuine_interrupted_restore_with_its_aside_still_recovers(self) -> None:
@@ -1936,14 +1938,21 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
                     db.MovieRecord(path=movie, mtime=1.0, size=400, name="film", category="C"),
                 )
                 real_stat = Path.stat
+                real_lstat = os.lstat
 
                 def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
                     if path == marker:
                         raise OSError(errno.EIO, "Input/output error")
                     return real_stat(path, *args, **kwargs)
 
+                def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                    if Path(str(path)) == marker:
+                        raise OSError(errno.EIO, "Input/output error")
+                    return real_lstat(path, *args, **kwargs)
+
                 with (
                     patch.object(Path, "stat", stat),
+                    patch("os.lstat", lstat),
                     patch("shrinkray.service.stale_scratch_findings", return_value=[]),
                 ):
                     findings = service.doctor(connection)
@@ -1988,7 +1997,9 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
             f"shrinkray retained restore {shlex.quote(str(movie))}",
             detail,
         )
+        self.assertIn("which also finishes a restore", detail)
         self.assertNotIn("restore stopped between its two renames", detail)
+        self.assertNotIn("finish an interrupted restore", detail)
 
 
 class TestRetainedListRestoredRow(unittest.TestCase):

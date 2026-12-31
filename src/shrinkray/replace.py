@@ -561,21 +561,32 @@ def _is_present(path: Path) -> bool:
 
 
 def _is_regular_file(path: Path) -> bool:
-    """Tells whether a path holds a regular file, or raises when that cannot be read.
+    """Tells whether a path itself holds a regular file, or raises when that cannot be read.
+
+    Inspected with `os.lstat` like the restore's other file inputs, so a
+    symbolic link at the path is not taken for the regular file it leads to
+    (the restore marker is only ever created as one).
 
     Args:
         path (Path): The path to inspect.
 
     Returns:
         bool: True when the path is a regular file; False when it is missing,
-        a link that leads nowhere, too long for the filesystem, or another kind
-        of entry such as a directory.
+        a symbolic link, too long for the filesystem, or another kind of entry
+        such as a directory.
 
     Raises:
         OSError: The path cannot be inspected.
     """
-    info = _stat_or_missing(path)
-    return info is not None and stat.S_ISREG(info.st_mode)
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        # too long: the retained suffix is one byte longer than the staging
+        # one, so a staging copy can exist where no original can be retained
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+            return False
+        raise
+    return stat.S_ISREG(info.st_mode)
 
 
 def _presence(sources: list[Path]) -> dict[Path, bool | OSError]:
@@ -1261,8 +1272,9 @@ def _staged_names_in(folder: Path, report: RecoveryReport) -> list[str]:
                 continue
             try:
                 is_dir = entry.is_dir()
-            except OSError:
-                is_dir = False
+            except OSError as error:
+                report.unchecked[str(folder / entry.name)] = _unchecked_entry_reason(error)
+                continue
             if is_dir:
                 continue
             try:
@@ -1726,7 +1738,7 @@ def _preview_staged(
                 report.resolved[str(source)] = "would restore the original"
             elif staging_only(source):
                 report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
-            elif has_marker and not _is_present(retained_path_for(source)):
+            elif has_marker:
                 report.resolved[str(source)] = "would discard an orphaned restore marker"
         except OSError as error:
             report.failed[str(source)] = f"could not be inspected: {error}"
