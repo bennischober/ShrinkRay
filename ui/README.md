@@ -19,7 +19,7 @@ The specification — pages, wording, colours and the source of every value — 
 npm ci             # install exact versions from package-lock.json
 npm run dev        # Vite dev server (proxies API calls to the Python app)
 npm run check      # svelte-check (types + templates)
-npm run test       # Vitest + Testing Library
+npm run test       # Vitest
 npm run test:e2e   # Playwright browser checks against the fixture mock
 npm run build      # production build into ui/dist/
 ```

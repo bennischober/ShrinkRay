@@ -135,7 +135,7 @@ On a phone the Overview's header scrolls away; the header of the other pages sta
 
 CRF, VMAF and internal reasons appear only under Technical details. "Films" is the maintainer's word for the library. It is not exact for a library that also holds series, and nothing the server sends tells a film from an episode, so the dashboard cannot choose the word by itself; it stays "Films" unless this file changes.
 
-Sizes: below 1 GB in MB with one decimal (a non-zero size below 0.05 MB as "< 0.1 MB"), below 1,000 GB whole GB, from there TB with one decimal; a no-break space before the unit; an estimate says "about" and "estimated" or "(estimate)". Numbers have a thousands comma. Times are the browser's local time (the server sends UTC): "today", "yesterday", then "19 Dec", with the year when it is not this year; with a clock time "25 Dec, 09:20".
+Sizes: below 1 GB in MB with one decimal (a non-zero size below 0.05 MB as "< 0.1 MB"; free space is rounded down, so a non-zero free space below 0.1 MB also reads "< 0.1 MB"), below 1,000 GB whole GB, from there TB with one decimal; a no-break space before the unit; an estimate says "about" and "estimated" or "(estimate)". Numbers have a thousands comma. Times are the browser's local time (the server sends UTC): "today", "yesterday", then "19 Dec", with the year when it is not this year; with a clock time "25 Dec, 09:20".
 
 ## The pages
 
