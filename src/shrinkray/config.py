@@ -13,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -102,6 +103,24 @@ DEFAULT_SAMPLE_SECONDS = 4.0
 # file. It lives here, below the engine, so the config can default to it; the
 # engine re-exports it, so there is still one home (issue #252)
 DEFAULT_TARGET_VMAF = 96.0
+# the decided target bounds (the maintainer's #785 decision, 2026-12-29):
+# values below MIN_TARGET_VMAF are refused (a typo or a guess would silently
+# degrade a whole library); values below WARN_BELOW_TARGET_VMAF are accepted
+# with one warning as an explicit quality trade-off. MAX_TARGET_VMAF is the
+# top of VMAF's 0-100 scale. The "target unreachable" skip's lower-target
+# suggestion is offered only above MIN_TARGET_VMAF (issue #820); the
+# dashboard's `UNREACHABLE_SUGGESTION_FLOOR` in ui/src/status.ts mirrors
+# this constant for the same suggestion; change both together.
+MIN_TARGET_VMAF = 80.0
+WARN_BELOW_TARGET_VMAF = 93.0
+MAX_TARGET_VMAF = 100.0
+# the plain-language hint the setup field shows (issue #785)
+TARGET_VMAF_HINT = (
+    "VMAF measures how close the output looks to the source, 0-100: "
+    "a higher value looks closer to the source and makes a larger file. "
+    f"Default {DEFAULT_TARGET_VMAF:g}. Values below {WARN_BELOW_TARGET_VMAF:g} warn; "
+    f"values below {MIN_TARGET_VMAF:g} are refused."
+)
 # eligibility: sources below this size are never re-encoded (0 = gate off).
 # Probe cost is roughly constant per file while the payoff scales with size,
 # so the smallest files have the worst cost/benefit ratio
@@ -224,23 +243,86 @@ class FileSection(BaseModel):
     output: OutputSection = Field(default_factory=OutputSection)
 
 
-class TargetVmafPrecisionError(ValueError):
-    """The requested VMAF target has more than one decimal place (issue #596).
+class ConfigError(ValueError):
+    """A config file that cannot be validated, as one operator-readable line
+    naming the file, the rule and the remedy (issues #596, #785).
+
+    Raised by load_config() instead of pydantic's multi-line ValidationError so
+    a fresh start or one-shot CLI run reports the refusal in one line rather
+    than a traceback.
+    """
+
+
+def _validation_error_message(error: ValidationError) -> str:
+    """Flattens pydantic's validation errors into one rule-naming line."""
+    parts: list[str] = []
+    for item in error.errors():
+        loc = ".".join(str(part) for part in item["loc"])
+        message = str(item["msg"]).removeprefix("Value error, ")
+        if loc and not message.startswith(loc.rsplit(".", 1)[-1] + " "):
+            message = f"{loc}: {message}"
+        parts.append(message)
+    return "; ".join(parts)
+
+
+def _config_problem(error: ValidationError) -> str:
+    """One sentence naming the broken rule, ending in a full stop."""
+    detail = _validation_error_message(error)
+    return detail if detail.endswith(".") else f"{detail}."
+
+
+def _config_advice(error: ValidationError) -> str:
+    """The remedy for a validation failure, matching what can fix it.
+
+    Only the target VMAF rule names ``shrinkray setup`` (it edits that field,
+    issue #252); an unknown key or another setting is fixed in the file itself.
+    """
+    items = error.errors()
+    if all(item["type"] == "extra_forbidden" for item in items):
+        return "Remove the unknown key from the file."
+    if all(tuple(item["loc"]) == ("quality", "target_vmaf") for item in items):
+        return "Fix the value in the file or run shrinkray setup."
+    return "Fix the value in the file."
+
+
+class TargetVmafError(ValueError):
+    """The requested VMAF target breaks one of the quality.target_vmaf rules
+    (issues #596, #785).
 
     A distinct type so the terminal UI's editor can pass the rule-naming
     message through instead of wrapping it as a not-a-float error.
     """
 
 
-def validate_target_vmaf(value: float) -> float:
-    """Rejects a VMAF target with more than one decimal place.
+class TargetVmafPrecisionError(TargetVmafError):
+    """The requested VMAF target has more than one decimal place (issue #596)."""
 
-    The score is measured on sampled windows and shown with two decimals;
-    its run-to-run spread is believed to be tenths. A finer target promises a
-    distinction the measurement does not have (issue #596, the maintainer's
-    decision in the #595 discussion). The check is decimal-exact on purpose:
-    `round(v, 1)` of a one-decimal float is that float, so 95.1 and 99.9 pass
-    and binary representation never rejects a valid value.
+
+def _format_target(value: float) -> str:
+    """Formats a target so the printed value never contradicts the rule.
+
+    ``:g`` keeps whole numbers short ("40", not "40.0") but rounds a value
+    like 79.99999999 to "80"; fall back to ``repr`` when that happens so the
+    message reads "target_vmaf 79.99999999 is below the minimum 80", not
+    "target_vmaf 80 is below the minimum 80" (issue #785).
+    """
+    text = f"{value:g}"
+    return text if float(text) == value else repr(value)
+
+
+def validate_target_vmaf(value: float) -> float:
+    """Validates a VMAF target against the bounds and precision rules.
+
+    Values below ``MIN_TARGET_VMAF`` are refused (issue #785): a typo or a
+    guess would silently degrade a whole library. Values from
+    ``MIN_TARGET_VMAF`` to below ``WARN_BELOW_TARGET_VMAF`` are accepted and
+    ``target_vmaf_warning`` explains the trade-off. The score is measured on
+    sampled windows and shown with two decimals; its run-to-run spread is
+    believed to be tenths. A finer target promises a distinction the
+    measurement does not have (issue #596, the maintainer's decision in the
+    #595 discussion). The check is decimal-exact on purpose: `round(v, 1)` of
+    a one-decimal float is that float, so 95.1 and 99.9 pass and binary
+    representation never rejects a valid value.
 
     Args:
         value (float): The requested target.
@@ -249,8 +331,20 @@ def validate_target_vmaf(value: float) -> float:
         float: The value, unchanged.
 
     Raises:
-        ValueError: More than one decimal place; the message names the rule.
+        TargetVmafError: A bound is broken; the message names the rule.
+        TargetVmafPrecisionError: More than one decimal place.
     """
+    if value < MIN_TARGET_VMAF:
+        raise TargetVmafError(
+            f"target_vmaf {_format_target(value)} is below the minimum {MIN_TARGET_VMAF:g}: "
+            "values this low are refused because they visibly degrade the "
+            f"library (default {DEFAULT_TARGET_VMAF:g})."
+        )
+    if value > MAX_TARGET_VMAF:
+        raise TargetVmafError(
+            f"target_vmaf {_format_target(value)} is above the maximum {MAX_TARGET_VMAF:g}: "
+            "VMAF is scored from 0 to 100."
+        )
     if round(value, 1) != value:
         raise TargetVmafPrecisionError(
             f"target_vmaf {value} has more than one decimal place: the "
@@ -260,21 +354,43 @@ def validate_target_vmaf(value: float) -> float:
     return value
 
 
+def target_vmaf_warning(value: float) -> str | None:
+    """Returns the warning for a VMAF target in the 80-92.9 band (issue #785).
+
+    Args:
+        value (float): The requested or configured target.
+
+    Returns:
+        str | None: The one-sentence warning naming the trade-off and the
+        default, or None when the target is 93 or above.
+    """
+    if MIN_TARGET_VMAF <= value < WARN_BELOW_TARGET_VMAF:
+        return (
+            f"target_vmaf {_format_target(value)} is below {WARN_BELOW_TARGET_VMAF:g}: lower "
+            "targets trade visual quality for smaller files "
+            f"(default {DEFAULT_TARGET_VMAF:g}; values below "
+            f"{MIN_TARGET_VMAF:g} are refused)."
+        )
+    return None
+
+
 class QualitySection(BaseModel):
     """quality: the probe density knobs (issue #14)."""
 
     model_config = ConfigDict(extra="forbid")
 
     # the required VMAF every entry point uses unless a --target-vmaf flag
-    # says otherwise (issue #252); part of the stored plan fingerprint
-    target_vmaf: float = Field(DEFAULT_TARGET_VMAF, ge=1.0, le=100.0)
+    # says otherwise (issue #252); part of the stored plan fingerprint. The
+    # bounds and precision rules live in validate_target_vmaf (issues #596,
+    # #785), so the loader, CLI, setup and server share one sentence.
+    target_vmaf: float = Field(DEFAULT_TARGET_VMAF)
 
     @field_validator("target_vmaf")
     @classmethod
-    def _target_takes_one_decimal(cls, v: float) -> float:
-        """A finer target fails the load loudly (issue #596): silent rounding
-        would be a silent fallback and would change the plan fingerprint
-        without the operator knowing."""
+    def _target_follows_the_rules(cls, v: float) -> float:
+        """A finer target or one outside the bounds fails the load loudly
+        (issues #596, #785): silent rounding would be a silent fallback, and a
+        low target would silently degrade a whole library."""
         return validate_target_vmaf(v)
 
     # the minimum predicted saving (percent of the source size) the decision
@@ -736,15 +852,21 @@ def refresh_config() -> Conf:
             if signature is None:
                 raise FileNotFoundError("the file no longer exists")
             data = json.loads(path.read_text(encoding="utf-8"))
-            fresh = Conf(data)
+            try:
+                fresh = Conf(data)
+            except ValidationError as e:
+                raise ConfigError(_config_problem(e)) from None
         except (OSError, ValueError) as e:
-            # ValueError covers json's decode error and pydantic's
-            # ValidationError (a ValueError subclass)
+            # ValueError covers json's decode error and ConfigError (a
+            # ValueError subclass) with the validation rule flattened to one line
             config_error = f"'{path}' was not applied, the previous settings stay in effect: {e}"
             log_error(config_error)
             return _config
         _config = fresh
         config_error = None
+        warning = target_vmaf_warning(fresh.target_vmaf)
+        if warning is not None:
+            log_warning(warning)
         log(f"Config reloaded from {path}")
         return _config
 
@@ -816,6 +938,8 @@ def seed_config_from_env() -> None:
 def load_config(
     root: str | Path | None = None,
     config_file: str | Path | None = None,
+    *,
+    warn_target: bool = True,
 ) -> Conf:
     """Loads the config.json file and returns the settings.
 
@@ -833,9 +957,16 @@ def load_config(
             (the app passes its db directory; tests pass temp dirs).
         config_file (str | Path | None): Explicit config FILE path (the
             CLI's --config option; wins over everything else).
+        warn_target (bool): Whether to log the 80-92.9 warning for the
+            configured target. The one-shot CLI passes False so its own
+            single stderr warning is the only one (issue #785).
 
     Returns:
         Conf: The config settings.
+
+    Raises:
+        ConfigError: The file fails validation; the one-line message names the
+            file, the rule and the remedy (issues #596, #785).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:
@@ -862,8 +993,17 @@ def load_config(
     # file, and assigning config_file_used first would leave the cache pointing at
     # a file whose settings are not in effect (refresh_config would then watch the
     # rejected file, and a retry would silently return the stale settings).
-    fresh = Conf(data)
+    try:
+        fresh = Conf(data)
+    except ValidationError as e:
+        raise ConfigError(
+            f"cannot load config file '{path}': {_config_problem(e)} {_config_advice(e)}"
+        ) from None
     config_file_used = path
     _config = fresh
     _config_signature = signature
+    if warn_target:
+        warning = target_vmaf_warning(fresh.target_vmaf)
+        if warning is not None:
+            log_warning(warning)
     return _config

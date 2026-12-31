@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
-import { busy, busyCached, busyHistory, FIXTURE_NOW, huge, stamp } from './fixtures/generated.js'
+import { busy, FIXTURE_NOW, huge, stamp } from './fixtures/generated.js'
 import crfSearches from './fixtures/crf-searches.json' with { type: 'json' }
 import serverShape from './fixtures/server-shape.json' with { type: 'json' }
 import { OVERVIEW } from './fixtures/overview.js'
@@ -120,7 +120,7 @@ function scannedAt(encode: Fixture['library'][number]['encode'], loadedAt: numbe
 /** The plan of a file ShrinkRay made, as the server builds it from the encode's
  * record (issue #804): the search that led to it, without an estimate. */
 function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>) {
-  const searches = crfSearches as unknown as Record<string, [number, number][]>
+  const searches = crfSearches as unknown as Record<string, [number, number][][]>
   const searchedAt =
     encode.encoded_at && encode.encode_seconds != null
       ? stamp(Date.parse(`${encode.encoded_at.replace(' ', 'T')}Z`) - encode.encode_seconds * 1000)
@@ -130,25 +130,47 @@ function planOfEncode(encode: NonNullable<Fixture['library'][number]['encode']>)
     achieved_vmaf: encode.vmaf,
     skipped_reason: null,
     estimated_size: null,
+    tested_size: null,
+    tested_black_bars: null,
     created_at: searchedAt,
     encoder: 'svt_av1',
     encoder_preset: encode.encoder_preset ?? null,
     probe_encoder_preset: encode.encoder_preset ?? null,
     target_vmaf: 96,
+    min_saving_percent: null,
     stale: false,
     estimate_note: null,
-    probes: (searches[String(encode.crf)] ?? []).map(([crf, vmaf]) => ({
+    probes: (searches[String(encode.crf)]?.[0] ?? []).map(([crf, vmaf]) => ({
       crf,
       vmaf,
       measured_at: null,
       cached: false,
     })),
+    best_probe_crf: null,
+    best_probe_vmaf: null,
   }
 }
 
+/** The probe with the highest recorded VMAF, the lower CRF on a tie, like the
+ * server's `best_probe` (issue #820): `/api/movie`'s best-probe facts are
+ * derived from the stored probes list, never served from the fixture's own
+ * `best_probe_*` fields. */
+function bestProbe(plan: Fixture['plans'][string]) {
+  let best: { crf: number; vmaf: number } | null = null
+  for (const probe of plan.probes ?? []) {
+    if (
+      best === null ||
+      probe.vmaf > best.vmaf ||
+      (probe.vmaf === best.vmaf && probe.crf < best.crf)
+    )
+      best = probe
+  }
+  return best
+}
+
 /** One title as `/api/movie` answers it, or null for a path the library does
- * not hold. Built from the library row, so the title page cannot tell another
- * story than the library (issue #767). */
+ * not hold. Built from the library row, so the film page cannot tell another
+ * story than the films list (issue #767). */
 function movieDetail(
   library: Fixture['library'],
   plans: Fixture['plans'],
@@ -162,6 +184,9 @@ function movieDetail(
   const applied = listed?.outcome === 'applied'
   // the file at the path is the encode's output, not a source
   const made = applied && !listed.output_elsewhere
+  const stored = made ? null : (plans[file.path] ?? null)
+  const best =
+    stored && stored.skipped_reason === 'target unreachable' ? bestProbe(stored) : null
   return {
     file: { ...file, scanned_at: scannedAt(listed, loadedAt), generation: made ? 1 : 0 },
     history: listed
@@ -183,7 +208,13 @@ function movieDetail(
           },
         ]
       : [],
-    plan: made ? planOfEncode(listed) : (plans[file.path] ?? null),
+    plan: made
+      ? planOfEncode(listed)
+      : stored && {
+          ...stored,
+          best_probe_crf: best?.crf ?? null,
+          best_probe_vmaf: best?.vmaf ?? null,
+        },
   }
 }
 
@@ -193,74 +224,26 @@ function withPlans(library: Fixture['library'], plans: Fixture['plans']) {
   return library.map((movie) => {
     const plan = plans[movie.path]
     if (!plan) return { ...movie, plan: null }
-    const { probe_encoder_preset: _preset, probes: _probes, estimate_note: _note, ...listed } = plan
+    const {
+      probe_encoder_preset: _preset,
+      probes: _probes,
+      estimate_note: _note,
+      best_probe_crf: _best_crf,
+      best_probe_vmaf: _best_vmaf,
+      ...listed
+    } = plan
     return { ...movie, plan: listed }
   })
 }
 
 /** Scenarios that answer a status code instead of fixture data (issue #628):
  * `offline` is the app still starting (503 on every route), `locked` the
- * missing or refused token (401). The status code IS the scenario; the app
- * renders its stale notice / token prompt against it. */
+ * missing or refused token (401). The status code IS the scenario; the dashboard
+ * renders its error page / access-key page against it. */
 const STATUS_SCENARIOS: Record<string, number> = {
   offline: 503,
   locked: 401,
 }
-
-/** The synthetic overlap probe's overlay (issue #628, review round 5 B3).
- * The real Jobs row #4 overlap is not reproducible on any fixture — #632
- * fixed its cause (the narrow KIND column) before this harness existed — so
- * the overlap check's sensitivity is proven on a deliberately-defective page
- * instead: for THIS fixture name only, the mock's page carries a script that
- * draws two clearly-labeled, absolutely-positioned text boxes over a Jobs
- * row's cells. The e2e probe test expects the overlap check to report exactly
- * that pair, the way a real page's own overlap would be reported; the check
- * itself and the allowlist are untouched. The mock is `apply: 'serve'`, so a
- * production build never carries any of this. */
-const OVERLAP_PROBE_FIXTURE = 'overlap-probe'
-
-const OVERLAY_SCRIPT = `
-// SYNTHETIC overlap probe (issue #628, review round 5 B3) — dev fixture only.
-// Two labeled boxes over a Jobs row give the e2e overlap check a defect to
-// catch on a page whose real layout has none. Not product UI, not in the
-// known-failures allowlist.
-;(function () {
-  var tries = 0
-  var timer = setInterval(function () {
-    tries += 1
-    // the Jobs page renders after the snapshot fetch; take the first VISIBLE
-    // row (every page stays mounted, hidden ones measure zero)
-    var rows = document.querySelectorAll('main .entry .row')
-    var row = null
-    for (var i = 0; i < rows.length; i += 1) {
-      if (rows[i].getBoundingClientRect().width > 0) { row = rows[i]; break }
-    }
-    if (row === null) {
-      if (tries > 100) clearInterval(timer)
-      return
-    }
-    clearInterval(timer)
-    row.style.position = 'relative'
-    var boxes = [
-      ['overlap-probe-a', 'SYNTHETIC OVERLAP PROBE A', '8px'],
-      ['overlap-probe-b', 'SYNTHETIC OVERLAP PROBE B', '56px'],
-    ]
-    for (var j = 0; j < boxes.length; j += 1) {
-      var el = document.createElement('span')
-      el.className = 'synthetic-overlap-probe ' + boxes[j][0]
-      el.textContent = boxes[j][1]
-      // loud, hand-set styling on purpose: the overlay is test scaffolding
-      // that must be unmistakable in a screenshot, never mistaken for the
-      // page's design
-      el.style.cssText =
-        'position:absolute;top:0;left:' + boxes[j][2] +
-        ';width:120px;height:22px;z-index:9;background:#f2c94c;color:#111;' +
-        'font:600 9px/22px monospace;text-align:center;white-space:nowrap;overflow:hidden;'
-      row.appendChild(el)
-    }
-  }, 50)
-})()
-`
 
 /** Dev-only mock of the dashboard's API, so a page renders against a
  * fixture with no resident process (issue #628). `?fixture=<name>` on any
@@ -278,8 +261,6 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
   const served = new Map<string, { fixture: Fixture; loadedAt: number }>()
   /** fallback for cookieless clients (curl): the last `?fixture=` seen */
   let scenario: string | null = null
-  /** `busy-changing` moves the library on every poll (issue #661) */
-  let changingPoll = 0
 
   /** One collection's ETag, the way the resident app tags them: the client
    * sends its known tags as If-None-Match, and an unchanged collection comes
@@ -306,18 +287,8 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
     if (cached) return cached
     // the scale scenarios are generated (20 000 titles is megabytes of
     // invented JSON for no extra coverage); the small ones are files.
-    // `busy-changing` is the same workload with a payload that moves every
-    // poll (issue #661): the discrimination scenario for a mock-only fix.
     const generated =
-      name === 'busy' || name === 'busy-changing'
-        ? busy
-        : name === 'busy-history'
-          ? busyHistory
-          : name === 'busy-cached'
-            ? busyCached
-            : name === 'huge'
-            ? huge
-            : (OVERVIEW[name] ?? null)
+      name === 'busy' ? busy : name === 'huge' ? huge : (OVERVIEW[name] ?? null)
     const fixture = generated
       ? generated()
       : (JSON.parse(readFileSync(resolve(dir, `${name}.json`), 'utf8')) as Fixture)
@@ -337,13 +308,6 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
   return {
     name: 'shrinkray-fixture-mock',
     apply: 'serve',
-    transformIndexHtml(html, ctx) {
-      // the overlay rides the served page, so the probe's DOM is the mock's
-      // work, not the test's; only the probe fixture's page carries it
-      const fixture = new URL(ctx.originalUrl ?? '/', 'http://localhost').searchParams.get('fixture')
-      if (fixture !== OVERLAP_PROBE_FIXTURE) return html
-      return { html, tags: [{ tag: 'script', children: OVERLAY_SCRIPT, injectTo: 'head' }] }
-    },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const url = new URL(req.url ?? '/', 'http://localhost')
@@ -407,22 +371,11 @@ export function fixtureMock(dir = resolve(process.cwd(), 'fixtures')): Plugin {
         }
 
         res.setHeader('Content-Type', 'application/json')
-        const changing = active === 'busy-changing'
-        if (changing && ['/api/snapshot', '/api/library'].includes(url.pathname)) changingPoll += 1
-        const libraryTag = tag('lib', changing ? String(changingPoll) : active)
+        const libraryTag = tag('lib', active)
         const jobsTag = tag('jobs', active)
-        // `busy-changing` is the one scenario whose library really moves:
-        // a title nothing was decided about grows by one byte per poll (a copy
-        // still being written), so the client receives a full (different)
-        // library every poll. Every other scenario
-        // is static, so its second poll comes back with both collections
-        // null — exactly what the resident app answers.
-        const growing = fixture.library.findIndex((m) => m.encode == null)
-        const library = changing
-          ? fixture.library.map((m, i) =>
-              i === growing ? { ...m, size: (m.size ?? 0) + changingPoll } : m,
-            )
-          : fixture.library
+        // every scenario is static, so its second poll comes back with both
+        // collections null — exactly what the resident app answers.
+        const library = fixture.library
         if (url.pathname === '/api/snapshot') {
           // no ETag header, like the server: the tags are in the body. With one,
           // the browser revalidated by itself after a reload and the page got

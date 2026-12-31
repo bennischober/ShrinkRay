@@ -591,10 +591,10 @@ class JobQueue:
         """Records one per-file stage row a running folder job executes.
 
         The folder job stays the runner (issue #602): the decision, the CRF
-        search and the encode of one file are rows of their own so the Jobs
-        page can follow each stage, but the worker already holds the folder
-        job - the row is written RUNNING directly instead of being queued
-        and picked up a second time.
+        search and the encode of one file are rows of their own so the film
+        page's history can follow each stage, but the worker already holds
+        the folder job - the row is written RUNNING directly instead of being
+        queued and picked up a second time.
 
         Args:
             kind (JobKind): The stage's kind (decision, crf-search, encode).
@@ -1605,6 +1605,23 @@ def _failure_kind(error: BaseException) -> db.FailureKind:
     return "failed"
 
 
+def _raise_if_cancelled(cancel: threading.Event) -> None:
+    """Raises Cancelled when the job's cancel event fired before an error.
+
+    A probe that fails or times out after the operator asked to stop is a
+    cancellation, not a file failure: recording it would persist a failure
+    for a file the run never decided (failure-and-recovery review, #778).
+
+    Args:
+        cancel (threading.Event): The job's cancel event.
+
+    Raises:
+        Cancelled: When the event is set.
+    """
+    if cancel.is_set():
+        raise Cancelled("cancelled by user")
+
+
 def execute_plan(
     job: Job,
     connection: sqlite3.Connection,
@@ -1699,7 +1716,8 @@ def execute_plan(
                     "state": "skip",
                     "crf": None,
                     "vmaf": None,
-                    "estimated_size": 0,
+                    "estimated_size": None,
+                    "tested_size": None,
                     "saved_percent": 0.0,
                     "reason": stability.not_settled_reason,
                     "undecided": True,
@@ -1712,7 +1730,7 @@ def execute_plan(
         sample_every, sample_count, sample_seconds = config.probe_settings()
         # the per-file pipeline is its own job rows (issue #602): the
         # decision (the gates) and the CRF search are separate kinds, so the
-        # Jobs page can follow each file stage by stage. This folder job stays
+        # dashboard can follow each file stage by stage. This folder job stays
         # their runner; a direct executor call (the CLI, tests) has no queue
         # and keeps the single-call shape.
         if queue is not None:
@@ -1743,8 +1761,10 @@ def execute_plan(
                         sample_every=sample_every,
                         sample_count=sample_count,
                         sample_seconds=sample_seconds,
+                        db_file=_db_file_of(connection),
                     )
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(decision_row, str(e))
                 failed(movie, e)
                 continue
@@ -1771,6 +1791,7 @@ def execute_plan(
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     failed(movie, e)
                     continue
                 plans.append(
@@ -1779,7 +1800,8 @@ def execute_plan(
                         "state": "skip",
                         "crf": None,
                         "vmaf": None,
-                        "estimated_size": 0,
+                        "estimated_size": None,
+                        "tested_size": None,
                         "saved_percent": 0.0,
                         "reason": decision.skipped_reason,
                     }
@@ -1826,11 +1848,14 @@ def execute_plan(
                         encoder_threads=cap_threads(config.handbrake_max_threads),
                         progress=report_plan_search,
                         crop_sample_count=config.crop_sample_count,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
             except Cancelled:
                 queue.mark_cancelled(search_row)
                 raise
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(search_row, str(e))
                 failed(movie, e)
                 continue
@@ -1885,8 +1910,11 @@ def execute_plan(
                         sample_every=sample_every,
                         sample_count=sample_count,
                         sample_seconds=sample_seconds,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 failed(movie, e)
                 continue
         # persist the decision for later encodes ("quicksave"): chosen CRF
@@ -1902,6 +1930,7 @@ def execute_plan(
         try:
             record_plan(connection, movie, result, config)
         except (RuntimeError, FileNotFoundError) as e:
+            _raise_if_cancelled(cancel)
             failed(movie, e)
             continue
         entry = {
@@ -1909,7 +1938,10 @@ def execute_plan(
             "state": "skip" if result.skipped_reason else "encode",
             "crf": result.chosen_crf,
             "vmaf": result.achieved_vmaf,
-            "estimated_size": result.output_size,
+            # a skip predicts no output size; its measured size rides only
+            # in tested_size, never in this prediction column (issue #946)
+            "estimated_size": result.output_size if result.success else None,
+            "tested_size": None if result.success else result.tested_size,
             "saved_percent": result.saved_percent,
         }
         if result.skipped_reason:
@@ -2075,12 +2107,14 @@ def execute_encode(
     return outcomes
 
 
-def _decide(movie: Path, config: "Conf") -> "Decision":
+def _decide(movie: Path, config: "Conf", db_file: Path | None = None) -> "Decision":
     """Runs an encode job's eligibility gates for one file.
 
     Args:
         movie (Path): The movie file.
         config (Conf): The settings in effect for this file.
+        db_file (Path | None): The database file, for the kept-original lookup
+            (issue #776).
 
     Returns:
         Decision: The gates' verdict.
@@ -2097,6 +2131,7 @@ def _decide(movie: Path, config: "Conf") -> "Decision":
         sample_every=sample_every,
         sample_count=sample_count,
         sample_seconds=sample_seconds,
+        db_file=db_file,
     )
 
 
@@ -2131,6 +2166,8 @@ def _stored_plan(
         ),
         crop_sample_count=config.crop_sample_count,
         db_file=_db_file_of(connection),
+        audio_languages=config.handbrake_audio_languages,
+        subtitle_languages=config.handbrake_subtitle_languages,
     )
 
 
@@ -2160,7 +2197,7 @@ def _decided_skip(
         skip = db.recorded_skip(connection, movie)
         if skip is None:
             return None
-        decision = _decide(movie, config)
+        decision = _decide(movie, config, _db_file_of(connection))
     except (RuntimeError, OSError):
         # not decided: the stages that follow meet the same error and report it
         return None
@@ -2389,8 +2426,8 @@ def _encode_measured(
                     )
                     continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
-        # Jobs page shows a decision row, a CRF-search row and an encode row per
-        # file. A direct executor call (the one-shot CLI, tests) has no queue
+        # film page's history shows a decision row, a CRF-search row and an encode
+        # row per file. A direct executor call (the one-shot CLI, tests) has no queue
         # and keeps the single-call shape below.
         encode_row: Job | None = None
         # every stage row shows the same live progress as the folder job
@@ -2444,8 +2481,9 @@ def _encode_measured(
                 )
             )
             try:
-                decision = _decide(movie, config)
+                decision = _decide(movie, config, _db_file_of(connection))
             except (RuntimeError, FileNotFoundError) as e:
+                _raise_if_cancelled(cancel)
                 queue.fail_stage(decision_row, str(e))
                 db.record_failure(connection, movie, str(e))
                 outcomes.append(
@@ -2476,6 +2514,7 @@ def _encode_measured(
                 try:
                     record_plan(connection, movie, verdict, config)
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     log(f"could not record the plan for '{movie.name}': {e}")
                 outcomes.append({**_file_of(movie), "state": "skipped", "error": skipped.error})
                 continue
@@ -2516,11 +2555,14 @@ def _encode_measured(
                         encoder_threads=cap_threads(config.handbrake_max_threads),
                         progress=report_stage_progress,
                         crop_sample_count=config.crop_sample_count,
+                        audio_languages=config.handbrake_audio_languages,
+                        subtitle_languages=config.handbrake_subtitle_languages,
                     )
                 except Cancelled:
                     queue.mark_cancelled(search_row)
                     raise
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     queue.fail_stage(search_row, str(e))
                     db.record_failure(connection, movie, str(e))
                     outcomes.append(
@@ -2554,6 +2596,7 @@ def _encode_measured(
                 try:
                     record_plan(connection, movie, prediction, config)
                 except (RuntimeError, FileNotFoundError) as e:
+                    _raise_if_cancelled(cancel)
                     # best-effort exactly as before the split: a failed plan write
                     # must never stop the encode (the boundary re-plans when no
                     # plan is stored), so the search row stays done and the
@@ -2671,10 +2714,11 @@ def _encode_measured(
                     subtitle_languages=config.handbrake_subtitle_languages,
                 )
                 # the ledger write and the swap stay INSIDE the slot
-                # (issue #230): stage() copies into the deterministic
-                # '<source>.shrinkray-staging' and swap() renames it over
-                # the source - unguarded, a concurrent writer keyed on the
-                # same root could interleave both writers on one path
+                # (issue #230): stage() puts the output at the deterministic
+                # '<source>.shrinkray-staging' (a rename on the same
+                # filesystem, a copy across) and swap() renames it over the
+                # source - unguarded, a concurrent writer keyed on the same
+                # root could interleave both writers on one path
                 outcome = record_quality_results(
                     connection,
                     movie,
@@ -2683,7 +2727,7 @@ def _encode_measured(
                     # in place the artifact's real location is the source's own
                     # path once the swap succeeds (issue #232); the row records it
                     # up front and a DECLINED swap clears it, because the encode is
-                    # then discarded with its staging directory
+                    # then discarded
                     final_output=movie if in_place else None,
                     unmoved=partial_output is not None,
                 )
@@ -2732,6 +2776,7 @@ def _encode_measured(
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
                         on_placed=at_work.place,
+                        in_place=True,
                     )
                     declined = not swap.replaced
                     if declined:

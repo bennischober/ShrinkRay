@@ -1767,7 +1767,7 @@ class TestEncodeLock(unittest.TestCase):
                 ),
                 mock.patch("shrinkray.engine.watch.wait_until_settled", return_value=None),
                 mock.patch("shrinkray.replace.os.rename", side_effect=rename_then_fail),
-                mock.patch("shrinkray.service.stage_for_swap", side_effect=lambda o, s: o),
+                mock.patch("shrinkray.service.stage_for_swap", side_effect=lambda o, s, **k: o),
             ):
                 from typer.testing import CliRunner
 
