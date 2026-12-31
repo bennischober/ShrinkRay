@@ -631,6 +631,52 @@ class TestDb(unittest.TestCase):
             self.assertEqual({(row["crop"], row["probes"]) for row in rows}, {(None, None)})
             migrated.close()
 
+    def test_migration_to_v28_adds_tested_size_as_unknown(self):
+        """Issue #946: an older plan has no tested size; NULL, never a guess."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            old = db.connect(db_path)
+            old.execute(
+                "INSERT INTO files (path, mtime, size, name, category) "
+                "VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+            )
+            db.save_plan(
+                old,
+                file_id=1,
+                chosen_crf=24,
+                achieved_vmaf=96.4,
+                crop=None,
+                probes=[],
+                skipped_reason="saving below minimum",
+                estimated_size=None,
+                input_mtime=1.0,
+                input_size=1,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=70,
+                sample_count=3,
+                sample_seconds=4.0,
+            )
+            old.execute("ALTER TABLE plans DROP COLUMN tested_size")
+            old.execute("UPDATE schema_version SET version = 27")
+            old.commit()
+            old.close()
+
+            migrated = db.connect(db_path)
+            self.assertEqual(
+                migrated.execute("SELECT version FROM schema_version").fetchone()["version"],
+                db.SCHEMA_VERSION,
+            )
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
+            }
+            self.assertIn("tested_size", columns)
+            existing = migrated.execute("SELECT tested_size FROM plans").fetchone()
+            self.assertIsNone(existing["tested_size"])
+            migrated.close()
+
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""

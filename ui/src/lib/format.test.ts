@@ -156,10 +156,13 @@ describe('recordStands', () => {
     achieved_vmaf: 96,
     skipped_reason: null,
     estimated_size: null,
+    tested_size: null,
+    tested_black_bars: null,
     created_at: '2026-11-01 10:00:00',
     encoder: null,
     encoder_preset: null,
     target_vmaf: 96,
+    min_saving_percent: 15,
     stale: false,
     ...more,
   })

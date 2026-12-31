@@ -116,11 +116,14 @@
       "achieved_vmaf": 95.87,
       "skipped_reason": "target unreachable",
       "estimated_size": null,
+      "tested_size": null,
+      "tested_black_bars": null,
       "created_at": "2026-11-14 09:40:00",
       "encoder": "svt_av1",
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {
@@ -151,11 +154,14 @@
       "achieved_vmaf": 79.5,
       "skipped_reason": "target unreachable",
       "estimated_size": null,
+      "tested_size": null,
+      "tested_black_bars": null,
       "created_at": "2026-11-14 09:45:00",
       "encoder": "svt_av1",
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {

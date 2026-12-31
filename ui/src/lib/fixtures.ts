@@ -18,12 +18,16 @@ import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status 
  * own field lists (issue #767).
  *
  * JSON cannot carry a tuple or a literal union, so some fields are
- * widened here (`resolution` arrives as `number[]`, `watcher`/`worker`/
- * `kind`/`state`, a failure's `kind` and an original's `new_version` as
- * `string`). Everything else is the API's own type: a field added to `Movie`,
- * `Job` or `Status` without a matching fixture value fails `npm run check`,
- * which is how a fixture cannot drift from the contract. */
-export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failures' | 'retained'> & {
+ * widened here (`resolution` arrives as `number[]`, `tested_black_bars` as
+ * `number[] | null`, `watcher`/`worker`/`kind`/`state`, a failure's `kind`
+ * and an original's `new_version` as `string`). Everything else is the API's
+ * own type: a field added to `Movie`, `Job`, `Status` or a plan without a
+ * matching fixture value fails `npm run check`, which is how a fixture cannot
+ * drift from the contract. */
+export type Fixture = Omit<
+  FixtureBody,
+  'status' | 'library' | 'jobs' | 'failures' | 'retained' | 'plans'
+> & {
   status: Omit<Status, 'watcher' | 'worker'> & {
     watcher: string
     worker?: string
@@ -34,6 +38,10 @@ export type Fixture = Omit<FixtureBody, 'status' | 'library' | 'jobs' | 'failure
     newest: (Omit<FileFailures['newest'][number], 'kind'> & { kind: string | null })[]
   }
   retained: (Omit<RetainedFile, 'new_version'> & { new_version?: string | null })[]
+  plans: Record<
+    string,
+    Omit<MoviePlan, 'tested_black_bars'> & { tested_black_bars: number[] | null }
+  >
 }
 
 type FixtureBody = {

@@ -224,12 +224,13 @@ const fileName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 function planResult(index: number, file: Row, hdr: boolean): Record<string, unknown> {
   const { input_size, output_size } = sizes(index)
   const entry = hdr
-    ? { state: 'skip', crf: null, vmaf: null, estimated_size: 0, saved_percent: 0, reason: 'hdr not supported' }
+    ? { state: 'skip', crf: null, vmaf: null, estimated_size: null, tested_size: null, saved_percent: 0, reason: 'hdr not supported' }
     : {
         state: 'encode',
         crf: SEARCH.crf,
         vmaf: SEARCH.vmaf,
         estimated_size: output_size,
+        tested_size: null,
         saved_percent: (1 - output_size / input_size) * 100,
       }
   return { plans: [{ movie: fileName(file.path), path: file.path, ...entry }], cancelled: false }
@@ -376,11 +377,14 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
       achieved_vmaf: null,
       skipped_reason: 'already AV1 (the output format)',
       estimated_size: null,
+      tested_size: null,
+      tested_black_bars: null,
       created_at,
       encoder: null,
       encoder_preset: null,
       probe_encoder_preset: null,
       target_vmaf: null,
+      min_saving_percent: null,
       stale: false,
       probes: [],
       estimate_note: null,
@@ -395,13 +399,17 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
     crf: hdr ? null : crf,
     achieved_vmaf: hdr ? null : vmaf,
     skipped_reason,
-    // only a predicted encode has a size
+    // only a predicted encode has a size; these states keep the unknown
+    // tested size of an older record or a bound growth probe (issue #946)
     estimated_size: skipped_reason ? null : sizes(index).output_size,
+    tested_size: null,
+    tested_black_bars: null,
     created_at,
     encoder: 'svt_av1',
     encoder_preset: '5',
     probe_encoder_preset: '5',
     target_vmaf: 96,
+    min_saving_percent: 15,
     stale: false,
     // measured by this search, so without the time of an earlier measurement
     probes: hdr ? [] : probes.map((probe) => ({ ...probe, measured_at: null, cached: false })),

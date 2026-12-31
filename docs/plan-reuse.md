@@ -17,9 +17,10 @@ approximation.
 
 1. **Write path** — every successful `plan_quality()` run (job worker AND
    CLI `plan` command) stores the plan via `service.record_plan()`. Skip
-   outcomes are stored too (`skipped_reason` + chosen_crf/achieved): they
-   short-circuit encodes later. The resident encode job stores its own
-   search results and gate skips the same way.
+   outcomes are stored too (`skipped_reason` + chosen_crf/achieved, and the
+   tested size when the search measured one at a quality-passing CRF, issue
+   #946): they short-circuit encodes later. The resident encode job stores its
+   own search results and gate skips the same way.
 2. **Read path** — two readers share the one lookup (issue #602): the
    resident encode job asks it at its search stage (`stored_plan_row`, so a
    plan the folder job already decided is not measured twice) and
@@ -71,7 +72,11 @@ approximation.
 - table `plans`: one row per file (upsert replaces the previous plan;
   plan history stays in the job payloads). Columns: file_id (FK files),
   chosen_crf, achieved_vmaf, crop (nullable), probes (JSON),
-  skipped_reason, estimated_size (the size prediction; NULL for skips),
+  skipped_reason, estimated_size (the predicted output size for a plan that
+  encodes; NULL on every skip), tested_size (v28, issue #946: the tested
+  output size at the chosen quality-passing CRF for a search skip that
+  measured one; NULL for a gate skip, an unreachable search, a plan that
+  encodes and an older record),
   input_mtime, input_size, encoder, encoder_preset,
   target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
   crop_sample_count, vmaf_statistic, created_at.
@@ -113,7 +118,14 @@ probe encodes.
 The stored plan is also the detail page's prediction display:
 GET /api/movie carries the plan (with a file-level staleness flag), so
 the page shows what a future encode would do — predictions labeled as
-predictions, measurements as measurements. The exception is a file ShrinkRay
-made: there `plan` is the search that led to the file, taken from the encode's
-record and without an estimate, while `/api/snapshot` and `/api/library` still
-answer the stored plan.
+predictions, measurements as measurements. A skip has no conversion
+prediction (`estimated_size` is null); the tested size its search measured is
+`tested_size`, and the crop it measured is `tested_black_bars` (`[top, bottom,
+left, right]`, null when absent) — a tested/would-crop result, not a record
+of an encode's removed bars (`history[].black_bars`). The plan payloads also
+send `min_saving_percent`, the saving limit the verdict was decided under:
+after a setting change a plan's skip keeps its own limit until the film is
+tested again. The exception is a
+file ShrinkRay made: there `plan` is the search that led to the file, taken
+from the encode's record and without an estimate, while `/api/snapshot` and
+`/api/library` still answer the stored plan.

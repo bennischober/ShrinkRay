@@ -305,11 +305,14 @@ describe('the page of one film', () => {
       achieved_vmaf: 95.5,
       skipped_reason: 'target unreachable',
       estimated_size: null,
+      tested_size: null,
+      tested_black_bars: null,
       created_at: '2026-12-25 02:00:00',
       encoder: 'svt_av1',
       encoder_preset: '5',
       probe_encoder_preset: '5',
       target_vmaf: 96,
+      min_saving_percent: 15,
       stale: false,
       estimate_note: null,
       probes: [
@@ -346,11 +349,14 @@ describe('the page of one film', () => {
       achieved_vmaf: 80,
       skipped_reason: 'target unreachable',
       estimated_size: null,
+      tested_size: null,
+      tested_black_bars: null,
       created_at: '2026-12-25 02:00:00',
       encoder: 'svt_av1',
       encoder_preset: '5',
       probe_encoder_preset: '5',
       target_vmaf: 96,
+      min_saving_percent: 15,
       stale: false,
       estimate_note: null,
       probes: [{ crf: 50, vmaf: 80 }],
@@ -373,11 +379,14 @@ describe('the page of one film', () => {
       achieved_vmaf: 95.5,
       skipped_reason: 'target unreachable',
       estimated_size: null,
+      tested_size: null,
+      tested_black_bars: null,
       created_at: '2026-12-25 02:00:00',
       encoder: 'svt_av1',
       encoder_preset: '5',
       probe_encoder_preset: '5',
       target_vmaf: 96,
+      min_saving_percent: 15,
       stale: true,
       estimate_note: null,
       probes: [
@@ -438,13 +447,237 @@ describe('the page of one film', () => {
       ...detail,
       file: { ...detail.file, ...film },
       history: [skipped],
-      plan: { estimated_size: 6e9, skipped_reason: null, stale: false, created_at: '2026-12-25 02:00:00', probes: [{}] },
+      plan: { estimated_size: 6e9, skipped_reason: null, min_saving_percent: 15, stale: false, created_at: '2026-12-25 02:00:00', probes: [{}] },
     } as unknown as MovieDetail
     retained = []
     await open()
     expect(headings()[0]).toBe('Left alone. It would not get smaller.')
     expect(events().join(' ')).toContain('Tested short pieces')
     expect(events().join(' ')).not.toContain('best size saved')
+  })
+
+  const leftAlonePlan = (more: Record<string, unknown> = {}) => ({
+    crf: 24,
+    achieved_vmaf: 96.4,
+    skipped_reason: 'saving below minimum',
+    estimated_size: null,
+    tested_size: 24.84e9,
+    tested_black_bars: null,
+    created_at: '2026-12-25 02:00:00',
+    encoder: 'svt_av1',
+    encoder_preset: '5',
+    probe_encoder_preset: '5',
+    target_vmaf: 96,
+    min_saving_percent: 15,
+    stale: false,
+    probes: [{ crf: 24, vmaf: 96.4, measured_at: null, cached: false }],
+    estimate_note: null,
+    ...more,
+  })
+
+  it('shows how close a film left alone after a test came', async () => {
+    const plan = leftAlonePlan()
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(main()).toContain(
+      'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%. The film is unchanged and there is nothing to do.',
+    )
+    expect(main()).toContain('Now27 GB')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+    expect(events().join(' ')).toContain('Tested short pieces')
+    expect(events().join(' ')).not.toContain('best size saved')
+  })
+
+  it.each([
+    [
+      '14.9%',
+      Math.trunc(27e9 * 0.851),
+      'It would only get about 14% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+      'Smallest size that still looked the sameabout 23 GB, estimated',
+    ],
+    [
+      '0.1%',
+      Math.trunc(27e9 * 0.999),
+      'It would only get less than 1% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+      'Smallest size that still looked the sameabout the same size, estimated',
+    ],
+  ])('words a %s saving below the limit without reaching it', async (_, tested, sentence, bar) => {
+    const plan = leftAlonePlan({ tested_size: tested })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(main()).toContain(sentence)
+    expect(main()).not.toContain('about 15%')
+    expect(main()).not.toContain('about 0%')
+    expect(main()).toContain(bar)
+  })
+
+  it('names the limit the plan was decided under when the setting has changed', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan()
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
+    expect(main()).toContain(
+      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
+    )
+    expect(main()).not.toContain('nothing to do')
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+  })
+
+  it('names the old limit without a tested size when the setting has changed', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan({ tested_size: null })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
+    expect(main()).toContain(
+      'ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
+    )
+    expect(main()).not.toContain('nothing to do')
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
+    expect(main()).not.toContain('Smallest size that still looked the same')
+  })
+
+  it('honours the plan’s limit when the resident encode job also wrote the skipped row', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan()
+    // what execute_encode writes after record_plan: save_skip/add_skip records
+    // a skipped encode row with the same reason, dated after the plan
+    const skipped = record({
+      preset: 'skipped (saving below minimum)',
+      outcome: 'skipped',
+      outcome_reason: 'saving below minimum',
+      input_size: 0,
+      output_size: 0,
+      saved_percent: 0,
+      vmaf: 96.4,
+      crf: 24,
+      encoded_at: '2026-12-25 02:00:05',
+      encode_seconds: null,
+    })
+    film = row({ encode: skipped, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [skipped],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
+    expect(main()).toContain(
+      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
+    )
+    expect(main()).not.toContain('nothing to do')
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+  })
+
+  it('falls back to the configured limit when an older plan carries none', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan({ min_saving_percent: null })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(main()).toContain(
+      'ShrinkRay replaces a film only when that saves at least 5%. The film is unchanged and there is nothing to do.',
+    )
+    expect(main()).not.toContain('It would only get')
+    expect(main()).not.toContain('Smallest size that still looked the same')
+    expect(main()).not.toContain('Now27 GB')
+  })
+
+  it('keeps the tested size from the snapshot when the film detail fails to load', async () => {
+    const plan = leftAlonePlan()
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    vi.mocked(api.movie).mockRejectedValue(new Error('API 500'))
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(main()).toContain(
+      'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%.',
+    )
+    expect(main()).toContain('Now27 GB')
+    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+    expect(main()).toContain('The film’s details could not be loaded.')
+  })
+
+  it.each([
+    [
+      'stale',
+      record({ outcome: 'skipped', outcome_reason: 'saving below minimum' }),
+      { stale: true },
+    ],
+    ['recorded without a tested size', null, { tested_size: null }],
+  ])('shows no tested size when the plan is %s', async (_, encode, more) => {
+    const plan = leftAlonePlan(more)
+    film = row({ encode, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: encode ? [encode] : [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(main()).toContain(
+      'ShrinkRay replaces a film only when that saves at least 15%. The film is unchanged and there is nothing to do.',
+    )
+    expect(main()).not.toContain('It would only get')
+    expect(main()).not.toContain('Smallest size that still looked the same')
+  })
+
+  it('shows no tested-size bars for another skip reason, even with a tested size', async () => {
+    const plan = leftAlonePlan({ skipped_reason: 'no size gain', tested_size: 27e9 })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It would not get smaller.')
+    expect(main()).not.toContain('It would only get')
+    expect(main()).not.toContain('Smallest size that still looked the same')
   })
 
   it('shows a failure with what it means for the file and what to do', async () => {

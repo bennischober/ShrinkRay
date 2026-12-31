@@ -400,6 +400,10 @@ class QualityResult:
         probes (list[SampleProbe]): All CRF probes performed during the search.
         input_size (int): Size of the input file in bytes.
         output_size (int): Size of the output file in bytes.
+        tested_size (int | None): The output size the search measured at the
+            chosen CRF when the film was left alone after a test (issue #946).
+            None when no size at a quality-passing CRF was measured (a gate
+            skip, an unreachable search, or the top-of-range growth probe).
         error (str | None): The error message if the encode failed.
         input_bit_depth (int | None): The source's bit depth (issue #234).
         input_mtime (float | None): The run-start st_mtime (issue #436): the
@@ -424,6 +428,7 @@ class QualityResult:
     probes: list[SampleProbe] = field(default_factory=list)
     input_size: int = 0
     output_size: int = 0
+    tested_size: int | None = None
     error: str | None = None
     skipped_reason: str | None = None
     encoder_preset: str | None = None
@@ -1090,6 +1095,7 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                tested_size=int(identity.size * factor),
                 error=(
                     f"skipped: predicted saving {saving_percent:.1f}% "
                     f"< required {min_saving_percent}%"
@@ -1143,6 +1149,13 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                # the bound probe (top CRF) measures no VMAF, so no size at a
+                # quality-passing CRF exists; a chosen-CRF growth does
+                tested_size=(
+                    int(identity.size * factor)
+                    if achieved > 0 and achieved >= target_vmaf
+                    else None
+                ),
                 error="skipped: re-encode would not shrink the file",
                 skipped_reason="no size gain",
                 input_mtime=identity.mtime,

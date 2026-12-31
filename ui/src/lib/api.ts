@@ -66,10 +66,13 @@ export interface JobOutcome {
   crf?: number | null
   vmaf?: number | null
   /** the sizes the server writes on an encode outcome (`jobs.py`); a
-   * plan entry carries an estimate instead and no sizes */
+   * plan entry carries an estimate for an encoding plan and null for a skip,
+   * and the measured tested size of a search skip in `tested_size` (issue
+   * #946) */
   input_size?: number | null
   output_size?: number | null
   estimated_size?: number | null
+  tested_size?: number | null
   saved_percent?: number | null
   reason?: string
 }
@@ -456,10 +459,13 @@ export interface MovieDetail {
   history: EncodeRecord[]
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's
-   * mtime/size changed since the plan was probed. For a file ShrinkRay made,
-   * the search that led to it (issue #804): no estimate, `stale` = the
-   * file on disk is no longer that conversion's output, and `created_at` is
-   * the conversion record's time where the search kept none of its own. */
+   * mtime/size changed since the plan was probed. For a search that left the
+   * film alone, `tested_size` is the tested output size it measured (or null
+   * when unknown), never a prediction of a conversion (issue #946). For a
+   * file ShrinkRay made, the search that led to it (issue #804): no estimate,
+   * `stale` = the file on disk is no longer that conversion's output, and
+   * `created_at` is the conversion record's time where the search kept none
+   * of its own. */
   plan?: MoviePlan | null
 }
 
@@ -469,11 +475,26 @@ export interface LibraryPlan {
   crf: number | null
   achieved_vmaf: number | null
   skipped_reason: string | null
+  /** For a plan that encodes: the predicted output size. Null on every skip
+   * (the tested size of a search skip is `tested_size`, issue #946). */
   estimated_size: number | null
+  /** For a search skip that measured a size at a quality-passing CRF: the
+   * tested output size in bytes; null on a plan that encodes and when unknown
+   * (a gate skip, an unreachable search, an older record). */
+  tested_size: number | null
+  /** The black bars the test measured and would remove, [top, bottom, left,
+   * right] in pixels; null when absent (no bars or not recorded). A
+   * tested/would-crop result, never a record of what an encode did (that is
+   * `movie.history[].black_bars`). */
+  tested_black_bars: [number, number, number, number] | null
   created_at: string | null
   encoder: string | null
   encoder_preset: string | null
   target_vmaf: number | null
+  /** the minimum-saving threshold the verdict was decided under
+   * (`plans.min_saving_percent`, issue #316); null where the record does not
+   * carry one (a file ShrinkRay made, the AV1 rule's plan) */
+  min_saving_percent: number | null
   /** the scanned file is not the one the plan was probed on */
   stale: boolean
 }
@@ -485,8 +506,8 @@ export interface MoviePlan extends LibraryPlan {
   probe_encoder_preset?: string | null
   /** the persisted CRF -> VMAF trail (issue #631): one entry per probe the
    * search measured, in stored order. The search does not compute a predicted
-   * size per probe, so the pairs carry only crf/vmaf (the plan's estimated_size
-   * is the whole-file prediction). */
+   * size per probe, so the pairs carry only crf/vmaf (estimated_size is the
+   * prediction of a plan that encodes; a skip's tested size is tested_size). */
   probes?: {
     crf: number
     vmaf: number

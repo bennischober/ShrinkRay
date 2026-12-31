@@ -256,6 +256,8 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
         expect(plan, path).toMatchObject({
           crf: encode.crf,
           estimated_size: null,
+          tested_size: null,
+          tested_black_bars: null,
           skipped_reason: null,
         })
       } else {
@@ -269,7 +271,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     }
   })
 
-  it('has a plan for every file a plan job decided, with a size only for a predicted encode', () => {
+  it('has a plan for every file a plan job decided, with a prediction only for an encode plan and a tested size only for a measured search skip', () => {
     const decided = runs.filter((job) => job.kind === 'plan' && job.state === 'done').flatMap(jobPaths)
     for (const path of decided) expect(planOf(path), path).toBeTruthy()
     const searched = [...jobOf.keys()].filter((path) => library.some((movie) => movie.path === path))
@@ -278,7 +280,22 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
       // the output of an applied encode has its real size, not an estimate
       const made = library.some((movie) => movie.path === path && movie.encode?.outcome === 'applied')
       if (plan && !made) {
+        // estimated_size is the conversion prediction only; every skip is null
         expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+        if (plan.skipped_reason === null) expect(plan.tested_size, path).toBeNull()
+        else {
+          // a skip may carry the tested size its search measured (issue #946);
+          // gate skips and older records stay unknown
+          const tested = ['saving below minimum', 'no size gain'].includes(plan.skipped_reason)
+          if (!tested) expect(plan.tested_size, path).toBeNull()
+          else if (plan.tested_size !== null) expect(plan.tested_size, path).toBeGreaterThan(0)
+        }
+        // a would-crop result or null, never a shorter shape
+        expect(
+          plan.tested_black_bars === null ||
+            (Array.isArray(plan.tested_black_bars) && plan.tested_black_bars.length === 4),
+          path,
+        ).toBe(true)
       }
     }
   })

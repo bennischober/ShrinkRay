@@ -464,7 +464,9 @@ def record_plan(
         result.probes,
         result.skipped_reason,
         # on a plan result, output_size IS the size estimate (a plan never
-        # writes a file); the estimate is the UI's prediction number
+        # writes a file); the estimate is the UI's prediction number. A skip
+        # has no conversion prediction (issue #946): its tested size lives in
+        # tested_size, never the source size it reports as output_size.
         result.output_size if result.success else None,
         # the fingerprint's identity is the RUN-START capture (issue #436):
         # the commit-time stat is only the change-gate comparison above, never
@@ -482,6 +484,7 @@ def record_plan(
         result.vmaf_statistic,
         result.vmaf_recipe or "",
         result.min_saving_percent,
+        tested_size=None if result.success else getattr(result, "tested_size", None),
     )
     # the record first: a kill in between leaves the failure listed
     db.clear_failure(connection, movie, planned=True)
