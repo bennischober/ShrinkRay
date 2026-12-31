@@ -93,6 +93,24 @@ Nothing is guessed: every decision is measured, and movies that cannot profit
 (already efficient sources) are skipped — not wasted. With a database (`--db`, or
 the resident app) every decision is also recorded, so it is not measured twice.
 
+**Grainy, high-bitrate sources are typically skipped at the default 96.** On two real
+1080p H.264 films (29 and 34 GiB, letterboxed, with visible film grain) the product's
+CRF search reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped
+as `target unreachable`; the default stays 96
+([#820](https://github.com/bennischober/ShrinkRay/issues/820)). A one-window check of
+the first film reached VMAF 96.06 only at CRF 6, 36.0 MB against that window's 26.3 MB
+of source video; whether a lower CRF floor would reach 96 on the product path was not
+measured, and the 8-window sweep in
+[docs/av1-encoder-rate-quality.md](docs/av1-encoder-rate-quality.md) read differently
+(96.6621 at CRF 14, a 63.8 % saving over its sampled windows). A `target unreachable`
+skip reports the best measured probe — its VMAF and CRF — in the `plan` output, the
+`encode` output and the new dashboard at `#/next` (the current dashboard shows only the
+existing reason until the new one replaces it), says that no size was measured at that
+CRF, and when the best score is above 80 suggests a lower required VMAF (for example
+95.8 below 95.87), to be set in `shrinkray setup` or with `--target-vmaf`, that lets
+ShrinkRay measure whether the file can be encoded. At a required VMAF of 94 the second
+film encoded to 12.26 GB (67 % smaller).
+
 > [!NOTE]
 > **HDR sources are not supported yet** (issue
 > [#518](https://github.com/bennischober/ShrinkRay/issues/518), the maintainer's

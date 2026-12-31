@@ -704,7 +704,9 @@
       "target_vmaf": 96,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv": {
       "crf": null,
@@ -718,7 +720,9 @@
       "target_vmaf": null,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv": {
       "crf": null,
@@ -732,7 +736,9 @@
       "target_vmaf": null,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "D:\\Movies\\Zerberus Archiv\\Die Festplatte atmet noch einmal Ein Windows Pfad Test (1984) 2160p.mkv": {
       "crf": null,
@@ -746,7 +752,9 @@
       "target_vmaf": null,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "D:/Movies/Mixed/Schrägstrich im Windows Laufwerk (2024) 1080p.mkv": {
       "crf": 27,
@@ -791,7 +799,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     }
   },
   "events": []

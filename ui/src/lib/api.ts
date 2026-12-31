@@ -139,6 +139,175 @@ export function failedOutcomeNote(job: Job): string {
   return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${named}${more}`
 }
 
+/** The last part of a path, after `/` or `\`. */
+export function fileName(path: string): string {
+  const parts = path.includes('/') ? path.split('/') : path.split('\\')
+  return parts[parts.length - 1] ?? ''
+}
+
+/** One file a finished scan, plan or encode run reported as failed, and that
+ * no `failures` row or library row names (issue #966). */
+export interface JobFileFailure {
+  /** stable within the run that reported it: job id and file */
+  key: string
+  /** the kind of run that reported it */
+  kind: 'scan' | 'plan' | 'encode'
+  /** the file's path, as the run reported it */
+  path: string
+  /** the file's name */
+  movie: string
+  /** the run's text for the file, as the server wrote it */
+  error: string
+  /** the run's text is the server's `db.unstorable_message` for the file */
+  unstorable: boolean
+}
+
+/** The server's reason for a path sqlite cannot hold (`db.UNSTORABLE_REASON`). */
+export const UNSTORABLE_REASON =
+  'the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again'
+
+const UNSTORABLE_SUFFIX = `': ${UNSTORABLE_REASON}`
+
+/** The path in a server unstorable-path message (`db.unstorable_message`), or
+ * null when the text is not one. */
+export function unstorablePath(message: string): string | null {
+  if (!message.startsWith("'") || !message.endsWith(UNSTORABLE_SUFFIX)) return null
+  return message.slice(1, message.length - UNSTORABLE_SUFFIX.length)
+}
+
+const READING_PREFIX = 'A reading error occured in '
+const READING_END = "'. Exception: "
+const READING_SEP = "' at '"
+
+/** The path a scan read-error message names (`engine/scan.py`). The name and
+ * path may hold quotes or newlines: cut at the message's own markers, and of
+ * the possible splits take the one a watched folder covers. */
+function readingErrorPath(message: string, watched: ReadonlySet<string>): string {
+  if (!message.startsWith(READING_PREFIX)) return ''
+  const end = message.lastIndexOf(READING_END)
+  if (end < READING_PREFIX.length) return ''
+  const text = message.slice(READING_PREFIX.length, end)
+  let path = ''
+  for (let at = text.indexOf(READING_SEP); at >= 0; at = text.indexOf(READING_SEP, at + 1)) {
+    path = text.slice(at + READING_SEP.length)
+    if (isCovered(pathKey(path), watched)) break
+  }
+  return path
+}
+
+/** The file a scan message names: the server writes two forms, a read error
+ * (`A reading error occured in '<name>' at '<path>'. Exception: ...`) and a
+ * path sqlite cannot hold (`'<escaped path>': the path is not valid UTF-8...`).
+ * The odd bytes of a file name arrive escaped by the server's `servable`. */
+function scanErrorFile(
+  message: string,
+  watched: ReadonlySet<string>,
+): { path: string; movie: string; unstorable: boolean } {
+  const bad = unstorablePath(message)
+  if (bad !== null) return { path: bad, movie: fileName(bad), unstorable: true }
+  const path = readingErrorPath(message, watched)
+  return { path, movie: fileName(path), unstorable: false }
+}
+
+/** The files a finished run's result reports failed (issue #966): a scan
+ * writes `errors` strings, a plan `plans` and an encode `outcomes`. A plan or
+ * encode result entry without a path names no file whose other rows can be
+ * checked and is left out. */
+function jobFileFailures(
+  job: Job,
+  watched: ReadonlySet<string>,
+): { path: string; movie: string; error: string; unstorable: boolean }[] {
+  const result = job.result as {
+    errors?: unknown
+    plans?: JobOutcome[]
+    outcomes?: JobOutcome[]
+  } | null
+  if (!result) return []
+  if (job.kind === 'scan') {
+    if (!Array.isArray(result.errors)) return []
+    return result.errors
+      .filter((error): error is string => typeof error === 'string')
+      .map((error) => ({ ...scanErrorFile(error, watched), error }))
+  }
+  if (job.kind !== 'plan' && job.kind !== 'encode') return []
+  const list = job.kind === 'plan' ? result.plans : result.outcomes
+  if (!Array.isArray(list)) return []
+  return list.filter(isFailedOutcome).flatMap((outcome) => {
+    if (!outcome.path) return []
+    const error = outcome.error ?? ''
+    return [
+      {
+        path: outcome.path,
+        movie: fileName(outcome.path),
+        error,
+        unstorable: unstorablePath(error) !== null,
+      },
+    ]
+  })
+}
+
+/** The files the newest finished (`done`) scan, plan or encode run of each
+ * kind over a folder reports failed, when no `failures` row or library row
+ * names them (issue #966). The jobs are newest first, like `failedRuns`: a
+ * newer finished run of the same kind settles every file its folders cover,
+ * and a newer finished scan settles them too, because a scan reports every
+ * file it cannot read or hold and catalogues the rest. A run that failed as a
+ * whole has no per-file result and reports its own row (`failedRuns`), and a
+ * run that was stopped reports nothing; neither settles a file. A stage row
+ * and a watcher's job name one file whose failure is the server's `failures`
+ * list, and a file reported by more than one kind appears once, from the
+ * newest run that reported it. */
+export function failedJobFiles(
+  jobs: readonly Job[],
+  roots: readonly string[],
+  named: { failures: readonly { path: string }[]; library: readonly { path: string }[] },
+): JobFileFailure[] {
+  const watched = new Set(roots.map(pathKey))
+  const known = new Set([
+    ...named.failures.map((failure) => pathKey(failure.path)),
+    ...named.library.map((movie) => pathKey(movie.path)),
+  ])
+  const newerFolders = new Map<JobKind, Set<string>>()
+  const scanned = new Set<string>()
+  const found: JobFileFailure[] = []
+  const seen = new Set<string>()
+  for (const job of jobs) {
+    if (isStageRow(job) || job.payload.watcher != null) continue
+    if (job.kind !== 'scan' && job.kind !== 'plan' && job.kind !== 'encode') continue
+    if (job.state !== 'done') continue
+    const newer = newerFolders.get(job.kind) ?? new Set<string>()
+    const folders = jobPaths(job).map(pathKey)
+    const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
+    if (open) {
+      for (const failure of jobFileFailures(job, watched)) {
+        const key = failure.path ? pathKey(failure.path) : `error:${failure.error}`
+        if (seen.has(key)) continue
+        if (failure.path) {
+          if (!isCovered(key, watched) || isCovered(key, newer) || isCovered(key, scanned)) continue
+          if (known.has(key)) continue
+        } else if (!failure.error) {
+          continue
+        }
+        seen.add(key)
+        found.push({
+          key: `${job.id ?? '?'}:${failure.path || failure.error}`,
+          kind: job.kind,
+          path: failure.path,
+          movie: failure.movie,
+          error: failure.error,
+          unstorable: failure.unstorable,
+        })
+      }
+    }
+    for (const folder of folders) newer.add(folder)
+    newerFolders.set(job.kind, newer)
+    if (job.kind === 'scan') {
+      for (const folder of folders) scanned.add(folder)
+    }
+  }
+  return found
+}
+
 /** The stage enum of the structured progress event (issue #631): kept in
  * sync with the server's job kinds of #602 plus the pipeline's own stages and
  * the pause hold. Mirrored from `engine/progress.py`. */
@@ -358,6 +527,11 @@ export interface MoviePlan extends LibraryPlan {
     measured_at?: string | null
     cached?: boolean
   }[]
+  /** the target-unreachable skip's measured facts, built from `probes` (issue
+   * #820): the probe with the highest recorded VMAF and its CRF; null for
+   * every other plan */
+  best_probe_vmaf?: number | null
+  best_probe_crf?: number | null
   /** the HDR estimate bias note (issue #98): present only for HDR titles with
    * a live estimate — the prediction comes from easy-content probe windows */
   estimate_note?: string | null

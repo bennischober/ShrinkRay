@@ -57,7 +57,7 @@ ui/
   shows with a hand-rolled `toFixed`/`toLocale*`/`1024 **`. Values that feed geometry
   rather than text — SVG coordinates, bar widths, axis positions — stay numbers.
 - **Fixtures and the browser check**: `ui/fixtures/*.json` are invented scenarios
-  (`empty`, `starting` (the boot window, `status.starting`), `nasty-names`, `failures`, `overlap-probe`; `busy`, `busy-history`,
+  (`empty`, `starting` (the boot window, `status.starting`), `nasty-names`, `failures`, `overlap-probe`, `unreachable` (target-unreachable skips, issue #820); `busy`, `busy-history`,
   `busy-cached` and `huge` come from `fixtures/generated.ts`; `busy-changing` is
   the #661 discrimination scenario: the generated `busy` workload with a library
   payload that moves on every poll, done in `fixtureMock.ts`) served by

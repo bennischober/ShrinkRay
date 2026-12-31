@@ -232,10 +232,16 @@
       }
     }
     if (result!.result === 'left') {
-      const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
+      const plan = detail?.plan
+      const words = reasonWords(result!.reason, data.config, plan?.target_vmaf, plan)
+      // the suggestion is an action, so the box must not also say there is
+      // nothing to do (issue #820)
+      const closing = words?.suggestion
+        ? `The film is unchanged. ${words.suggestion}`
+        : 'The film is unchanged and there is nothing to do.'
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
-        text: [`${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`],
+        text: [`${words ? `${words.sentence} ` : ''}${closing}`],
       }
     }
     return {
@@ -285,6 +291,7 @@
           failure,
           original,
           notUsedReason,
+          autoBacklog: data.config?.app?.auto_backlog ?? false,
           now,
         })
       : [],
@@ -412,7 +419,7 @@
     {/if}
 
     {#if failed}
-      <p class="note">The film’s history could not be loaded.</p>
+      <p class="note">The film’s details could not be loaded.</p>
     {/if}
 
     {#if lines.length}
