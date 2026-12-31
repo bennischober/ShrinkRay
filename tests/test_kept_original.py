@@ -899,14 +899,17 @@ class TestEngineRespectsKeptOriginal(unittest.TestCase):
             state.chmod(0o755)
 
     def test_a_stat_error_other_than_absence_is_not_a_missing_database(self) -> None:
-        real_stat = os.stat
+        real_stat = Path.stat
 
         def denied_stat(path, *args, **kwargs):
             if path == self.db_file:
                 raise PermissionError(13, "Permission denied", str(path))
             return real_stat(path, *args, **kwargs)
 
-        with patch("os.stat", denied_stat):
+        # patch Path.stat, not os.stat: on Python 3.10 pathlib binds os.stat
+        # through _NormalAccessor at import time, so patching os.stat never
+        # reaches Path.stat() there
+        with patch.object(Path, "stat", denied_stat):
             self.assertEqual(
                 engine_plan.kept_original_skip(self.movie, self.db_file),
                 engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
@@ -916,6 +919,19 @@ class TestEngineRespectsKeptOriginal(unittest.TestCase):
                     engine_plan.kept_original_skip(self.movie, None),
                     engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
                 )
+
+    def test_a_database_path_that_cannot_be_statted_fails_closed(self) -> None:
+        # pathlib's is_file() returned False for a ValueError (embedded NUL);
+        # the stat-based lookup must fail closed instead of raising
+        self.assertEqual(
+            engine_plan.kept_original_skip(self.movie, Path("a\x00b")),
+            engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+        )
+
+    def test_a_non_regular_path_is_no_record(self) -> None:
+        directory = self.root / "not-a-database"
+        directory.mkdir()
+        self.assertIsNone(engine_plan.kept_original_skip(self.movie, directory))
 
     def test_a_missing_database_is_still_no_record(self) -> None:
         missing = self.root / "missing"
