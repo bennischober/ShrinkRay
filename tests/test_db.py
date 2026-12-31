@@ -3107,6 +3107,32 @@ class TestDb(unittest.TestCase):
         row = db.get_file_by_path(self.connection, Path("D:/Movies/test.mkv"))
         self.assertEqual(row["name"], "updated")
 
+    def test_upsert_keeps_the_swap_mark_only_for_the_same_identity(self) -> None:
+        """Issue #1037: a write describing the same mtime and size as the swap
+        row keeps its mark (a scan of the unchanged output); other bytes clear
+        it even at the same size, so the changed film is not adopted."""
+        record = self._record("swap-out.mkv")
+        record.size = 400
+        db.upsert_file(self.connection, record, from_swap=True)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
+
+        # an unchanged write (a scan cache hit) keeps the mark
+        db.upsert_file(self.connection, record)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
+
+        # the same size with a new mtime describes other bytes: cleared
+        record.mtime = 200.0
+        db.upsert_file(self.connection, record)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 0)
+
+        # a swap rewrite marks the row again
+        db.upsert_file(self.connection, record, from_swap=True)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
+
     def test_upsert_returns_own_id_after_another_tables_insert(self):
         """Issue #883: on a known path the upsert updates without inserting, so
         sqlite's lastrowid is whatever row another table inserted last - here an

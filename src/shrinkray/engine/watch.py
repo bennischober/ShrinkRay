@@ -348,9 +348,11 @@ def _sync_known_from_db(known: set[str], db_file: Path, reconciled: dict[str, st
     - Any other changed row (a scan or plan of changed bytes) is not adopted:
       the old identity stays, the changed bytes are not in `known` and the
       watcher queues the film from a fresh scan.
-    A changed row is recorded in `reconciled` only after the disk identity was
-    read; a transient read error leaves it recorded under its previous value
-    so the next pass tries again (issue #1037).
+    For a path the watcher tracks, a changed row is recorded in `reconciled`
+    only after the disk identity was read; a transient read error leaves it
+    recorded under its previous value so the next pass tries again (issue
+    #1037). A changed row for a path with no tracked identity is recorded
+    without a disk read: there is no identity to compare or forget.
     An unchanged row must not reset the identity the watcher set for a changed
     file it skipped without a scan, or for a completed direct swap, or the
     file would be re-decided every pass (issue #776 review finding 1). Rows
@@ -381,6 +383,7 @@ def _sync_known_from_db(known: set[str], db_file: Path, reconciled: dict[str, st
                 continue
             matching = [key for key in known if key.rsplit(":", 2)[0] == path]
             if not matching:
+                reconciled[path] = fresh
                 continue
             try:
                 disk = _identity(Path(path))

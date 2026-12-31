@@ -63,8 +63,10 @@ CREATE TABLE IF NOT EXISTS files (
     -- the column (unknown, never guessed when it is next scanned, issue #945)
     first_seen TEXT,
     -- 1 when a swap wrote this row for the output it put at the path (issue
-    -- #1037); every other write clears it, so a later scan/plan row of the
-    -- same size cannot pass as the swap's output
+    -- #1037); a write with the same mtime and size keeps the mark (a scan of
+    -- the unchanged output), any other write clears it, so a later scan/plan
+    -- row of different bytes with the same size cannot pass as the swap's
+    -- output
     from_swap INTEGER NOT NULL DEFAULT 0
 );
 
@@ -905,7 +907,9 @@ def upsert_file(
     stored value, takes an earlier one when both are known (a scan-written row
     and the watcher's earlier sighting), never moves it later, and never fills
     a stored NULL (unknown, issue #945). `from_swap` marks the row as the
-    output row a swap wrote (issue #1037); every other write clears the mark.
+    output row a swap wrote (issue #1037); a write with the same mtime and
+    size keeps the mark (a scan of the unchanged output), any other write
+    clears it.
 
     The row's own id is read back by path in the same transaction, before the
     commit; `lastrowid` is the connection's last insert, which on a conflict
@@ -952,7 +956,12 @@ def upsert_file(
             hdr = excluded.hdr,
             other_codecs = excluded.other_codecs,
             audio_languages = excluded.audio_languages,
-            from_swap = excluded.from_swap,
+            from_swap = CASE
+                WHEN excluded.from_swap = 1 THEN 1
+                WHEN files.mtime = excluded.mtime AND files.size = excluded.size
+                    THEN files.from_swap
+                ELSE 0
+            END,
             missing_scans = 0,
             missing_since = NULL,
             first_seen = CASE
