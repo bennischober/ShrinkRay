@@ -32,6 +32,7 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
+from shrinkray.engine.pipeline import flags_temp_path
 from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
 from shrinkray.replace import (
@@ -1283,7 +1284,10 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
     """Removes the partial an interrupted run left for `target`, under the slot.
 
     The source can have gone since the run listed its files. Then the partial
-    can be a whole encode, and the last copy: it stays.
+    can be a whole encode, and the last copy: it stays. The deterministic
+    subtitle-flags temporary file beside it is only a remux copy of that
+    encode, never the last copy, so it is removed even when the source is gone
+    (and a flags-temp-only leftover never blocks the target).
 
     Args:
         movie (Path): The source file.
@@ -1294,19 +1298,31 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
         PartialStuck: The stale partial cannot be removed.
     """
     partial = partial_output_path(target)
-    if os.path.lexists(partial):
-        if not os.path.exists(movie):
-            raise TargetOccupied(
-                f"the source is gone or cannot be read any more, so '{partial}', which an "
-                "interrupted run left, can be its last copy"
-            )
+    flags_temp = flags_temp_path(partial)
+    leftovers = (
+        (partial, "partial output"),
+        (flags_temp, "subtitle-flags temporary file"),
+    )
+    existing = [(path, label) for path, label in leftovers if os.path.lexists(path)]
+    if not existing:
+        return
+    if os.path.lexists(partial) and not os.path.exists(movie):
+        if os.path.lexists(flags_temp):
+            try:
+                flags_temp.unlink()
+                log(f"Removed the interrupted subtitle-flags temporary file '{flags_temp}'")
+            except OSError as e:
+                log(f"Could not remove the subtitle-flags temporary file '{flags_temp}': {e}")
+        raise TargetOccupied(
+            f"the source is gone or cannot be read any more, so '{partial}', which an "
+            "interrupted run left, can be its last copy"
+        )
+    for path, label in existing:
         try:
-            partial.unlink()
+            path.unlink()
         except OSError as e:
-            raise PartialStuck(
-                f"the interrupted partial output '{partial}' cannot be removed: {e}"
-            ) from e
-        log(f"Removed the interrupted partial output '{partial}'")
+            raise PartialStuck(f"the interrupted {label} '{path}' cannot be removed: {e}") from e
+        log(f"Removed the interrupted {label} '{path}'")
 
 
 def clear_interrupted(
@@ -1314,12 +1330,12 @@ def clear_interrupted(
 ) -> None:
     """Clears up after a run that was killed at the output of `movie`.
 
-    A kill can leave a whole encode under the partial name, or under the
-    staging name of `_replace_output`, or an output without its record
-    (_complete_killed_run). A file that is skipped before its encode never
-    reaches `claim_target`, so every run asks here first, for each file. Taking
-    the folder's slot resolves the staging name (`replace.recover`). An encode
-    that another run may be writing stays.
+    A kill can leave a whole encode under the partial name, its subtitle-flags
+    temporary file beside it, or the staging name of `_replace_output`, or an
+    output without its record (_complete_killed_run). A file that is skipped
+    before its encode never reaches `claim_target`, so every run asks here
+    first, for each file. Taking the folder's slot resolves the staging name
+    (`replace.recover`). An encode that another run may be writing stays.
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -1334,7 +1350,8 @@ def clear_interrupted(
         target = layout.target(movie)
     except ValueError:
         return  # no run writes there; the caller names the reason
-    if not any(map(os.path.lexists, (partial_output_path(target), staging_path_for(target)))):
+    partial = partial_output_path(target)
+    if not any(map(os.path.lexists, (partial, flags_temp_path(partial), staging_path_for(target)))):
         return
     try:
         with contextlib.ExitStack() as slots:
@@ -1558,6 +1575,12 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
         # reported, not raised: the next encode of the file clears the name
         # again (claim_target)
         log_error(f"Could not remove the partial output '{partial}': {e}")
+    flags_temp = flags_temp_path(partial)
+    if os.path.lexists(flags_temp):
+        try:
+            flags_temp.unlink()
+        except OSError as e:
+            log_error(f"Could not remove the subtitle-flags temporary file '{flags_temp}': {e}")
 
 
 def finished_movies(

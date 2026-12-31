@@ -200,7 +200,10 @@ the killed run's encode lock left to its heartbeat.
    the dead run's encode lock has been silent for five minutes; until then the file
    counts as busy. When the source is gone, or the output path itself is refused
    (it is a link now, for example), it stays as a hidden `.shrinkray-partial-*` file
-   that may be deleted by hand. A file
+   that may be deleted by hand. While the encode's subtitle flags are restored, a
+   full-size copy of the output stands beside the partial as a hidden
+   `.shrinkray-flags-<16 hex digits><suffix>` file; the next run that comes to that
+   output removes it, and a leftover may be deleted by hand. A file
    matching that file's recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at; when the source was replaced

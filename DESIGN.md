@@ -312,6 +312,7 @@ The reason why a new version was not used is read from the same text, or from `e
 | The text contains | Sentence |
 |---|---|
 | "the source changed during the encode" | The film’s file changed while it was being converted. |
+| "output changed subtitle flags" | ShrinkRay could not keep the source’s subtitle default or forced flags. |
 | "the encode failed verification" | The new version did not pass the final check, for example because a sound or subtitle track is missing. |
 | "the output is not smaller" | The new version was not smaller. |
 | "could not stage the output next to the source" and "No space left on device" | There was not enough free space to put it in the film’s place. If ShrinkRay had to copy the new version beside the film, it needed room for the new version twice. |
@@ -319,6 +320,8 @@ The reason why a new version was not used is read from the same text, or from `e
 | anything else | no second sentence; the server's text is under Technical details |
 
 **No room to put the new version in place** (the text with "could not stage the output next to the source" and "No space left on device") keeps the title "New version not used", because the conversion did finish. Its action is the one of "Too little space", with the button "See the originals", in place of "ShrinkRay tries again when the file changes or after a restart.", under Errors and in both boxes on the film’s page. It names no sizes: the text has none, and `free_bytes` and `needed_bytes` are sent only for `no_space`. The refused version is removed from ShrinkRay’s working folder at once while the film stands, and any staging copy beside it is discarded at once too, so it does not take its space from the films after it ([#915](https://github.com/bennischober/ShrinkRay/issues/915)).
+
+**Subtitle flags could not be restored** ("output changed subtitle flags") keeps the title "New version not used", because the conversion did finish. When the server text also names "not enough disk space" (the restore’s own check), its action is that of "Too little space", with the button "See the originals", in place of "ShrinkRay tries again when the file changes or after a restart."; otherwise the action says to look at the cause under Technical details, that every try converts the film again without a result until it is fixed, and then to restart ShrinkRay (`docker restart shrinkray` in the container).
 
 **After space is free**, a film that failed for lack of space is not taken up by itself, because freeing space does not change the film. For "Too little space" and for "No room to put the new version in place" the action therefore ends with "Then restart ShrinkRay. It tries the film again; a film being converted starts over." and `docker restart shrinkray`. Starting again needs `app.auto_backlog`, which the container turns on. The state "Disk almost full" leaves this out, because it goes on by itself.
 

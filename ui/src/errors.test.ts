@@ -47,6 +47,24 @@ describe('errors', () => {
     )
   })
 
+  it('says when the subtitle flags could not be kept, and offers space when that was the cause', () => {
+    const finding =
+      'the swap was declined: the encode failed verification: output changed subtitle flags: track 1 (eng): forced 0->1 (cause: ffmpeg failed: boom)'
+    const flags = only({ kind: 'not_used', error: finding })
+    expect(flags).toContain('ShrinkRay could not keep the source’s subtitle default or forced flags.')
+    expect(flags).toContain('every try converts this film again without a result')
+    expect(flags).not.toContain('sound or subtitle track is missing')
+    expect(flags).not.toContain('tries again when the file changes')
+    const space = only({
+      kind: 'not_used',
+      error: `${finding.slice(0, finding.indexOf(' (cause:'))} (cause: not enough disk space: 1.0 GB needed)`,
+    })
+    expect(space).toContain('ShrinkRay could not keep the source’s subtitle default or forced flags.')
+    expect(space).toContain('Free up disk space.')
+    expect(space).toContain('Then restart ShrinkRay.')
+    expect(space).not.toContain('tries again when the file changes')
+  })
+
   it('gives the sizes of a full disk only where they were measured', () => {
     expect(only({ kind: 'no_space', free_bytes: 38e9, needed_bytes: 42e9 })).toContain('38\u00a0GB free, up to 42\u00a0GB needed.')
     const unmeasured = only({ kind: 'no_space' })

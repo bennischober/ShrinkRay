@@ -312,11 +312,27 @@ the claim, because `--verify` arrived in v0.11.7.
   the #306 harness uses it. The deviation is narrower: ab-av1 has no BAR DETECTION — the operator
   supplies the rectangle, ShrinkRay measures it.
 - **The post-encode verification is an ARTIFACT check, not a quality re-measurement** (`engine/pipeline.py`,
-  `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
+  `restore_subtitle_flags` + `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
   is the probe search itself (the full-file VMAF re-measurement was removed in v0.8.0, issue #605). ab-av1
   v0.11.7 verifies DECODEABILITY (`--verify`/`--verify-decode`/`--verify-duration`: the artifact decodes
   and has the right duration); ShrinkRay checks the same artifact properties and no longer re-measures the
-  quality after the encode. What is verified is the artifact, and the sampling density is the quality lever.
+  quality after the encode. HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a source
+  forced flag, so before the 1:1 check a kept subtitle track whose default/forced flag differs from the source's
+  is rewritten by one ffmpeg stream-copy remux; the remuxed file's duration, size, chapter count, content stream
+  counts and subtitle flags are verified before it replaces the output (issue #889), so a remux that drops a chapter
+  or track is refused and the encode left intact. An MP4 remux pins `-movie_timescale 1000`: without it ffmpeg's mov
+  muxer derives a large movie timescale from the audio/video timebases, a long chapter's duration overflows and ffmpeg
+  silently drops the chapter while exiting 0 (issue #889 review). When a kept subtitle track carries a default or forced flag, the
+  check before the final encode budgets one extra copy of the predicted output plus the free-space floor and
+  refuses a drive that cannot hold it. `tracks_survived` then checks the subtitle default/forced flags as well as
+  every track, and a flag mismatch that could not be restored declines the swap (the result also carries the
+  restore cause). In MP4/MOV-family containers the muxer always enables the first subtitle track when no source
+  subtitle is default, and that container-required default is accepted and logged instead of refusing the film. `output_muxer` maps `.mov` to the MP4
+  muxer: HandBrake 1.6–1.10 have no MOV container row and write MP4 for `.mov`, while HandBrake 1.11's MOV muxer
+  cannot carry AV1 (pre-existing, [#1005](https://github.com/bennischober/ShrinkRay/issues/1005)), so no AV1 output
+  that reaches the remux is a MOV container. The remux passes HandBrake's MP4 muxer options (`movflags`, major brand
+  `mp42`, `strict=experimental`) and carries each named audio/subtitle stream's title across. What is verified is
+  the artifact, and the sampling density is the quality lever.
 
 **Search-side differences outside this milestone** (the measurement is not the search): #313 (the round
 structure of the CRF search), #314 (the size estimate), #315 (the CRF range), #316 (the minimum saving),
