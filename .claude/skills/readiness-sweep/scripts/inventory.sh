@@ -62,13 +62,13 @@ section "Server routes (src/shrinkray/server)"
 grep -rhoE '@(app|router)\.(get|post|put|patch|delete)\("[^"]+"' src/shrinkray/server |
     sed -E 's/@(app|router)\.([a-z]+)\("([^"]+)"/\U\2\E \3/' | sort -u | rows
 
-section "Dashboard pages (ui/src/lib/pages) - each at every state, width and theme"
-find ui/src/lib/pages -name '*Page.svelte' -printf '%f\n' 2>/dev/null | sort | rows
+section "Dashboard pages (ui/src/pages) - each at every state, width and theme"
+find ui/src/pages -name '*.svelte' -printf '%f\n' 2>/dev/null | sort | rows
 
-section "Dashboard hash routes (App.svelte's page list, plus routes the code links to)"
+section "Dashboard hash routes (route.ts's page list, plus routes the code links to)"
 {
-    # the navigation's own list, e.g. const PAGES: Page[] = ['overview', ...]
-    grep -hE "const PAGES" ui/src/App.svelte 2>/dev/null | grep -oE "'[a-z]+'" | tr -d "'" | sed 's|^|#/|'
+    # the navigation's own list in ui/src/route.ts: { page: 'overview', label: ..., href: '#/...' }
+    grep -hoE "href: '#/[a-z]*'" ui/src/route.ts 2>/dev/null | grep -oE "#/[a-z]*"
     # hash links in code, not in comments
     grep -rhE "#/[a-z]+" ui/src --include='*.svelte' --include='*.ts' --exclude='*.test.ts' 2>/dev/null |
         grep -vE "^\s*(//|\*|/\*)" | grep -oE "#/[a-z]+"

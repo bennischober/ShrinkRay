@@ -27,7 +27,7 @@ from shrinkray.config import (
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
 )
-from shrinkray.db import OUTPUT_NOT_SMALLER
+from shrinkray.db import OUTPUT_NOT_SMALLER, escaped_text
 from shrinkray.engine.crop import (
     CROP_DETECT_LIMIT as CROP_DETECT_LIMIT,
 )
@@ -65,6 +65,9 @@ from shrinkray.engine.plan import (
     CANDIDATE_CODECS as CANDIDATE_CODECS,
 )
 from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_REASON as KEPT_ORIGINAL_REASON,
+)
+from shrinkray.engine.plan import (
     MIN_ENCODE_SECONDS as MIN_ENCODE_SECONDS,
 )
 from shrinkray.engine.plan import (
@@ -84,9 +87,15 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     encode_fingerprint,
+    kept_original_error,
+    predicted_size_from_split,
+    source_stream_split,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
+)
+from shrinkray.engine.plan import (
+    kept_original_skip as kept_original_skip,
 )
 from shrinkray.engine.plan import (
     plan_quality as plan_quality,
@@ -130,6 +139,9 @@ from shrinkray.engine.search import (
     _store_probe as _store_probe,
 )
 from shrinkray.engine.search import (
+    best_probe as best_probe,
+)
+from shrinkray.engine.search import (
     estimate_size_factor as estimate_size_factor,
 )
 from shrinkray.engine.search import (
@@ -153,9 +165,13 @@ from shrinkray.engine.search import (
 from shrinkray.engine.search import (
     sample_count_for as sample_count_for,
 )
-from shrinkray.engine.search import target_unreachable
+from shrinkray.engine.search import target_unreachable, unreachable_skip_text
 from shrinkray.logger import log, log_error
 from shrinkray.tools import process as resources
+from shrinkray.tools.ffprobe import (
+    language_variants,
+    stream_language,
+)
 from shrinkray.tools.ffprobe import (
     probe_duration_seconds as probe_duration_seconds,
 )
@@ -383,7 +399,7 @@ def tracks_survived(
             # survive. Tracks without a language tag count as "und" and a
             # filter that does not list "und" may drop them.
             wanted = {lang.strip().lower() for lang in kept_languages if lang.strip()}
-            wanted |= _639_2_variants(wanted)
+            wanted |= language_variants(wanted)
         else:
             wanted = None
         expected_in = sum(
@@ -403,53 +419,6 @@ def tracks_survived(
     return True, ""
 
 
-# every ISO 639-2 language with distinct bibliographic (B) and terminology (T)
-# codes - the full list, so no language is reported "lost" because the muxer
-# tagged the output with the other spelling (review of #287)
-_639_2_B_TO_T = {
-    "alb": "sqi",
-    "arm": "hye",
-    "baq": "eus",
-    "bur": "mya",
-    "chi": "zho",
-    "cze": "ces",
-    "dut": "nld",
-    "fre": "fra",
-    "geo": "kat",
-    "ger": "deu",
-    "gre": "ell",
-    "ice": "isl",
-    "mac": "mkd",
-    "mao": "mri",
-    "may": "msa",
-    "per": "fas",
-    "rum": "ron",
-    "slo": "slk",
-    "tib": "bod",
-    "wel": "cym",
-}
-
-
-def _639_2_variants(codes: set[str]) -> set[str]:
-    """Adds the ISO 639-2/B spellings of the given T-code language set.
-
-    HandBrake's --audio-lang-list accepts both the B and the T code, but the
-    muxer and ffprobe tag the OUTPUT stream with whichever spelling the
-    container carried (mkv tags are B codes: ger/deu, fre/fra). The check
-    compares the SAME spelling on both sides by normalizing both to the set
-    of all variants.
-    """
-    bib = _639_2_B_TO_T
-    variants: set[str] = set()
-    for code in codes:
-        variants.add(code)
-        if code in bib:
-            variants.add(bib[code])
-        elif code in bib.values():
-            variants.add(next(k for k, v in bib.items() if v == code))
-    return variants
-
-
 def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
     """Counts audio/subtitle streams per (kind, language) via ffprobe.
 
@@ -466,8 +435,8 @@ def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
     for s in streams:
         kind = s.get("codec_type")
         if kind in ("audio", "subtitle"):
-            lang = (s.get("tags") or {}).get("language", "und") or "und"
-            counts[(kind, lang.strip().lower())] = counts.get((kind, lang.strip().lower()), 0) + 1
+            lang = stream_language(s)
+            counts[(kind, lang)] = counts.get((kind, lang), 0) + 1
     return counts
 
 
@@ -1022,6 +991,9 @@ def _probe_movie(
     source_width: int | None = None,
     source_height: int | None = None,
     source_bit_depth: int | None = None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+    input_size: int | None = None,
 ) -> tuple[int, float, list[SampleProbe], tuple[int, int, int, int] | None]:
     """Shared probing pipeline of plan_quality and encode_with_quality.
 
@@ -1049,6 +1021,12 @@ def _probe_movie(
         source_height (int | None): The source frame height, same purpose.
         source_bit_depth (int | None): The source's bit depth (the recipe's
             analysis pixel format).
+        audio_languages (list[str] | None): The configured audio filter; the
+            copied-share prediction counts only the tracks the encode keeps
+            (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
+        input_size (int | None): The source's total size in bytes (the run
+            identity's size); None stats the file once.
 
     Returns:
         tuple: The chosen CRF, its VMAF, all probes and the crop bars
@@ -1122,6 +1100,45 @@ def _probe_movie(
             height=source_height,
             bit_depth=source_bit_depth,
         )
+        if input_size is None:
+            input_size = input_file.stat().st_size
+        # gate 8's source split is measured BEFORE the samples and the CRF
+        # search (issue #778): an unmeasurable file is reported at once
+        # instead of spending probes; a probe failure raises (never a stored
+        # skip), so a transient error is reported and retried.
+        _check_cancel(cancel)
+        split = source_stream_split(
+            input_file,
+            input_size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+            cancel=cancel,
+        )
+        if split is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": None,
+                            "vmaf": None,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source([]),
+                        },
+                        source=probe_source([]),
+                        measured_at=None,
+                    )
+                )
+            raise SkipEncode(
+                "size prediction unmeasured (copied stream bytes could not be measured)",
+                chosen_crf=None,
+                achieved_vmaf=None,
+                probe_count=0,
+            )
+        _check_cancel(cancel)
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         crf, achieved, probes, skip, chosen_factor = find_optimal_crf_and_skip(
             input_file,
@@ -1161,11 +1178,26 @@ def _probe_movie(
                         measured_at=probe_measured_at(probes),
                     )
                 )
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            best = best_probe((probe.crf, probe.vmaf) for probe in probes)
+            if best is not None:
+                best_probe_crf, best_probe_vmaf = best
+                message = unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)
+            else:
+                message = (
+                    f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})"
+                )
             raise SkipEncode(
-                f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})",
+                message,
                 chosen_crf=crf,
                 achieved_vmaf=achieved,
                 probe_count=len(probes),
+                best_probe_vmaf=best_probe_vmaf,
+                best_probe_crf=best_probe_crf,
+                probes=probes,
+                crop=crop,
+                vmaf_recipe=recipe.fingerprint(),
             )
         if skip:
             if progress:
@@ -1193,8 +1225,11 @@ def _probe_movie(
             )
         # the minimum-saving threshold (issue #316): the decision to SPEND
         # the encode demands more than "smaller" - the same gate the plan
-        # applies, on the same factor the decision computed
-        saving_percent = (1.0 - chosen_factor) * 100.0
+        # applies, on the same whole-file prediction (issue #778: the
+        # video-only factor applies to the video stream's bytes, copied audio
+        # and subtitle streams keep their bytes).
+        predicted_size = predicted_size_from_split(split, chosen_factor)
+        saving_percent = (1.0 - predicted_size / input_size) * 100.0
         if saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1228,7 +1263,7 @@ def _probe_movie(
                     chosen={
                         "crf": crf,
                         "vmaf": achieved,
-                        "predicted_bytes": int(input_file.stat().st_size * chosen_factor),
+                        "predicted_bytes": predicted_size,
                         "reason": None,
                         "source": probe_source(probes),
                     },
@@ -1305,8 +1340,10 @@ def encode_with_quality(
             of the running encode's percentage.
         cancel (threading.Event | None): Cooperative cancellation (checked
             between probe steps; the final encode aborts by termination).
-        db_file (Path | None): The database file, used to locate the logs
-            directory for failure evidence (None => cwd metadata.db).
+        db_file (Path | None): The database file, used to check whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only) and to locate the logs directory for
+            failure evidence (None => cwd metadata.db).
         encoder_threads (int | None): Thread limit for the probe encodes
             AND the final encode (None = no limit).
         min_source_height (int): Skip sources whose height AND width are both
@@ -1346,6 +1383,19 @@ def encode_with_quality(
     # #436): the encode-start recheck below compares against THIS capture,
     # so a CRF chosen from bytes-A is never encoded against bytes-B
     identity = capture_run_identity(input_file)
+    kept = kept_original_skip(input_file, db_file)
+    if kept is not None:
+        log(f"Encode for '{escaped_text(input_file.name)}': skip ({kept})")
+        return QualityResult(
+            input=input_file,
+            output=output_file,
+            success=False,
+            target_vmaf=target_vmaf,
+            error=kept_original_error(kept),
+            skipped_reason=kept,
+            input_size=identity.size,
+            input_mtime=identity.mtime,
+        )
     snapshot = _source_snapshot(input_file)
     from shrinkray.engine.plan import is_hdr_file as _is_hdr_file
 
@@ -1541,6 +1591,8 @@ def encode_with_quality(
                 bit_depth=snapshot["bit_depth"],
             ).fingerprint(),
             min_saving_percent=min_saving_percent,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     crf_source: str | None = None
     plan_created_at: str | None = None
@@ -1587,6 +1639,17 @@ def encode_with_quality(
                     )
                 )
             log(f"Using plan for '{input_file.name}' (probed {plan['created_at']}): {reason}")
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            error_text = f"skipped: {reason}"
+            if reason == "target unreachable":
+                best = best_probe((probe.crf, probe.vmaf) for probe in plan_probes)
+                if best is not None:
+                    best_probe_crf, best_probe_vmaf = best
+                    error_text = (
+                        f"skipped: "
+                        f"{unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)}"
+                    )
             return QualityResult(
                 input=input_file,
                 output=output_file,
@@ -1597,8 +1660,10 @@ def encode_with_quality(
                 probes=_plan_probes(plan),
                 input_size=identity.size,
                 output_size=identity.size,
-                error=f"skipped: {reason}",
+                error=error_text,
                 skipped_reason=reason,
+                best_probe_crf=best_probe_crf,
+                best_probe_vmaf=best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
@@ -1665,6 +1730,9 @@ def encode_with_quality(
                 source_width=(snapshot or {}).get("width"),
                 source_height=(snapshot or {}).get("height"),
                 source_bit_depth=(snapshot or {}).get("bit_depth"),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+                input_size=identity.size,
             )
         except SkipEncode as e:
             # the record-time recheck (issue #436): the skip verdict rides
@@ -1679,6 +1747,8 @@ def encode_with_quality(
                 skip_reason = "saving below minimum"
             elif "unreachable" in str(e):
                 skip_reason = "target unreachable"
+            elif "unmeasured" in str(e):
+                skip_reason = "size unmeasured"
             else:
                 skip_reason = "no size gain"
             # the line only for the cases no existing line covers (issue #471's
@@ -1686,26 +1756,32 @@ def encode_with_quality(
             # search layer; the threshold's own numbers come from its message
             if skip_reason == "target unreachable":
                 log(f"Encode for '{input_file.name}': skip (target unreachable)")
-            elif skip_reason == "saving below minimum":
+            elif skip_reason in ("saving below minimum", "size unmeasured"):
                 log(f"Encode for '{input_file.name}': skip ({e})")
             return QualityResult(
                 input=input_file,
                 output=output_file,
                 success=False,
                 target_vmaf=target_vmaf,
+                min_saving_percent=min_saving_percent,
                 error=f"skipped: {e}",
                 chosen_crf=e.chosen_crf,
                 achieved_vmaf=e.achieved_vmaf,
-                probes=[],
+                probes=list(e.probes),
                 input_size=identity.size,
                 output_size=identity.size,
                 skipped_reason=skip_reason,
+                best_probe_crf=e.best_probe_crf,
+                best_probe_vmaf=e.best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
+                crop=e.crop,
                 crf_range=crf_range,
                 sample_count=sample_count,
                 sample_seconds=sample_seconds,
+                crop_sample_count=crop_sample_count,
+                vmaf_recipe=e.vmaf_recipe or None,
                 crf_source="probe",
                 hdr=hdr,
                 encoder=effective_encoder,

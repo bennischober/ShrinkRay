@@ -12,6 +12,7 @@ import errno
 import math
 import os
 import sqlite3
+import stat
 import struct
 import sys
 import tempfile
@@ -39,7 +40,12 @@ from shrinkray.engine.pipeline import (
     disk_free_bytes,
     encode_with_quality,
 )
-from shrinkray.engine.plan import MIN_ENCODE_SECONDS, QualityResult
+from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_REASON,
+    MIN_ENCODE_SECONDS,
+    QualityResult,
+    kept_original_error,
+)
 from shrinkray.engine.samples import ProgressCallback
 from shrinkray.engine.scan import (
     discover_movie_files,
@@ -151,7 +157,12 @@ def next_poll_interval(current: float, base: float, found_new: bool) -> float:
 
 
 def _scan_into_db(
-    movie: Path, root: Path, db_file: Path | None, first_seen: str | None = None
+    movie: Path,
+    root: Path,
+    db_file: Path | None,
+    first_seen: str | None = None,
+    *,
+    kept_original: bool = False,
 ) -> bool:
     """Scans one file into the database before its encode job runs (issue #231).
 
@@ -173,12 +184,16 @@ def _scan_into_db(
         first_seen (str | None): The sighting from the passes that waited for
             the copy, when the caller already took it from `COPYING`; None
             falls back to looking it up there.
+        kept_original (bool): The file is a restored original the operator
+            kept; a failure is retried on the next pass (it never changes)
+            and the log says so instead of pointing at the encode path.
 
     Returns:
         bool: True when the scan succeeded (the row recorded, or - on a
             recording failure - logged and left to the encode job's
-            recording, `service.ensure_file_row`'s minimal row), False when
-            the scan itself failed.
+            recording, `service.ensure_file_row`'s minimal row, or retried
+            next pass for a kept original), False when the scan itself
+            failed.
     """
     resolved = str(movie.resolve())
     # keep the sighting from the passes that waited for the copy (#945); the
@@ -200,7 +215,8 @@ def _scan_into_db(
         # failure, retried when the file changes - never a thread kill
         data, error = None, str(e)
     if data is None:
-        log_error(f"Scanning '{movie.name}' failed: {error} => retried when the file changes.")
+        retry = "next pass" if kept_original else "when the file changes"
+        log_error(f"Scanning '{movie.name}' failed: {error} => retried {retry}.")
         _set_failure(movie, error or "the file cannot be read", db_file)
         return False
     # record the scan's result (issue #574): the row is the catalog's memory
@@ -220,9 +236,12 @@ def _scan_into_db(
         finally:
             connection.close()
     except (OSError, sqlite3.Error) as e:
-        log(
-            f"Recording '{movie.name}'s scan failed ({e}); the encode path's own recording writes the row."
+        owner = (
+            "retried next pass"
+            if kept_original
+            else "the encode path's own recording writes the row"
         )
+        log(f"Recording '{movie.name}'s scan failed ({e}); {owner}.")
     return True
 
 
@@ -251,8 +270,10 @@ def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
         log_error(f"Recording the state of '{movie.name}' failed: {e}")
 
 
-def _known_identities_from_db(db_file: Path) -> set[str]:
-    """Builds the watcher's change-tracking keys from the scanned library.
+def _catalog_identities_from_db(
+    db_file: Path, connection: sqlite3.Connection | None = None
+) -> dict[str, str]:
+    """Maps each catalogued path to the identity key its row states.
 
     Every row in the files table records the mtime and size its scan decided
     from, which is exactly the watcher's identity key - so the database, not
@@ -263,18 +284,412 @@ def _known_identities_from_db(db_file: Path) -> set[str]:
 
     Args:
         db_file (Path): The sqlite database file (caller checked not-None).
+        connection (sqlite3.Connection | None): An open connection the caller
+            keeps for related reads in the same pass.
 
     Returns:
-        set[str]: "path:mtime:size" keys, one per scanned file.
+        dict[str, str]: Resolved path string => "path:mtime:size" key, one per
+            scanned file.
     """
-    from shrinkray import db
-
-    connection = db.connect(db_file)
+    close = connection is None
+    if connection is None:
+        connection = db.connect(db_file)
     try:
         rows = connection.execute("SELECT path, mtime, size FROM files").fetchall()
     finally:
+        if close:
+            connection.close()
+    catalog: dict[str, str] = {}
+    for row in rows:
+        path = str(Path(row["path"]).resolve())
+        catalog[path] = f"{path}:{row['mtime']}:{row['size']}"
+    return catalog
+
+
+def _remember_identity(known: set[str], movie: Path) -> None:
+    """Records a file's current identity, forgetting older ones at its path.
+
+    The watcher's filter asks "is this path at this size and mtime already
+    decided?". Keeping every identity a path ever had let a restored original
+    match the identity it carried before its encode and be filtered out
+    (issue #776), so only the current one is kept per path.
+
+    Args:
+        known (set[str]): The watcher's identity keys.
+        movie (Path): The file whose current identity is remembered.
+
+    Raises:
+        OSError: The file cannot be stat'ed.
+    """
+    identity = _identity(movie)
+    path = identity.rsplit(":", 2)[0]
+    for old in [key for key in known if key.rsplit(":", 2)[0] == path]:
+        known.discard(old)
+    known.add(identity)
+
+
+def _sync_known_from_db(known: set[str], db_file: Path, reconciled: dict[str, str]) -> None:
+    """Reconciles the in-process known set when a catalog row itself changed.
+
+    The catalog is the watcher's memory (issue #231): an encode job rewrites a
+    file's row to its output, and a stale in-process identity for the same path
+    would hide the original if it is restored before the watcher sees the
+    output (issue #776). Only a row that CHANGED since the watcher last
+    reconciled that path is considered, and only a swap's output row is
+    adopted: a scan or plan also writes a row for changed bytes, and adopting
+    it as already decided would hide the changed film from the watcher
+    (invariant 9).
+    - A changed row that matches the file on disk and is a swap's output
+      (`db.is_swapped_in`) replaces the path's identity so the swapped-in file
+      is not reconsidered.
+    - A changed row that is stale relative to the file on disk (for example an
+      encode's output row while a restored original is back) forgets the old
+      identity so the bytes on disk are examined.
+    - Any other changed row (a scan or plan of changed bytes) is not adopted:
+      the old identity stays, the changed bytes are not in `known` and the
+      watcher queues the film from a fresh scan.
+    An unchanged row must not reset the identity the watcher set for a changed
+    file it skipped without a scan, or for a completed direct swap, or the
+    file would be re-decided every pass (issue #776 review finding 1). Rows
+    written by another process for a path the watcher does not track yet are
+    not absorbed: they remain a question (issue #574).
+
+    Args:
+        known (set[str]): The watcher's identity keys.
+        db_file (Path): The sqlite database file.
+        reconciled (dict[str, str]): Path => catalog identity last seen.
+    """
+    try:
+        connection = db.connect(db_file)
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Reading the known files from the database failed: {e} => retried next pass.")
+        return
+    try:
+        try:
+            current = _catalog_identities_from_db(db_file, connection=connection)
+        except (OSError, sqlite3.Error) as e:
+            log_error(
+                f"Reading the known files from the database failed: {e} => retried next pass."
+            )
+            return
+        for path, fresh in current.items():
+            previous = reconciled.get(path)
+            reconciled[path] = fresh
+            if fresh == previous:
+                continue
+            matching = [key for key in known if key.rsplit(":", 2)[0] == path]
+            if not matching:
+                continue
+            try:
+                disk = _identity(Path(path))
+            except OSError:
+                continue
+            if disk != fresh:
+                # the row is stale relative to the file on disk (a restored
+                # original, or a file changed again since the scan): forget the
+                # path's old identity so those bytes are not filtered out
+                known.difference_update(matching)
+                continue
+            if fresh in matching:
+                # the watcher already remembers these exact bytes
+                continue
+            try:
+                swapped = db.is_swapped_in(connection, Path(path))
+            except (OSError, sqlite3.Error):
+                swapped = False
+            if swapped:
+                known.difference_update(matching)
+                known.add(fresh)
+        for path in [tracked for tracked in reconciled if tracked not in current]:
+            del reconciled[path]
+    finally:
         connection.close()
-    return {f"{Path(row['path']).resolve()}:{row['mtime']}:{row['size']}" for row in rows}
+
+
+def _is_kept_original(movie: Path, db_file: Path) -> bool | None:
+    """Whether the operator kept these exact bytes of the file (issue #776).
+
+    Args:
+        movie (Path): The candidate file.
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        bool | None: True for an active kept-original record matching the
+            file's stat. False when there is none. None when the lookup failed
+            (logged): the caller holds the file for the next pass instead of
+            deciding it (invariant 5).
+    """
+    try:
+        connection = db.connect(db_file)
+        try:
+            return db.kept_original_active(connection, movie) is not None
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(
+            f"Looking up whether '{db.escaped_text(movie.name)}' is a kept original failed: {e}"
+            " => leaving it alone until the database can be read."
+        )
+        return None
+
+
+def _record_kept_skip(
+    movie: Path,
+    record: Callable[[Path, QualityResult, Path | None], int | None] | None,
+    db_file: Path,
+) -> bool:
+    """Records the skip verdict for a kept original through the caller's seam.
+
+    The skip row and its reason are what the dashboard shows as "operator kept
+    original"; a caller without a record callback still has a failure cleared.
+
+    Args:
+        movie (Path): The kept file.
+        record (Callable | None): The persistence callback watch() received.
+        db_file (Path): The sqlite database file.
+
+    Returns:
+        bool: True when the skip verdict was recorded (or there was no record
+            callback to write it through); False when writing it failed and the
+            next pass must retry.
+    """
+    if record is None:
+        _set_failure(movie, None, db_file)
+        return True
+    try:
+        found = movie.stat()
+        result = QualityResult(
+            input=movie,
+            output=movie,
+            success=False,
+            target_vmaf=DEFAULT_TARGET_VMAF,
+            skipped_reason=KEPT_ORIGINAL_REASON,
+            error=kept_original_error(KEPT_ORIGINAL_REASON),
+            input_size=found.st_size,
+            input_mtime=found.st_mtime,
+        )
+        record(movie, result, None)
+        return True
+    except (OSError, RuntimeError, sqlite3.Error) as e:
+        log_error(f"Recording the kept original '{db.escaped_text(movie.name)}' failed: {e}")
+    _set_failure(movie, None, db_file)
+    return False
+
+
+def _catalog_records_file(
+    movie: Path, db_file: Path, connection: sqlite3.Connection | None = None
+) -> bool:
+    """Whether the catalog row for a file already holds its current stat.
+
+    Args:
+        movie (Path): The library file.
+        db_file (Path): The sqlite database file.
+        connection (sqlite3.Connection | None): A connection the caller keeps
+            open, when it is checking several records in one pass.
+
+    Returns:
+        bool: True when the row's size and mtime match the file on disk.
+    """
+    try:
+        found = movie.stat()
+        close = connection is None
+        if connection is None:
+            connection = db.connect(db_file)
+        try:
+            row = connection.execute(
+                "SELECT mtime, size FROM files WHERE path IN (?, ?)",
+                (str(movie), str(movie.resolve())),
+            ).fetchone()
+        finally:
+            if close:
+                connection.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return (
+        row is not None
+        and int(row["size"]) == found.st_size
+        and float(row["mtime"]) == found.st_mtime
+    )
+
+
+def _kept_skip_recorded(
+    movie: Path, db_file: Path, connection: sqlite3.Connection | None = None
+) -> bool:
+    """Whether the newest decision recorded for a file is its kept-original skip.
+
+    A crash between the scan row and the skip row, a failed skip write, or
+    another process's scan (`shrinkray plan --db`) can leave the catalog row
+    matching the restored bytes without the skip verdict the dashboards read
+    (issue #776 review).
+
+    Args:
+        movie (Path): The kept file.
+        db_file (Path): The sqlite database file.
+        connection (sqlite3.Connection | None): A connection the caller keeps
+            open, when it is checking several records in one pass.
+
+    Returns:
+        bool: True when the newest encode row for the file is a skip with
+            `operator kept original`.
+    """
+    try:
+        close = connection is None
+        if connection is None:
+            connection = db.connect(db_file)
+        try:
+            resolved = str(movie.resolve())
+            row = connection.execute(
+                """
+                SELECT e.outcome, e.outcome_reason, e.encoded_at,
+                       k.created_at AS kept_at
+                FROM encodes e
+                JOIN files f ON f.id = e.file_id
+                LEFT JOIN kept_originals k ON k.path = ?
+                WHERE f.path IN (?, ?)
+                ORDER BY e.id DESC
+                LIMIT 1
+                """,
+                (resolved, str(movie), resolved),
+            ).fetchone()
+        finally:
+            if close:
+                connection.close()
+    except (OSError, sqlite3.Error):
+        return False
+    if row is None or row["outcome"] != "skipped" or row["outcome_reason"] != KEPT_ORIGINAL_REASON:
+        return False
+    kept_at = row["kept_at"]
+    return kept_at is None or str(row["encoded_at"]) >= str(kept_at)
+
+
+def _handle_kept_original(
+    movie: Path,
+    root: Path,
+    known: set[str],
+    db_file: Path,
+    record: Callable[[Path, QualityResult, Path | None], int | None] | None,
+    sighting: str | None = None,
+) -> None:
+    """Refreshes the catalog and records the skip for a kept original.
+
+    A failed scan, catalog write or skip record drops the file's identity so
+    nothing hides it in between and the next pass retries it; the kept lookup
+    keeps protecting the file meanwhile (issue #776 review).
+    """
+    if (
+        _scan_into_db(movie, root, db_file, sighting, kept_original=True)
+        and _catalog_records_file(movie, db_file)
+        and _record_kept_skip(movie, record, db_file)
+    ):
+        with suppress(OSError):
+            _remember_identity(known, movie)
+        log(f"Skipping '{db.escaped_text(movie.name)}': {KEPT_ORIGINAL_REASON}.")
+        return
+    with suppress(OSError):
+        known.discard(_identity(movie))
+    log_error(
+        f"Skipping '{db.escaped_text(movie.name)}' as a kept original failed => retried next pass."
+    )
+
+
+def _refresh_kept_originals(
+    roots: list[Path],
+    known: set[str],
+    db_file: Path,
+    record: Callable[[Path, QualityResult, Path | None], int | None] | None,
+) -> set[str]:
+    """Refreshes active kept originals before the pass-level guards run.
+
+    A restored original is a catalog refresh, not an encode: it is scanned and
+    its skip recorded even while the watcher is paused, outside its encode
+    window, or below the disk floor, so Library and Overview reflect the file
+    within one poll (issue #776 review). A record whose catalog row already
+    matches the file and whose skip verdict is recorded is left alone; a
+    matching catalog row without the skip verdict (a crash, another process's
+    scan, a failed write) gets the skip recorded without re-scanning; a failed
+    scan, row write or skip record leaves its identity unremembered so the
+    next pass retries it.
+
+    Args:
+        roots (list[Path]): The watched folders.
+        known (set[str]): The watcher's identity keys.
+        db_file (Path): The sqlite database file.
+        record (Callable | None): The persistence callback watch() received.
+
+    Returns:
+        set[str]: Resolved paths attempted this pass, so the candidate loop
+            does not try the same failed scan twice in one pass.
+    """
+    attempted: set[str] = set()
+    try:
+        connection = db.connect(db_file)
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Reading the kept originals failed: {e} => retried next pass.")
+        return attempted
+    try:
+        try:
+            rows = db.list_kept_originals(connection)
+        except (OSError, sqlite3.Error) as e:
+            log_error(f"Reading the kept originals failed: {e} => retried next pass.")
+            return attempted
+        resolved_roots = [root.resolve() for root in roots]
+        for row in rows:
+            movie = Path(row["path"])
+            try:
+                found = movie.stat()
+            except OSError:
+                continue
+            if (
+                not stat.S_ISREG(found.st_mode)
+                or int(row["size"]) != found.st_size
+                or float(row["mtime"]) != found.st_mtime
+            ):
+                continue
+            root = next(
+                (
+                    candidate
+                    for candidate, resolved in zip(roots, resolved_roots, strict=True)
+                    if movie.is_relative_to(resolved)
+                ),
+                None,
+            )
+            if root is None or not db.is_storable_path(movie):
+                continue
+            if _catalog_records_file(movie, db_file, connection=connection):
+                if record is None or _kept_skip_recorded(movie, db_file, connection=connection):
+                    with suppress(OSError):
+                        _remember_identity(known, movie)
+                    continue
+                attempted.add(str(movie))
+                key = str(movie)
+                sighting = COPYING.get(key)
+                _drop_copying(key)
+                if _record_kept_skip(movie, record, db_file):
+                    with suppress(OSError):
+                        _remember_identity(known, movie)
+                    log(f"Skipping '{db.escaped_text(movie.name)}': {KEPT_ORIGINAL_REASON}.")
+                else:
+                    with suppress(OSError):
+                        known.discard(_identity(movie))
+                    log_error(
+                        f"Skipping '{db.escaped_text(movie.name)}' as a kept original failed "
+                        "=> retried next pass."
+                    )
+                continue
+            try:
+                stability = check_stability(movie)
+            except OSError:
+                stability = None
+            if stability is None or stability.young_for > 0 or stability.incomplete is not None:
+                continue
+            attempted.add(str(movie))
+            key = str(movie)
+            sighting = COPYING.get(key)
+            _drop_copying(key)
+            _handle_kept_original(movie, root, known, db_file, record, sighting)
+    finally:
+        connection.close()
+    return attempted
 
 
 def _is_own_output(movie: Path, db_file: Path) -> bool:
@@ -1265,12 +1680,14 @@ def watch(
     paused_reason: str | None = None
     window_reason: str | None = None
     known: set[str] = set()
+    reconciled: dict[str, str] = {}
     if db_file is not None:
         # the scanned library IS the memory (issue #231): every file row holds
         # the mtime+size its decision was made from, so a restart resumes
         # instead of re-probing the whole library - the cost that made every
         # container restart burn hours of CPU on files it had already decided
-        known = _known_identities_from_db(db_file)
+        reconciled = _catalog_identities_from_db(db_file)
+        known = set(reconciled.values())
     lock_file = WATCH_LOCK_FILE
     sleep_interval = poll_interval
     # while held back (paused, outside the encode window, disk floor) the
@@ -1385,6 +1802,12 @@ def watch(
                 if db_file is not None:
                     _drop_failures_of_gone_files(roots, db_file)
                     _reset_files_that_are_back(roots, extensions, db_file)
+                    # a kept original is a catalog refresh, not an encode: it
+                    # is refreshed before the pause, encode-window and disk
+                    # guards hold other candidates back (issue #776 review)
+                    kept_attempted = _refresh_kept_originals(roots, known, db_file, record)
+                else:
+                    kept_attempted = set()
                 # paused (by the operator, or for a manual encode, issue #250):
                 # nothing enters `known`, so every file stays eligible, and the
                 # base interval (not the idle backoff) notices a resume promptly
@@ -1441,6 +1864,8 @@ def watch(
                     if held_back(sleep_interval):
                         return
                     continue
+                if db_file is not None:
+                    _sync_known_from_db(known, db_file, reconciled)
                 unreadable_now: list[Path] = []
                 other_errors_now: list[str] = []
                 candidates = [
@@ -1463,14 +1888,18 @@ def watch(
                     if stop_event is not None and stop_event.is_set():
                         log("Watch stopped (stop event set).")
                         return
+                    if db_file is not None and str(movie.resolve()) in kept_attempted:
+                        # already tried this pass by the kept-original refresh;
+                        # a failure retries on the next pass
+                        continue
                     if db_file is not None and not db.is_storable_path(movie):
                         log_error(f"Skipping {db.unstorable_message(movie)}.")
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     if db_file is not None and _is_own_output(movie, db_file):
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     try:
                         stability = check_stability(movie)
@@ -1509,7 +1938,7 @@ def watch(
                             "=> re-decided when it changes."
                         )
                         with suppress(OSError):
-                            known.add(_identity(movie))
+                            _remember_identity(known, movie)
                         continue
                     # a manual encode, a pause, or the encode window can begin
                     # mid-pass: hold this file and the rest back; the next pass
@@ -1523,10 +1952,30 @@ def watch(
                         copying_now = {}
                         break
                     try:
-                        known.add(_identity(movie))
+                        _remember_identity(known, movie)
                     except OSError:
                         # the file vanished mid-pass (issue #427): skip it
                         continue
+
+                    if db_file is not None:
+                        kept = _is_kept_original(movie, db_file)
+                        if kept is None:
+                            # the lookup failed: hold the file for the next
+                            # pass rather than deciding it (invariant 5). Drop
+                            # the identity just remembered so it stays a
+                            # candidate when the database can be read again.
+                            with suppress(OSError):
+                                known.discard(_identity(movie))
+                            continue
+                        if kept:
+                            # a restored original the operator kept (issue
+                            # #776): the catalog is refreshed now (within this
+                            # poll), and the file is recorded as left alone
+                            # rather than encoded while its bytes are unchanged
+                            _handle_kept_original(
+                                movie, movie_root, known, db_file, record, sighting
+                            )
+                            continue
 
                     if settings is not None:
                         current = settings()
@@ -1659,6 +2108,11 @@ def watch(
                                         f"(VMAF {result.achieved_vmaf}), "
                                         f"{result.saved_percent:.1f}% saved (original retained)."
                                     )
+                                    # the file now is the output; remembering its
+                                    # identity drops the original's stale one, so
+                                    # a restored original is seen again (#776)
+                                    with suppress(OSError):
+                                        _remember_identity(known, movie)
                                 else:
                                     log(
                                         f"Done: '{movie.name}' -> CRF {result.chosen_crf} "
@@ -1764,8 +2218,9 @@ def _swap(
         output (Path): The verified encoded file.
         encode_id (int | None): The encode row the watcher wrote for this
             encode (issue #232). A DECLINED swap clears the row's output_file:
-            the encode is discarded with its staging directory, so the row must
-            not point at a path that is about to vanish.
+            the encode is discarded and, while the source stands, removed from
+            the staging directory at once (issue #915), so the row must not
+            point at a path that is about to vanish.
         error (str | None): The encode's verification finding (issue #240: a
             lost track, an unverifiable probe). A finding declines the swap
             before any filesystem work: the source is never touched.
@@ -1796,6 +2251,7 @@ def _swap(
     if error is not None:
         log_error(f"Not replacing '{source.name}': {error} => the original is kept.")
         _discard_row(error)
+        replace.discard_refused_output(source, output)
         return False
     if input_size is not None and input_mtime is not None:
         # the swap is the most consequential write (issue #585): a source that
@@ -1815,6 +2271,7 @@ def _swap(
                 "encode => the original is kept, the encode is discarded."
             )
             _discard_row("the source changed during the encode")
+            replace.discard_refused_output(source, output)
             return False
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -1822,13 +2279,16 @@ def _swap(
         reason = f"the output is not smaller ({size_before} -> {size_after} bytes)"
         log_error(f"Not replacing '{source.name}': {reason}")
         _discard_row(reason)
+        replace.discard_refused_output(source, output)
         return False
+    staged: Path | None = None
     try:
         staged = replace.stage(output, source)
         retained = replace.swap(source, staged)
     except replace.SwapError as swap_error:
         log_error(f"Not replacing '{source.name}': {swap_error}")
         _discard_row(str(swap_error))
+        replace.discard_refused_output(source, output, staged)
         return False
     if db_file is not None:
         connection = db.connect(db_file)

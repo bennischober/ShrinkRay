@@ -103,8 +103,12 @@ the killed run's encode lock left to its heartbeat.
   encode job before each movie — so a running encode finishes with the settings it
   started with and no restart is needed. An edit that does not parse or validate is
   **not applied**: the previous settings stay in effect, the error is logged once, and
-  the dashboard shows it until the file is fixed. `resources.idle_priority` is the one
-  setting that needs a restart (lowering a process's priority cannot be undone).
+  the dashboard shows it until the file is fixed. A file that fails validation on a fresh
+  start or a one-shot command stops it with one line naming the config file, the rule and
+  the remedy (`shrinkray setup`) instead of a traceback. `resources.idle_priority`,
+  `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
+  cannot be undone, and the backlog-on-start flag and watched extensions are read when
+  the server or watcher starts.
 - **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
   endpoint was needed. It lives in `tools/healthcheck.py` and checks only a server:
   a one-shot CLI container reports healthy rather than turning `unhealthy` for the
@@ -159,7 +163,7 @@ the killed run's encode lock left to its heartbeat.
    renamed aside as `<name>.shrinkray-original` **inside the library** (never deleted -
    the sacred-source rule holds; the original lives beside the source so the final
    rename is same-filesystem and therefore atomic). `shrinkray retained list` and the
-   dashboard's Retained page tell the operator what they may delete. A read-only mount
+   dashboard's Originals page tell the operator what they may delete. A read-only mount
    disables the product: the watch loop crashes with `[Errno 30] Read-only file system`
    on its staging folder (issue #193 owns the startup refusal). `--replace` is a Mode A
    CLI flag and has nothing to do with the container; the compose file mounts `/media`
@@ -289,7 +293,7 @@ fresh" cost. Details below.
    `<name>.shrinkray-original` (issue #35). Not a configured mirror and not a
    `./retained` volume: the final rename must be same-filesystem to be atomic,
    and a fixed suffix works on any mount with no configuration. The operator
-   reads the list with `shrinkray retained list` or the Retained page and deletes
+   reads the list with `shrinkray retained list` or the Originals page and deletes
    them in their own file manager.
 2. **PUID/PGID at runtime** (issue #248, superseding the fixed build-time user).
    The first decision was a fixed non-root user built with `--build-arg UID/GID`,
@@ -413,6 +417,39 @@ The watcher, `shrinkray encode`, `shrinkray plan` and the server's jobs leave a 
 
 The reliable setup leaves nothing for the witness to judge: **write new files outside the library, then move them in.** Point your downloader's incomplete folder outside the library, but on the same filesystem, and make sure the program that moves finished files sees both folders inside **one** mount. Then the move is a rename, which is atomic, so a half-written file never appears in the library. Across two mounts the move becomes a copy, even when both are the same disk: two separate bind mounts in the downloader's container are two mounts, and `rename` fails across them (EXDEV). The copy is not atomic, and the watcher and `shrinkray encode` then rely on the witness: the watcher re-judges the file on its next pass, and the CLI's `wait_until_settled` sleeps until the copy has been quiet for a minute (or skips it at its wait limit).
 
+## Restoring an original
+
+ShrinkRay never deletes an original; to undo an in-place encode and keep the original
+(issue #776), run this in the container's console:
+
+```bash
+docker exec <container> shrinkray retained restore '/media/Movies/film.mkv'
+```
+
+Name the film's path or its `.shrinkray-original` path. The command holds the folder's
+encode lock, puts the original back, and renames the smaller version aside as
+`<name>.shrinkray-previous` instead of deleting it; delete that file in your file manager
+once you are satisfied. It records the restored bytes (path, size and modification time)
+as an operator-kept original in `/data/metadata.db`: the running watcher re-scans the file
+within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
+as `operator kept original` (without failing). A restore a crash stopped between its two
+renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
+again. The command needs the database and refuses when none exists; a stateless one-shot
+run records nothing, so there is no watcher to keep the file from. Without a database, put
+the original back by hand: move the smaller version in the film's place aside and rename the
+film's `.shrinkray-original` back to the film's name; nothing records a kept original then.
+A one-shot `shrinkray plan` or `shrinkray encode` without `--db` still checks an existing
+instance database read-only for a kept original: for a cleanly closed database (no `-wal`
+sidecar) it writes nothing and creates no sidecar files, while a database with a `-wal`
+beside it (a live or crash-left writer) is read through its sidecar files and needs the
+folder to allow them; where that is refused it leaves the file alone as `kept-original check
+failed`. `shrinkray retained list` marks a restored row `restored`, says whether an
+active kept-original record matches the restored bytes, and names the smaller version kept as
+`<name>.shrinkray-previous` (or says no smaller version is kept aside); the dashboard's
+Originals page lists originals still at their `.shrinkray-original` path and a section with
+restored films and their aside files (a restore with no active kept-original record is worded
+as decided again). Delete the aside file in your file manager.
+
 ## Files that disappear from the library
 
 A file that a scan no longer finds is shown as missing, and its encode history stays in the database. It is forgotten, history included, only when at least three scans in a row did not find it **and** it has been missing for at least 7 days. The scans alone are not enough, because one container start scans the library three times (for the scan, the plan and the encode job), so a share that is not mounted yet would use them up at once ([#874](https://github.com/bennischober/ShrinkRay/issues/874)). A file that a scan or the running watcher finds again is a normal title again, with its history, and both counts start over. ShrinkRay counts the days from the first scan that missed the file, and only knows that a file was back if something looked: when neither a scan nor the watcher ran while it was there (the container was stopped, or you only use the command line), two absences count as one. A file you deleted on purpose therefore stays listed as missing for at least 7 days, until the next scan after that.
@@ -521,9 +558,10 @@ comment line in their place says why. An unmounted share looks like deleted file
 `shrinkray_bytes_reclaimed_total` is a **gauge**, not a counter: it can fall when
 a swap is declined or a restored original stops corroborating a record, because it
 counts only the applied rows the library's records still corroborate. The
-dashboard's RECLAIMED figure is a different, deliberately named quantity - the
-per-title library delta plus output-directory savings (issue #646) - so the two
-intentionally differ on a multi-hop in-place chain.
+dashboard's space story (the "instead of" figure for the films made smaller) reads a
+different, deliberately named quantity - the per-title library delta plus
+output-directory savings (issue #646) - so the two intentionally differ on a multi-hop
+in-place chain.
 
 ## Not problems
 

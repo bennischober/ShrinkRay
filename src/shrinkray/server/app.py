@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 from shrinkray import __version__, db
 from shrinkray.config import (
     Conf,
+    ConfigError,
     encode_window_open,
     load_config,
     refresh_config,
@@ -48,9 +49,14 @@ from shrinkray.engine.pause import (
     remove_cancel_request,
 )
 from shrinkray.engine.pipeline import cap_threads
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import DEFAULT_TARGET_VMAF, best_probe
 from shrinkray.logger import log, log_error, log_warning
-from shrinkray.replace import STAGING_DIR_PREFIX, RecoveryReport, place_is_empty
+from shrinkray.replace import (
+    STAGING_DIR_PREFIX,
+    RecoveryReport,
+    place_is_empty,
+    restore_aside_path_for,
+)
 from shrinkray.server.jobs import (
     Job,
     JobKind,
@@ -68,6 +74,7 @@ from shrinkray.service import (
     RetainedState,
     file_state,
     library_root_of,
+    retained_recover_command,
     retained_states,
 )
 from shrinkray.tools.process import apply_config, apply_reloaded_config
@@ -104,10 +111,11 @@ LISTED_FAILURES = 100
 
 _T = TypeVar("_T")
 
-# issue #646: the dashboard's reclaimed figure is the true per-title library
-# delta plus the savings output-directory/legacy rows recorded outside the
-# library. Both surfaces read it from ONE set-based join over encodes+files - no
-# per-title chain walk runs inside the snapshot lock. An applied in-place row
+# issue #646: the per-title reclaimed figure the dashboard's space story reads
+# is the true per-title library delta plus the savings output-directory/legacy
+# rows recorded outside the library. Both surfaces read it from ONE set-based
+# join over encodes+files - no per-title chain walk runs inside the snapshot
+# lock. An applied in-place row
 # that claims the file's own path AND matches its current size corroborates the
 # library's current state (both halves of the #647 predicate; a restored original
 # matches none, so it reclaims nothing), so the library delta starts at the
@@ -174,7 +182,9 @@ _PLAN_STALE = """
 _PLAN_COLUMNS = f"""
                     p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                     p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
+                    p.tested_size AS plan_tested_size, p.crop AS plan_crop,
                     p.created_at AS plan_created, p.target_vmaf AS plan_target,
+                    p.min_saving_percent AS plan_min_saving,
                     p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
                     p.input_mtime AS plan_mtime, {_PLAN_STALE} AS plan_stale
 """
@@ -190,6 +200,30 @@ _PLAN_FINGERPRINT_QUERY = f"""
 
 # the output format is never a source (issue #650)
 _AV1_PLAN_REASON = "already AV1 (the output format)"
+
+
+def _bars(raw: str | None) -> list[int] | None:
+    """Parses a stored crop rect (``"top,bottom,left,right"``).
+
+    A damaged value reads as unknown, like the engine's `_plan_crop`: one
+    bad row never takes down the library, snapshot or movie route.
+
+    Args:
+        raw (str | None): The stored crop or bars column.
+
+    Returns:
+        list[int] | None: The four values, or None when nothing recorded or
+            the value is not four integers.
+    """
+    if not raw:
+        return None
+    parts = str(raw).split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        return [int(v) for v in parts]
+    except ValueError:
+        return None
 
 
 def _library_plan(row: sqlite3.Row) -> dict | None:
@@ -214,10 +248,13 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
             "achieved_vmaf": None,
             "skipped_reason": _AV1_PLAN_REASON,
             "estimated_size": None,
+            "tested_size": None,
+            "tested_black_bars": None,
             "created_at": row["plan_created"],
             "encoder": None,
             "encoder_preset": None,
             "target_vmaf": None,
+            "min_saving_percent": None,
             "stale": False,
         }
     return {
@@ -225,10 +262,13 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
         "achieved_vmaf": row["plan_vmaf"],
         "skipped_reason": row["plan_reason"],
         "estimated_size": row["plan_size"],
+        "tested_size": row["plan_tested_size"],
+        "tested_black_bars": _bars(row["plan_crop"]),
         "created_at": row["plan_created"],
         "encoder": row["plan_encoder"],
         "encoder_preset": row["plan_preset"],
         "target_vmaf": row["plan_target"],
+        "min_saving_percent": row["plan_min_saving"],
         "stale": bool(row["plan_stale"]),
     }
 
@@ -540,13 +580,14 @@ class JobRequest(BaseModel):
     # defaulted True (issue #375 review): the measured quality path is the
     # only encode mode; jobs.py rejects an explicit false payload regardless
     quality: bool = True
-    target_vmaf: float = Field(DEFAULT_TARGET_VMAF, ge=1.0, le=100.0)
+    target_vmaf: float = Field(DEFAULT_TARGET_VMAF)
 
     @field_validator("target_vmaf")
     @classmethod
-    def _target_takes_one_decimal(cls, v: float) -> float:
-        """One decimal at most (issue #596): the same rule the config's loader
-        enforces, so the server cannot accept what the config would refuse."""
+    def _target_follows_the_rules(cls, v: float) -> float:
+        """The same bounds and precision rules the config's loader enforces
+        (issues #596, #785), so the server cannot accept what the config would
+        refuse."""
         return validate_target_vmaf(v)
 
     overwrite: bool = False
@@ -1126,13 +1167,20 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
         now ("there", "other", "gone", see `service.file_state`). "there" is a
         file of the size the swap put there, for a film the catalog held then;
         a row without that link never says it. Either is None when the path
-        cannot be read.
+        cannot be read. `restored` says the original was put back at its path
+        (`service.retained_states` status "restored", issue #776), with
+        `aside_path`/`aside_size` naming the smaller version kept aside when
+        one was kept (None otherwise). `kept` says whether an active
+        kept-original record matches the restored bytes (so only that case may
+        promise ShrinkRay leaves the film alone; a hand restore or a record
+        whose stat no longer matches the file has no active one).
     """
     s = get_state()
     # a file encoded, restored and encoded again has one row per swap, and the
     # file at the retained path belongs to the newest of them (issue #809)
+    rows, kept_rows = s.with_lock(lambda c: (db.list_retained(c), db.list_kept_originals(c)))
     newest: dict[str, RetainedState] = {}
-    for found in retained_states(s.with_lock(db.list_retained)):
+    for found in retained_states(rows, kept_records=kept_rows):
         newest.setdefault(found.row["retained_path"], found)
     return [
         {
@@ -1143,6 +1191,14 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
             "created_at": state.row["created_at"],
             "present": None if state.status == "unchecked" else state.status == "held",
             "new_version": _new_version(state.row),
+            "restored": state.status == "restored",
+            "kept": state.kept,
+            "aside_path": (
+                str(restore_aside_path_for(Path(state.row["source_path"])))
+                if state.status == "restored" and state.size
+                else None
+            ),
+            "aside_size": state.size if state.status == "restored" and state.size else None,
         }
         for state in newest.values()
     ]
@@ -1223,9 +1279,9 @@ def _reveal_available() -> bool:
     """Whether this host can open a file manager window (issue #239).
 
     The reveal action spawns the OS opener; a container has no desktop
-    and no opener binary, so the button hides instead of promising a
-    folder window that would end in a 500. Windows has os.startfile
-    built in; elsewhere the opener binary decides.
+    and no opener binary, so a client can avoid promising a folder window
+    that would end in a 500 (no dashboard page calls the route). Windows
+    has os.startfile built in; elsewhere the opener binary decides.
 
     Returns:
         bool: True when a reveal can plausibly work here.
@@ -1420,9 +1476,9 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         "database": servable(str(s.db_file)),
         "roots": servable([str(root) for root in _allowed_roots]),
         "rss_mib": round(rss, 1) if rss is not None else None,
-        # the last real encodes by RECENCY, for the queue outlook's rough
-        # time (issue #631): /api/library is ordered by category/name, so the
-        # UI cannot derive the newest five from it
+        # the last real encodes by RECENCY (issue #631): /api/library is
+        # ordered by category/name, so a caller cannot derive the newest five
+        # from it; no dashboard page reads this today
         "recent_encodes": recent_encodes,
         # an edited config.json that was NOT applied (issue #247): the app
         # keeps running on the previous settings, and the operator must see why
@@ -1433,8 +1489,8 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
         # unaware of why nothing starts (open/closed, or None unconfigured)
         "encode_window": _encode_window_state(),
         # the reveal capability (issue #239): a container has no desktop and
-        # no opener binary, so the button hides instead of promising a
-        # folder window that would end in a 500
+        # no opener binary, so a client can avoid promising a folder window
+        # that would end in a 500; no dashboard page calls the route
         "reveal_available": _reveal_available(),
         **_setup_fields(s),
     }
@@ -1559,10 +1615,11 @@ def snapshot(
     from shrinkray import config as config_module
 
     # prompt detection (issue #541): THIS is the poll the open dashboard
-    # actually makes (App.svelte's snapshot loop), so a broken config.json
-    # edit is judged here - one stat when nothing changed - and the status
-    # block below carries the fresh config_error. /api/status keeps the same
-    # call for its own consumers; applying a change stays at file boundaries.
+    # actually makes (the snapshot loop in ui/src/data.svelte.ts), so a broken
+    # config.json edit is judged here - one stat when nothing changed - and the
+    # status block below carries the fresh config_error. /api/status keeps the
+    # same call for its own consumers; applying a change stays at file
+    # boundaries.
     config_module.refresh_config()
     from shrinkray.tools.process import rss_mib
 
@@ -1620,8 +1677,9 @@ def snapshot(
             # a stored plan is library state too (issue #802)
             "fingerprint": (*fingerprint, *c.execute(_PLAN_FINGERPRINT_QUERY).fetchone()),
             "rss_mib": rss_mib(),
-            # the queue outlook's measured pace is the NEWEST encodes by
-            # recency, not the library's category/name order (issue #631)
+            # recent_encodes is the NEWEST encodes by recency, not the
+            # library's category/name order (issue #631); no dashboard page
+            # reads it today
             "recent_encodes": _recent_encodes(c),
         }
 
@@ -1732,14 +1790,14 @@ def snapshot(
             "database": servable(str(s.db_file)),
             "roots": servable([str(root) for root in _allowed_roots]),
             "rss_mib": round(data["rss_mib"], 1) if data["rss_mib"] is not None else None,
-            # the last real encodes by recency, for the queue outlook (issue
-            # #631): the library list is category/name-ordered, not recent
+            # the last real encodes by recency (issue #631): the library list
+            # is category/name-ordered, not recent; no dashboard page reads it
             "recent_encodes": data["recent_encodes"],
-            # the snapshot is the UI's one state channel (App.svelte reads
-            # snap.status alone): it must carry the same fields /api/status
-            # does, or the built surfaces behind them can never render
-            # (issue #323) - the config-error strip (#247), the pause notice
-            # (#250) and the reveal button (#239)
+            # the snapshot is the UI's one state channel (data.svelte.ts polls
+            # it): it must carry the same status fields /api/status does, or
+            # the surfaces behind them can never render (issue #323) - the
+            # config-error block (#247) and the state sentence's pause and
+            # space reasons (#250, #921)
             "config_error": servable(config_module.config_error),
             **_hold_fields(s),
             **_copying_field(),
@@ -1984,11 +2042,16 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         output produced it or whose input it produced — in generation
         order, ties by id; for a file ShrinkRay made, without the skips
         recorded after the conversion], "plan": {crf, achieved_vmaf, skipped_reason,
-        estimated_size, created_at, encoder, encoder_preset, target_vmaf,
-        stale} | None} — 404 when the path is unknown to the database.
-        `generation` counts the encodes that made the file's content, 0 for a
-        file ShrinkRay did not make. For a file it made, `plan` is the search
-        that led to it (issue #804).
+        estimated_size, tested_size, tested_black_bars, created_at, encoder,
+        encoder_preset, target_vmaf, min_saving_percent, stale} | None} — 404
+        when the path is unknown to the database. `generation` counts the
+        encodes that made the file's content, 0 for a file ShrinkRay did not
+        make. For a file it made, `plan` is the search that led to it (issue
+        #804). `estimated_size` is the prediction of a plan that encodes and
+        null on every skip; a search skip's tested size is `tested_size`, and
+        `tested_black_bars` is the bars the test measured and would crop (issue
+        #946). `min_saving_percent` is the saving limit the verdict was decided
+        under (issue #316), null where the record does not carry one.
     """
     p = validate_path(path, "path")
     s = get_state()
@@ -2046,9 +2109,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                     [r["source_width"], r["source_height"]] if r["source_width"] else None
                 ),
                 "target_vmaf": r["target_vmaf"],
-                "black_bars": (
-                    None if r["crop"] is None else [int(v) for v in r["crop"].split(",")]
-                ),
+                "black_bars": _bars(r["crop"]),
             }
             for r in s.connection.execute(
                 """
@@ -2073,8 +2134,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         plan_row = s.connection.execute(
             """
             SELECT p.chosen_crf, p.achieved_vmaf, p.skipped_reason,
-                   p.estimated_size, p.created_at, p.input_mtime, p.input_size,
-                   p.encoder, p.encoder_preset, p.target_vmaf, p.probes
+                   p.estimated_size, p.tested_size, p.crop, p.created_at,
+                   p.input_mtime, p.input_size, p.encoder, p.encoder_preset,
+                   p.target_vmaf, p.min_saving_percent, p.probes
             FROM plans p JOIN files f ON f.id = p.file_id
             WHERE f.path = ?
             """,
@@ -2105,14 +2167,19 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "achieved_vmaf": None,
                 "skipped_reason": _AV1_PLAN_REASON,
                 "estimated_size": None,
+                "tested_size": None,
+                "tested_black_bars": None,
                 "created_at": plan_row["created_at"],
                 "encoder": None,
                 "encoder_preset": None,
                 "probe_encoder_preset": None,
                 "target_vmaf": None,
+                "min_saving_percent": None,
                 "stale": False,
                 "estimate_note": None,
                 "probes": [],
+                "best_probe_crf": None,
+                "best_probe_vmaf": None,
             }
         elif plan_row is not None:
             try:
@@ -2123,23 +2190,40 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 )
             except OSError:
                 file_ok = False
+            plan_probes = _plan_probes(plan_row["probes"])
+            best = (
+                best_probe((probe["crf"], probe["vmaf"]) for probe in plan_probes)
+                if plan_row["skipped_reason"] == "target unreachable"
+                else None
+            )
             plan = {
                 "crf": plan_row["chosen_crf"],
                 "achieved_vmaf": plan_row["achieved_vmaf"],
                 "skipped_reason": plan_row["skipped_reason"],
                 "estimated_size": plan_row["estimated_size"],
+                "tested_size": plan_row["tested_size"],
+                # what the test measured and would crop (issue #946): a
+                # tested result, not a record of what an encode did (that is
+                # history[].black_bars)
+                "tested_black_bars": _bars(plan_row["crop"]),
                 "created_at": plan_row["created_at"],
                 "encoder": plan_row["encoder"],
                 "encoder_preset": plan_row["encoder_preset"],
                 "probe_encoder_preset": plan_row["encoder_preset"],
                 "target_vmaf": plan_row["target_vmaf"],
+                "min_saving_percent": plan_row["min_saving_percent"],
                 "stale": not file_ok,
-                # the persisted probe trail (issue #631): what the search
-                # measured, so the title page can show it. The search does not
-                # compute a predicted size per probe, so the pairs carry only
-                # crf/vmaf (the plan's estimated_size is the whole-file
-                # prediction).
-                "probes": _plan_probes(plan_row["probes"]),
+                # the persisted probe trail (issue #631): the film page reads
+                # it to date a stored plan's "Tested short pieces." line when
+                # the job rows are gone. The search does not compute a
+                # predicted size per probe, so the pairs carry only crf/vmaf
+                # (estimated_size is the prediction of a plan that encodes; a
+                # skip's tested size is in tested_size).
+                "probes": plan_probes,
+                # the target-unreachable skip's measured facts, built from the
+                # probes list (issue #820); None for every other plan
+                "best_probe_crf": None if best is None else best[0],
+                "best_probe_vmaf": None if best is None else best[1],
                 # the HDR estimate bias note (issue #98): derived, not stored -
                 # the files row's hdr flag is the same one the plan used
                 "estimate_note": (
@@ -2230,6 +2314,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "achieved_vmaf": row["achieved_vmaf"],
         "skipped_reason": None,
         "estimated_size": None,
+        "tested_size": None,
+        "tested_black_bars": None,
         # when the reused plan was measured. An encode call that had no stored
         # plan to reuse kept no time for its search: the record's own time then
         # places it at the conversion (no time would sort it as the oldest)
@@ -2238,9 +2324,13 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "encoder_preset": row["probe_encoder_preset"],
         "probe_encoder_preset": row["probe_encoder_preset"],
         "target_vmaf": row["target_vmaf"],
+        # an encode row does not keep the threshold its search used
+        "min_saving_percent": None,
         "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),
+        "best_probe_crf": None,
+        "best_probe_vmaf": None,
     }
 
 
@@ -2248,9 +2338,10 @@ def _plan_probes(raw: str | None) -> list[dict]:
     """Parses a stored plan's probe trail (``[(crf, vmaf)]`` JSON).
 
     The plans table has carried the pairs since #98; the route exposes them as
-    objects so the title page can render one row per probe (issue #631). A
-    damaged or missing column is an empty trail, never a crash: the plan's
-    chosen CRF and VMAF are the decision, and the trail is the evidence.
+    objects so the film page can tell a stored plan was measured (issue #631)
+    and date its "Tested short pieces." line. A damaged or missing column is an
+    empty trail, never a crash: the plan's chosen CRF and VMAF are the
+    decision, and the trail is the evidence.
 
     Args:
         raw (str | None): The plans.probes JSON column.
@@ -2287,8 +2378,9 @@ def _plan_probes(raw: str | None) -> list[dict]:
     return probes
 
 
-# how many recent encodes the queue outlook reads (issue #631): enough for
-# a measured seconds-per-GB pace, small enough to be the "recent" window
+# how many recent encodes /api/status and /api/snapshot carry (issue #631):
+# enough for a measured seconds-per-GB pace, small enough to be the "recent"
+# window; no dashboard page reads them today
 RECENT_ENCODES_LIMIT = 5
 
 
@@ -2327,56 +2419,86 @@ def _recent_encodes(
     ]
 
 
-def _recover_swaps_under(directories: list[Path]) -> list[Path]:
+@dataclass(frozen=True)
+class _HeldFolder:
+    """A folder the boot walk left alone because a live encoder held its slot.
+
+    Attributes:
+        folder: The held folder.
+        staged_names: The staging file names the retry is limited to when the
+            folder was listed for a file link outside the walked tree only;
+            None retries every staging file directly in the folder (a folder
+            the walk itself covered).
+    """
+
+    folder: Path
+    staged_names: tuple[str, ...] | None = None
+
+
+def _recover_swaps_under(directories: list[Path]) -> list[_HeldFolder]:
     """Runs the first swap-recovery walk over each directory and logs it.
 
+    The walk follows a file link only while its target folder lies inside one
+    of `directories` (the allowed roots): a target outside them is logged
+    with the command that restores it and never written to (issue #896).
+
     Args:
-        directories (list[Path]): The trees to walk.
+        directories (list[Path]): The trees to walk, and the allowed roots a
+            linked target folder must lie inside.
 
     Returns:
-        list[Path]: The folders left alone because a live encoder held their
-        slot (a folder whose slot cannot be taken at all is a failure, logged
-        here, and not returned).
+        list[_HeldFolder]: The folders left alone because a live encoder held
+        their slot (a folder whose slot cannot be taken at all is a failure,
+        logged here, and not returned).
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_directory
 
-    held: list[Path] = []
+    held: list[_HeldFolder] = []
     for directory in directories:
         report = recover_directory(
-            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+            directory,
+            claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery"),
+            allowed_roots=directories,
         )
         _log_recovery(report, held)
     return held
 
 
-def _retry_held_folders(folders: list[Path]) -> list[Path]:
+def _retry_held_folders(folders: Sequence[_HeldFolder]) -> list[_HeldFolder]:
     """Retries each folder a live lock held at the first walk, itself only.
 
     Not the subtree below it (issue #774 round 12): the first walk already
     recovered or reported every subfolder, and the worker runs by now and
     may hold one - the retry neither repeats the walk's lines nor claims a
-    folder it has no business in.
+    folder it has no business in. A folder the first walk listed for a file
+    link outside the walked tree only is retried for that linked source only,
+    and keeps that restriction if it is still held for a later retry (issue
+    #896).
 
     Args:
-        folders (list[Path]): The held folders.
+        folders (Sequence[_HeldFolder]): The held folders and, for a
+            linked-only folder, the staging names the retry is limited to.
 
     Returns:
-        list[Path]: The folders still held by a live encoder.
+        list[_HeldFolder]: The folders still held by a live encoder, with
+        their staged-name restriction preserved.
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_claimed_folder
 
-    held: list[Path] = []
-    for folder in folders:
+    held: list[_HeldFolder] = []
+    for item in folders:
         report = recover_claimed_folder(
-            folder, claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery")
+            item.folder,
+            claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery"),
+            staged_names=item.staged_names,
         )
         _log_recovery(report, held)
     return held
 
 
-def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
+def _log_recovery(report: RecoveryReport, held: list[_HeldFolder]) -> None:
     """Logs one recovery report by full path and collects what it left.
 
     Every path recovery touched, and every path it could not, is logged with
@@ -2384,13 +2506,22 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
     be able to find each file without guessing its folder. A folder that
     cannot be listed (a system folder on a drive root, another user's
     trash) is a warning, not an error: the scan skips such folders silently.
+    A linked target outside the allowed roots is named with the command that
+    restores it (issue #896); a link that could not be inspected is an error.
 
     Args:
         report (RecoveryReport): The outcomes.
-        held (list[Path]): Collects the folders a live encoder held.
+        held (list[_HeldFolder]): Collects the folders a live encoder held.
     """
     for source, outcome in report.resolved.items():
         log(f"swap recovery: '{source}' {outcome}")
+    for path, reason in report.unchecked.items():
+        log_error(f"swap recovery: '{path}' {reason}")
+    for source, reason in report.outside.items():
+        log_warning(
+            f"swap recovery: '{source}' is {reason}; run: "
+            f"{retained_recover_command(Path(source).parent)}"
+        )
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
         if Path(source) in report.left_empty:
@@ -2399,7 +2530,8 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
         log_warning(f"swap recovery skipped '{path}': {reason}")
     for folder, reason in report.held.items():
         log_warning(f"swap recovery left '{folder}' alone: {reason}")
-        held.append(Path(folder))
+        names = report.held_staged.get(folder)
+        held.append(_HeldFolder(Path(folder), tuple(names) if names is not None else None))
 
 
 def _record_empty_path(source: Path, reason: str) -> None:
@@ -2441,6 +2573,11 @@ def _recover_interrupted_swaps(
     background thread: a walk of a large library on a slow mount takes
     minutes (issue #774 round 4, finding 2), and the dashboard must answer -
     and the container's healthcheck pass - meanwhile.
+
+    The walk follows a file link to its target folder only while that folder
+    lies inside an allowed root; a target outside them is named with the
+    `shrinkray retained recover --dir` command that restores it instead of
+    being written to (issue #896).
 
     Encodes and the watcher wait for the first walk (issue #774 round 11).
     The order is: the interrupted jobs are resumed on the main thread before
@@ -2507,9 +2644,8 @@ def _recover_interrupted_swaps(
         start_watcher (Callable[[], object]): Starts the watcher.
     """
     from shrinkray.engine.lock import stale_window_seconds
-    from shrinkray.service import retained_recover_command
 
-    held: list[Path] = []
+    held: list[_HeldFolder] = []
     try:
         held = _recover_swaps_under(list(_allowed_roots))
     except Exception as e:
@@ -2541,14 +2677,15 @@ def _recover_interrupted_swaps(
     )
     if stop.wait(stale_window_seconds()):
         return
-    still_held: list[Path] = []
+    still_held: list[_HeldFolder] = []
     try:
         still_held = _retry_held_folders(held)
     except Exception as e:
         # broad on purpose, as for the backlog above: the thread's exception
         # would reach stderr only, and the still-held folders are named below
         log_error(f"swap recovery: the retry crashed: {e}")
-    for folder in still_held:
+    for item in still_held:
+        folder = item.folder
         log_warning(
             f"swap recovery: '{folder}' is still held by a live encoder after the "
             "retry; that holder recovers it on taking the slot - if a source there "
@@ -2893,6 +3030,15 @@ def run_app(
     # every refusal of the output folder happens before the database opens,
     # before swap recovery, the worker, the backlog and the watcher
     watch_output_path = _watch_output_folder()
+    # the process policy is applied EXPLICITLY at the entry point (issue #97
+    # phase 2): loading config.py no longer mutates process state as a side
+    # effect. A refused config is a deliberate startup refusal naming the file
+    # and the rule (issue #785), not a pydantic traceback, and it happens
+    # before the database opens.
+    try:
+        apply_config(load_config(config_file=config_file))
+    except ConfigError as error:
+        raise StartupRefusal(f"refusing to start: {error}") from None
     # the consent line: the operator reads where encodes go before anything
     # runs. With $SHRINKRAY_WATCH_OUTPUT set the encodes go there, mirrored,
     # instead of swapping the source (issue #775), so "in place" would be false
@@ -2905,10 +3051,6 @@ def run_app(
                 f"into '{watch_output_path}' (from ${WATCH_OUTPUT_ENV}), not in place."
             )
     state = AppState(db_file, output_folder=watch_output_path)
-    # the process policy is applied EXPLICITLY at the entry point (issue #97
-    # phase 2): loading config.py no longer mutates process state as a side
-    # effect
-    apply_config(load_config(config_file=config_file))
     # the watched folders only change with a start
     state.with_lock(lambda c: db.drop_unwatched_failures(c, _allowed_roots))
     # the resume runs before the worker and before the backlog (issue #622):

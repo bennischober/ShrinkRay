@@ -264,6 +264,43 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(row["chosen_crf"], 21)
         self.assertEqual(row["path"], str(movie))
 
+    def test_a_probe_error_after_cancel_is_a_cancel_not_a_file_failure(self):
+        """Failure and recovery 1 (#778): when the operator cancelled and the
+        split probe then errors, execute_plan raises Cancelled instead of
+        recording a failure for the file."""
+        from unittest.mock import patch
+
+        from shrinkray.tools.process import Cancelled
+
+        movie = Path(self.tmp.name) / "Cancel After.mkv"
+        movie.write_bytes(b"x" * 16)
+        os.utime(movie, (0, 0))
+        db.upsert_file(
+            self.connection,
+            db.MovieRecord(
+                path=movie,
+                mtime=movie.stat().st_mtime,
+                size=movie.stat().st_size,
+                name=movie.name,
+                category="Cat",
+            ),
+        )
+        self.connection.commit()
+        job = self.queue.enqueue(jobs.Job(kind=jobs.JobKind.PLAN, payload={"paths": [str(movie)]}))
+        cancel = threading.Event()
+
+        def fail_after_cancel(*args, **kwargs):
+            cancel.set()
+            raise RuntimeError("ffprobe failed: timed out")
+
+        with (
+            patch("shrinkray.engine.plan.plan_quality", side_effect=fail_after_cancel),
+            self.assertRaises(Cancelled),
+        ):
+            jobs.execute_plan(job, self.connection, cancel)
+        failures = self.connection.execute("SELECT COUNT(*) FROM failures").fetchone()[0]
+        self.assertEqual(failures, 0, "a cancelled run must not record a file failure")
+
     def test_backlog_jobs_ask_the_witness(self):
         """Issue #586: the boot backlog's plan and encode jobs must not
         decide on a file that is not complete. A young file and a stalled
@@ -520,7 +557,7 @@ class TestJobs(unittest.TestCase):
     def test_a_plan_job_records_the_per_file_stages(self):
         """Issue #602: a file's pipeline is its own job rows - the decision
         (the gates) and the CRF search - each with its own state and outcome,
-        so the Jobs page can follow a file stage by stage."""
+        so the dashboard can follow a file stage by stage."""
         from pathlib import Path as _Path
         from unittest.mock import patch as _patch
 
@@ -1140,8 +1177,8 @@ class TestJobs(unittest.TestCase):
 
     def test_an_encode_job_records_the_three_stages(self):
         """Issue #602: the encode pipeline is three consecutive rows - the
-        decision, the CRF search and the encode - so the Jobs page shows each
-        stage with its own state and outcome."""
+        decision, the CRF search and the encode - so the film page's history
+        shows each stage with its own state and outcome."""
         from pathlib import Path as _Path
         from types import SimpleNamespace as _NS
         from unittest.mock import patch as _patch
@@ -1635,9 +1672,8 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(events[0], (1, {"percent": 100 - jobs.MAILBOX_SIZE}))
 
     def test_cancelled_job_keeps_partial_result(self):
-        """A graceful cancel carries the engine's partial result — the UI
-        renders outcomes on cancelled encode rows (App.svelte reads
-        outcomes from done OR cancelled rows)."""
+        """A graceful cancel carries the engine's partial result — a client
+        reads outcomes from done OR cancelled rows."""
         self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={}))
         taken = self.queue.take_next()
         self.queue.mark_cancelled(taken, {"outcomes": [{"movie": "a.mkv", "state": "encoded"}]})

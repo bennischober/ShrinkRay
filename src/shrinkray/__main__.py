@@ -8,10 +8,11 @@ options and the console presentation.
 import contextlib
 import os
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -28,8 +29,14 @@ from shrinkray import db
 from shrinkray.config import (
     DEFAULT_ENCODER_PRESET,
     DEFAULT_PROBE_ENCODER_PRESET,
+    DEFAULT_TARGET_VMAF,
+    MAX_TARGET_VMAF,
+    MIN_TARGET_VMAF,
+    WARN_BELOW_TARGET_VMAF,
+    ConfigError,
     load_config,
     seed_config_from_env,
+    target_vmaf_warning,
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
@@ -55,21 +62,25 @@ from shrinkray.engine.scan import (
     scan_movies,
     unreadable_folder_message,
 )
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import unreachable_skip_text
 from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
     STAGING_DIR_PREFIX,
     ClaimRefused,
     RecoveryReport,
+    RestoreError,
     preview_folder,
     preview_recovery,
     recover_claimed_folder,
     recover_directory,
+    restore_aside_path_for,
     retained_path_for,
     staging_only,
     staging_only_reason,
     swap_interrupted,
+    swap_source_for,
+    unchecked_link_reason,
 )
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -83,8 +94,10 @@ if TYPE_CHECKING:
 
     from shrinkray import service
     from shrinkray.config import Conf
+    from shrinkray.engine.plan import QualityResult
 
 from shrinkray.service import (
+    KeptOriginal,
     MirroredLayout,
     TargetOccupied,
     TargetUnreadable,
@@ -92,6 +105,7 @@ from shrinkray.service import (
     clear_interrupted,
     clear_stale_partial,
     finished_movies,
+    kept_originals,
     occupied_reason,
     output_slots,
     partial_output_path,
@@ -99,6 +113,7 @@ from shrinkray.service import (
     record_plan,
     record_quality_results,
     removing_empty_folders,
+    restore_retained,
     retained_states,
     settle_partial,
 )
@@ -125,6 +140,30 @@ _PROGRESS_COLUMNS = (
 DB_FILE = Path("metadata.db")
 
 
+def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
+    """The CLI line for a target-unreachable skip (issue #820).
+
+    Args:
+        name (str): The movie's display name (escaped for output here, so
+            control characters and lone surrogates cannot forge the line).
+        result (QualityResult): The plan or encode result.
+
+    Returns:
+        str | None: The measured-facts line, or None when the result is not a
+            target-unreachable skip or recorded no best probe.
+    """
+    if (
+        result.skipped_reason != "target unreachable"
+        or result.best_probe_vmaf is None
+        or result.best_probe_crf is None
+    ):
+        return None
+    return (
+        f"{db.escaped_text(name)}: Skipped: "
+        f"{unreachable_skip_text(result.target_vmaf, result.best_probe_crf, result.best_probe_vmaf)}"
+    )
+
+
 def _resolve_cli_db(db_file: Path | None) -> Path:
     """Resolves the database a CLI command reads.
 
@@ -132,7 +171,8 @@ def _resolve_cli_db(db_file: Path | None) -> Path:
     $SHRINKRAY_CONFIG is used, so doctor and retained work in the container
     without flags (issue #789) - the same resolution setup already applies
     (state_dir_for_cli). With the variable unset the working directory's
-    metadata.db stays the default, as before.
+    metadata.db stays the default, as before. The kept-original lookup in
+    plan/encode resolves an existing database the same way, read-only.
 
     Args:
         db_file (Path | None): The command's --db, when given.
@@ -287,21 +327,52 @@ def _totals(movies_by_category: dict) -> tuple:
     return total_time, total_size
 
 
-def _target_vmaf_option(value: float | None) -> float | None:
-    """The --target-vmaf flag's callback: one decimal at most (issue #596).
+_TARGET_VMAF_HELP = (
+    f"The required VMAF ({MIN_TARGET_VMAF:g}-{MAX_TARGET_VMAF:g}, at most one decimal; "
+    f"below {WARN_BELOW_TARGET_VMAF:g} warns). "
+    f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed)."
+)
 
-    The rule lives in the config's shared validator; the flag rejects at parse
-    time with exit code 2 and the message naming the rule.
+
+def _target_vmaf_option(value: float | None) -> float | None:
+    """The --target-vmaf flag's callback: the shared target rules (issues
+    #596, #785).
+
+    The rules live in the config's shared validator; a refused target rejects
+    at parse time with exit code 2 and the message naming the rule. A target
+    in the warning band prints the shared warning to stderr.
 
     Raises:
-        typer.BadParameter: More than one decimal place.
+        typer.BadParameter: More than one decimal place or outside the bounds.
     """
     if value is None:
         return value
     try:
-        return validate_target_vmaf(value)
+        checked = validate_target_vmaf(value)
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
+    warning = target_vmaf_warning(checked)
+    if warning is not None:
+        typer.echo(warning, err=True)
+    return checked
+
+
+def _config_for_cli(config_file: Path | None) -> "Conf":
+    """Loads the config for a one-shot run, or exits on a refused file.
+
+    The loader's 80-92.9 warning is suppressed here: the command prints one
+    warning for its effective target (the flag's value or, without the flag,
+    the configured one), so a run never shows the sentence twice (issue #785).
+
+    Raises:
+        typer.Exit: The config file fails validation (exit code 1); the
+            one-line error names the file, the rule and the remedy.
+    """
+    try:
+        return load_config(config_file=config_file, warn_target=False)
+    except ConfigError as error:
+        log_error(str(error))
+        raise typer.Exit(1) from None
 
 
 @app.command()
@@ -341,11 +412,8 @@ def encode(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -428,7 +496,9 @@ def encode(
         "--db",
         help=(
             "Path of the sqlite database file (scan cache/history). Omit it and "
-            "the run stays stateless: no database is created or read."
+            "the run records nothing (no database is created); an existing instance "
+            "database (beside $SHRINKRAY_CONFIG, else ./metadata.db) is still checked "
+            "read-only for an operator-kept original."
         ),
     ),
     config_file: Path = typer.Option(
@@ -443,9 +513,16 @@ def encode(
     least one file failed or the run was cancelled or aborted.
     """
 
-    config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    config = _config_for_cli(config_file)
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys
     # (handbrake.probe_encoder_preset / handbrake.encoder_preset - what the
     # TUI saves and the resident app honours) are the defaults, an explicit
@@ -477,20 +554,41 @@ def encode(
         # a dot-directory the folder walk skips (round 5, finding 1).
         if not any(char in path for char in "*?"):
             named = Path(path)
-            if dry_run and swap_interrupted(named):
-                log_warning(
-                    f"'{path}' has an interrupted swap (its original is retained beside "
-                    "the empty path); a real run restores it first - this dry run "
-                    "leaves it untouched"
-                )
-                raise typer.Exit(0)
-            if dry_run and staging_only(named):
-                log_error(f"'{path}': {staging_only_reason(named)}")
-                raise typer.Exit(1)
-            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
-            if refused is not None:
-                log_error(f"'{path}': interrupted swap not recovered: {refused}")
-                raise typer.Exit(1)
+            # a path below a folder that may not be entered (or a link loop)
+            # cannot be inspected: up to Python 3.13 the swap helpers raise
+            # PermissionError for it, so leave it to the resolution below,
+            # which names it and exits 1 (#898)
+            try:
+                named.stat()
+                inspectable = True
+            except (FileNotFoundError, NotADirectoryError):
+                inspectable = True  # an empty source path may still have swap siblings
+            except OSError as error:
+                inspectable = False
+                log_warning(f"'{db.escaped_text(path)}' {unchecked_link_reason(error)}")
+            if inspectable:
+                if dry_run:
+                    try:
+                        source = swap_source_for(named)
+                    except (OSError, RuntimeError) as error:
+                        log_warning(f"'{path}' {unchecked_link_reason(error)}")
+                        source = named
+                    if swap_interrupted(source):
+                        where = "" if source == named else f" at '{source}'"
+                        log_warning(
+                            f"'{path}' has an interrupted swap{where} (its original is retained "
+                            "beside the empty path); a real run restores it first - this dry run "
+                            "leaves it untouched"
+                        )
+                        raise typer.Exit(0)
+                    if staging_only(source):
+                        log_error(f"'{path}': {staging_only_reason(source)}")
+                        raise typer.Exit(1)
+                else:
+                    refused = restore_interrupted_source(named, "encode-cli")
+                    if refused is not None:
+                        log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                        raise typer.Exit(1)
         # a folder or glob gets the recovery `retained recover --dir` and the
         # boot walk run (issue #839). It runs BEFORE resolve_input_paths: an
         # interrupted source is not a file discovery finds, so it would be
@@ -555,7 +653,7 @@ def encode(
         # would make the layout's inside-library guard refuse an output folder
         # beside the source. library_root_of treats an existing file as its
         # own folder, so the single-file target stays `output_dir / name`.
-        named_file = not is_glob_argument(path) and Path(path).is_file()
+        named_file = not is_glob_argument(path) and os.path.isfile(path)
         layout: MirroredLayout | None = None
         if output_dir is not None:
             layout = MirroredLayout.of(
@@ -626,6 +724,7 @@ def _swap_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
+    in_place: bool = False,
 ) -> "service.SwapOutcome":
     """Swaps a verified encode into the source's path, reporting it to the console.
 
@@ -645,11 +744,15 @@ def _swap_into_place(
         input_size: The source's size in the run identity (issue #436), passed
             through to the swap gate (issue #585).
         input_mtime: The source's mtime in the run identity (issue #436).
+        in_place: False by default, the safe mode, for the two-folder
+            `--replace` form which keeps its output until settled; True for
+            the in-place form (no output folder), where a refused encode is
+            removed at once while the source stands.
     """
     from shrinkray import service
 
     outcome = service.swap_encode_into_place(
-        connection, source, output, encode_id, error, input_size, input_mtime
+        connection, source, output, encode_id, error, input_size, input_mtime, in_place=in_place
     )
     if not outcome.replaced:
         return outcome
@@ -796,6 +899,17 @@ def _record_encodes(
         unreadable_folders = sorted(set(unreadable))
         bytes_before = 0
         bytes_after = 0
+        # measured-facts lines for target-unreachable skips (issue #820):
+        # printed after the progress bar so the bar cannot swallow them, or
+        # flushed in the cancellation/failure handlers so completed skips are
+        # not lost when a later file stops the run
+        unreachable_notes: list[str] = []
+
+        def print_unreachable_notes() -> None:
+            for note in unreachable_notes:
+                console.print(escape(note), emoji=False, soft_wrap=True)
+            unreachable_notes.clear()
+
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing: set[Path] = set()
@@ -1070,7 +1184,7 @@ def _record_encodes(
                                         # source's own path once the swap succeeds
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
-                                        # is then discarded with its staging directory
+                                        # is then discarded
                                         final_output=movie if replace else None,
                                         unmoved=layout is not None and not replace,
                                     )
@@ -1113,6 +1227,7 @@ def _record_encodes(
                                         error=result.error,
                                         input_size=result.input_size,
                                         input_mtime=getattr(result, "input_mtime", None),
+                                        in_place=in_place,
                                     ).replaced
                                 bytes_before += result.input_size
                                 if swapped:
@@ -1156,6 +1271,9 @@ def _record_encodes(
                                 # so future runs do not re-probe
                                 if connection is not None:
                                     record_quality_results(connection, movie, result, config)
+                                note = _unreachable_skip_note(movie.name, result)
+                                if note is not None:
+                                    unreachable_notes.append(note)
                                 skipped_count += 1
                                 bytes_before += result.input_size
                                 bytes_after += result.input_size
@@ -1168,15 +1286,18 @@ def _record_encodes(
             # the disk watchdog fired (free space hit the floor mid-encode)
             # or the job/user cancel event set in - the partial output is
             # already removed by the engine, so exit honestly
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
         except (RuntimeError, FileNotFoundError) as e:
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
 
         # the closing line is printed AFTER the Progress context: its transient
         # bar would swallow a line printed inside it. markup=False keeps an output
         # directory's brackets literal in the console output.
+        print_unreachable_notes()
         if bytes_before:
             saved_percent = round((1 - bytes_after / bytes_before) * 100, 1)
             totals = (
@@ -1268,11 +1389,8 @@ def plan(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -1329,7 +1447,9 @@ def plan(
         "--db",
         help=(
             "Path of the sqlite database file (scan cache/history). Omit it and "
-            "the run stays stateless: no database is created or read."
+            "the run records nothing (no database is created); an existing instance "
+            "database (beside $SHRINKRAY_CONFIG, else ./metadata.db) is still checked "
+            "read-only for an operator-kept original."
         ),
     ),
     config_file: Path = typer.Option(
@@ -1348,9 +1468,16 @@ def plan(
     from shrinkray.engine.plan import plan_quality
     from shrinkray.engine.watch import check_stability
 
-    config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    config = _config_for_cli(config_file)
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys are the
     # defaults, an explicit flag wins (the TUI saves them; the resident app
     # and now the CLI honour them alike)
@@ -1375,6 +1502,16 @@ def plan(
             log_error(problem)
         raise typer.Exit(1)
     connection = db.connect(db_file) if db_file is not None else None
+    # measured-facts lines for target-unreachable skips (issue #820): printed
+    # with the table, or flushed in the cancellation handler so completed
+    # skips are not lost when a later file stops the run
+    unreachable_notes: list[str] = []
+
+    def print_unreachable_notes() -> None:
+        for note in unreachable_notes:
+            console.print(escape(note), emoji=False, soft_wrap=True)
+        unreachable_notes.clear()
+
     # the probes are the expensive part: closing the terminal cancels them
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
@@ -1497,6 +1634,8 @@ def plan(
                     sample_count=sample_count,
                     sample_seconds=sample_seconds,
                     cancel=cancel,
+                    audio_languages=config.handbrake_audio_languages,
+                    subtitle_languages=config.handbrake_subtitle_languages,
                 )
             except (RuntimeError, FileNotFoundError) as e:
                 name = db.escaped_text(movie.name)
@@ -1533,6 +1672,9 @@ def plan(
                     "-",
                     Text(result.skipped_reason),
                 )
+                note = _unreachable_skip_note(movie.name, result)
+                if note is not None:
+                    unreachable_notes.append(note)
                 # a gate skip carries its real size with no output: counting
                 # only the input made every skipped movie read as fully saved
                 # (#788)
@@ -1566,6 +1708,7 @@ def plan(
                     emoji=False,
                     soft_wrap=True,
                 )
+        print_unreachable_notes()
         if waits:
             # a wait row is not an error row, but a scripted run (--no-table)
             # during a copy must still say WHAT it did not decide, with the
@@ -1616,7 +1759,9 @@ def plan(
             console.print(f"[yellow]{HDR_ESTIMATE_NOTE}[/yellow]")
     except _EncodeCancelled as e:
         # the plan is cut short: no table and no totals for a partial run, so
-        # the folders the listing could not read are named here instead
+        # the folders the listing could not read are named here instead, and
+        # the measured-facts lines of completed skips are not lost
+        print_unreachable_notes()
         for folder in sorted(set(unreadable_folders)):
             log_error(unreadable_folder_message(folder))
         log_error(str(e))
@@ -1695,9 +1840,9 @@ def _recover_covered_swaps(
     """Resolves the interrupted swaps in the folders an `encode` argument covers.
 
     A folder is walked as `retained recover --dir` walks it, a glob from its
-    leading literal folder. That walk follows no links and enters no
-    dot-directory, but a glob can match a file in either and a folder can hold
-    a movie as a link, so the folders of the swaps reached that way
+    leading literal folder. That walk follows file links to a swap but does not
+    follow directory links and enters no dot-directory, but a glob can match a
+    file in either, so the folders of the swaps reached that way
     (`interrupted_sources`) are recovered as well, each without its subfolders.
     A named file is not handled here.
 
@@ -1713,10 +1858,10 @@ def _recover_covered_swaps(
     """
     recovery = _CoveredRecovery()
     is_glob = is_glob_argument(path)
-    if not is_glob and not Path(path).is_dir():
+    if not is_glob and not os.path.isdir(path):
         return recovery
     # looked up before the recovery, which removes the staging copies
-    matched = interrupted_sources(path, extensions, exclude)
+    matched, scan_unchecked = interrupted_sources(path, extensions, exclude)
     # realpath: resolve() raises on a link loop on older Python versions
     root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
 
@@ -1726,8 +1871,11 @@ def _recover_covered_swaps(
     def take_over(report: RecoveryReport) -> None:
         # a folder's unreadable line is printed after the input is resolved,
         # where the listing's own report is known: the same folder is not
-        # named twice (issue #935 review)
-        _print_recovery_report(report, skip_unreadable=True)
+        # named twice (issue #935 review). A link the scan's lookup already
+        # warned about is not reported again; a link it did not match (a
+        # non-movie name, or one below a non-recursive glob) is still printed
+        # here
+        _print_recovery_report(report, skip_unreadable=True, skip_unchecked=scan_unchecked)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
         recovery.unlisted.update(report.unreadable)
@@ -1761,17 +1909,25 @@ def _recover_covered_swaps(
     return recovery
 
 
-def _print_recovery_report(report: RecoveryReport, *, skip_unreadable: bool = False) -> None:
+def _print_recovery_report(
+    report: RecoveryReport,
+    *,
+    skip_unreadable: bool = False,
+    skip_unchecked: Collection[str] = frozenset(),
+) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
     The one wording for both commands (issue #839).
 
     Args:
-        report (RecoveryReport): What the walk resolved, held, failed or
-            could not read.
+        report (RecoveryReport): What the walk resolved, held, failed,
+            could not read or could not check.
         skip_unreadable (bool): Leave the unreadable folders to the caller;
             `encode` prints those the listing does not report itself (issue
             #935).
+        skip_unchecked (Collection[str]): Link paths already named by another
+            layer (the scan's warning in a folder/glob encode); their
+            `report.unchecked` entries are not printed again.
     """
     for source, outcome in report.resolved.items():
         # a library path is data, not markup: "[director cut]" in a
@@ -1786,6 +1942,9 @@ def _print_recovery_report(report: RecoveryReport, *, skip_unreadable: bool = Fa
     if not skip_unreadable:
         for path, reason in report.unreadable.items():
             _warn_skipped_unreadable(path, reason)
+    for path, reason in report.unchecked.items():
+        if path not in skip_unchecked:
+            log_error(f"'{path}' {reason}")
 
 
 def _warn_skipped_unreadable(path: str, reason: str) -> None:
@@ -1797,7 +1956,12 @@ def _warn_skipped_unreadable(path: str, reason: str) -> None:
 def retained(
     action: str = typer.Argument(
         "list",
-        help="'list' (default) shows every retained original, or 'recover' to resolve an interrupted swap.",
+        help="'list' (default) shows every retained original, 'recover' resolves "
+        "an interrupted swap, or 'restore' puts an original back and keeps it.",
+    ),
+    target: Path | None = typer.Argument(
+        None,
+        help="restore: the film's path (or its .shrinkray-original path).",
     ),
     directory: Path = typer.Option(
         None,
@@ -1813,12 +1977,71 @@ def retained(
         "instance's own, beside $SHRINKRAY_CONFIG; else ./metadata.db).",
     ),
 ) -> None:
-    """Lists the originals a swap retained, or resolves an interrupted swap.
+    """Lists retained originals, restores one, or resolves an interrupted swap.
 
     ShrinkRay never deletes a source. A replaced original is renamed aside and
     listed here; deleting it is the operator's own action, in their own file
-    manager, once they are satisfied with the result.
+    manager, once they are satisfied with the result. `restore` puts the
+    original back, keeps the smaller version aside instead of deleting it, and
+    records that the operator kept it: ShrinkRay then leaves the file alone
+    until its bytes change.
     """
+    if action == "restore":
+        if target is None:
+            log_error("restore needs a path: the film to restore.")
+            raise typer.Exit(1)
+        db_file = _resolve_cli_db(db_file)
+        if not db_file.is_file():
+            log_error(
+                f"Database '{db.escaped_text(str(db_file))}' not found. It is created by the"
+                " resident app (shrinkray serve) or by an encode or plan run given --db;"
+                " restoring records the kept original in it. A run without a database records"
+                " nothing: put the original back by hand instead - move the smaller"
+                " version in the film's place aside and rename the film's"
+                " .shrinkray-original file back to the film's name (nothing records a"
+                " kept original then)."
+            )
+            raise typer.Exit(1)
+        try:
+            connection = db.connect(db_file)
+        except (OSError, sqlite3.Error) as error:
+            log_error(
+                f"Database '{db_file}' could not be opened: {db.escaped_text(str(error))};"
+                " nothing was restored."
+            )
+            raise typer.Exit(1) from error
+        try:
+            outcome = restore_retained(
+                connection,
+                target,
+                claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+            )
+        except sqlite3.Error as error:
+            log_error(
+                f"Restoring '{db.escaped_text(str(target))}' failed: the kept-original"
+                f" record could not be written to '{db.escaped_text(str(db_file))}'"
+                f" ({db.escaped_text(str(error))}); the file was left untouched."
+            )
+            raise typer.Exit(1) from error
+        except (RestoreError, OSError, ValueError) as error:
+            log_error(db.escaped_text(str(error)))
+            raise typer.Exit(1) from error
+        finally:
+            connection.close()
+        kept = (
+            f"the smaller version is kept as '{db.escaped_text(str(outcome.smaller_path))}'"
+            if outcome.smaller_path is not None
+            else "the source's place was empty"
+        )
+        console.print(
+            f"Restored '{db.escaped_text(str(outcome.source_path))}': the original is back"
+            f" in place; {kept}. ShrinkRay leaves it alone until its bytes change (operator"
+            " kept original).",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
+        return
     if action == "recover":
         if directory is None:
             log_error("recover needs --dir: the folder to inspect.")
@@ -1832,7 +2055,7 @@ def retained(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         _print_recovery_report(report)
-        if report.held or report.failed or report.unreadable:
+        if report.held or report.failed or report.unreadable or report.unchecked:
             # a folder left unrecovered, or not even inspected, is not success
             # for a command asked to inspect exactly this tree
             raise typer.Exit(1)
@@ -1844,7 +2067,7 @@ def retained(
             )
         return
     if action != "list":
-        log_error(f"Unknown action '{action}': use 'list' or 'recover'.")
+        log_error(f"Unknown action '{action}': use 'list', 'recover' or 'restore'.")
         raise typer.Exit(1)
     db_file = _resolve_cli_db(db_file)
     if not db_file.is_file():
@@ -1857,23 +2080,40 @@ def retained(
         raise typer.Exit(1)
     connection = db.connect(db_file)
     try:
-        states = retained_states(db.list_retained(connection))
+        states = retained_states(
+            db.list_retained(connection), kept_records=db.list_kept_originals(connection)
+        )
         if not states:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
         for state in states:
             row = state.row
-            note = {
-                "held": "",
-                "gone": " (already removed)",
-                "superseded": " (an earlier swap of the same file)",
-                "unchecked": f" (could not be checked: {state.error})",
-            }[state.status]
+            if state.status == "restored":
+                aside = restore_aside_path_for(Path(row["source_path"]))
+                what = (
+                    "the smaller version is kept as "
+                    f"'{db.escaped_text(str(aside))}' ({human_size(state.size)})"
+                    if state.size
+                    else "no smaller version is kept aside"
+                )
+                record = (
+                    "kept original"
+                    if state.kept
+                    else "no active kept-original record for these bytes; decided again"
+                )
+                note = f" (restored; {record}; {what})"
+            else:
+                note = {
+                    "held": "",
+                    "gone": " (already removed)",
+                    "superseded": " (an earlier swap of the same file)",
+                    "unchecked": f" (could not be checked: {db.escaped_text(str(state.error))})",
+                }[state.status]
             # the whole line is data: a retained path is a library path, and a
             # markup tag or emoji code in it must not be parsed away (#838);
             # soft_wrap: a long path is one unbroken line, the terminal wraps it
             console.print(
-                f"{row['retained_path']}  "
+                f"{db.escaped_text(str(row['retained_path']))}  "
                 f"{human_size(int(row['size_before']))} -> "
                 f"{human_size(int(row['size_after']))}  "
                 f"{row['created_at']}{note}",
@@ -1884,6 +2124,8 @@ def retained(
         # the ledger keeps every swap; the total covers only what the disk
         # still holds, and what is left out of it is said (issue #790)
         held = [state.size for state in states if state.status == "held"]
+        restored = [state for state in states if state.status == "restored"]
+        restored_asides = [state.size for state in restored if state.size]
         gone = sum(state.status == "gone" for state in states)
         unchecked = sum(state.status == "unchecked" for state in states)
         if gone:
@@ -1893,6 +2135,23 @@ def retained(
                 f"{unchecked} of {len(states)} ledger rows could not be checked "
                 "and are not in the total."
             )
+        if restored_asides:
+            console.print(
+                f"{len(restored_asides)} restored original(s): the smaller version(s) kept aside "
+                f"as .shrinkray-previous take {human_size(sum(restored_asides))} and can be "
+                "deleted in your file manager when you are satisfied."
+            )
+        if len(restored) > len(restored_asides):
+            console.print(
+                f"{len(restored) - len(restored_asides)} restored original(s) have no smaller "
+                "version kept aside."
+            )
+        unkept = [state for state in restored if not state.kept]
+        if unkept:
+            console.print(
+                f"{len(unkept)} restored original(s) have no active kept-original record and are "
+                "decided again by ShrinkRay."
+            )
         console.print(
             f"\n[green]{len(held)} retained original(s), "
             f"{human_size(sum(held))} reclaimable.[/green] "
@@ -1900,6 +2159,26 @@ def retained(
         )
     finally:
         connection.close()
+
+
+def _print_kept_originals(kept: list[KeptOriginal]) -> None:
+    """Prints the restored originals the operator kept, verbatim.
+
+    Args:
+        kept (list[KeptOriginal]): Active kept-original records.
+    """
+    if not kept:
+        return
+    console.print(
+        "Restored originals the operator kept: ShrinkRay leaves them alone until their bytes change."
+    )
+    for item in kept:
+        console.print(
+            f"  {db.escaped_text(item.path)}  operator kept original  {human_size(item.size)}",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
 
 
 @app.command()
@@ -2007,11 +2286,13 @@ def doctor(
     connection = db.connect(db_file)
     try:
         findings = run_doctor(connection, probe_all=probe_all)
+        kept = kept_originals(connection)
     finally:
         connection.close()
 
     if not findings and not problems:
         console.print("[green]Library is healthy: no findings.[/green]")
+        _print_kept_originals(kept)
         return
     if not findings:
         console.print(
@@ -2019,6 +2300,7 @@ def doctor(
             "toolchain above cannot do the one thing this tool does, so this is "
             "not a usable host."
         )
+        _print_kept_originals(kept)
         raise typer.Exit(1)
     table = Table(title=f"Doctor findings ({len(findings)})", title_justify="left")
     table.add_column("File", overflow="fold")
@@ -2037,6 +2319,7 @@ def doctor(
         console.print("Commands that resolve the findings above, one per line:")
         for command in commands:
             console.print(command, markup=False, emoji=False, soft_wrap=True, highlight=False)
+    _print_kept_originals(kept)
     raise typer.Exit(1)  # non-zero exit: scripts/cron can detect unhealth
 
 

@@ -62,7 +62,7 @@ class TestSmokePlanReuse(unittest.TestCase):
 
     @staticmethod
     def _make_clip(path: Path, seconds: int) -> None:
-        """Generates a REAL media file: synthetic video + tone audio.
+        """Generates a REAL video-only media file.
 
         1920x1080 keeps the source inside the encode decision's 1080p-class
         floor (issue #233): a below-floor source is skipped as 'resolution
@@ -74,7 +74,11 @@ class TestSmokePlanReuse(unittest.TestCase):
         reuse path under test could start (measured, issue #442). h264 crf
         18 keeps the source compressible-but-not-degenerate so the re-encode
         actually finds a size gain (a 'no size gain' plan would skip the
-        reuse path).
+        reuse path). No audio track: the 64 kbit/s tone the fixture used to
+        carry was ~80 % of this tiny clip's bytes (measured split: 806,868
+        copied of 991,785), leaving the corrected whole-file size gate (#778)
+        almost no room for a predicted saving. Copied-stream bytes are pinned
+        by the unit tests.
         """
         subprocess.run(
             [
@@ -86,21 +90,13 @@ class TestSmokePlanReuse(unittest.TestCase):
                 "lavfi",
                 "-i",
                 f"smptehdbars=duration={seconds}:size=1920x1080:rate=25",
-                "-f",
-                "lavfi",
-                "-i",
-                f"sine=frequency=440:duration={seconds}",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-crf",
                 "18",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "64k",
-                "-shortest",
+                "-an",
                 str(path),
             ],
             check=True,

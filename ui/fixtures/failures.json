@@ -350,7 +350,11 @@
       "size_after": 1700000000,
       "created_at": "2026-11-13 18:00:00",
       "present": true,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     },
     {
       "source_path": "/media/Filme/Weg/Ganz fort (2015) 1080p.mkv",
@@ -359,7 +363,11 @@
       "size_after": 1500000000,
       "created_at": "2026-11-10 09:00:00",
       "present": false,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     }
   ],
   "config": {
@@ -371,11 +379,14 @@
       "achieved_vmaf": 96.3,
       "skipped_reason": null,
       "estimated_size": 3200000000,
+      "tested_size": null,
+      "tested_black_bars": null,
       "created_at": "2026-11-14 09:04:00",
       "encoder": "svt_av1",
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": false,
       "probes": [
         {
@@ -409,32 +420,42 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv": {
       "crf": null,
       "achieved_vmaf": null,
       "skipped_reason": "already AV1 (the output format)",
       "estimated_size": null,
+      "tested_size": null,
+      "tested_black_bars": null,
       "created_at": "2026-11-13 17:20:00",
       "encoder": null,
       "encoder_preset": null,
       "probe_encoder_preset": null,
       "target_vmaf": null,
+      "min_saving_percent": null,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv": {
       "crf": 27,
       "achieved_vmaf": 96.2,
       "skipped_reason": null,
       "estimated_size": 1300000000,
+      "tested_size": null,
+      "tested_black_bars": null,
       "created_at": "2026-11-14 11:01:00",
       "encoder": "svt_av1",
       "encoder_preset": "5",
       "probe_encoder_preset": "5",
       "target_vmaf": 96,
+      "min_saving_percent": 15,
       "stale": true,
       "probes": [
         {
@@ -468,7 +489,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     }
   },
   "events": []
