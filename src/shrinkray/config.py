@@ -110,7 +110,8 @@ DEFAULT_TARGET_VMAF = 96.0
 # top of VMAF's 0-100 scale. The "target unreachable" skip's lower-target
 # suggestion is offered only above MIN_TARGET_VMAF (issue #820); the
 # dashboard's `UNREACHABLE_SUGGESTION_FLOOR` in ui/src/status.ts mirrors
-# this constant for the same suggestion; change both together.MIN_TARGET_VMAF = 80.0
+# this constant for the same suggestion; change both together.
+MIN_TARGET_VMAF = 80.0
 WARN_BELOW_TARGET_VMAF = 93.0
 MAX_TARGET_VMAF = 100.0
 # the plain-language hint the setup field shows (issue #785)

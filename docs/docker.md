@@ -108,7 +108,8 @@ the killed run's encode lock left to its heartbeat.
   the remedy (`shrinkray setup`) instead of a traceback. `resources.idle_priority`,
   `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
   cannot be undone, and the backlog-on-start flag and watched extensions are read when
-  the server or watcher starts.- **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
+  the server or watcher starts.
+- **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
   endpoint was needed. It lives in `tools/healthcheck.py` and checks only a server:
   a one-shot CLI container reports healthy rather than turning `unhealthy` for the
   hours an encode takes (issue #242). Since issue #773 it also reads the payload: a

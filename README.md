@@ -619,6 +619,7 @@ within seconds rather than waiting for the watcher's next file boundary. There i
 defaults on a broken file: the defaults can widen what gets encoded. A file that
 fails validation on a fresh start or a one-shot command stops it with one line naming
 the file, the rule and the remedy (`shrinkray setup`).
+
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
 that names the key** at load time, never a silently-applied default (a typo'd
