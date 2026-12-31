@@ -113,6 +113,36 @@
   const result = $derived(movie ? verdict(movie, copying) : null)
   const plan = $derived(detail?.plan ?? movie?.plan ?? null)
   const tested = $derived(movie ? testedSize(movie, plan) : null)
+  // the plan behind a left-alone verdict: either the plan gave it, or the
+  // resident encode job wrote a skipped encode row with the same reason right
+  // after storing the plan (issue #946) - its stored settings still word the box
+  const leftPlan = $derived(
+    result?.result === 'left' &&
+      plan &&
+      !plan.stale &&
+      plan.skipped_reason != null &&
+      plan.skipped_reason === result.reason
+      ? plan
+      : null,
+  )
+  // the saving limit the plan was decided under; the configured one stands in
+  // without a plan or an older record (issue #946)
+  const decidedSaving = $derived(
+    leftPlan?.min_saving_percent != null && leftPlan.min_saving_percent > 0
+      ? leftPlan.min_saving_percent
+      : null,
+  )
+  const minSaving = $derived(decidedSaving ?? data.config?.quality?.min_saving_percent ?? 15)
+  // the tested saving, worded once for the box and the bars: only a saving
+  // below the applicable limit has something to say, and the bars show only
+  // then (issue #946)
+  const saving = $derived(
+    tested && tested.percent < minSaving
+      ? tested.percent >= 1
+        ? `about ${tested.percent}%`
+        : 'less than 1%'
+      : null,
+  )
   const elsewhere = $derived(
     movie?.encode?.outcome === 'applied' && movie.encode.output_elsewhere ? movie.encode : null,
   )
@@ -234,19 +264,6 @@
       }
     }
     if (result!.result === 'left') {
-      // the plan behind the verdict: either the plan gave it, or the resident
-      // encode job wrote a skipped encode row with the same reason right after
-      // storing the plan (issue #946) - its stored settings still word the box
-      const leftPlan =
-        plan && !plan.stale && plan.skipped_reason != null && plan.skipped_reason === result!.reason
-          ? plan
-          : null
-      // the saving limit the plan was decided under; the configured one stands
-      // in without a plan or an older record (issue #946)
-      const decidedSaving =
-        leftPlan?.min_saving_percent != null && leftPlan.min_saving_percent > 0
-          ? leftPlan.min_saving_percent
-          : null
       const detailPlan = detail?.plan
       const words = reasonWords(
         result!.reason,
@@ -255,36 +272,38 @@
         detailPlan,
         decidedSaving,
       )
-      const minSaving = decidedSaving ?? data.config?.quality?.min_saving_percent ?? 15
       const currentSaving = data.config?.quality?.min_saving_percent ?? null
       const changedLimit =
         result!.reason === 'saving below minimum' &&
         decidedSaving !== null &&
         currentSaving !== null &&
         decidedSaving !== currentSaving
-      const saving =
-        tested && tested.percent < minSaving
-          ? tested.percent >= 1
-            ? `about ${tested.percent}%`
-            : 'less than 1%'
-          : null
       // the suggestion is an action, so the box must not also say there is
       // nothing to do (issue #820)
       const closing = words?.suggestion
         ? `The film is unchanged. ${words.suggestion}`
         : 'The film is unchanged and there is nothing to do.'
+      // a changed limit needs a new test, which a restart with the backlog on
+      // start asks for; a film left alone under the old limit is not "nothing
+      // to do" (issue #946)
+      const changedClosing =
+        'The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.'
       let text: string
       if (saving && changedLimit) {
-        text = `Its last test found it would only get ${saving} smaller, and ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.`
+        text = `Its last test found it would only get ${saving} smaller, and ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. ${changedClosing}`
       } else if (saving) {
         text = `It would only get ${saving} smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
       } else if (changedLimit) {
-        text = `ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.`
+        text = `ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. ${changedClosing}`
       } else {
         text = `${words ? `${words.sentence} ` : ''}${closing}`
       }
       return {
-        heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
+        heading: changedLimit
+          ? `Left alone. It did not get enough smaller at the ${minSaving}% limit.`
+          : words
+            ? `Left alone. ${words.line}.`
+            : 'Left alone.',
         text: [text],
       }
     }
@@ -308,7 +327,9 @@
     }
     if (work || movie.missing) return []
     if (result?.result === 'left') {
-      if (!(tested && movie.size)) return []
+      // the bars belong to the same tested saving the box words; without one
+      // below the limit there is no tested size to show (issue #946)
+      if (!(tested && movie.size && saving !== null)) return []
       // a difference below 1% can round to the same text as "Now": name it
       return sizeBars(
         ['Now', movie.size],

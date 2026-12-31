@@ -538,10 +538,34 @@ describe('the page of one film', () => {
     }
     retained = []
     await open()
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
     expect(main()).toContain(
-      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.',
+      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
     )
+    expect(main()).not.toContain('nothing to do')
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
     expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+  })
+
+  it('names the old limit without a tested size when the setting has changed', async () => {
+    vi.mocked(api.config).mockResolvedValue({ quality: { min_saving_percent: 5 } } as never)
+    const plan = leftAlonePlan({ tested_size: null })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
+    expect(main()).toContain(
+      'ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
+    )
+    expect(main()).not.toContain('nothing to do')
+    expect(main()).not.toContain('replaces a film only when that saves at least 5%')
+    expect(main()).not.toContain('Smallest size that still looked the same')
   })
 
   it('honours the plan’s limit when the resident encode job also wrote the skipped row', async () => {
@@ -570,10 +594,11 @@ describe('the page of one film', () => {
     }
     retained = []
     await open()
-    expect(headings()[0]).toBe('Left alone. It would not get enough smaller.')
+    expect(headings()[0]).toBe('Left alone. It did not get enough smaller at the 15% limit.')
     expect(main()).toContain(
-      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged and there is nothing to do.',
+      'Its last test found it would only get about 8% smaller, and ShrinkRay left it alone because the limit was 15% then. Your limit is now 5%, and the film has not been tested under it yet. The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.',
     )
+    expect(main()).not.toContain('nothing to do')
     expect(main()).not.toContain('replaces a film only when that saves at least 5%')
     expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
   })
@@ -594,7 +619,8 @@ describe('the page of one film', () => {
       'ShrinkRay replaces a film only when that saves at least 5%. The film is unchanged and there is nothing to do.',
     )
     expect(main()).not.toContain('It would only get')
-    expect(main()).toContain('Smallest size that still looked the sameabout 25 GB, estimated')
+    expect(main()).not.toContain('Smallest size that still looked the same')
+    expect(main()).not.toContain('Now27 GB')
   })
 
   it('keeps the tested size from the snapshot when the film detail fails to load', async () => {

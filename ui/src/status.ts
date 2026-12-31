@@ -65,7 +65,9 @@ export interface ReasonWords {
 
 /** Why a film was left alone: the line of the lists and the sentence its page
  * adds (the specification's "Films"). Null for a reason this page does not
- * know: the server's text then stands under Technical details. On an unstale
+ * know: the server's text then stands under Technical details. `decidedSaving`
+ * is the saving limit the plan was decided under, from the stored plan; without
+ * one the configured limit stands in (issue #946). On an unstale
  * `target unreachable` skip the sentence adds the best test's measured quality
  * and, above the 80 floor, the lower required quality and next step that
  * would let ShrinkRay test whether the film can get smaller (issue #820). */
