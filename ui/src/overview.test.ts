@@ -393,7 +393,7 @@ describe('the Overview', () => {
 
   it('says how much space is left and what to do', async () => {
     await open('overview-disk-full')
-    expect(main()).toContain('0.6 GB left. New films wait until at least 1.1 GB is free.')
+    expect(main()).toContain('600.0 MB left. New films wait until at least 1.1 GB is free.')
     expect(main()).toContain('Free up disk space.')
     expect(main()).toContain('See the originals')
   })

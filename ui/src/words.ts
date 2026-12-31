@@ -39,23 +39,38 @@ export function quoted(path: string): string | null {
   return `'${path.replaceAll("'", "'\\''")}'`
 }
 
+const formatSize = (value: number, digits: number) =>
+  value.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })
+
 /** A size in decimal units: MB with one decimal below 1 GB (a non-zero size
  * below 0.05 MB as "< 0.1 MB"), whole GB below 1,000 GB, then TB with one
  * decimal. A no-break space keeps number and unit together. */
 export function fileSize(bytes: number): string {
-  const format = (value: number, digits: number) =>
-    value.toLocaleString('en-US', {
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits,
-    })
   if (bytes < 1e9) {
     const mb = bytes / 1e6
     if (bytes > 0 && mb < 0.05) return '<\u00a00.1\u00a0MB'
-    return `${format(mb, 1)}\u00a0MB`
+    return `${formatSize(mb, 1)}\u00a0MB`
   }
   const gb = bytes / 1e9
-  if (Math.round(gb) < 1000) return `${format(gb, 0)}\u00a0GB`
-  return `${format(gb / 1000, 1)}\u00a0TB`
+  if (Math.round(gb) < 1000) return `${formatSize(gb, 0)}\u00a0GB`
+  return `${formatSize(gb / 1000, 1)}\u00a0TB`
+}
+
+/** Free space for the "Disk almost full" line: the same units as `fileSize`,
+ * rounded down so the line never reaches the 1.1 GB the watcher waits for,
+ * and never zero for a non-zero amount. */
+export function spaceLeft(bytes: number): string {
+  if (bytes < 1e9) {
+    const tenths = Math.floor(bytes / 1e5) / 10
+    if (bytes > 0 && tenths === 0) return '<\u00a00.1\u00a0MB'
+    return `${formatSize(tenths, 1)}\u00a0MB`
+  }
+  const gb = bytes / 1e9
+  if (gb < 1000) return `${formatSize(Math.floor(gb), 0)}\u00a0GB`
+  return `${formatSize(Math.floor(gb / 100) / 10, 1)}\u00a0TB`
 }
 
 /** A count with a thousands comma, and its noun. */

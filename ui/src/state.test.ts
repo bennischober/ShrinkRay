@@ -60,12 +60,18 @@ describe('the state', () => {
     expect([state.sentence, state.work?.path, state.work?.view]).toEqual(['Testing', film.path, null])
   })
 
-  // the watcher waits below 1,073,741,824 bytes: the figure never rounds up to it
+  // the watcher waits below 1,073,741,824 bytes: small and zero free space
+  // show in MB and the figure never rounds up to the floor it waits for
   it.each([
-    [600_000_000, '0.6'],
-    [1_060_000_000, '1.0'],
-  ])('rounds %i free bytes down to %s GB', (free, shown) => {
-    expect(stateOf(input({ space_wait_free_bytes: free })).line).toMatch(`${shown}\u00a0GB left.`)
+    [0, '0.0\u00a0MB'],
+    [50_000_000, '50.0\u00a0MB'],
+    [99_000_000, '99.0\u00a0MB'],
+    [600_000_000, '600.0\u00a0MB'],
+    [1_060_000_000, '1\u00a0GB'],
+  ])('shows %i free bytes as %s left', (free, shown) => {
+    expect(stateOf(input({ space_wait_free_bytes: free })).line).toBe(
+      `${shown} left. New films wait until at least 1.1\u00a0GB is free. ShrinkRay then goes on by itself.`,
+    )
   })
 
   it('says that the run which converts the waiting films failed', () => {

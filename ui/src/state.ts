@@ -4,7 +4,7 @@
  * wins. Nothing here claims what the server did not say. */
 import type { Config, Job, Movie, ProgressStage, Status } from './lib/api'
 import type { FileProgressView } from './lib/progress.svelte'
-import { counted, dayAndTime, serverTime } from './words'
+import { counted, dayAndTime, serverTime, spaceLeft } from './words'
 import { finished, verdict } from './status'
 
 export type StateKind =
@@ -189,12 +189,10 @@ export function stateOf(input: StateInput): State {
   if (folder || running.some((job) => job.kind === 'plan' || job.kind === 'encode') || view?.stage === 'paused')
     return make('preparing', withErrors('Preparing'), 'ShrinkRay is checking which films are next.')
   if (spaceWait) {
-    // rounded down, so that it never reads as the floor the watcher waits for
-    const free = (Math.floor(status.space_wait_free_bytes! / 1e8) / 10).toFixed(1)
     return make(
       'disk',
       'Stopped: disk almost full',
-      `${free}\u00a0GB left. New films wait until at least 1.1\u00a0GB is free. ShrinkRay then goes on by itself.`,
+      `${spaceLeft(status.space_wait_free_bytes!)} left. New films wait until at least 1.1\u00a0GB is free. ShrinkRay then goes on by itself.`,
       'err',
     )
   }
