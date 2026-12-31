@@ -616,11 +616,12 @@ MIGRATIONS = {
         # the rows re-plans them, as v15 and v21 did for earlier changes to
         # the plan's meaning; the next plan run rewrites them.
         "DELETE FROM plans",
-        # a finished plan job's result is the Overview's RECLAIMABLE and
-        # last-plan source: its pre-#778 whole-file predictions would outlive
-        # the dropped plans rows and show an optimistic figure until a new
-        # plan run (issue #778 review). The job row stays; only its result is
-        # cleared, because nothing about the old figures is trustworthy.
+        # housekeeping: a finished plan job's result carries per-file
+        # estimated_size and saved_percent entries computed with the same
+        # pre-#778 whole-file formula, so clearing it keeps the job API from
+        # serving those optimistic predictions (the new dashboard's plan
+        # figures come from the plans row, not the job result). The job row
+        # stays; only its result is cleared (issue #778 review).
         "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
     ],
 }

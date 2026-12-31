@@ -114,14 +114,16 @@ approximation.
   every stored plan: plans from before it computed `estimated_size` as the
   whole file × the video-only factor and decided gate 8 under that too
   optimistic saving, so reusing one could still encode below
-  `min_saving_percent` and every dashboard surface showed the old figure.
-  It also cleared the stored results of finished plan jobs (the Overview's
-  RECLAIMABLE and last-plan figures) for the same reason, and the new
-  filter columns default to `'*'` while stored keys are prefixed `lang:` —
-  never a valid filter key — so a row an older binary writes without them
-  misses the lookup. The next plan run re-plans and rewrites them; old gate
-  skips with an empty recipe could never be hit anyway (`get_valid_plan`
-  requires one).
+  `min_saving_percent` and the new dashboard's film page and history showed
+  the old figure. It also cleared the stored results of finished plan jobs
+  as housekeeping: their per-file `estimated_size`/`saved_percent` entries
+  were computed with the same old formula, and the plan figures the
+  dashboard shows come from the stored plan rows, not those job results.
+  The new filter columns default to `'*'` while stored keys are prefixed
+  `lang:` — never a valid filter key — so a row an older binary writes
+  without them misses the lookup. The next plan run re-plans and rewrites
+  them; old gate skips with an empty recipe could never be hit anyway
+  (`get_valid_plan` requires one).
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
   HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`, up

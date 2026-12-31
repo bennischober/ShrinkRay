@@ -4076,8 +4076,9 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
         self.assertEqual(result.saved_percent, 20.0)
 
     def test_the_corrected_size_is_the_stored_plan_prediction(self) -> None:
-        """The stored plan (the Library's and Overview's source) carries the
-        corrected size, not the whole-file-times-factor number."""
+        """The stored plan (which the new dashboard's film page and history
+        read) carries the corrected size, not the whole-file-times-factor
+        number."""
         db_file = Path(self.tmp.name) / "metadata.db"
         connection = db.connect(db_file)
         try:
@@ -4585,6 +4586,42 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         # sampled seconds = 673.3 B/s * 300 s = 202 000 B; the first window
         # alone would extrapolate 20 B/s * 300 s = 6 000 B
         self.assertEqual(breakdown.copied_bytes, 202_000)
+        self.assertEqual(breakdown.video_bytes, 6_000_000)
+
+    def test_audio_pts_span_fallback_ignores_unsampled_gaps_between_windows(self) -> None:
+        """Without duration_time the audio rate must come from the time each
+        sampled window actually covers, not last_pts - first_pts across the
+        unsampled gaps between them: 500 B packets every 0.5 s is 1000 B/s,
+        so 300 s is 300 000 B, not the 106 090 B a global span measures."""
+        probe = {
+            "format": {"duration": "300.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"NUMBER_OF_BYTES": "6000000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:05:00.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            start, read_length = requested[0]
+            return [
+                {
+                    "stream_index": 1,
+                    "size": "500",
+                    "pts_time": str(start + i * 0.5),
+                }
+                for i in range(round(read_length / 0.5) + 1)
+            ]
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=10_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(
+            [requested[0] for requested in calls],
+            [(0.0, 30.0), (60.0, 45.0), (120.0, 45.0), (180.0, 45.0), (240.0, 45.0)],
+            "the fallback stays within the five-window bound",
+        )
+        self.assertEqual(breakdown.copied_bytes, 300_000)
         self.assertEqual(breakdown.video_bytes, 6_000_000)
 
     def test_a_later_subtitle_stream_is_sampled_across_the_film(self) -> None:

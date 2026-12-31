@@ -876,15 +876,16 @@ def _stream_bytes(
     measured zero, not an unknown (an empty track must not make the whole
     split unmeasured); missing, non-finite and negative values are unknown.
     A stored statistics tag inconsistent with the file (larger than the
-    whole file, or far from the stream's own bitrate x duration) is stale
-    metadata and is ignored in favour of the bitrate estimate; `use_stored`
-    False ignores the stored tags entirely on the one retry a file-level
-    inconsistency triggers. A `BPS` statistics tag is an average written
-    beside `NUMBER_OF_BYTES` and can disagree with the stored byte count on
-    a sparse subtitle track (inflated BPS tags), so on a subtitle stream an
-    estimate built from a `BPS` tag does not reject a stored size; audio and
-    video stored sizes are still cross-checked against a `BPS` estimate, and
-    the container's own `bit_rate` field cross-checks every stream.
+    whole file, or far from the stream's own `bit_rate` field or `BPS` tag
+    times its duration) is stale metadata and is ignored in favour of the
+    bitrate estimate; `use_stored` False ignores the stored tags entirely on
+    the one retry a file-level inconsistency triggers. A `BPS` statistics tag
+    is an average written beside `NUMBER_OF_BYTES` and can disagree with the
+    stored byte count on a sparse subtitle track (inflated BPS tags), so on a
+    subtitle stream an estimate built from a `BPS` tag does not reject a
+    stored size; audio and video stored sizes are still cross-checked against
+    the stream's own `bit_rate` field, where the container reports one, or
+    its `BPS` tag.
 
     Args:
         stream (dict): The ffprobe stream object.
@@ -953,8 +954,7 @@ class _PacketSample:
 
     size_bytes: int = 0
     duration_seconds: float = 0.0
-    first_pts: float | None = None
-    last_pts: float | None = None
+    span_seconds: float = 0.0
     packets: int = 0
 
 
@@ -1001,6 +1001,7 @@ def _accumulate_packets(
     """
     window_start = time_offset + window[0] if window is not None else None
     window_end = time_offset + window[1] if window is not None else None
+    window_pts: dict[int, list[float]] = {}
     for packet in packets:
         raw_index = packet.get("stream_index")
         if raw_index is None:
@@ -1027,9 +1028,17 @@ def _accumulate_packets(
         if duration is not None:
             sample.duration_seconds += duration
         if pts is not None:
-            sample.first_pts = pts if sample.first_pts is None else min(sample.first_pts, pts)
-            sample.last_pts = pts if sample.last_pts is None else max(sample.last_pts, pts)
+            window_pts.setdefault(index, []).append(pts)
         sample.packets += 1
+    # Without duration_time, estimate each window's covered time from its own
+    # packets, not a first-to-last span across the unsampled gaps between
+    # windows. The last packet's pts is its start, so add one observed gap.
+    for index, pts_values in window_pts.items():
+        if len(pts_values) < 2:
+            continue
+        span = max(pts_values) - min(pts_values)
+        if span > 0:
+            samples[index].span_seconds += span * len(pts_values) / (len(pts_values) - 1)
 
 
 def _sampled_stream_bytes(
@@ -1041,7 +1050,8 @@ def _sampled_stream_bytes(
     """Extrapolates one stream's bytes from its bounded packet sample.
 
     Audio is measured as an average bitrate (packet bytes over the packet
-    durations, or the observed pts span when packet durations are absent)
+    durations, or the sum of the per-window pts spans when packet durations
+    are absent, so unsampled gaps between windows are not counted as time)
     times its full duration. The sample spans all windows read across the
     film, not only the opening: Matroska audio carries no bitrate tag for
     codecs such as FLAC, TrueHD, AAC and Opus, and a quiet or silent opening
@@ -1068,13 +1078,8 @@ def _sampled_stream_bytes(
         return None
     if kind == "audio":
         observed = sample.duration_seconds
-        if (
-            observed <= 0
-            and sample.first_pts is not None
-            and sample.last_pts is not None
-            and sample.last_pts > sample.first_pts
-        ):
-            observed = sample.last_pts - sample.first_pts
+        if observed <= 0:
+            observed = sample.span_seconds
         if observed <= 0:
             return None
         rate = sample.size_bytes / observed
