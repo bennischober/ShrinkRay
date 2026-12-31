@@ -1891,6 +1891,8 @@ def retained(
                 note = (
                     " (restored; the smaller version is kept as "
                     f"'{db.escaped_text(str(aside))}' ({human_size(state.size)}))"
+                    if state.size
+                    else " (restored; no smaller version was kept aside)"
                 )
             else:
                 note = {
@@ -1914,7 +1916,8 @@ def retained(
         # the ledger keeps every swap; the total covers only what the disk
         # still holds, and what is left out of it is said (issue #790)
         held = [state.size for state in states if state.status == "held"]
-        restored = [state.size for state in states if state.status == "restored"]
+        restored = [state for state in states if state.status == "restored"]
+        restored_asides = [state.size for state in restored if state.size]
         gone = sum(state.status == "gone" for state in states)
         unchecked = sum(state.status == "unchecked" for state in states)
         if gone:
@@ -1924,11 +1927,16 @@ def retained(
                 f"{unchecked} of {len(states)} ledger rows could not be checked "
                 "and are not in the total."
             )
-        if restored:
+        if restored_asides:
             console.print(
-                f"{len(restored)} restored original(s): the smaller version(s) kept aside "
-                f"as .shrinkray-previous take {human_size(sum(restored))} and can be "
+                f"{len(restored_asides)} restored original(s): the smaller version(s) kept aside "
+                f"as .shrinkray-previous take {human_size(sum(restored_asides))} and can be "
                 "deleted in your file manager when you are satisfied."
+            )
+        if len(restored) > len(restored_asides):
+            console.print(
+                f"{len(restored) - len(restored_asides)} restored original(s) have no smaller "
+                "version kept aside."
             )
         console.print(
             f"\n[green]{len(held)} retained original(s), "

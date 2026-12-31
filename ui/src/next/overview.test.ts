@@ -446,7 +446,7 @@ describe('the Overview', () => {
       const film = snapshot.library!.find((m) => m.encode?.outcome === 'applied')!
       film.encode = { ...film.encode!, outcome: 'skipped', outcome_reason: 'operator kept original' }
     })
-    expect(main()).toContain('the operator kept the original')
+    expect(main()).toContain('you kept the original')
   })
 
   it('does not turn a missing film into an all-clear', async () => {

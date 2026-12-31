@@ -577,6 +577,13 @@ export interface RetainedFile {
    * this original; "other" is another file, or one nothing ties to this
    * original (issue #925) */
   new_version?: FileState
+  /** the original was put back at its source path (issue #776) */
+  restored?: boolean
+  /** where the smaller version is kept aside as .shrinkray-previous, or null
+   * when none was kept */
+  aside_path?: string | null
+  /** the bytes of the smaller version kept aside, or null when none was kept */
+  aside_size?: number | null
 }
 
 /** Where the running run stands, counted in files (issue #922). The watcher

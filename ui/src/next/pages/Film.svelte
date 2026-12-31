@@ -233,9 +233,14 @@
     }
     if (result!.result === 'left') {
       const words = reasonWords(result!.reason, data.config, detail?.plan?.target_vmaf)
+      const kept =
+        result!.reason === 'operator kept original' ||
+        result!.reason === 'kept-original check failed'
+      const sentence = words ? words.sentence : ''
+      const tail = kept ? '' : 'The film is unchanged and there is nothing to do.'
       return {
         heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
-        text: [`${words ? `${words.sentence} ` : ''}The film is unchanged and there is nothing to do.`],
+        text: [[sentence, tail].filter(Boolean).join(' ')],
       }
     }
     return {

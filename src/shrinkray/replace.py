@@ -97,8 +97,10 @@ def is_staging_path(path: Path, root: Path) -> bool:
     renames must stay same-filesystem), and the encode it holds is named like
     the movie it will become - so a scan or a watcher pass that does not skip
     it treats an in-flight or crashed run's output as a library movie
-    (issue #237). The two suffixes cover the swap's own siblings; the prefix
-    covers the working directory. One predicate, shared by both walkers
+    (issue #237). The three suffixes cover the swap's own siblings (retained
+    and staging) and the restore aside (`.shrinkray-previous`, the smaller
+    version a restore keeps); the prefix covers the working directory. One
+    predicate, shared by both walkers
     (`engine.scan.find_movies`, `engine.watch.find_new_movies`), so the two
     scans cannot drift apart again.
 
@@ -197,9 +199,6 @@ def resolve_restore_paths(path: Path) -> tuple[Path, Path]:
             source = swap_source_for(film)
         except (OSError, RuntimeError) as error:
             raise RestoreError(f"cannot resolve '{film}': {error}") from error
-        if source == film:
-            # the named retained sibling itself (the film is not a link)
-            return film, path
         return source, retained_path_for(source)
     try:
         source = swap_source_for(path)
@@ -490,15 +489,22 @@ def staging_only_reason(source: Path) -> str:
 def restore_interrupted(source: Path) -> bool:
     """Tells whether a restore stopped between its two renames.
 
+    A staging copy beside the retained original means `recover` takes the
+    interrupted-swap branch first (restores the original and discards the
+    staging copy), whatever an older restore-aside file says, so the state is
+    not a restore interrupted between its renames (issue #776 review).
+
     Args:
         source (Path): The library file.
 
     Returns:
         bool: True when its path is empty while its retained original and the
-            smaller version put aside by `restore_original` are both beside it.
+            smaller version put aside by `restore_original` are both beside
+            it, and no staging copy is present.
     """
     return (
         not os.path.exists(source)
+        and not os.path.exists(staging_path_for(source))
         and os.path.exists(retained_path_for(source))
         and os.path.exists(restore_aside_path_for(source))
     )
@@ -535,7 +541,9 @@ def check_restore(source: Path) -> os.stat_result:
     Nothing is renamed or recorded. Refuses a missing or non-regular retained
     original, a source path holding something other than a regular file, and
     an occupied aside name while a source is present, so a refused restore
-    never touches the disk or the kept record (issue #776 review).
+    never changes a file or the kept record; called before the folder is
+    claimed, it refuses without creating a missing parent folder (issue #776
+    review).
 
     Args:
         source (Path): The resolved library file.
@@ -559,7 +567,7 @@ def check_restore(source: Path) -> os.stat_result:
     return original
 
 
-def restore_original(source: Path) -> Path | None:
+def restore_original(source: Path, *, checked: os.stat_result | None = None) -> Path | None:
     """Puts the retained original back, keeping the displaced file beside it.
 
     Never deletes a source file: a file in the source's place is renamed to
@@ -570,6 +578,9 @@ def restore_original(source: Path) -> Path | None:
 
     Args:
         source (Path): The resolved library file.
+        checked (os.stat_result | None): The retained original's stat from a
+            `check_restore` the caller just ran under its folder slot; None
+            validates here.
 
     Returns:
         Path | None: Where the displaced file was kept, or None when the source
@@ -580,7 +591,8 @@ def restore_original(source: Path) -> Path | None:
             retained path is not a regular file, the aside name is occupied,
             or a rename failed. The source is left as it was found.
     """
-    check_restore(source)
+    if checked is None:
+        check_restore(source)
     retained = retained_path_for(source)
     aside = restore_aside_path_for(source)
     aside_exists = _is_present(aside)
@@ -1357,9 +1369,9 @@ def _preview_staged(
         try:
             if present:
                 # a staging copy beside a present source: recovery discards it
-                # (a restore-aside copy beside it is a completed restore)
-                if staging_path_for(source).exists():
-                    report.resolved[str(source)] = "would discard an orphaned staging copy"
+                # (a restore-aside sibling of a completed restore is filtered
+                # out by `_is_recovery_sibling` before this call)
+                report.resolved[str(source)] = "would discard an orphaned staging copy"
             elif swap_interrupted(source) or restore_interrupted(source):
                 report.resolved[str(source)] = "would restore the original"
             elif staging_only(source):

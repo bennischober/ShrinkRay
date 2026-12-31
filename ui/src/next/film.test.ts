@@ -211,6 +211,8 @@ describe('the page of one film', () => {
     await open()
     expect(document.querySelector('button[aria-disabled="true"]')).toBeNull()
     expect(main()).toContain('this may be the only copy of the film. Do not delete it.')
+    expect(main()).toContain('.shrinkray-previous')
+    expect(main()).not.toContain('Do not replace a file that has that name')
     expect(commands()[1]).toMatch(/^docker exec shrinkray shrinkray retained restore /)
     void unmount(app!)
     document.body.innerHTML = ''
@@ -218,6 +220,38 @@ describe('the page of one film', () => {
     await open()
     expect(main()).toContain('Do not delete it before you have compared the two.')
     expect(commands()).toEqual([`${path}.shrinkray-original`])
+  })
+
+  it('names the smaller version kept aside after a restored original', async () => {
+    const aside = `${path}.shrinkray-previous`
+    const skipped = record({
+      outcome: 'skipped',
+      outcome_reason: 'operator kept original',
+      encode_seconds: null,
+      output_size: 0,
+    })
+    film = row({ encode: skipped, size: 27e9, codec: 'h264' })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [skipped] }
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        aside_path: aside,
+        aside_size: 10e9,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('Left alone. You kept the original.')
+    expect(headings()).toContain('You restored the original')
+    expect(main()).toContain(`You restored the original; the smaller version is kept as ${aside} (10 GB).`)
+    expect(main()).toContain('ShrinkRay leaves the film alone until its bytes change.')
+    expect(main()).not.toContain('The film is unchanged')
+    expect(main()).not.toContain('probably brought back')
+    expect(events()).toContain(
+      'Restored the original. ShrinkRay leaves it alone until its bytes change.',
+    )
   })
 
   it('does not call an original lost that may have been brought back', async () => {

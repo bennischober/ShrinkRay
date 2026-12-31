@@ -178,7 +178,27 @@ describe('the Originals page', () => {
     expect(commands()).toEqual([])
     expect(text()).not.toContain('docker')
     expect(text()).toContain('Each original sits beside its film')
-    expect(text()).toContain('run shrinkray retained restore with the film’s path. Do not replace')
+    expect(text()).toContain('run shrinkray retained restore with the film’s path. It puts the original back')
+    expect(text()).toContain(KEPT)
+    expect(text()).not.toContain('Do not replace a file that has that name')
+  })
+
+  it('lists restored originals and the smaller version kept aside', async () => {
+    retained.mockResolvedValue([
+      original('Restored', {
+        present: false,
+        new_version: 'other',
+        restored: true,
+        aside_path: '/media/Restored.mkv.shrinkray-previous',
+        aside_size: 15e9,
+      }),
+    ])
+    await open()
+    expect(heading()).toBe('1 original was restored')
+    expect(text()).toContain('Restored originals')
+    expect(text()).toContain('Smaller version kept as /media/Restored.mkv.shrinkray-previous')
+    expect(text()).toContain('15 GB')
+    expect(text()).not.toContain('No originals')
   })
 
   it('offers no command for a path that is not valid UTF-8', async () => {

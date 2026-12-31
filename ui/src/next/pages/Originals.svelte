@@ -51,6 +51,7 @@
   const onlyCopy = (row: RetainedFile) => row.new_version !== 'there'
 
   const kept = $derived((list ?? []).filter((row) => row.present === true))
+  const restored = $derived((list ?? []).filter((row) => row.restored === true))
   const deletable = $derived(kept.filter((row) => !onlyCopy(row)))
   const risky = $derived(kept.length - deletable.length)
   /** A way back is offered for every original but one with another file in its place. */
@@ -61,6 +62,8 @@
   const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'original' : 'originals'}`
   const heading = $derived.by(() => {
     if (kept.length) return `${count(kept.length)} ${kept.length === 1 ? 'takes' : 'take'} up ${total(kept)}`
+    if (restored.length)
+      return restored.length === 1 ? '1 original was restored' : `${restored.length} originals were restored`
     return list === null || unchecked ? 'Originals' : 'No originals'
   })
 
@@ -226,7 +229,7 @@
                   <p>To bring it back:</p>
                   <Command text={command} />
                 {:else}
-                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. Do not replace a file that has that name.</p>
+                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps any file there as .shrinkray-previous (it refuses if that name is taken). ShrinkRay leaves the restored film alone until its bytes change.</p>
                 {/if}
               </div>
             {/if}
@@ -238,6 +241,34 @@
   {#if rows.length > shown}
     <button type="button" class="button start" onclick={more}>Show {PAGE_SIZE} more</button>
   {/if}
+{/if}
+
+{#if current && restored.length}
+  <section class="restored">
+    <h2>Restored originals</h2>
+    <p class="prose">
+      ShrinkRay put the original back at the film’s place and kept the smaller version as <strong>.shrinkray-previous</strong>. Delete it in your file manager once you are satisfied.
+    </p>
+    <ul>
+      {#each restored as row (row.source_path)}
+        {@const name = fileName(row.source_path)}
+        {@const parts = splitName(name)}
+        {@const folder = folderName(row.source_path)}
+        <li>
+          <div class="text" title={name}>
+            <span class="head"><Bidi text={parts.head} /></span>
+            {#if parts.tail}<span class="tail"><Bidi text={parts.tail} /></span>{/if}
+            <span class="folder">In <Bidi text={folder} /></span>
+            <span class="info">{row.aside_path ? `Smaller version kept as ${row.aside_path}` : 'No smaller version was kept aside'}</span>
+          </div>
+          <span class="size">{row.aside_path ? fileSize(row.aside_size ?? row.size_after) : ''}</span>
+          <div class="actions">
+            {#if row.aside_path}<Command text={row.aside_path} label="Copy path" />{/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+  </section>
 {/if}
 
 <style>
@@ -296,6 +327,8 @@
   }
   /* a path shown for copying needs the row's width, not the buttons' column */
   .actions:has(:global(.command)) { grid-column: 1 / -1; }
+  .restored { margin-top: 32px; }
+  .restored .info { overflow-wrap: anywhere; }
   .back {
     grid-column: 1 / -1;
     display: flex;

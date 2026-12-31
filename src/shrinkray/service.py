@@ -1842,11 +1842,16 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                 restorable = staging_path_for(path).exists() or mid_restore
                 if mid_restore:
                     aside = restore_aside_path_for(path)
+                    restore_command = retained_restore_command(path)
+                    record_note = (
+                        " - the kept-original record stands"
+                        if db.kept_original_for(connection, path) is not None
+                        else ""
+                    )
                     detail = (
                         f"a restore stopped between its two renames: the original is retained "
                         f"at '{retained}' and the smaller version at '{aside}'; finish it with: "
-                        f"{recover_command} (or shrinkray retained restore '{path}') - the "
-                        "kept-original record stands"
+                        f"{recover_command} (or {restore_command}){record_note}"
                     )
                 elif restorable:
                     detail = (
@@ -1965,6 +1970,25 @@ def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -
     return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
 
 
+def retained_restore_command(path: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained restore` command for one film, ready to paste.
+
+    Like `retained_recover_command`, the path is quoted for the host's shell:
+    a film name can carry quotes, spaces, `;`, `#` or a dollar sign, and an
+    unquoted suggestion would break or run something else when pasted (issue
+    #776 review).
+
+    Args:
+        path (Path): The film's path.
+        windows (bool): Quote for PowerShell instead of a POSIX shell; the
+            host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained restore {_shell_quoted(path, windows=windows)}"
+
+
 _POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 
@@ -2048,7 +2072,7 @@ def _stale_catalog_findings(
                     f"catalog: {recorded}, on disk: {found}; "
                     "the next scan that can read this file corrects the catalog: a plan run on it with "
                     "--db, or the resident app on one of its next passes (at its next start "
-                    "at the latest), which encodes the file again if it is still eligible"
+                    "at the latest), which decides the file again if it is still eligible"
                 ),
             )
         )
@@ -2068,7 +2092,8 @@ class RetainedState:
             original there belongs to a newer swap of the same file) or
             "unchecked" (the path cannot be read).
         size (int): The bytes the row's original holds on disk; for "restored"
-            the bytes of the smaller version kept aside; 0 otherwise.
+            the bytes of the smaller version kept aside, or 0 when none was
+            kept; 0 otherwise.
         error (str | None): Why the path could not be read, or None.
     """
 
@@ -2079,13 +2104,14 @@ class RetainedState:
 
 
 def _restored_state(row: sqlite3.Row) -> RetainedState | None:
-    """Recognises a retained original restored with its smaller version aside.
+    """Recognises a retained original that is back at its source path.
 
     `shrinkray retained restore` puts the original back at the source path and
     keeps the displaced smaller version as `<name>.shrinkray-previous` (issue
-    #776). The retained path is then empty while the source has the original's
-    size and the aside sibling is a regular file; the row is reported as
-    "restored" with the aside's size rather than as already removed.
+    #776); a restore that found the source's place empty keeps no aside. The
+    retained path is then empty while the source has the original's size; the
+    row is reported as "restored" with the aside's size (0 when no aside was
+    kept) rather than as already removed.
 
     Args:
         row (sqlite3.Row): The ledger row whose retained path is missing.
@@ -2095,17 +2121,20 @@ def _restored_state(row: sqlite3.Row) -> RetainedState | None:
             not show this pattern (or cannot be read).
     """
     source = Path(row["source_path"])
-    aside = restore_aside_path_for(source)
     try:
         source_stat = os.stat(source)
-        aside_stat = os.stat(aside)
     except OSError:
         return None
-    if (
-        not stat.S_ISREG(source_stat.st_mode)
-        or not stat.S_ISREG(aside_stat.st_mode)
-        or source_stat.st_size != int(row["size_before"])
-    ):
+    if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_size != int(row["size_before"]):
+        return None
+    aside = restore_aside_path_for(source)
+    try:
+        aside_stat = os.stat(aside)
+    except (FileNotFoundError, NotADirectoryError):
+        return RetainedState(row, "restored", size=0)
+    except OSError:
+        return None
+    if not stat.S_ISREG(aside_stat.st_mode):
         return None
     return RetainedState(row, "restored", size=aside_stat.st_size)
 
@@ -2238,13 +2267,14 @@ def restore_retained(
 
     The original goes back to the film's path; a file that stood there (the
     smaller version) is renamed aside under `RESTORE_ASIDE_SUFFIX`, never
-    deleted (invariant 1). The folder's encode slot is taken FIRST and the
-    kept record is written inside it, after validating the files and before
-    the renames (issue #776 review): a refused or overlapping restore never
-    writes or drops another call's record. If the restore fails without
-    changing the source path, the previous record is restored (or the fresh
-    one dropped); a half-restored state keeps the new record so `recover`
-    completes the restore as a kept original.
+    deleted (invariant 1). A read-only check runs BEFORE the folder is claimed:
+    a missing or invalid retained original is refused without creating the
+    folder. Inside the encode slot the files are validated again and the kept
+    record is written before the renames (issue #776 review): a refused or
+    overlapping restore never writes or drops another call's record. If the
+    restore fails without changing the source path, the previous record is
+    restored (or the fresh one dropped); a half-restored state keeps the new
+    record so `recover` completes the restore as a kept original.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -2262,6 +2292,10 @@ def restore_retained(
         sqlite3.Error: The kept-original record could not be written.
     """
     source, _retained = resolve_restore_paths(path)
+    # refuse a missing or invalid original before claiming the folder: the
+    # claim creates missing parent folders, and a refused restore must not
+    # leave a directory behind (issue #776 review)
+    check_restore(source)
     with claim_folder(source.parent) as refused:
         if refused is not None:
             raise RestoreError(f"cannot restore '{source}': {refused.reason}")
@@ -2274,7 +2308,7 @@ def restore_retained(
         # bytes clears it.
         db.record_kept_original(connection, source, original.st_mtime, original.st_size)
         try:
-            smaller = restore_in_place(source)
+            smaller = restore_in_place(source, checked=original)
         except BaseException:
             if _source_unchanged(before, source):
                 try:

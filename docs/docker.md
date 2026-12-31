@@ -435,11 +435,14 @@ run records nothing, so there is no watcher to keep the file from. Without a dat
 the original back by hand: move the smaller version in the film's place aside and rename the
 film's `.shrinkray-original` back to the film's name; nothing records a kept original then.
 A one-shot `shrinkray plan` or `shrinkray encode` without `--db` still checks an existing
-instance database read-only for a kept original, so it leaves the kept film alone too.
-`shrinkray retained list` marks a restored row `restored` and names the smaller version
-kept as `<name>.shrinkray-previous`; the dashboard's Originals page lists only originals
-still at their `.shrinkray-original` path (the older Retained page marks a restored row
-`already removed`), so delete the aside file in your file manager.
+instance database read-only for a kept original (it creates no sidecar files and writes
+nothing), so it leaves the kept film alone too. `shrinkray retained list` marks a restored
+row `restored` and names the smaller version kept as `<name>.shrinkray-previous` (or says
+no smaller version was kept aside); the dashboard's Originals page lists originals still at
+their `.shrinkray-original` path and a section with restored films and their aside files,
+while the older Retained page marks a restored row `already removed` and the older Title page
+says `no applied encode — the file on disk is the untouched original` and lists the retained
+original as `removed`. Delete the aside file in your file manager.
 
 ## Files that disappear from the library
 

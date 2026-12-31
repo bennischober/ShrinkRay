@@ -56,7 +56,7 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
         restart re-derived every decision (hours of CPU on a real library).
         """
         found = watch_mod.find_new_movies(
-            self.root, [".mkv"], watch_mod._known_identities_from_db(self.db_file)
+            self.root, [".mkv"], set(watch_mod._catalog_identities_from_db(self.db_file).values())
         )
         self.assertEqual(found, [])
 
@@ -71,7 +71,7 @@ class TestWatcherSeedsItsMemoryFromTheDatabase(unittest.TestCase):
         # test must not depend on the clock having ticked.
         self.movie.write_bytes(b"y" * 140)
         found = watch_mod.find_new_movies(
-            self.root, [".mkv"], watch_mod._known_identities_from_db(self.db_file)
+            self.root, [".mkv"], set(watch_mod._catalog_identities_from_db(self.db_file).values())
         )
         self.assertEqual(found, [self.movie])
 

@@ -177,7 +177,9 @@ export function history(input: HistoryInput): HistoryLine[] {
       if (row.encode_seconds) add(at, converted)
       add(
         at,
-        'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
+        row.outcome_reason === 'operator kept original'
+          ? 'Restored the original. ShrinkRay leaves it alone until its bytes change.'
+          : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
       )
     }
   }

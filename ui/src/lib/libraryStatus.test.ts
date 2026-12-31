@@ -250,7 +250,7 @@ describe('libraryStatus — one test per status', () => {
       ctx(),
     )
     expect(kept.key).toBe('skipped')
-    expect(kept.text).toBe('Skipped — Operator kept original')
+    expect(kept.text).toBe('Skipped — You kept the original')
   })
 
   it('a title nobody looked at reads "Not yet decided"', () => {
