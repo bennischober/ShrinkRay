@@ -721,7 +721,11 @@ def restore_interrupted_source(source: Path, holder: str) -> str | None:
     error = next(
         (reason for path, reason in report.failed.items() if Path(path) == target),
         next(
-            (reason for path, reason in report.unchecked.items() if Path(path) in siblings),
+            (
+                f"'{path}' {reason}"
+                for path, reason in report.unchecked.items()
+                if Path(path) in siblings
+            ),
             "its path is still empty after the swap recovery (see the log)",
         ),
     )

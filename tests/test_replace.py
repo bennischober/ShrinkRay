@@ -860,6 +860,21 @@ class TestRecovery(unittest.TestCase):
         self.assertIn(str(aside), report.unchecked)
         self.assertIn("was not checked for an interrupted swap", preview.unchecked[str(aside)])
 
+    def test_folder_listing_diagnoses_a_link_loop_as_the_walk_does(self) -> None:
+        """Issue #1034 review: a recovery sibling that is a symbolic link loop
+        gets the walk's link diagnosis and manual step from `preview_folder`
+        and `recover_folder` too."""
+        aside = replace.restore_aside_path_for(self.source)
+        _symlink_or_skip(self, aside, aside)
+        preview = replace.preview_folder(self.root)
+        report = replace.recover_folder(self.root)
+        walked = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertIn(str(aside), walked.unchecked)
+        self.assertEqual(preview.unchecked, walked.unchecked)
+        self.assertEqual(report.unchecked, walked.unchecked)
+        self.assertIn("the link leads to itself", report.unchecked[str(aside)])
+        self.assertIn("remove the link", report.unchecked[str(aside)])
+
     def test_preview_reports_an_orphan_marker_beside_a_retained_original(self) -> None:
         """Issue #1034 review: preview lists the marker recovery discards even
         when the source path is empty and the original is retained."""
@@ -956,6 +971,9 @@ class TestRecovery(unittest.TestCase):
             def is_dir(self) -> bool:
                 raise PermissionError(13, "Permission denied")
 
+            def is_symlink(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
         class FakeScandir:
             def __init__(self) -> None:
                 self._entries = [UnreadableEntry(staging.name)]
@@ -977,6 +995,7 @@ class TestRecovery(unittest.TestCase):
         ):
             reason = lock_mod.restore_interrupted_source(source, "encode-job")
         self.assertIsNotNone(reason)
+        self.assertIn(f"'{staging}' was not checked for an interrupted swap", reason or "")
         self.assertIn("could not inspect the entry", reason or "")
         self.assertIn("Permission denied", reason or "")
         self.assertEqual(staging.read_bytes(), b"NEW")

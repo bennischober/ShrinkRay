@@ -581,8 +581,7 @@ def _is_regular_file(path: Path) -> bool:
     try:
         info = os.lstat(path)
     except OSError as error:
-        # too long: the retained suffix is one byte longer than the staging
-        # one, so a staging copy can exist where no original can be retained
+        # too long: no restore marker can exist at this name
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
             return False
         raise
@@ -1273,7 +1272,13 @@ def _staged_names_in(folder: Path, report: RecoveryReport) -> list[str]:
             try:
                 is_dir = entry.is_dir()
             except OSError as error:
-                report.unchecked[str(folder / entry.name)] = _unchecked_entry_reason(error)
+                try:
+                    is_link = entry.is_symlink()
+                except OSError:
+                    is_link = False
+                report.unchecked[str(folder / entry.name)] = (
+                    unchecked_link_reason(error) if is_link else _unchecked_entry_reason(error)
+                )
                 continue
             if is_dir:
                 continue
