@@ -78,7 +78,7 @@ export interface JobOutcome {
 }
 
 /** Whether a path or a folder above it is in the set (both as `pathKey`). */
-export function isCovered(path: string, folders: ReadonlySet<string>): boolean {
+function isCovered(path: string, folders: ReadonlySet<string>): boolean {
   let folder = path
   while (folder !== '' && !folders.has(folder)) {
     folder = folder.slice(0, Math.max(folder.lastIndexOf('/'), 0))
