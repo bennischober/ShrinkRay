@@ -301,6 +301,19 @@ class TestSetupApp(unittest.TestCase):
             self.assertIn("invalidates every stored plan", str(warning.render()))
             self.assertIn("Required VMAF", str(warning.render()))
             self.assertIn("“Work the backlog on start” on", str(warning.render()))
+            # the language filters are part of the plan fingerprint too
+            # (issue #778): changing either must announce the re-measure
+            self._set(app, "f-handbrake-audio_languages", "eng")
+            await pilot.pause()
+            self.assertIn("Audio languages kept", str(warning.render()))
+            self._set(app, "f-handbrake-subtitle_languages", "eng")
+            await pilot.pause()
+            self.assertIn("Subtitle languages kept", str(warning.render()))
+            # the template must read grammatically for the plural-labelled
+            # fields (interface 4)
+            text = str(warning.render())
+            self.assertIn("Changing ", text)
+            self.assertNotIn(" kept is part of ", text)
             await pilot.press("ctrl+s")
             message = str(app.query_one("#message", Static).render())
             self.assertIn("“Work the backlog on start” on", message)

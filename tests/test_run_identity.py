@@ -21,6 +21,12 @@ from shrinkray.config import DEFAULT_SAMPLE_SECONDS
 from shrinkray.engine.pipeline import encode_with_quality
 from shrinkray.engine.plan import QualityResult, plan_quality
 from shrinkray.engine.search import DEFAULT_CRF_RANGE
+from shrinkray.tools.ffprobe import StreamSizeBreakdown
+
+
+def _whole_file_streams(path: Path, **_kwargs: object) -> StreamSizeBreakdown:
+    """The whole-file split for tests that fake the search without audio."""
+    return StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
 
 
 def _eligible_decision(movie: Path) -> SimpleNamespace:
@@ -242,6 +248,10 @@ class TestProbeScratchAttribution(unittest.TestCase):
                 "shrinkray.engine.plan.find_optimal_crf_and_skip",
                 return_value=(20, 96.5, [], False, 0.5),
             ),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
+            ),
             patch("shrinkray.engine.plan.tempfile.mkdtemp", side_effect=fake_mkdtemp),
         ):
             plan_quality(self.movie, db_file=None)
@@ -273,6 +283,10 @@ class TestProbeScratchAttribution(unittest.TestCase):
             patch(
                 "shrinkray.engine.pipeline.find_optimal_crf_and_skip",
                 return_value=(20, 96.5, [], False, 0.5),
+            ),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
             ),
             patch("shrinkray.engine.pipeline.tempfile.mkdtemp", side_effect=fake_mkdtemp),
             patch("shrinkray.engine.pipeline._encode_with_command", side_effect=fake_encode),
@@ -372,6 +386,10 @@ class TestPlanPathGuard(unittest.TestCase):
             patch("shrinkray.engine.plan.probe_duration_seconds", return_value=3600.0),
             patch("shrinkray.engine.plan.extract_samples", return_value=[]),
             patch("shrinkray.engine.plan.find_optimal_crf_and_skip", side_effect=fake_search),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
+            ),
             self.assertRaises(RuntimeError),
         ):
             plan_quality(self.movie, db_file=None)
@@ -414,6 +432,10 @@ class TestPlanPathGuard(unittest.TestCase):
             patch("shrinkray.engine.plan.probe_duration_seconds", return_value=3600.0),
             patch("shrinkray.engine.plan.extract_samples", return_value=[]),
             patch("shrinkray.engine.plan.find_optimal_crf_and_skip", side_effect=fake_search),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
+            ),
         ):
             result = plan_quality(self.movie, db_file=None)
         self.assertEqual(result.input_mtime, mtimes[0])
@@ -533,6 +555,10 @@ class TestEngineSkipPathGuard(unittest.TestCase):
             patch("shrinkray.engine.plan.probe_duration_seconds", return_value=3600.0),
             patch("shrinkray.engine.plan.extract_samples", return_value=[]),
             patch("shrinkray.engine.plan.find_optimal_crf_and_skip", side_effect=fake_search),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
+            ),
             self.assertRaises(RuntimeError),
         ):
             plan_quality(self.movie, db_file=None)
@@ -580,6 +606,10 @@ class TestEngineSkipPathGuard(unittest.TestCase):
             patch("shrinkray.engine.plan.probe_duration_seconds", return_value=3600.0),
             patch("shrinkray.engine.plan.extract_samples", return_value=[]),
             patch("shrinkray.engine.plan.find_optimal_crf_and_skip", side_effect=fake_search),
+            patch(
+                "shrinkray.engine.plan.stream_size_breakdown",
+                side_effect=_whole_file_streams,
+            ),
         ):
             result = plan_quality(self.movie, db_file=None)
         self.assertIsNotNone(result.input_mtime)

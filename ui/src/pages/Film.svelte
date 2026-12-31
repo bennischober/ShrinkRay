@@ -278,11 +278,13 @@
         decidedSaving !== null &&
         currentSaving !== null &&
         decidedSaving !== currentSaving
-      // the suggestion is an action, so the box must not also say there is
-      // nothing to do (issue #820)
+      // a suggestion or the remux advice of `size unmeasured` is an action, so
+      // the box must not also say there is nothing to do (issues #820, #778)
       const closing = words?.suggestion
         ? `The film is unchanged. ${words.suggestion}`
-        : 'The film is unchanged and there is nothing to do.'
+        : result!.reason === 'size unmeasured'
+          ? 'The film is unchanged.'
+          : 'The film is unchanged and there is nothing to do.'
       // a changed limit needs a new test, which a restart with the backlog on
       // start asks for; a film left alone under the old limit is not "nothing
       // to do" (issue #946)

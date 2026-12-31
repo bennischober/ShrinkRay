@@ -496,6 +496,35 @@ describe('the page of one film', () => {
     expect(events().join(' ')).not.toContain('best size saved')
   })
 
+  it('words a size-unmeasured skip with its remux advice and without “nothing to do”', async () => {
+    const plan = leftAlonePlan({
+      skipped_reason: 'size unmeasured',
+      tested_size: null,
+      crf: null,
+      achieved_vmaf: null,
+    })
+    film = row({ encode: null, size: 27e9, codec: 'h264', plan: plan as unknown as Movie['plan'] })
+    detail = {
+      ...detail,
+      file: { ...detail.file, ...film },
+      history: [],
+      plan: plan as unknown as MovieDetail['plan'],
+    }
+    retained = []
+    await open()
+    expect(headings()[0]).toBe(
+      'Left alone. ShrinkRay could not measure how much of it is audio and subtitles.',
+    )
+    expect(main()).toContain(
+      'Without that it cannot tell how much space a conversion would save, so it leaves the film alone.',
+    )
+    expect(main()).toContain(
+      'remuxing it with a tool that writes stream statistics tags (for example mkvmerge) can make it measurable.',
+    )
+    expect(main()).toContain('The film is unchanged.')
+    expect(main()).not.toContain('nothing to do')
+  })
+
   it.each([
     [
       '14.9%',

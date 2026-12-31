@@ -122,6 +122,29 @@ class TestPlans(unittest.TestCase):
         _, movie = self._file()
         self.assertIsNone(self._lookup(movie))
 
+    def test_language_filters_are_part_of_the_fingerprint(self):
+        """Issue #778: a plan predicted (and gate 8 decided) for one track
+        selection is not reused under another."""
+        file_id, movie = self._file()
+        self._save(file_id, audio_languages=["eng", "deu"], subtitle_languages=["eng"])
+        # order and case do not change which tracks HandBrake keeps
+        self.assertIsNotNone(
+            self._lookup(movie, audio_languages=["DEU", "eng"], subtitle_languages=["ENG"])
+        )
+        self.assertIsNone(self._lookup(movie, audio_languages=["eng"], subtitle_languages=["eng"]))
+        self.assertIsNone(
+            self._lookup(movie, audio_languages=["eng", "deu"], subtitle_languages=["deu"])
+        )
+        self.assertIsNone(
+            self._lookup(movie, audio_languages=["eng", "deu"], subtitle_languages=["eng", "und"])
+        )
+        # an unfiltered plan does not match a filtered lookup or vice versa
+        self.assertIsNone(self._lookup(movie))
+        other_id, other_movie = self._file("other.mkv")
+        self._save(other_id)
+        self.assertIsNotNone(self._lookup(other_movie))
+        self.assertIsNone(self._lookup(other_movie, audio_languages=["eng"]))
+
 
 class TestRecordPlan(unittest.TestCase):
     """The service write path (plan runs quicksave their decisions)."""

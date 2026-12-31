@@ -210,6 +210,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "list",
             list(defaults.handbrake_audio_languages),
             "empty = keep every track; ISO 639-2 codes (issue #330/#297)",
+            remeasures=True,
         ),
         Field(
             "Quality",
@@ -218,6 +219,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "list",
             list(defaults.handbrake_subtitle_languages),
             "empty = keep every track; ISO 639-2 codes",
+            remeasures=True,
         ),
         Field(
             "Quality",
@@ -643,10 +645,10 @@ class SetupApp(App[None]):
         except ValueError:
             changed = []
         self.query_one("#warning", Static).update(
-            f"Saving invalidates every stored plan: {', '.join(changed)} is part of all of "
-            "them. The resident app re-measures a film the next time it looks at it; films it "
-            "already left alone are looked at again when the file changes, or on a restart "
-            "with “Work the backlog on start” on."
+            f"Changing {', '.join(changed)} invalidates every stored plan: the setting is part "
+            "of all of them. The resident app re-measures a film the next time it looks at it; "
+            "films it already left alone are looked at again when the file changes, or on a "
+            "restart with “Work the backlog on start” on."
             if changed
             else ""
         )

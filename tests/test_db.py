@@ -266,11 +266,14 @@ class TestDb(unittest.TestCase):
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
             self.assertEqual(version["version"], db.SCHEMA_VERSION)
             columns = {
-                row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
+                row["name"]: row for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
             }
             self.assertIn("min_saving_percent", columns)
+            self.assertEqual(str(columns["min_saving_percent"]["dflt_value"]), "0")
+            # the later #778 migration (v29) drops every stored plan, so the
+            # pre-#316 row does not survive to the current schema either
             row = migrated.execute("SELECT min_saving_percent FROM plans").fetchone()
-            self.assertEqual(row["min_saving_percent"], 0)
+            self.assertIsNone(row)
             migrated.close()
 
     def test_migration_v20_to_v21_remeasures_deeper_than_8_bit_sources(self):
@@ -368,7 +371,10 @@ class TestDb(unittest.TestCase):
                     "SELECT f.name FROM plans p JOIN files f ON f.id = p.file_id ORDER BY f.id"
                 ).fetchall()
             ]
-            self.assertEqual(kept, ["eight", "hdr"])
+            # v21 kept the 8-bit and gate-skip rows; the later #778 migration
+            # (v29) drops every stored plan, so none survives to the current
+            # schema
+            self.assertEqual(kept, [])
             migrated.close()
 
     def test_set_encode_output_clearing_is_the_discard(self):
@@ -631,8 +637,13 @@ class TestDb(unittest.TestCase):
             self.assertEqual({(row["crop"], row["probes"]) for row in rows}, {(None, None)})
             migrated.close()
 
-    def test_migration_to_v28_adds_tested_size_as_unknown(self):
-        """Issue #946: an older plan has no tested size; NULL, never a guess."""
+    def test_migration_v27_to_v28_adds_tested_size_as_unknown(self):
+        """Issue #946: an older plan has no tested size; NULL, never a guess.
+
+        The v27->v28 step is checked on its own (issue #778 renumbered its
+        own migration to v29), then the same database opens at the current
+        schema where v29 drops the pre-#778 plan and adds the filter columns.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "old.db"
             old = db.connect(db_path)
@@ -660,9 +671,24 @@ class TestDb(unittest.TestCase):
                 sample_seconds=4.0,
             )
             old.execute("ALTER TABLE plans DROP COLUMN tested_size")
+            old.execute("ALTER TABLE plans DROP COLUMN audio_languages")
+            old.execute("ALTER TABLE plans DROP COLUMN subtitle_languages")
             old.execute("UPDATE schema_version SET version = 27")
             old.commit()
             old.close()
+
+            with patch.object(db, "SCHEMA_VERSION", 28):
+                at_28 = db.connect(db_path)
+                self.assertEqual(
+                    at_28.execute("SELECT version FROM schema_version").fetchone()["version"], 28
+                )
+                columns = {
+                    row["name"] for row in at_28.execute("PRAGMA table_info(plans)").fetchall()
+                }
+                self.assertIn("tested_size", columns)
+                existing = at_28.execute("SELECT tested_size FROM plans").fetchone()
+                self.assertIsNone(existing["tested_size"])
+                at_28.close()
 
             migrated = db.connect(db_path)
             self.assertEqual(
@@ -673,8 +699,11 @@ class TestDb(unittest.TestCase):
                 row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
             }
             self.assertIn("tested_size", columns)
-            existing = migrated.execute("SELECT tested_size FROM plans").fetchone()
-            self.assertIsNone(existing["tested_size"])
+            self.assertIn("audio_languages", columns)
+            self.assertIn("subtitle_languages", columns)
+            # v29 dropped the pre-#778 plan; the file row stays
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
             migrated.close()
 
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
@@ -741,6 +770,142 @@ class TestDb(unittest.TestCase):
             reopened.close()
         self.assertEqual([row["stage"] for row in rows], [0, 1])
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
+
+    def test_migration_v28_to_v29_drops_stored_plans(self):
+        """Issue #778: every pre-#778 plan predicted the size with the old
+        whole-file formula and its gate-8 verdict was decided under that
+        optimistic number, so migration 29 (on top of #946's v28 tested-size
+        column) drops every stored plan (it re-plans them), clears finished
+        plan-job results, and adds the language-filter fingerprint columns
+        with a default no newer row can match. File and other job rows stay."""
+        path = Path(self.tmp.name) / "test.db"
+        movie = Path(self.tmp.name) / "a.mkv"
+        movie.write_bytes(b"x")
+        os.utime(movie, (1.0, 1.0))
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES (?, 1, 1, 'a', 'C')",
+            (str(movie),),
+        )
+        file_id = int(self.connection.execute("SELECT id FROM files").fetchone()[0])
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'done', ?)",
+            (
+                json.dumps(
+                    {"plans": [{"movie": "a.mkv", "state": "encode", "estimated_size": 600}]}
+                ),
+            ),
+        )
+        db.save_plan(
+            self.connection,
+            file_id=file_id,
+            chosen_crf=22,
+            achieved_vmaf=96.0,
+            crop=None,
+            probes=[],
+            skipped_reason=None,
+            estimated_size=600,
+            input_mtime=1.0,
+            input_size=1,
+            encoder="svt_av1",
+            encoder_preset="5",
+            target_vmaf=96.0,
+            crf_low=14,
+            crf_high=45,
+            sample_count=2,
+            sample_seconds=10.0,
+            vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+            min_saving_percent=15,
+            audio_languages=["eng"],
+            subtitle_languages=["deu"],
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'done', ?)",
+            (json.dumps({"outcomes": [{"movie": "a.mkv", "state": "encoded"}]}),),
+        )
+        self.connection.execute("ALTER TABLE plans DROP COLUMN audio_languages")
+        self.connection.execute("ALTER TABLE plans DROP COLUMN subtitle_languages")
+        self.connection.execute("UPDATE schema_version SET version = 28")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            columns = {row["name"] for row in migrated.execute("PRAGMA table_info(plans)")}
+            count = migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0]
+            job = migrated.execute("SELECT state, result FROM jobs WHERE kind = 'plan'").fetchone()
+            self.assertEqual(job["state"], "done")
+            self.assertIsNone(job["result"], "old plan-job predictions must not survive")
+            kept_file = migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            self.assertEqual(kept_file, 1, "migration 29 must not delete file rows")
+            kept_job = migrated.execute("SELECT result FROM jobs WHERE kind = 'encode'").fetchone()
+            self.assertIsNotNone(kept_job["result"], "non-plan job results stay")
+            # an older binary writing a pre-#778-shape plan row leaves the
+            # new filter columns at their default, which must never match
+            migrated.execute(
+                """
+                INSERT INTO plans (
+                    file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
+                    estimated_size, input_mtime, input_size, encoder, encoder_preset,
+                    target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
+                    crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent
+                ) VALUES (?, 22, 96.0, NULL, '[]', NULL, 400, 1.0, 1, 'svt_av1', '5',
+                          96.0, 14, 45, 2, 10.0, 3, 'min', 'vmaf=2;fmt=yuv420p;hdr=no', 15)
+                """,
+                (file_id,),
+            )
+            old_writer = migrated.execute(
+                "SELECT audio_languages, subtitle_languages FROM plans"
+            ).fetchone()
+            self.assertEqual(
+                (old_writer["audio_languages"], old_writer["subtitle_languages"]), ("*", "*")
+            )
+            self.assertIsNone(
+                db.get_valid_plan(
+                    migrated,
+                    movie,
+                    encoder="svt_av1",
+                    encoder_preset="5",
+                    target_vmaf=96.0,
+                    crf_range=(14, 45),
+                    sample_count=2,
+                    sample_seconds=10.0,
+                    crop_sample_count=3,
+                    vmaf_statistic="min",
+                    vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+                    min_saving_percent=15,
+                ),
+                "a row without explicit filter keys must miss the unfiltered lookup",
+            )
+            self.assertIsNone(
+                db.get_valid_plan(
+                    migrated,
+                    movie,
+                    encoder="svt_av1",
+                    encoder_preset="5",
+                    target_vmaf=96.0,
+                    crf_range=(14, 45),
+                    sample_count=2,
+                    sample_seconds=10.0,
+                    crop_sample_count=3,
+                    vmaf_statistic="min",
+                    vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+                    min_saving_percent=15,
+                    audio_languages=["*"],
+                    subtitle_languages=["*"],
+                ),
+                "no configured value, not even '*', may match the column default",
+            )
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertTrue({"audio_languages", "subtitle_languages"} <= columns)
+        self.assertEqual(count, 0, "a pre-#778 stored plan must not survive as valid")
+
+    def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
+        """Security 4: keys are prefixed `lang:` so the column default '*'
+        (migration 29) is not producible by any configured value."""
+        self.assertEqual(db._language_filter_key(None), "")
+        self.assertEqual(db._language_filter_key([]), "")
+        self.assertEqual(db._language_filter_key(["  "]), "")
+        self.assertEqual(db._language_filter_key(["DEU", "eng"]), "lang:deu,eng")
+        self.assertEqual(db._language_filter_key(["*"]), "lang:*")
+        self.assertNotEqual(db._language_filter_key(["*"]), "*")
 
     def test_migration_v23_to_v24_keeps_the_recorded_skips(self):
         """Issue #780: a skip from before the upgrade names no encode."""

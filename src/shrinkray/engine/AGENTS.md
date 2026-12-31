@@ -33,7 +33,7 @@ and checks the artifact. Sizing permission is a skip, never an error:
 `source codec not a candidate`, `already AV1 (the output format)`, `hdr not supported` (issue #518: the maintainer's
 #340 decision — HDR is not supported until libvmaf's HDR models, #519; the gate keys
 on the TRANSFER characteristic, so a bt2020nc SDR master and 10-bit SDR stay eligible),
-`target unreachable`, `saving below minimum`, `no size gain`, `output not smaller` (`pipeline.py`).
+`target unreachable`, `saving below minimum`, `size unmeasured`, `no size gain`, `output not smaller` (`pipeline.py`).
 
 HDR is not an override but a skip (issue #518, the maintainer's #340 decision): a
 source with an HDR transfer is refused at the gates (`is_hdr_file`, the code-fixed

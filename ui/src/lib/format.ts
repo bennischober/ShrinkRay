@@ -120,6 +120,7 @@ const REASON_WORDS: Record<string, string> = {
   'no size gain': 'No size gain',
   'target unreachable': 'Quality target unreachable',
   'saving below minimum': 'Predicted saving below the minimum',
+  'size unmeasured': 'Size unmeasured',
   'output not smaller': 'Output not smaller',
 }
 

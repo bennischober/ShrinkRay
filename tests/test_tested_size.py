@@ -25,6 +25,12 @@ from shrinkray.engine.plan import QualityResult
 from shrinkray.server import jobs
 from shrinkray.server.app import AppState
 from shrinkray.server.app import app as fast_app
+from shrinkray.tools import ffprobe as tools_ffprobe
+
+
+def _whole_file_streams(path: Path, **_kwargs: object) -> tools_ffprobe.StreamSizeBreakdown:
+    """The old whole-file split for tests that fake the search without audio."""
+    return tools_ffprobe.StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
 
 
 class TestTheSearchReportsATestedSize(unittest.TestCase):
@@ -56,6 +62,7 @@ class TestTheSearchReportsATestedSize(unittest.TestCase):
             patch.object(engine_plan, "find_handbrake", return_value="hb"),
             patch.object(engine_plan, "detect_crop_summary_cached", return_value=None),
             patch.object(engine_plan, "detect_crop_rect", return_value=None),
+            patch.object(engine_plan, "stream_size_breakdown", side_effect=_whole_file_streams),
             patch.object(engine_plan, "extract_samples", return_value=[(Path("s0.mkv"), 10.0)]),
             patch.object(
                 engine_plan,

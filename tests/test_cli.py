@@ -1074,7 +1074,7 @@ class TestTerminalCloseCancelsEncode(unittest.TestCase):
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  *show_entries=format=duration*) echo \'{"format":{"duration":"300.0"}}\';;\n'
-            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0"}]}\';;\n'
+            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0","bit_rate":"1"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0","bit_rate":"0"}]}\';;\n'
             '  *) echo \'{"format":{"duration":"300.0"},"streams":[]}\';;\n'
             "esac\n"
         )
