@@ -134,6 +134,14 @@ export function reasonWords(
       'It is smaller than the limit in your settings',
       'ShrinkRay leaves films below that size alone.',
     ],
+    'operator kept original': [
+      'You kept the original',
+      'ShrinkRay leaves the film alone until its bytes change.',
+    ],
+    'kept-original check failed': [
+      'ShrinkRay couldn’t check the kept-original record',
+      'ShrinkRay leaves the film alone until it can read the kept-original record.',
+    ],
   }
   const found = words[reason ?? '']
   if (!found) return null

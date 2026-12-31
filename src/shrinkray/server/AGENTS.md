@@ -175,7 +175,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   newest), with `present` (`null`: unreadable) and `new_version`
   (`service.file_state` of the film's place against `size_after`: `there`,
   `other`, `gone`, `null`; a ledger row without a `file_id` never says `there`,
-  because no version is known to be made from it); `/api/movie`'s history rows
+  because no version is known to be made from it), and for a restored original
+  `restored`, `aside_path`/`aside_size` (the `.shrinkray-previous` file kept
+  aside, when one is there) and `kept` (an active kept-original record matches
+  the restored bytes; `retained_list` and `service.retained_states`, issue
+  #776); `/api/movie`'s history rows
   carry `output_elsewhere` and `output_state`, the same for a version put into
   another folder (an old in-place run's temporary `.shrinkray-` folder is not
   one). Library

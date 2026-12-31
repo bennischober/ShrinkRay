@@ -211,9 +211,13 @@ export function history(input: HistoryInput): HistoryLine[] {
       if (row.encode_seconds) add(at, converted)
       add(
         at,
-        input.autoBacklog
-          ? 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.'
-          : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
+        row.outcome_reason === 'operator kept original'
+          ? 'Restored the original. ShrinkRay leaves it alone until its bytes change.'
+          : row.outcome_reason === 'kept-original check failed'
+            ? 'Decided to leave it alone. ShrinkRay tries again when it can read the kept-original record.'
+            : input.autoBacklog
+              ? 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.'
+              : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
       )
     }
   }

@@ -1761,6 +1761,7 @@ def execute_plan(
                         sample_every=sample_every,
                         sample_count=sample_count,
                         sample_seconds=sample_seconds,
+                        db_file=_db_file_of(connection),
                     )
             except (RuntimeError, FileNotFoundError) as e:
                 _raise_if_cancelled(cancel)
@@ -2106,12 +2107,14 @@ def execute_encode(
     return outcomes
 
 
-def _decide(movie: Path, config: "Conf") -> "Decision":
+def _decide(movie: Path, config: "Conf", db_file: Path | None = None) -> "Decision":
     """Runs an encode job's eligibility gates for one file.
 
     Args:
         movie (Path): The movie file.
         config (Conf): The settings in effect for this file.
+        db_file (Path | None): The database file, for the kept-original lookup
+            (issue #776).
 
     Returns:
         Decision: The gates' verdict.
@@ -2128,6 +2131,7 @@ def _decide(movie: Path, config: "Conf") -> "Decision":
         sample_every=sample_every,
         sample_count=sample_count,
         sample_seconds=sample_seconds,
+        db_file=db_file,
     )
 
 
@@ -2193,7 +2197,7 @@ def _decided_skip(
         skip = db.recorded_skip(connection, movie)
         if skip is None:
             return None
-        decision = _decide(movie, config)
+        decision = _decide(movie, config, _db_file_of(connection))
     except (RuntimeError, OSError):
         # not decided: the stages that follow meet the same error and report it
         return None
@@ -2477,7 +2481,7 @@ def _encode_measured(
                 )
             )
             try:
-                decision = _decide(movie, config)
+                decision = _decide(movie, config, _db_file_of(connection))
             except (RuntimeError, FileNotFoundError) as e:
                 _raise_if_cancelled(cancel)
                 queue.fail_stage(decision_row, str(e))

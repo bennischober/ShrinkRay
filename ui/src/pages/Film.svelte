@@ -272,6 +272,9 @@
         detailPlan,
         decidedSaving,
       )
+      const kept =
+        result!.reason === 'operator kept original' ||
+        result!.reason === 'kept-original check failed'
       const currentSaving = data.config?.quality?.min_saving_percent ?? null
       const changedLimit =
         result!.reason === 'saving below minimum' &&
@@ -297,6 +300,10 @@
         text = `It would only get ${saving} smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
       } else if (changedLimit) {
         text = `ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. ${changedClosing}`
+      } else if (kept) {
+        // kept originals and failed kept-original checks carry their own
+        // sentence, not the generic "nothing to do" closing (issue #776)
+        text = words ? words.sentence : ''
       } else {
         text = `${words ? `${words.sentence} ` : ''}${closing}`
       }

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 30
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -200,6 +200,13 @@ CREATE TABLE IF NOT EXISTS retained (
 );
 
 CREATE INDEX IF NOT EXISTS idx_retained_file ON retained(file_id);
+
+CREATE TABLE IF NOT EXISTS kept_originals (
+    path TEXT PRIMARY KEY,
+    mtime REAL NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -624,6 +631,23 @@ MIGRATIONS = {
         # stays; only its result is cleared (issue #778 review).
         "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
     ],
+    30: [
+        # a restored original the operator kept (issue #776): keyed to the
+        # file's bytes (path + size + mtime as read at restore time), so a
+        # changed stat makes the row inactive without deleting it (the lookup
+        # is read-only), and a scan that records different bytes clears it
+        # (`upsert_file`) when the catalog row it replaced described the kept
+        # bytes and the file on disk no longer matches them. A fresh table, no
+        # rewrites.
+        """
+        CREATE TABLE IF NOT EXISTS kept_originals (
+            path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """,
+    ],
 }
 
 
@@ -879,6 +903,13 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     Returns:
         int: The file id.
     """
+    resolved = str(Path(record.path).resolve())
+    # the catalog row the upsert is about to replace, read first: a kept row
+    # is only cleared when that row described the kept bytes and the disk has
+    # changed too (see the delete below)
+    old_row = connection.execute(
+        "SELECT mtime, size FROM files WHERE path IN (?, ?)", (str(record.path), resolved)
+    ).fetchone()
     connection.execute(
         """
         INSERT INTO files (
@@ -938,6 +969,32 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.first_seen,
         ),
     )
+    # a changed file is a new question (issue #776): the kept version was
+    # about the old bytes, so a scan that records other bytes clears it - but
+    # only when the catalog row it replaces described those kept bytes AND
+    # the file on disk no longer has them. A scan that read the smaller
+    # version before a restore and writes its row after the kept record was
+    # committed must not drop the fresh record (issue #776 review), and two
+    # scans overlapping a restore in either order must not either: a stale
+    # scan's catalog row can match the kept row while the file on disk still
+    # holds the restored original (issue #776 review; a mismatched row is
+    # already inert by its stat, so the row is kept when the disk cannot be
+    # stat'ed, e.g. an unmounted share).
+    if old_row is not None and (
+        float(old_row["mtime"]) != record.mtime or int(old_row["size"]) != record.size
+    ):
+        try:
+            on_disk = os.stat(record.path)
+        except OSError:
+            on_disk = None
+        if on_disk is not None and (
+            on_disk.st_mtime != float(old_row["mtime"]) or on_disk.st_size != int(old_row["size"])
+        ):
+            connection.execute(
+                "DELETE FROM kept_originals WHERE path = ? AND mtime = ? AND size = ? "
+                "AND (mtime != ? OR size != ?)",
+                (resolved, old_row["mtime"], old_row["size"], record.mtime, record.size),
+            )
     # the upsert holds SQLite's write lock until commit, so the row read here
     # is the one just written and no other connection can change it in between
     row = connection.execute("SELECT id FROM files WHERE path = ?", (str(record.path),)).fetchone()
@@ -2215,6 +2272,187 @@ def add_retained(
     )
     connection.commit()
     return int(cursor.lastrowid or 0)
+
+
+def record_kept_original(
+    connection: sqlite3.Connection,
+    path: Path,
+    mtime: float,
+    size: int,
+    *,
+    created_at: str | None = None,
+) -> None:
+    """Records that the operator kept the original now at `path` (issue #776).
+
+    The record is version-keyed: the file's path, size and modification time as
+    read at restore time. A file whose stat no longer matches is a different
+    question; the record is inactive then. `upsert_file` clears the row when a
+    scan records different bytes and the catalog row it replaces described the
+    kept bytes while the file on disk has already changed.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The restored library file.
+        mtime (float): Its modification time as restored.
+        size (int): Its size in bytes as restored.
+        created_at (str | None): The row's creation time to keep (a failed
+            restore restores the row that was there before); None: now.
+
+    Raises:
+        ValueError: The path is not valid UTF-8 and cannot be stored.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        raise ValueError(unstorable_message(path))
+    connection.execute(
+        """
+        INSERT INTO kept_originals (path, mtime, size, created_at)
+        VALUES (?, ?, ?, COALESCE(?, datetime('now')))
+        ON CONFLICT(path) DO UPDATE SET
+            mtime = excluded.mtime,
+            size = excluded.size,
+            created_at = excluded.created_at
+        """,
+        (stored, mtime, size, created_at),
+    )
+    connection.commit()
+
+
+def kept_original_for(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the stored kept-original row for a path, without checking disk.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+
+    Returns:
+        sqlite3.Row | None: The row, or None when there is none.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return None
+    return cast(
+        "sqlite3.Row | None",
+        connection.execute("SELECT * FROM kept_originals WHERE path = ?", (stored,)).fetchone(),
+    )
+
+
+def drop_kept_original(connection: sqlite3.Connection, path: Path) -> None:
+    """Removes the kept-original record for a path, if one exists.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return
+    connection.execute("DELETE FROM kept_originals WHERE path = ?", (stored,))
+    connection.commit()
+
+
+def kept_original_active(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the kept-original record only while the file's stat still matches.
+
+    A mismatch means the file's bytes changed, so the record is inactive (issue
+    #776). This lookup is read-only: it never deletes the row (a concurrent
+    lookup during a restore must not drop the record the restore just wrote,
+    and `doctor` reads it too). `upsert_file` clears the row when a scan
+    records different bytes and the catalog row it replaces described the kept
+    bytes while the file on disk has already changed. A file that cannot be
+    stat'ed (a missing path, an unmounted share) is not a match and is left
+    for a later return of the same bytes.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+
+    Returns:
+        sqlite3.Row | None: The matching row, or None.
+    """
+    row = kept_original_for(connection, path)
+    if row is None:
+        return None
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    if found.st_size != int(row["size"]) or found.st_mtime != float(row["mtime"]):
+        return None
+    return row
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Opens an existing database read-only for a lookup that must not write.
+
+    No schema setup, pragma or migration runs: a database that predates the
+    table simply has no record, and a database the system refuses to read
+    raises (the caller reports the failure instead of writing).
+
+    A database with no `-wal` sidecar beside it (a cleanly closed database, or
+    only a stale `-shm` left behind) is opened `immutable=1`: SQLite would
+    otherwise create sidecar files, which leaves them behind in a writable
+    folder and fails with `attempt to write a readonly database` in a
+    read-only one (issue #776 review). A database with a `-wal` sidecar (a
+    live writer or a crash-left WAL) opens `mode=ro` and needs the folder to
+    allow the shared-memory file; when the folder refuses it the open fails
+    and the caller treats the lookup as unreadable (fail-closed, `plan` and
+    `encode` leave the file alone as `kept-original check failed`).
+
+    Args:
+        db_path (Path): Path of an existing sqlite database file.
+
+    Returns:
+        sqlite3.Connection: A read-only connection with row_factory set.
+    """
+    resolved = db_path.resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    wal = Path(f"{resolved}-wal")
+    # a stale -shm without a -wal carries no WAL content: only a -wal file
+    # means the main database may be missing committed data (issue #776 review)
+    if not wal.exists():
+        uri += "&immutable=1"
+    connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def kept_original_active_in(db_path: Path, path: Path) -> bool:
+    """Whether an existing database file holds an active kept-original record.
+
+    Read-only for the stateless CLI's keep check (issue #776): no database is
+    created or migrated, and a database without the `kept_originals` table has
+    no record.
+
+    Args:
+        db_path (Path): An existing sqlite database file.
+        path (Path): The library file.
+
+    Returns:
+        bool: True when the database records an active keep for these bytes.
+    """
+    connection = connect_readonly(db_path)
+    try:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kept_originals'"
+        ).fetchone()
+        return table is not None and kept_original_active(connection, path) is not None
+    finally:
+        connection.close()
+
+
+def list_kept_originals(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Returns every kept-original record, newest first.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        list[sqlite3.Row]: The stored records.
+    """
+    return connection.execute(
+        "SELECT * FROM kept_originals ORDER BY created_at DESC, path"
+    ).fetchall()
 
 
 def list_retained(connection: sqlite3.Connection) -> list[sqlite3.Row]:

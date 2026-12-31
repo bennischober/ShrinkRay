@@ -670,7 +670,11 @@
       "size_after": 1200000000,
       "created_at": "2026-11-14 10:55:00",
       "present": true,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     },
     {
       "source_path": "/media/Filme/Lang/Ein sehr langer Filmtitel mit genau zweihundert Zeichen: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (2022) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay Remux HDR10 DTS-HD MA 7.1-GRP.mkv",
@@ -679,7 +683,11 @@
       "size_after": 1400000000,
       "created_at": "2026-11-14 09:32:00",
       "present": true,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     },
     {
       "source_path": "/media/Filme/Lang/Ein sehr langer Filmtitel mit Untertitel und Jahreszahl (2019) [EN+FR+DE+ES+IT+JA+KO+ZH] 2160p UHD BluRay x265 10bit HDR DTS-HD MA 7.1-GRP.mkv",
@@ -688,7 +696,11 @@
       "size_after": 900000000,
       "created_at": "2026-11-13 20:00:00",
       "present": true,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     }
   ],
   "config": {},

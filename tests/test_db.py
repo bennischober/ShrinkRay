@@ -897,6 +897,72 @@ class TestDb(unittest.TestCase):
         self.assertTrue({"audio_languages", "subtitle_languages"} <= columns)
         self.assertEqual(count, 0, "a pre-#778 stored plan must not survive as valid")
 
+    def test_migration_v29_to_v30_adds_kept_originals_and_keeps_rows(self) -> None:
+        """Issue #776: a v29 database gains the kept_originals table (a fresh
+        table, no rewrites) and keeps its file, plan, retained and job rows."""
+        path = Path(self.tmp.name) / "test.db"
+        movie = Path(self.tmp.name) / "a.mkv"
+        movie.write_bytes(b"x")
+        os.utime(movie, (1.0, 1.0))
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES (?, 1, 1, 'a', 'C')",
+            (str(movie),),
+        )
+        file_id = int(self.connection.execute("SELECT id FROM files").fetchone()[0])
+        db.save_plan(
+            self.connection,
+            file_id=file_id,
+            chosen_crf=24,
+            achieved_vmaf=96.4,
+            crop=None,
+            probes=[],
+            skipped_reason="saving below minimum",
+            estimated_size=None,
+            input_mtime=1.0,
+            input_size=1,
+            encoder="svt_av1",
+            encoder_preset="5",
+            target_vmaf=96.0,
+            crf_low=14,
+            crf_high=70,
+            sample_count=3,
+            sample_seconds=4.0,
+        )
+        self.connection.execute(
+            "INSERT INTO retained (file_id, source_path, retained_path, size_before, size_after) "
+            "VALUES (?, ?, ?, 1, 1)",
+            (file_id, str(movie), f"{movie}.shrinkray-original"),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state) VALUES ('encode', '{}', 'done')"
+        )
+        self.connection.execute("DROP TABLE kept_originals")
+        self.connection.execute("UPDATE schema_version SET version = 29")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            tables = {
+                row["name"]
+                for row in migrated.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            columns = {
+                row["name"]
+                for row in migrated.execute("PRAGMA table_info(kept_originals)").fetchall()
+            }
+            counts = {
+                "files": migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+                "plans": migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0],
+                "retained": migrated.execute("SELECT COUNT(*) FROM retained").fetchone()[0],
+                "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
+            }
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertEqual(db.SCHEMA_VERSION, 30)
+        self.assertIn("kept_originals", tables)
+        self.assertEqual(columns, {"path", "mtime", "size", "created_at"})
+        self.assertEqual(counts, {"files": 1, "plans": 1, "retained": 1, "jobs": 1})
+
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'
         (migration 29) is not producible by any configured value."""

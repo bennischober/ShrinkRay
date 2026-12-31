@@ -25,15 +25,22 @@
 
   const only = $derived(!!original && original.new_version !== 'there')
   const other = $derived(original?.new_version === 'other')
+  const restored = $derived(original?.restored === true)
+  const recorded = $derived(original?.kept === true)
   const command = $derived.by(() => {
     if (!container || !original || other) return null
-    const from = quoted(original.retained_path)
-    const to = quoted(original.source_path)
-    // `mv -n` overwrites nothing, should the smaller version be back
-    return from && to ? `docker exec shrinkray mv ${only ? '-n ' : ''}${from} ${to}` : null
+    const source = quoted(original.source_path)
+    return source ? `docker exec shrinkray shrinkray retained restore ${source}` : null
   })
-  const AGAIN =
-    'For now, ShrinkRay may convert the film again within a few minutes, at the latest after its next restart.'
+  const KEPT = 'ShrinkRay leaves the film alone until its bytes change.'
+  const restoredText = $derived.by(() => {
+    if (!original) return ''
+    const aside = original.aside_path
+      ? `the smaller version is kept as ${original.aside_path} (${fileSize(original.aside_size ?? original.size_after)})`
+      : 'no smaller version is kept aside'
+    if (recorded) return `You restored the original; ${aside}. ${KEPT}`
+    return `The original is back in place; no active kept-original record matches it, so ShrinkRay decides the film again and may replace it. ${aside.charAt(0).toUpperCase()}${aside.slice(1)}.`
+  })
 
   const text = $derived.by(() => {
     const row = original
@@ -45,16 +52,17 @@
     const before = fileSize(row.size_before)
     if (!only) {
       return command
-        ? `It takes up ${before} beside the new version. To bring it back, paste this in a terminal on your server. It removes the smaller version and gives the original its old name. ${AGAIN}`
-        : `It takes up ${before} beside the new version. To bring it back, on the server, give the original its old name in place of the smaller version. ${AGAIN}`
+        ? `It takes up ${before} beside the new version. To bring it back, paste this in a terminal on your server. It puts the original back in the film’s place and keeps the smaller version beside it as .shrinkray-previous. ${KEPT}`
+        : `It takes up ${before} beside the new version. To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps the smaller version beside it as .shrinkray-previous. ${KEPT}`
     }
     const warning =
       row.new_version === 'gone'
         ? `It takes up ${before}. The smaller version was not found, so this may be the only copy of the film. Do not delete it.`
         : `It takes up ${before}. ShrinkRay could not check the smaller version, so do not delete it before you have.`
+    const keptAside = `It puts the original back in the film’s place and keeps any file there as .shrinkray-previous (it refuses if that name is taken). ${KEPT}`
     return command
-      ? `${warning} To bring it back, paste this in a terminal on your server.`
-      : `${warning} To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name.`
+      ? `${warning} To bring it back, paste this in a terminal on your server. ${keptAside}`
+      : `${warning} To bring it back, on the server, run shrinkray retained restore with the film’s path. ${keptAside}`
   })
 </script>
 
@@ -65,6 +73,13 @@
     <p>ShrinkRay has no record of the original of this film. If it was kept, it is beside the film and has <strong>.shrinkray-original</strong> at the end of its name.</p>
   {:else if original.present === null}
     <p>ShrinkRay could not check whether your original is still there.</p>
+  {:else if restored}
+    <h2>{recorded ? 'You restored the original' : 'The original is back in the film’s place'}</h2>
+    <p class="prose">{restoredText}</p>
+    {#if original.aside_path}
+      <p>Where the smaller version is</p>
+      <Command text={original.aside_path} />
+    {/if}
   {:else if !original.present && other}
     <!-- `mv` back leaves the record behind: the file there may be the original -->
     <h2>The original is no longer beside the film</h2>

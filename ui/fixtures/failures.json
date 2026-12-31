@@ -349,7 +349,11 @@
       "size_after": 1700000000,
       "created_at": "2026-11-13 18:00:00",
       "present": true,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     },
     {
       "source_path": "/media/Filme/Weg/Ganz fort (2015) 1080p.mkv",
@@ -358,7 +362,11 @@
       "size_after": 1500000000,
       "created_at": "2026-11-10 09:00:00",
       "present": false,
-      "new_version": "there"
+      "new_version": "there",
+      "restored": false,
+      "kept": false,
+      "aside_path": null,
+      "aside_size": null
     }
   ],
   "config": {

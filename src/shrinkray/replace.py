@@ -51,6 +51,12 @@ RETAINED_SUFFIX = ".shrinkray-original"
 # already happened".
 STAGING_SUFFIX = ".shrinkray-staging"
 
+# the suffix of the smaller version that `restore_original` puts aside when the
+# operator restores a retained original (issue #776). A restore never deletes
+# the file in the source's place: it keeps that file under this sibling name,
+# distinct from the retained original it replaces.
+RESTORE_ASIDE_SUFFIX = ".shrinkray-previous"
+
 # the name prefix of the in-place working directory created inside the library.
 # One constant for the sites that create it and the predicate that recognises
 # it (issues #237, #286), so the two cannot drift apart.
@@ -59,6 +65,14 @@ STAGING_DIR_PREFIX = ".shrinkray-"
 
 class SwapError(RuntimeError):
     """A swap was refused or failed; the source is untouched."""
+
+
+class RestoreError(RuntimeError):
+    """Restoring a retained original was refused or failed.
+
+    A failed restore puts the file that stood in the source's place back, so
+    the library is left as it was found.
+    """
 
 
 @dataclass(frozen=True)
@@ -86,8 +100,10 @@ def is_staging_path(path: Path, root: Path) -> bool:
     renames must stay same-filesystem), and the encode it holds is named like
     the movie it will become - so a scan or a watcher pass that does not skip
     it treats an in-flight or crashed run's output as a library movie
-    (issue #237). The two suffixes cover the swap's own siblings; the prefix
-    covers the working directory. One predicate, shared by both walkers
+    (issue #237). The three suffixes cover the swap's own siblings (retained
+    and staging) and the restore aside (`.shrinkray-previous`, the smaller
+    version a restore keeps); the prefix covers the working directory. One
+    predicate, shared by both walkers
     (`engine.scan.find_movies`, `engine.watch.find_new_movies`), so the two
     scans cannot drift apart again.
 
@@ -107,7 +123,7 @@ def is_staging_path(path: Path, root: Path) -> bool:
         bool: True when the path is ShrinkRay's own working state, never a
             library movie.
     """
-    if path.name.endswith((RETAINED_SUFFIX, STAGING_SUFFIX)):
+    if path.name.endswith((RETAINED_SUFFIX, STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX)):
         return True
     try:
         relative = path.relative_to(root)
@@ -144,6 +160,54 @@ def staging_path_for(source: Path) -> Path:
         Path: The staging sibling path (source name + STAGING_SUFFIX).
     """
     return source.with_name(source.name + STAGING_SUFFIX)
+
+
+def restore_aside_path_for(source: Path) -> Path:
+    """Returns the name the displaced file is kept under when an original is restored.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        Path: The sibling path for the file that stood in the source's place.
+    """
+    return source.with_name(source.name + RESTORE_ASIDE_SUFFIX)
+
+
+def resolve_restore_paths(path: Path) -> tuple[Path, Path]:
+    """Accepts either the library file or its retained name for a restore.
+
+    A library file held as a symbolic link is restored where the link leads:
+    the scan and swap put the original beside the target (issue #896), so the
+    source is the target path and its retained original is the target's
+    sibling.
+
+    Args:
+        path (Path): The film's path or its `.shrinkray-original` sibling.
+
+    Returns:
+        tuple[Path, Path]: The resolved source path and its retained original
+            path.
+
+    Raises:
+        RestoreError: The path is only a suffix, naming no file, or the film's
+            symbolic link cannot be resolved.
+    """
+    if path.name.endswith(RETAINED_SUFFIX):
+        name = path.name[: -len(RETAINED_SUFFIX)]
+        if not name:
+            raise RestoreError(f"'{path}' names no film to restore")
+        film = path.with_name(name)
+        try:
+            source = swap_source_for(film)
+        except (OSError, RuntimeError) as error:
+            raise RestoreError(f"cannot resolve '{film}': {error}") from error
+        return source, retained_path_for(source)
+    try:
+        source = swap_source_for(path)
+    except (OSError, RuntimeError) as error:
+        raise RestoreError(f"cannot resolve '{path}': {error}") from error
+    return source, retained_path_for(source)
 
 
 def swap_source_for(path: Path) -> Path:
@@ -500,6 +564,149 @@ def staging_only_reason(source: Path) -> str:
     )
 
 
+def restore_interrupted(source: Path) -> bool:
+    """Tells whether a restore stopped between its two renames.
+
+    A staging copy beside the retained original means `recover` takes the
+    interrupted-swap branch first (restores the original and discards the
+    staging copy), whatever an older restore-aside file says, so the state is
+    not a restore interrupted between its renames (issue #776 review).
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when its path is empty while its retained original and the
+            smaller version put aside by `restore_original` are both beside
+            it, and no staging copy is present.
+    """
+    return (
+        not os.path.exists(source)
+        and not os.path.exists(staging_path_for(source))
+        and os.path.exists(retained_path_for(source))
+        and os.path.exists(restore_aside_path_for(source))
+    )
+
+
+def _regular_or_missing(path: Path, *, what: str) -> os.stat_result | None:
+    """Returns a regular file's lstat, None when absent, refusing other kinds.
+
+    Args:
+        path (Path): The path to inspect.
+        what (str): The role in the restore, for the error message.
+
+    Returns:
+        os.stat_result | None: The lstat, or None when the path is missing.
+
+    Raises:
+        RestoreError: The path is a folder, a symbolic link or another
+            non-regular kind, or cannot be inspected.
+    """
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        raise RestoreError(f"could not inspect {what} '{path}': {error}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise RestoreError(f"{what} '{path}' is not a regular file; refusing to restore it")
+    return info
+
+
+def check_restore(source: Path) -> os.stat_result:
+    """Checks that a restore may run and returns the retained original's stat.
+
+    Nothing is renamed or recorded. Refuses a missing or non-regular retained
+    original, a source path holding something other than a regular file, and
+    an occupied aside name while a source is present, so a refused restore
+    never changes a file or the kept record; called before the folder is
+    claimed, it refuses without creating a missing parent folder (issue #776
+    review).
+
+    Args:
+        source (Path): The resolved library file.
+
+    Returns:
+        os.stat_result: The retained original's lstat (size and mtime).
+
+    Raises:
+        RestoreError: The restore cannot run; the source is untouched.
+    """
+    retained = retained_path_for(source)
+    original = _regular_or_missing(retained, what="the retained original")
+    if original is None:
+        raise RestoreError(f"no retained original at '{retained}'")
+    if _regular_or_missing(source, what="the file at the source path") is not None:
+        aside = restore_aside_path_for(source)
+        if _is_present(aside):
+            raise RestoreError(
+                f"'{aside.name}' already exists; move or delete it before restoring '{source.name}'"
+            )
+    return original
+
+
+def restore_original(source: Path) -> Path | None:
+    """Puts the retained original back, keeping the displaced file beside it.
+
+    Never deletes a source file: a file in the source's place is renamed to
+    `restore_aside_path_for(source)` before the retained original takes the
+    path. A crash between the two renames leaves `restore_interrupted(source)`
+    - `recover` (and a repeated restore) completes it. A refused second rename
+    puts the displaced file back and raises.
+
+    The validation runs here, next to the renames, every time: a caller's
+    earlier check cannot see a file that appears in the meantime (the aside
+    name or a non-regular retained original), and `os.rename(source, aside)`
+    would overwrite a file at the aside name on POSIX (issue #776 review).
+
+    Args:
+        source (Path): The resolved library file.
+
+    Returns:
+        Path | None: Where the displaced file was kept, or None when the source
+            path was already empty.
+
+    Raises:
+        RestoreError: No regular retained original exists, the source or
+            retained path is not a regular file, the aside name is occupied,
+            or a rename failed. The source is left as it was found.
+    """
+    check_restore(source)
+    retained = retained_path_for(source)
+    aside = restore_aside_path_for(source)
+    aside_exists = _is_present(aside)
+    if not _is_present(source):
+        try:
+            os.rename(retained, source)
+        except OSError as error:
+            raise RestoreError(f"could not put the original back: {error}") from error
+        return aside if aside_exists else None
+    try:
+        os.rename(source, aside)
+    except OSError as error:
+        raise RestoreError(f"could not move '{source.name}' aside: {error}") from error
+    try:
+        os.rename(retained, source)
+    except OSError as error:
+        try:
+            os.rename(aside, source)
+        except OSError as restore_error:
+            # lazy: db imports this module for its swap helpers
+            from shrinkray.db import escaped_text
+
+            log_error(
+                f"restore left '{escaped_text(source.name)}' missing: putting it back failed "
+                f"({escaped_text(str(restore_error))}); it is at '{escaped_text(str(aside))}' "
+                f"and the original at '{escaped_text(str(retained))}'"
+            )
+            raise RestoreError(
+                f"could not put the original back ({error}); the file that was in its "
+                f"place is at '{aside}' and the original at '{retained}'"
+            ) from error
+        raise RestoreError(f"could not put the original back: {error}") from error
+    return aside
+
+
 def swap_behind_link(link: Path) -> Path | None:
     """Finds the swap state a symbolic link leads to.
 
@@ -580,15 +787,19 @@ def _unchecked_entry_reason(error: OSError) -> str:
 def recover(source: Path) -> str:
     """Resolves an interrupted swap in one source's directory.
 
-    The three states a crash can leave, and what each means:
+    The states a crash can leave, and what each means:
 
-    - source present, no staging, no retained: nothing happened.
+    - source present, no staging: nothing happened (including a completed
+      restore whose displaced file is kept beside it).
     - source present AND retained present: the swap never started (or a
       previous one completed and the operator kept the original).
     - source absent, retained present, staging present: the first rename
       succeeded and the second did not. Restore the original: an interrupted
       swap must not lose a source, and the staged file was never verified
       as being in place.
+    - source absent, retained present, aside present: a restore stopped
+      between its two renames. Put the original back and keep the aside file
+      (it is the displaced smaller version, never discarded).
     - source absent, retained present, no staging: the second rename
       succeeded but the ledger row is missing. Report it so the caller can
       record it; the library is consistent either way.
@@ -617,9 +828,11 @@ def recover(source: Path) -> str:
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
+    aside = restore_aside_path_for(source)
     source_exists = _is_present(source)
     retained_exists = _is_present(retained)
     staged_exists = _is_present(staged)
+    aside_exists = _is_present(aside)
     if source_exists and not staged_exists:
         return "clean"
     if source_exists and staged_exists:
@@ -638,6 +851,12 @@ def recover(source: Path) -> str:
                 f"original restored, but the staging copy '{staged}' could not be "
                 "removed (logged above)"
             )
+        return "restored the original"
+    if retained_exists and aside_exists:
+        try:
+            os.rename(retained, source)
+        except OSError as error:
+            raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
         return "restored the original"
     if staged_exists:
         raise StagingOnly(staging_only_reason(source))
@@ -712,16 +931,38 @@ class RecoveryReport:
     left_empty: list[Path] = field(default_factory=list)
 
 
+def _sources_for(folder: Path, names: list[str]) -> list[Path]:
+    """Maps staging and restore-aside siblings to their source files, once each.
+
+    Args:
+        folder (Path): The folder holding the siblings.
+        names (list[str]): Their file names.
+
+    Returns:
+        list[Path]: Each source path once, in the order first named.
+    """
+    sources: list[Path] = []
+    for name in names:
+        if name.endswith(STAGING_SUFFIX):
+            source = folder / name[: -len(STAGING_SUFFIX)]
+        elif name.endswith(RESTORE_ASIDE_SUFFIX):
+            source = folder / name[: -len(RESTORE_ASIDE_SUFFIX)]
+        else:
+            continue
+        if source not in sources:
+            sources.append(source)
+    return sources
+
+
 def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryReport) -> None:
     """Recovers the swaps of one folder whose slot the caller holds.
 
     Args:
         folder (Path): The folder.
-        staged_names (list[str]): The staging files' names directly in it.
+        staged_names (list[str]): Its staging or restore-aside sibling names.
         report (RecoveryReport): Where each outcome is recorded.
     """
-    for name in staged_names:
-        source = folder / name[: -len(STAGING_SUFFIX)]
+    for source in _sources_for(folder, staged_names):
         try:
             outcome = recover(source)
         except StagingOnly as refusal:
@@ -734,23 +975,48 @@ def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryRepor
             report.resolved[str(source)] = outcome
 
 
+def _is_recovery_sibling(folder: Path, name: str) -> bool:
+    """Whether a file name marks work `recover` must resolve.
+
+    A staging file always does. A restore-aside sibling marks work only for an
+    interrupted restore (its source path is empty and the original is still
+    retained): a completed restore keeps that sibling beside a present source
+    and needs no recovery walk (issue #776).
+
+    Args:
+        folder (Path): The folder holding the file.
+        name (str): The file name.
+
+    Returns:
+        bool: True when recovery has work for it.
+    """
+    if name.endswith(STAGING_SUFFIX):
+        return True
+    if name.endswith(RESTORE_ASIDE_SUFFIX):
+        return restore_interrupted(folder / name[: -len(RESTORE_ASIDE_SUFFIX)])
+    return False
+
+
 def _staged_names_in(folder: Path) -> list[str]:
-    """Lists the staging files directly in one folder, sorted.
+    """Lists the recovery siblings directly in one folder that need recovery.
 
     Args:
         folder (Path): The folder (not walked below).
 
     Returns:
-        list[str]: The staging file names.
+        list[str]: The staging and interrupted-restore file names, sorted.
 
     Raises:
         OSError: The folder cannot be listed.
     """
-    return sorted(
-        entry.name
-        for entry in os.scandir(folder)
-        if entry.name.endswith(STAGING_SUFFIX) and not entry.is_dir()
-    )
+    with os.scandir(folder) as entries:
+        return sorted(
+            entry.name
+            for entry in entries
+            if entry.name.endswith((STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX))
+            and not entry.is_dir()
+            and _is_recovery_sibling(folder, entry.name)
+        )
 
 
 def recover_folder(folder: Path) -> RecoveryReport:
@@ -1041,7 +1307,7 @@ def _walk_recovery(
                 if not is_link and not entry.name.startswith("."):
                     subfolders.append(entry.name)
                 continue
-            if entry.name.endswith(STAGING_SUFFIX):
+            if _is_recovery_sibling(folder_path, entry.name):
                 staged_names.append(entry.name)
                 continue
             try:
@@ -1165,7 +1431,7 @@ def _preview_staged(
             `preview_recovery`.
         report (RecoveryReport): Collects the outcomes.
     """
-    sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
+    sources = _sources_for(folder, staged_names)
     presence = _presence(sources)
     for source, present in presence.items():
         if isinstance(present, OSError):
@@ -1182,8 +1448,10 @@ def _preview_staged(
         try:
             if present:
                 # a staging copy beside a present source: recovery discards it
+                # (a restore-aside sibling of a completed restore is filtered
+                # out by `_is_recovery_sibling` before this call)
                 report.resolved[str(source)] = "would discard an orphaned staging copy"
-            elif swap_interrupted(source):
+            elif swap_interrupted(source) or restore_interrupted(source):
                 report.resolved[str(source)] = "would restore the original"
             elif staging_only(source):
                 report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
@@ -1252,7 +1520,7 @@ def _recover_under_claim(
             outside the walk only; a held folder then keeps that restriction
             for the retry.
     """
-    sources = [folder / name[: -len(STAGING_SUFFIX)] for name in staged_names]
+    sources = _sources_for(folder, staged_names)
     with claim_folder(folder) as refused:
         before = _presence(sources)
         if refused is None:

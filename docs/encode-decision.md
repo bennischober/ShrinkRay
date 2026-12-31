@@ -86,6 +86,7 @@ Every gate is a cheap question asked before the expensive next step.
 
 | # | Gate | Question | If it fails |
 |---|---|---|---|
+| 0 | **Kept original** | Did the operator restore this original through `shrinkray retained restore`, and do the file's bytes still match the recorded path, size and mtime? (`kept_original_skip`, `engine/plan.py` + `engine/pipeline.py`; the record is `kept_originals`, schema v30). An explicit `--db` is used when it exists; a run without `--db` checks an existing instance database (beside `$SHRINKRAY_CONFIG`, else `./metadata.db`) read-only. | skip — `operator kept original`: the file is left alone until its bytes change. A database that exists but cannot be read skips and reports `kept-original check failed` — the file is left alone, never encoded on a failed lookup (invariant 5) |
 | 1 | **HDR** | Is the source's TRANSFER characteristic HDR (PQ `smpte2084` or HLG `arib-std-b67`) — fixed in code (`HDR_TRANSFERS`, `tools/ffprobe.py:is_hdr`; no config reaches it)? (`is_hdr_file`, `engine/plan.py` + `engine/pipeline.py`) | skip — `hdr not supported`: the tone-mapped SDR measurement is not valid for HDR (the maintainer's #340 decision, 2026-10-31; support returns with libvmaf's HDR models, #519). A bt2020nc SDR master and a 10-bit SDR source stay eligible — bit depth is not the problem, the HDR transfer is. |
 | 2 | Duration | At least 90 s? (`MIN_ENCODE_SECONDS` in `engine/plan.py`) | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width >= 1920 OR height >= 1080? (`is_1080p_class` in `engine/plan.py`; the floors may be raised, never lowered — issue #246; the width arm is issue #233) | skip — too few pixels to save |
@@ -119,6 +120,8 @@ Gate 8 is a prediction gate on spending the encode. Once the encode exists, the 
 | K | any | above floor | bars, target unreachable | skipped at gate 7 |
 | L | any | above floor | bars, shrinks | encoded **with the crop**, original retained |
 | M | any HDR transfer (PQ/HLG) | any | any | skipped at gate 1 — `hdr not supported` (issue #518) |
+| N | any kind, restored through `shrinkray retained restore` | unchanged | any | skipped at gate 0 — `operator kept original` until its bytes change |
+| O | any, with a kept-original database that cannot be read | any | any | skipped at gate 0 — `kept-original check failed` (fail-closed) |
 
 Scenario E is the case the old rules forbade: a large HEVC file with no bars is probed and encoded.
 Scenario J is why gate 6 runs before gate 8 — the estimate must reflect the crop, or a file that
@@ -365,10 +368,12 @@ path, until it stands at that path. When a run is killed right after the move, t
 run to the same output path that comes to the file completes the row, provided the file
 there has the recorded size and was last written during that encode (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
-the source path: without it, a restored original — the documented recovery path,
-delete the AV1 output and rename the retained `<name>.shrinkray-original` back —
-passes a bare existence check, the surfaces keep claiming savings that are no
-longer on disk, and the file silently drops out of the pipeline for good.
+the source path: without it, a restored original — the operator's undo, done through
+`shrinkray retained restore <path>` (which puts the original back, keeps the smaller
+version as `<name>.shrinkray-previous` and records that the operator kept it) or by
+putting the retained `<name>.shrinkray-original` back by hand — passes a bare existence
+check, the surfaces keep claiming savings that are no longer on disk, and the file
+silently drops out of the pipeline for good.
 
 An encode job also leaves a file alone that an earlier job **skipped** (outcome
 `skipped`, "already decided: <reason>", issue #780): the newest record is a skip, the
@@ -406,8 +411,7 @@ output-directory run), and rows with no path claim (`output_file` IS NULL).
 still corroborate it: an in-place row while the file's recorded size matches
 the record, an output-directory row always (its artifact lives outside the
 library and the database cannot verify it), a legacy row with no path claim
-(`output_file` IS NULL) always, and never a file the scans report missing. A restored original is re-decided by the watcher and, if
-eligible, encoded again: a new row, the old one staying in the history.
+(`output_file` IS NULL) always, and never a file the scans report missing. An original restored through `shrinkray retained restore` is not re-encoded while its bytes are unchanged (gate 0): the running watcher re-scans it within one poll and the decision reports `operator kept original`; a changed stat makes the record inactive and a scan of the changed bytes clears the row (`upsert_file`) only when the catalog row it replaces described the kept bytes and the file on disk no longer matches them. A restored original put back by hand, with no record, is re-decided by the watcher within one poll and, if eligible, encoded again: a new row, the old one staying in the history. `doctor` names the kept original as `operator kept original` without making it a finding, and the watcher tracks one current identity per path so a restored version is never hidden behind an old identity it carried before its encode.
 
 The dashboard's space story (issue #646) reads a different, deliberately named quantity for what the films made smaller took before: the true per-title library delta plus output-directory savings. For a title whose applied in-place row claims the file's own path AND its recorded output size matches the file's current size (both halves of the #647 identity predicate), the library delta is the chain's first applied in-place row's `input_size` minus the file's current size; every applied output-directory/legacy row adds its own `input_size - output_size`; every term clamps at 0, and a missing title contributes nothing. The two totals therefore intentionally differ on a multi-hop in-place chain - the dashboard reports the whole library delta, `/metrics` the corroborated row sum - and agree on output-directory rows. The space story reads that server field (`reclaimed_bytes`); the client keeps only the missing-file guard, and a discarded latest row no longer zeroes the corroborated chain delta (#625 applies to the row, not the title).
 

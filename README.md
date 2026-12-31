@@ -315,7 +315,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--sample-every S` | seconds of runtime per probe window — the default (`quality.sample_every`, 240 s, i.e. one per 4 minutes); a configured `quality.sample_count` overrides it ([#526](https://github.com/bennischober/ShrinkRay/issues/526)) |
 | `--replan` | ignore stored plans and re-probe every movie |
 | `--threads N` | per-encode thread cap; 0 or omitted uses `handbrake.max_threads`, whose 0 means all cores |
-| `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
+| `--db PATH` | keep a database (scan cache, plans, history); omitted, the run creates and records nothing, and decides every file afresh except a restored original an existing instance database records as kept ([`retained`](#retained--the-originals-kept-aside)) |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
 | `--overwrite` | re-encode even if the output already exists; an output the database records for the file is replaced, one that only looks like an earlier output is kept as `<name>.shrinkray-original`, any other file stays and the source is skipped |
@@ -324,8 +324,10 @@ removed it: an unmeasured encode can take a library file's path).
 finished encode is recorded, so an interrupted run skips its completed work on the
 next start, and movies whose quality target is unreachable (e.g. already-efficient
 HEVC) or that would not shrink are remembered — future runs do not re-probe them.
-A stateless run (no `--db`) records nothing and decides every file afresh; with an output
-directory it skips the files whose output is already there.
+A stateless run (no `--db`) creates and records nothing and decides every file afresh, except a
+restored original that an existing instance database (beside `$SHRINKRAY_CONFIG`, else
+`./metadata.db`) records as kept; with an output directory it skips the files whose output is
+already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
 when at least one file failed or the run was cancelled or aborted. A run that
@@ -471,6 +473,7 @@ the next start.
 ```bash
 uv run shrinkray retained                          # list every retained original (reads metadata.db, or --db)
 uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an interrupted swap
+uv run shrinkray retained restore 'D:\Movies\Some Film\film.mkv'   # put the original back and keep it
 ```
 
 ShrinkRay never deletes a source: a replaced original is renamed to
@@ -505,6 +508,23 @@ copy may be the file's only content, so `recover` and `doctor` name it and leave
 rename to you. Deleting an original is your own action, once you are satisfied with the
 result.
 
+`restore <path>` is the undo in a database-backed setup: it names the path of the film or its
+`.shrinkray-original` path, takes the folder’s encode lock, puts the original back at the
+film’s path and renames the smaller version aside as `<name>.shrinkray-previous` instead of
+deleting it (delete that file yourself when you are satisfied). It records the restored bytes
+(path, size and modification time) as an operator-kept original in the database, which the
+command needs in order to record it; the running watcher re-scans the file within one poll and
+leaves it alone until its bytes change, and `plan` and `encode` without `--db` still check an
+existing instance database read-only for that record. Without a database (`restore` refuses),
+the undo is the manual rename of the `.shrinkray-original` back to the film’s name; see
+[docs/docker.md](docs/docker.md#restoring-an-original) for the stateless fallback and the
+remaining restore notes. `doctor` names a kept original as `operator kept original` without
+making it a finding, and `retained list` marks a restored row `restored`, says whether an
+active kept-original record matches the restored bytes, and names the `.shrinkray-previous`
+file (or says no smaller version is kept aside). The dashboard’s
+Originals page lists originals still at their `.shrinkray-original` path and a section with
+restored films and the smaller versions kept aside. Delete the aside file in your file manager.
+
 ### `doctor` — check the toolchain and the library
 
 ```bash
@@ -525,8 +545,10 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   stopped between its two renames; the finding names the recover command
   (`shrinkray retained recover --dir <folder>`) that restores the original.
 - **source missing, original retained**, without a staging copy: the swap completed and
-  the new file is gone since; the finding names where the original is, and restoring it
-  is your decision (no command).
+  the new file is gone since (or a restore stopped between its two renames, with the
+  smaller version at `<name>.shrinkray-previous`: that case names the recover/restore
+  command and says the kept record stands); the finding names where the original is, and
+  restoring it is your decision (no command otherwise).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
@@ -539,9 +561,10 @@ For a swap recorded in the database, once a scan has read the encode, `doctor` a
 the file's size with the catalog. It reports when they differ because you put the original
 back by hand, or replaced or edited the encode. The next scan that can read the file corrects
 the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
-of its next passes (at its next start at the latest), which encodes the file again if it is
-still eligible. After that, further changes to a replaced or edited file are ordinary ones
-and are not reported.
+of its next passes (at its next start at the latest), which decides the file again if it is
+still eligible. An original restored with `shrinkray retained restore` reads `operator kept
+original` in `doctor` without a finding, and is left alone until its bytes change. After that,
+further changes to a replaced or edited file are ordinary ones and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless
@@ -563,6 +586,7 @@ last fork). A gate that fails skips the file cheaply; no later gate runs.
 
 | # | Gate | Question | Default | If it fails |
 |---|---|---|---|---|
+| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a database that exists but cannot be read skips as `kept-original check failed` |
 | 1 | HDR | Is the source's transfer characteristic HDR (PQ/HLG, fixed in code — [#518](https://github.com/bennischober/ShrinkRay/issues/518))? | not supported yet | skip — `hdr not supported` (returns with libvmaf's HDR models, [#519](https://github.com/bennischober/ShrinkRay/issues/519)) |
 | 2 | Duration | At least 90 s? | fixed | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width 1920 OR height 1080? (`is_1080p_class`; `eligibility.min_source_width`/`min_source_height`) | 1920x1080 (each floor may be raised, e.g. `2160` for 4K only; a lower value is rejected at load) | skip — a lower-resolution source saves too little |

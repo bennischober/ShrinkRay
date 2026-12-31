@@ -154,7 +154,7 @@ describe('the page of one film', () => {
     expect(main()).toContain('Now10 GB')
     expect(commands()).toEqual([
       `${path}.shrinkray-original`,
-      `docker exec shrinkray mv '/media/Night'\\''s Train (2009) - 1080p.mkv.shrinkray-original' '/media/Night'\\''s Train (2009) - 1080p.mkv'`,
+      `docker exec shrinkray shrinkray retained restore '/media/Night'\\''s Train (2009) - 1080p.mkv'`,
     ])
     const technical = clean(document.querySelector('details')!.textContent!)
     for (const line of ['h264, 27 GB, 30.0 Mbps', 'VMAF 96.1 (target 96)', 'Black bars none', 'Last looked at'])
@@ -212,13 +212,97 @@ describe('the page of one film', () => {
     await open()
     expect(document.querySelector('button[aria-disabled="true"]')).toBeNull()
     expect(main()).toContain('this may be the only copy of the film. Do not delete it.')
-    expect(commands()[1]).toMatch(/^docker exec shrinkray mv -n /)
+    expect(main()).toContain('.shrinkray-previous')
+    expect(main()).not.toContain('Do not replace a file that has that name')
+    expect(commands()[1]).toMatch(/^docker exec shrinkray shrinkray retained restore /)
     void unmount(app!)
     document.body.innerHTML = ''
     retained = [{ ...original, new_version: 'other' }]
     await open()
     expect(main()).toContain('Do not delete it before you have compared the two.')
     expect(commands()).toEqual([`${path}.shrinkray-original`])
+  })
+
+  it('names the smaller version kept aside after a restored original', async () => {
+    const aside = `${path}.shrinkray-previous`
+    const skipped = record({
+      outcome: 'skipped',
+      outcome_reason: 'operator kept original',
+      encode_seconds: null,
+      output_size: 0,
+    })
+    film = row({ encode: skipped, size: 27e9, codec: 'h264' })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [skipped] }
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: true,
+        aside_path: aside,
+        aside_size: 10e9,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('Left alone. You kept the original.')
+    expect(headings()).toContain('You restored the original')
+    expect(main()).toContain(`You restored the original; the smaller version is kept as ${aside} (10 GB).`)
+    expect(main()).toContain('ShrinkRay leaves the film alone until its bytes change.')
+    expect(main()).not.toContain('The film is unchanged')
+    expect(main()).not.toContain('probably brought back')
+    expect(events()).toContain(
+      'Restored the original. ShrinkRay leaves it alone until its bytes change.',
+    )
+  })
+
+  it('words a kept restore without an aside, and a hand restore without a kept record', async () => {
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: true,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('You restored the original')
+    expect(main()).toContain('You restored the original; no smaller version is kept aside. ShrinkRay leaves the film alone until its bytes change.')
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: false,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('The original is back in the film’s place')
+    expect(main()).toContain('The original is back in place; no active kept-original record matches it')
+    expect(main()).toContain('No smaller version is kept aside.')
+    expect(main()).not.toContain('You restored the original;')
+    expect(main()).not.toContain('ShrinkRay leaves the film alone until its bytes change.')
+  })
+
+  it('says in the history that a failed kept-original check is tried again', async () => {
+    const failed = record({
+      outcome: 'skipped',
+      outcome_reason: 'kept-original check failed',
+      encode_seconds: null,
+      output_size: 0,
+    })
+    detail = { ...detail, history: [failed] }
+    await open()
+    expect(events()).toContain(
+      'Decided to leave it alone. ShrinkRay tries again when it can read the kept-original record.',
+    )
+    expect(events()).not.toContain(
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
+    )
   })
 
   it('does not call an original lost that may have been brought back', async () => {

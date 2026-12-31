@@ -753,7 +753,7 @@ test('without a clipboard, a shown path leaves its row readable and keeps every 
   expect(await width()).toBeGreaterThanOrEqual(before - 1)
   await expectSoundLayout(page)
   await row.getByRole('button', { name: 'Copy', exact: true }).click()
-  await expect.poll(selected).toContain(`'${path}.shrinkray-original' '${path}'`)
+  await expect.poll(selected).toContain(`shrinkray retained restore '${path}'`)
 })
 
 test('thousands of originals are listed 30 at a time, and Back finds the place', async ({ page }) => {
