@@ -215,9 +215,9 @@ class TestWatch(unittest.TestCase):
             captured: dict = {}
             real_find = watch_mod.find_new_movies
 
-            def spy(inbox_dir, extensions, known):
+            def spy(inbox_dir, extensions, known, **kwargs):
                 captured["known"] = known
-                return real_find(inbox_dir, extensions, known)
+                return real_find(inbox_dir, extensions, known, **kwargs)
 
             stack = ExitStack()
             with (
@@ -873,8 +873,20 @@ class TestWatcherSwapIdentity(unittest.TestCase):
             )
         self.assertFalse(replaced)
         self.assertEqual(self.source.read_bytes(), b"CHANGED-DURING-THE-ENCODE" * 10)
+        self.assertFalse(self.output.exists(), "the refused encode must not stay on disk")
         logged = "".join(str(call.args[0]) for call in fake_log.call_args_list)
         self.assertIn("the source changed during the encode", logged)
+
+    def test_a_refused_swap_removes_the_output_and_staging_copy(self) -> None:
+        from shrinkray import replace
+        from shrinkray.engine import watch as watch_mod
+
+        replace.retained_path_for(self.source).write_bytes(b"OLDER")
+        replaced = watch_mod._swap(None, self.source, self.output)
+        self.assertFalse(replaced)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(replace.staging_path_for(self.source).exists())
 
     def test_a_declined_swap_corrects_the_encode_row(self) -> None:
         """Issue #585 with the #232 contract: the watcher's declined swap
@@ -1431,7 +1443,7 @@ class TestWatchExtensionsDefault(unittest.TestCase):
 
         seen: list[list[str]] = []
 
-        def fake_find_new_movies(inbox, extensions, known):
+        def fake_find_new_movies(inbox, extensions, known, **kwargs):
             seen.append(list(extensions))
             return []
 
@@ -1446,7 +1458,7 @@ class TestWatchExtensionsDefault(unittest.TestCase):
     def test_an_explicit_extensions_list_wins(self) -> None:
         seen: list[list[str]] = []
 
-        def fake_find_new_movies(inbox, extensions, known):
+        def fake_find_new_movies(inbox, extensions, known, **kwargs):
             seen.append(list(extensions))
             return []
 

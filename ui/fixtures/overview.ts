@@ -2,8 +2,8 @@ import type { Job, Status } from '../src/lib/api.js'
 import type { Fixture } from '../src/lib/fixtures.js'
 import { FIXTURE_NOW, stamp, workload } from './generated.js'
 
-/** The states of the new dashboard's Overview
- * (docs/dashboard-redesign/README.md, "States"): each one is the small
+/** The states of the Overview
+ * (DESIGN.md, "States"): each one is the small
  * workload of `busy` with what the server would send differently then, so it
  * is held to the same checks as `busy`. */
 
@@ -156,6 +156,11 @@ export const OVERVIEW: Record<string, () => Fixture> = {
       worker_error: 'the worker gave up after 5 consecutive failed iterations; the last: database is locked',
     }),
   'overview-waiting': () => still(settled(base())),
+  'overview-copying': () =>
+    status(done(base()), {
+      copying: [{ path: '/media/Filme/Being Copied (2026).mkv', first_seen: minutesAgo(4) }],
+      watcher_looked_at: minutesAgo(1),
+    }),
   'overview-done': () => done(base()),
   'overview-idle-errors': () => oneMissing(done(base())),
   'overview-interrupted': () => settled(base()),

@@ -14,8 +14,8 @@
  * percent/fps. `run` and `file` merge, so a percent tick never erases the
  * folder's file counter; a new file identity drops the previous file's
  * probe/chosen/encode/sample/detail before the new frame merges, mirroring the
- * server's `engine/progress.merge`. Every page renders the same facts through
- * `WorkProgress.svelte`.
+ * server's `engine/progress.merge`. The dashboard's shell and pages read the view
+ * model through `fileProgressFor` and `encodeEta`.
  */
 
 import type {

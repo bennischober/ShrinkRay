@@ -5,6 +5,7 @@ replaced original is renamed aside and recorded, and every crash state leaves
 the source path holding either the original or the new file, never neither.
 """
 
+import errno
 import os
 import tempfile
 import time
@@ -46,6 +47,15 @@ def _interrupt(folder: Path) -> Path:
     return source
 
 
+def _symlink_or_skip(test: unittest.TestCase, link: Path, target: Path) -> None:
+    """Creates a symbolic link, or skips where the host cannot (Windows
+    without the symlink privilege), as the suite's other symlink tests do."""
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        test.skipTest(f"no symlinks here: {error}")
+
+
 class TestSwap(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -70,10 +80,11 @@ class TestSwap(unittest.TestCase):
         self.assertEqual(retained, replace.retained_path_for(self.source))
         self.assertEqual(retained.read_bytes(), b"ORIGINAL" * 100)
 
-    def test_the_staging_copy_is_flushed_and_complete(self) -> None:
+    def test_the_staged_file_is_complete_and_moved_on_one_filesystem(self) -> None:
         staged = replace.stage(self.output, self.source)
-        self.assertEqual(staged.stat().st_size, self.output.stat().st_size)
-        self.assertEqual(staged.read_bytes(), self.output.read_bytes())
+        self.assertEqual(staged.stat().st_size, len(b"NEW" * 10))
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertFalse(self.output.exists(), "a same-filesystem stage moves the output")
 
     def test_the_source_directory_holds_the_staging_file(self) -> None:
         """The staged copy must be a same-directory sibling: a cross-device
@@ -209,6 +220,245 @@ class TestSwap(unittest.TestCase):
         with self.assertRaises(replace.SwapError):
             replace.stage(missing, self.source)
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+
+
+class TestTheSwapNeedsNoSecondCopy(unittest.TestCase):
+    """Issue #915: on the film's own filesystem the swap renames the finished
+    output into the staging name instead of copying it, so the disk needs room
+    for the new version once; a refused swap leaves neither a staging copy nor
+    the refused output."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "films" / "movie.mkv"
+        self.source.parent.mkdir()
+        self.source.write_bytes(b"ORIGINAL" * 100)
+        self.output = self.root / "work" / "movie.mkv"
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"NEW" * 10)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_same_filesystem_swap_renames_and_never_copies(self) -> None:
+        from shrinkray import service
+
+        with mock.patch(
+            "shrinkray.replace.shutil.copyfileobj",
+            side_effect=AssertionError("the swap made a second copy"),
+        ):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertTrue(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"NEW" * 10)
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the moved output must not be left behind")
+
+    def test_across_filesystems_stage_copies_and_keeps_the_output(self) -> None:
+        real_replace = os.replace
+
+        def cross_device(src: object, dst: object) -> None:
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dst)
+
+        with mock.patch("shrinkray.replace.os.replace", side_effect=cross_device):
+            staged = replace.stage(self.output, self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertTrue(self.output.exists(), "a copy across filesystems keeps the caller's output")
+
+    def test_a_refused_swap_leaves_no_staging_copy_or_output(self) -> None:
+        from shrinkray import service
+
+        replace.retained_path_for(self.source).write_bytes(b"OLDER")
+        outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"OLDER")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the refused encode must not stay on disk")
+
+    def test_a_refused_swap_across_filesystems_discards_the_copy_and_output(self) -> None:
+        from shrinkray import service
+
+        real_replace = os.replace
+
+        def cross_device(src: object, dst: object) -> None:
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dst)
+
+        replace.retained_path_for(self.source).write_bytes(b"OLDER")
+        with mock.patch("shrinkray.replace.os.replace", side_effect=cross_device):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertEqual(replace.retained_path_for(self.source).read_bytes(), b"OLDER")
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the refused output must not stay on disk")
+
+    def test_a_source_that_vanishes_around_the_swap_keeps_the_staging_copy(self) -> None:
+        """Issue #915: the source removed after `stage` moved the encode to the
+        staging name leaves that copy as the last one; it stays beside the
+        empty source path for recovery instead of moving back into the run's
+        temporary working folder."""
+        from shrinkray import service
+
+        def vanish_then_refuse(source: Path, staged: Path) -> Path:
+            source.unlink()
+            raise replace.SwapError("the source vanished")
+
+        with mock.patch("shrinkray.service.swap_into_library", side_effect=vanish_then_refuse):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        staged = replace.staging_path_for(self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertFalse(
+            self.output.exists(), "the moved output is not put back in the working folder"
+        )
+        with self.assertRaises(replace.StagingOnly):
+            replace.recover(self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+
+    def test_a_copied_encode_stays_staged_when_the_source_vanishes(self) -> None:
+        from shrinkray import service
+
+        real_replace = os.replace
+
+        def cross_device(src: object, dst: object) -> None:
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dst)
+
+        def vanish_then_refuse(source: Path, staged: Path) -> Path:
+            source.unlink()
+            raise replace.SwapError("the source vanished")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=cross_device),
+            mock.patch("shrinkray.service.swap_into_library", side_effect=vanish_then_refuse),
+        ):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        staged = replace.staging_path_for(self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        with self.assertRaises(replace.StagingOnly):
+            replace.recover(self.source)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+
+    def test_a_failed_restore_leaves_the_staging_copy_for_recovery(self) -> None:
+        """When the swap's second rename and the restore both fail, the
+        retained original and the staging copy stay for `recover`, which puts
+        the original back and removes the staging copy."""
+        from shrinkray import service
+
+        real_rename = os.rename
+
+        def rename_then_refuse(src: object, dst: object) -> None:
+            if str(src).endswith(replace.STAGING_SUFFIX):
+                raise OSError(errno.EIO, "Input/output error")
+            if str(src).endswith(replace.RETAINED_SUFFIX):
+                raise OSError(errno.EIO, "Input/output error")
+            real_rename(src, dst)
+
+        with mock.patch("shrinkray.replace.os.rename", side_effect=rename_then_refuse):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        staged = replace.staging_path_for(self.source)
+        retained = replace.retained_path_for(self.source)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(retained.read_bytes(), b"ORIGINAL" * 100)
+        self.assertEqual(staged.read_bytes(), b"NEW" * 10)
+        self.assertEqual(replace.recover(self.source), "restored the original")
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(staged.exists())
+
+    def test_a_refused_rename_leaves_the_output_and_source_alone(self) -> None:
+        def refuse(src: object, dst: object) -> None:
+            raise OSError(errno.EIO, "Input/output error")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=refuse),
+            self.assertRaises(replace.SwapError) as ctx,
+        ):
+            replace.stage(self.output, self.source)
+        self.assertIn("Input/output error", str(ctx.exception))
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertEqual(self.output.read_bytes(), b"NEW" * 10)
+
+    def test_a_symlink_in_the_working_folder_is_never_swapped_in(self) -> None:
+        from shrinkray import service
+
+        target = self.root / "target.txt"
+        target.write_bytes(b"TARGET")
+        self.output.unlink()
+        try:
+            self.output.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available here")
+        outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        self.assertIn("not a regular file", outcome.reason or "")
+        self.assertFalse(self.source.is_symlink(), "a symlink must not enter the library")
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.retained_path_for(self.source).exists())
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(os.path.lexists(self.output), "the refused symlink is removed")
+        self.assertEqual(target.read_bytes(), b"TARGET", "the link's target is untouched")
+
+    def test_a_symlink_planted_after_the_rename_is_refused_and_removed(self) -> None:
+        """Issue #915: the rename moves the directory entry itself, so the
+        staging name is checked again after the rename; a symlink that lands
+        there is discarded instead of entering the library."""
+        target = self.root / "target.txt"
+        target.write_bytes(b"TARGET")
+        real_replace = os.replace
+        staged = replace.staging_path_for(self.source)
+
+        def rename_then_plant_symlink(src: object, dst: object) -> None:
+            real_replace(src, dst)
+            if str(dst).endswith(replace.STAGING_SUFFIX):
+                Path(dst).unlink()
+                try:
+                    Path(dst).symlink_to(target)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlinks are not available here")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=rename_then_plant_symlink),
+            self.assertRaises(replace.SwapError) as ctx,
+        ):
+            replace.stage(self.output, self.source)
+        self.assertIn("not a regular file", str(ctx.exception))
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(os.path.lexists(staged), "the planted symlink is removed")
+        self.assertFalse(replace.staging_path_for(self.source).is_symlink())
+        self.assertEqual(target.read_bytes(), b"TARGET", "the link's target is untouched")
+
+    def test_a_copy_across_filesystems_that_runs_out_of_space_leaves_nothing(self) -> None:
+        """The issue's reproduction across filesystems: the swap needs a copy
+        and the disk refuses it. The film is untouched, no partial staging file
+        stays, and the refused output is removed at once."""
+        from shrinkray import service
+
+        def cross_device(src: object, dst: object) -> None:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        with (
+            mock.patch("shrinkray.replace.os.replace", side_effect=cross_device),
+            mock.patch(
+                "shrinkray.replace.shutil.copyfileobj",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+        ):
+            outcome = service.swap_encode_into_place(None, self.source, self.output, in_place=True)
+        self.assertFalse(outcome.replaced)
+        self.assertIn("No space left on device", outcome.reason or "")
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.staging_path_for(self.source).exists())
+        self.assertFalse(self.output.exists(), "the refused output must not stay on disk")
 
 
 class TestTheSwapRecordsTheNewFile(unittest.TestCase):
@@ -848,6 +1098,480 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(top.read_bytes(), b"ORIGINAL")
         self.assertFalse(below.exists())
         self.assertEqual(report.resolved, {str(top): "restored the original"})
+
+    def test_recover_directory_follows_a_file_link_to_its_target(self) -> None:
+        """Issue #896: a library holds a movie as a symbolic link; the swap's
+        siblings sit beside the file the link leads to, in that folder, and
+        that folder's encode slot is the one taken."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertEqual(claimed, [target.parent])
+
+    def test_recover_directory_recovers_only_the_linked_source_outside_the_walk(self) -> None:
+        """Issue #896: a link outside the walked folder recovers the source it
+        points at, not another interrupted swap beside the target."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertTrue(replace.swap_interrupted(other))
+
+    def test_recover_directory_recovers_a_linked_target_in_a_walked_folder_once(self) -> None:
+        """Issue #896: when the walk already covers the target folder, the link
+        does not add a second recovery of it."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        target = _interrupt(library / "store")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.resolved, {str(target): "restored the original"})
+        self.assertEqual(claimed, [target.parent])
+
+    def test_preview_recovery_names_a_linked_files_swap_without_touching_it(self) -> None:
+        """Issue #896: the dry-run twin lists the target's swap and changes
+        nothing."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.preview_recovery(library)
+        self.assertEqual(report.resolved, {str(target): "would restore the original"})
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(list(root.rglob(".shrinkray_encode.lock")), [])
+
+    def test_recover_directory_never_discards_a_linked_staging_only_target(self) -> None:
+        """Issue #896: a link to a target whose retained original is gone
+        reports the staging-only state and leaves the only bytes alone."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {})
+        self.assertIn("only a staging copy remains", report.failed[str(target)])
+
+    def test_restore_interrupted_source_follows_a_file_link(self) -> None:
+        """Issue #896: the named-file recovery of `encode <link>` and an
+        encode job resolves the link and restores the target under its slot."""
+        root = Path(self.tmp.name).resolve()
+        link = root / "library" / "shown.mkv"
+        link.parent.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, link, target)
+        reason = lock_mod.restore_interrupted_source(link, "encode-job")
+        self.assertIsNone(reason)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+
+    def test_restore_interrupted_source_claims_the_linked_files_target_folder(self) -> None:
+        """Issue #896: the encode slot taken for a named link is the target
+        folder's, not the link folder's."""
+        root = Path(self.tmp.name).resolve()
+        link = root / "library" / "shown.mkv"
+        link.parent.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        replace.retained_path_for(target).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, link, target)
+        held = lock_mod.acquire_encode_slot(target.parent, holder="rival-encode")
+        self.addCleanup(lock_mod.release_encode_slot, held)
+        reason = lock_mod.restore_interrupted_source(link, "encode-job")
+        self.assertIn("rival-encode", reason or "")
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertFalse((link.parent / ".shrinkray_encode.lock").exists())
+
+    def test_recover_directory_keeps_a_linked_target_inside_allowed_roots_only(self) -> None:
+        """Issue #896: the boot walk's containment boundary - a link whose
+        target folder is outside the allowed roots is named, not written to;
+        a target in another allowed root is recovered."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        claimed: list[Path] = []
+
+        def claim(folder: Path):
+            claimed.append(folder)
+            return _claim(folder)
+
+        report = replace.recover_directory(library, claim_folder=claim, allowed_roots=[library])
+        self.assertEqual(claimed, [])
+        self.assertFalse(target.exists())
+        self.assertTrue(replace.staging_path_for(target).exists())
+        self.assertEqual(report.outside, {str(target): "outside the allowed roots"})
+
+        report = replace.recover_directory(
+            library, claim_folder=claim, allowed_roots=[library, store]
+        )
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertEqual(report.outside, {})
+        self.assertEqual(claimed, [store])
+
+    def test_recover_directory_reports_a_link_it_cannot_inspect(self) -> None:
+        """Issue #896: a link whose target cannot be inspected is recorded,
+        so `retained recover --dir` fails instead of reporting a clean tree."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        loop = library / "loop.mkv"
+        _symlink_or_skip(self, loop, loop)
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertIn(str(loop), report.unchecked)
+        reason = report.unchecked[str(loop)]
+        self.assertIn("was not checked for an interrupted swap", reason)
+        self.assertNotIn(str(loop), reason)
+        self.assertIn("remove the link", reason)
+        self.assertIn("target folder's permissions", reason)
+        preview = replace.preview_recovery(library)
+        self.assertIn(str(loop), preview.unchecked)
+
+    def test_recover_directory_discards_an_orphaned_staging_copy_behind_a_link(self) -> None:
+        """Issue #896: a linked target left present with its staging copy
+        beside it (a recovery killed between its rename and unlink, or a
+        crash during staging) is cleaned through the live link."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        target = root / "store" / "film.mkv"
+        target.parent.mkdir()
+        target.write_bytes(b"ORIGINAL")
+        replace.staging_path_for(target).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        preview = replace.preview_recovery(library)
+        self.assertEqual(preview.resolved, {str(target): "would discard an orphaned staging copy"})
+        self.assertTrue(replace.staging_path_for(target).exists())
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(target).exists())
+        self.assertEqual(report.resolved, {str(target): "discarded an orphaned staging copy"})
+
+    def test_a_held_linked_target_retries_only_the_linked_source(self) -> None:
+        """Issue #896: a target outside the walk listed for one link keeps
+        that restriction when its folder is held and retried after release."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        target = _interrupt(store)
+        other = store / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        held = lock_mod.acquire_encode_slot(store, holder="rival-encode")
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertIn("rival-encode", report.held[str(store)])
+        self.assertEqual(report.held_staged[str(store)], [replace.staging_path_for(target).name])
+        lock_mod.release_encode_slot(held)
+        retried = replace.recover_claimed_folder(
+            store,
+            claim_folder=_claim,
+            staged_names=report.held_staged[str(store)],
+        )
+        self.assertEqual(retried.resolved, {str(target): "restored the original"})
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertTrue(replace.swap_interrupted(other))
+
+    def test_swap_source_for_rejects_a_loop(self) -> None:
+        """Issue #896: a link that leads to itself is unresolvable on every
+        Python version, never returned as its own target."""
+        root = Path(self.tmp.name).resolve()
+        loop = root / "loop.mkv"
+        _symlink_or_skip(self, loop, loop)
+        with self.assertRaises((OSError, RuntimeError)):
+            replace.swap_source_for(loop)
+
+    def test_a_link_to_a_long_named_source_does_not_fail_the_walk(self) -> None:
+        """Issue #896: a healthy live link whose target name leaves no room
+        for the staging suffix (`NAME_MAX`) is not an uninspectable link - the
+        staging copy is simply absent (Python before 3.14 raised ENAMETOOLONG
+        from Path.exists)."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        store.mkdir()
+        try:
+            name_max = os.pathconf(store, "PC_NAME_MAX")
+        except (AttributeError, OSError, ValueError):
+            name_max = 255
+        if name_max <= len(".mkv") + len(replace.STAGING_SUFFIX) + 10:
+            self.skipTest("file names on this filesystem are too short to test NAME_MAX")
+        length = name_max - len(replace.STAGING_SUFFIX) + 1
+        target = store / ("a" * (length - len(".mkv")) + ".mkv")
+        try:
+            target.write_bytes(b"FILM")
+        except OSError as error:
+            self.skipTest(f"cannot create a long file name here: {error}")
+        _symlink_or_skip(self, library / "shown.mkv", target)
+        self.assertGreater(len(replace.staging_path_for(target).name), name_max)
+        self.assertIsNone(replace.swap_behind_link(library / "shown.mkv"))
+        report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.unchecked, {})
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.failed, {})
+
+    def test_recover_directory_matches_a_linked_target_spelled_in_a_different_case(self) -> None:
+        """Issue #896: on a case-insensitive filesystem a link's stored target
+        spelling can differ in case from the swap siblings' names; the walk
+        matches the present staging file under the folder's name folding."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        store.mkdir()
+        actual = store / "film.mkv"
+        replace.retained_path_for(actual).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(actual).write_bytes(b"NEW")
+        _symlink_or_skip(self, library / "shown.mkv", actual)
+        spelled = store / "Film.mkv"
+        real_lstat = os.lstat
+
+        def lstat(path: object) -> os.stat_result:
+            # what a case-insensitive filesystem does for the link's stored
+            # target spelling: the wanted staging name resolves to the present
+            # staging file
+            proposed = Path(str(path))
+            if proposed.parent == store and proposed.name == "Film.mkv.shrinkray-staging":
+                return real_lstat(store / "film.mkv.shrinkray-staging")
+            return real_lstat(path)
+
+        with (
+            mock.patch.object(replace, "swap_behind_link", return_value=spelled),
+            mock.patch.object(replace.os, "lstat", side_effect=lstat),
+        ):
+            report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.resolved, {str(actual): "restored the original"})
+        self.assertEqual(actual.read_bytes(), b"ORIGINAL")
+
+    def test_degenerate_inode_numbers_do_not_match_unrelated_staging_names(self) -> None:
+        """Issue #896: a mount that reports `st_ino == 0` for every entry
+        (some FAT/exFAT, SMB and FUSE mounts) has no identity to compare; a
+        wanted staging name must not match an unrelated present one."""
+        root = Path(self.tmp.name).resolve()
+        folder = root / "store"
+        folder.mkdir()
+        (folder / "aaa.mkv.shrinkray-staging").write_bytes(b"OTHER")
+        (folder / "film.mkv.shrinkray-staging").write_bytes(b"NEW")
+        real_lstat = os.lstat
+
+        def lstat(path: object) -> os.stat_result:
+            proposed = Path(str(path))
+            if proposed.parent == folder and proposed.name == "Film.mkv.shrinkray-staging":
+                result = real_lstat(folder / "film.mkv.shrinkray-staging")
+            else:
+                result = real_lstat(path)
+            fields = list(result)
+            fields[1] = 0
+            return os.stat_result(fields)
+
+        with mock.patch.object(replace.os, "lstat", side_effect=lstat):
+            matched = replace._match_staged_names(
+                {"Film.mkv.shrinkray-staging"},
+                ["aaa.mkv.shrinkray-staging", "film.mkv.shrinkray-staging"],
+                folder,
+            )
+            exact = replace._match_staged_names(
+                {"film.mkv.shrinkray-staging"},
+                ["aaa.mkv.shrinkray-staging", "film.mkv.shrinkray-staging"],
+                folder,
+            )
+        self.assertEqual(matched, set())
+        self.assertEqual(exact, {"film.mkv.shrinkray-staging"})
+
+    def test_a_degenerate_inode_number_does_not_let_a_linked_target_inside_an_allowed_root(
+        self,
+    ) -> None:
+        """Issue #896: a mount that reports `st_ino == 0` for every entry
+        cannot prove two folders are the same; the containment check must fall
+        back to the real-path comparison and keep the target outside."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        library.mkdir()
+        store = root / "store"
+        source = _interrupt(store)
+        _symlink_or_skip(self, library / "shown.mkv", source)
+        real_stat = os.stat
+
+        def stat_without_inode(path: object, *, follow_symlinks: bool = True) -> os.stat_result:
+            result = real_stat(path, follow_symlinks=follow_symlinks)
+            fields = list(result)
+            fields[1] = 0
+            return os.stat_result(fields)
+
+        with mock.patch.object(replace.os, "stat", side_effect=stat_without_inode):
+            self.assertFalse(replace._same_folder(store, library))
+            self.assertFalse(replace._under_any_root(store, [library]))
+            report = replace.recover_directory(
+                library, claim_folder=_claim, allowed_roots=[library]
+            )
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.outside, {str(source): "outside the allowed roots"})
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        self.assertEqual(list(store.glob(".shrinkray_encode.lock")), [])
+
+    def test_a_folder_whose_entries_cannot_be_statted_still_reports_its_swap(self) -> None:
+        """Issue #896: on a filesystem that does not report the entry kind,
+        `DirEntry.is_dir`/`is_symlink` stat; in a folder that can be listed
+        but not searched the walk still finds the staging file by name and
+        records the entry it could not inspect, never a clean tree."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "library"
+        source = _interrupt(library)
+        names = [path.name for path in sorted(library.iterdir())]
+        real_scandir = os.scandir
+
+        class UnreadableEntry:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def is_dir(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+            def is_symlink(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+        class FakeScandir:
+            def __init__(self) -> None:
+                self._entries = [UnreadableEntry(name) for name in names]
+
+            def __enter__(self) -> list[UnreadableEntry]:
+                return self._entries
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        def scandir(folder: object) -> object:
+            if Path(str(folder)) == library:
+                return FakeScandir()
+            return real_scandir(folder)
+
+        with mock.patch("shrinkray.replace.os.scandir", side_effect=scandir):
+            report = replace.recover_directory(library, claim_folder=_claim)
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        retained = str(library / (source.name + replace.RETAINED_SUFFIX))
+        self.assertIn(retained, report.unchecked)
+        reason = report.unchecked[retained]
+        self.assertIn("was not checked for an interrupted swap", reason)
+        self.assertIn("Permission denied", reason)
+        self.assertNotIn("link", reason)
+        self.assertIn("folder's permissions", reason)
+
+    def test_allowed_roots_compare_by_filesystem_identity(self) -> None:
+        """Issue #896: a linked target whose stored spelling differs only in
+        what the filesystem folds is inside an allowed root on that platform,
+        and a spelling the filesystem keeps apart is outside."""
+        root = Path(self.tmp.name).resolve()
+        library = root / "Library"
+        store = library / "Store"
+        store.mkdir(parents=True)
+        spelled = root / "library" / "store"
+        self.assertTrue(replace._under_any_root(store, [library]))
+        # on a case-sensitive filesystem `spelled` is a different folder; on a
+        # case-insensitive one it resolves to the same Store
+        self.assertEqual(
+            replace._under_any_root(spelled, [library]),
+            spelled.exists() and os.path.samefile(store, spelled),
+        )
+        outside = root / "Elsewhere" / "Store"
+        outside.mkdir(parents=True)
+        self.assertFalse(replace._under_any_root(outside, [library]))
+
+    def test_linked_target_in_a_distinct_unicode_sibling_folder_stays_outside(self) -> None:
+        """Issue #896: NTFS keeps Straße and Strasse apart; the containment
+        check asks the filesystem instead of folding Unicode case."""
+        root = Path(self.tmp.name).resolve()
+        media = root / "Media"
+        allowed = media / "Straße"
+        allowed.mkdir(parents=True)
+        if (media / "Strasse").exists():
+            self.skipTest("this filesystem folds Straße and Strasse")
+        store = media / "Strasse" / "store"
+        source = _interrupt(store)
+        _symlink_or_skip(self, allowed / "shown.mkv", source)
+        with mock.patch.object(
+            replace.os.path, "normcase", side_effect=lambda path: os.fspath(path).lower()
+        ):
+            self.assertFalse(replace._under_any_root(store, [allowed]))
+            report = replace.recover_directory(
+                allowed, claim_folder=_claim, allowed_roots=[allowed]
+            )
+        self.assertEqual(report.resolved, {})
+        self.assertEqual(report.outside, {str(source): "outside the allowed roots"})
+        self.assertFalse(source.exists())
+        self.assertTrue(replace.staging_path_for(source).exists())
+        self.assertEqual(list(store.glob(".shrinkray_encode.lock")), [])
+
+    def test_allowed_roots_match_inside_a_root_though_a_case_alias_sits_below_it(self) -> None:
+        """Issue #896: a case-variant symlink below an allowed root must not
+        make the root and its target use different folding; the walk recovers
+        the linked target as inside the allowed root."""
+        root = Path(self.tmp.name).resolve()
+        media = root / "Media"
+        hidden = media / ".hidden"
+        store = hidden / "Store"
+        source = _interrupt(store)
+        alias = hidden / "sTORE"
+        try:
+            alias.symlink_to(store, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"no symlinks here: {error}")
+        library = root / "library"
+        library.mkdir()
+        _symlink_or_skip(self, library / "shown.mkv", source)
+        report = replace.recover_directory(library, claim_folder=_claim, allowed_roots=[media])
+        self.assertEqual(report.outside, {})
+        self.assertEqual(report.resolved, {str(source): "restored the original"})
+        self.assertEqual(source.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(source).exists())
 
 
 class TestLedger(unittest.TestCase):

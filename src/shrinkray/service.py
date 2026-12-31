@@ -32,9 +32,23 @@ from shrinkray.engine.identity import (
     PROBE_VERIFY_MARKER as _PROBE_VERIFY_MARKER,
 )
 from shrinkray.engine.lock import EncodeBusyError, guard_encodes
+from shrinkray.engine.pipeline import flags_temp_path
 from shrinkray.engine.scan import human_size, movie_record_from_data, process_movie
 from shrinkray.logger import log, log_error
-from shrinkray.replace import SwapError, retained_path_for, staging_only_reason, staging_path_for
+from shrinkray.replace import (
+    FolderClaim,
+    RestoreError,
+    SwapError,
+    check_restore,
+    discard_refused_output,
+    resolve_restore_paths,
+    restore_aside_path_for,
+    restore_interrupted,
+    retained_path_for,
+    staging_only_reason,
+    staging_path_for,
+)
+from shrinkray.replace import restore_original as restore_in_place
 from shrinkray.replace import stage as stage_for_swap
 from shrinkray.replace import swap as swap_into_library
 from shrinkray.tools.ffprobe import get_video_stream, run_ffprobe
@@ -58,8 +72,9 @@ class EncodeOutcome:
         error (str | None): The failure message for failed encodes.
         encode_id (int | None): The encode row's id (issue #232) - a swap
             that is declined must clear that row's output_file, because the
-            encode is discarded with its staging directory; a caller that
-            swaps in place reads it from here instead of re-deriving it.
+            encode is discarded (in place, removed from the working folder at
+            once while the source stands); a caller that swaps in place reads
+            it from here instead of re-deriving it.
     """
 
     movie: str
@@ -140,6 +155,7 @@ def swap_encode_into_place(
     input_size: int | None = None,
     input_mtime: float | None = None,
     on_placed: Callable[[], None] | None = None,
+    in_place: bool = False,
 ) -> SwapOutcome:
     """Swaps a verified encode into the source's path, retaining the original.
 
@@ -152,11 +168,18 @@ def swap_encode_into_place(
     A swap failure never loses the source: `replace.swap` renames the original
     back when the second rename fails, and recovery handles a crash. A DECLINED
     swap clears the encode row's output_file (issue #232): the encode is
-    discarded with its staging directory, so the row must not point at a path
-    that is about to vanish - that lie is what made `doctor` report every
-    in-place encode as vanished. A swap is also declined when the caller
-    reports a verification finding (the `error` argument): the artifact stays
-    whole and the source is never touched.
+    discarded, so the row must not point at a path that is about to vanish -
+    that lie is what made `doctor` report every in-place encode as vanished.
+    In place (`in_place=True`), while the source stands the refused encode is
+    also removed from the run's working folder at once and a staging file is
+    discarded (issue #915), so it does not hold space back from the films
+    after it; an encode whose source vanished is left alone, and a staging
+    file stays beside the source for `recover`, because it may be the last
+    copy. In the two-folder `--replace` form (`in_place=False`) a declined
+    swap keeps the output and any staging copy: the caller settles the output
+    per file, and a staging copy after a refused swap stays beside the source
+    for `recover`. A swap is also declined when the caller reports a
+    verification finding (the `error` argument): the source is never touched.
 
     Args:
         connection: The database connection, or None for a stateless run (the
@@ -166,8 +189,9 @@ def swap_encode_into_place(
         encode_id: The encode row the caller just wrote (None: stateless).
         error: A non-fatal verification finding from the encode (e.g. issue
             #240's 1:1 check, where the artifact itself is fine but tracks
-            were lost). A declined swap keeps the artifact, never touches
-            the source.
+            were lost). The swap is declined, the source is never touched,
+            and in place the refused artifact is discarded at once while the
+            source stands (issue #915).
         input_size: The source's size in the run identity (issue #436), when
             the caller carries one. A source whose size or mtime differs at
             swap time declines the swap (issue #585).
@@ -178,6 +202,13 @@ def swap_encode_into_place(
         on_placed: Called once the output stands in the source's path. What
             follows can still raise (the ledger write), which says nothing
             about the encode any more.
+        in_place: False by default, the safe mode: `stage` copies the output
+            and a declined swap keeps it (the two-folder `--replace` form
+            relies on its own per-file cleanup to settle the encode). True
+            when `output` lies in the in-place run's own working folder
+            inside the library: `stage` may rename it into place, and a
+            refused output is removed at once while the source stands (issue
+            #915).
 
     Returns:
         SwapOutcome: What happened (replaced / declined, and why).
@@ -185,9 +216,12 @@ def swap_encode_into_place(
     unfit = _why_unfit(source, error, input_size, input_mtime)
     if unfit is not None:
         # the encode row is corrected like any declined swap (issue #232): the
-        # artifact is discarded with its staging directory
+        # artifact is discarded (in place, removed at once while the source
+        # stands) and the row must stop pointing at the vanishing path
         log_error(f"Not replacing '{source.name}': {unfit}")
         _encode_discarded(connection, encode_id, unfit)
+        if in_place:
+            discard_refused_output(source, output)
         return SwapOutcome(replaced=False, reason=unfit)
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -195,13 +229,18 @@ def swap_encode_into_place(
         reason = f"the output is not smaller ({size_before} -> {size_after} bytes)"
         log_error(f"Not replacing '{source.name}': {reason}")
         _encode_discarded(connection, encode_id, reason)
+        if in_place:
+            discard_refused_output(source, output)
         return SwapOutcome(replaced=False, reason=reason)
+    staged: Path | None = None
     try:
-        staged = stage_for_swap(output, source)
+        staged = stage_for_swap(output, source, move=in_place)
         retained = swap_into_library(source, staged)
     except SwapError as error:
         log_error(f"Not replacing '{source.name}': {error}")
         _encode_discarded(connection, encode_id, str(error))
+        if in_place:
+            discard_refused_output(source, output, staged)
         return SwapOutcome(replaced=False, reason=str(error))
     if on_placed is not None:
         on_placed()
@@ -258,10 +297,12 @@ def _encode_discarded(
 ) -> None:
     """Records that a written encode's artifact was discarded (issue #232).
 
-    A declined swap leaves the encode in its staging directory, which the run
-    deletes on exit. The row written a moment earlier points at that staging
-    path; it must record the discard instead, or `doctor` reports a vanished
-    output for a swap that was REFUSED - the healthy case.
+    A declined swap discards the encode: in place, while the source stands,
+    it is removed from the run's working folder at once (issue #915), so the
+    row written a moment earlier must not point at that vanishing path. With
+    the source gone, a staged copy stays beside it for recovery, while the
+    row still records the discard. Either way, without the correction `doctor`
+    reports a vanished output for a swap that was REFUSED - the healthy case.
 
     The decline's reason rides the row's outcome (issue #625): a discarded
     encode is a measured attempt whose result was thrown away, and the operator
@@ -306,7 +347,13 @@ def ensure_file_row(connection: sqlite3.Connection, movie: Path) -> int:
 
     Returns:
         int: The file id.
+
+    Raises:
+        RuntimeError: The file's path is not valid UTF-8, so the database
+            cannot hold its row.
     """
+    if not db.is_storable_path(movie):
+        raise RuntimeError(db.unstorable_message(movie))
     movie = movie.resolve()
     file_row = db.get_file_by_path(connection, movie)
     if file_row is not None:
@@ -416,6 +463,15 @@ def record_plan(
         # a duck-typed result without the #436 field (the tests' SimpleNamespace
         # fakes): the commit-time stat is the only identity available
         run_mtime = stat.st_mtime
+    # the language filters the decision was made under (issue #778): the
+    # result carries them when the engine was given them; a duck-typed result
+    # or a gate skip falls back to the config in effect
+    audio_languages = getattr(result, "audio_languages", None)
+    if audio_languages is None:
+        audio_languages = getattr(config, "handbrake_audio_languages", [])
+    subtitle_languages = getattr(result, "subtitle_languages", None)
+    if subtitle_languages is None:
+        subtitle_languages = getattr(config, "handbrake_subtitle_languages", [])
     plan_id = db.save_plan(
         connection,
         row["id"],
@@ -425,7 +481,9 @@ def record_plan(
         result.probes,
         result.skipped_reason,
         # on a plan result, output_size IS the size estimate (a plan never
-        # writes a file); the estimate is the UI's prediction number
+        # writes a file); the estimate is the UI's prediction number. A skip
+        # has no conversion prediction (issue #946): its tested size lives in
+        # tested_size, never the source size it reports as output_size.
         result.output_size if result.success else None,
         # the fingerprint's identity is the RUN-START capture (issue #436):
         # the commit-time stat is only the change-gate comparison above, never
@@ -443,6 +501,9 @@ def record_plan(
         result.vmaf_statistic,
         result.vmaf_recipe or "",
         result.min_saving_percent,
+        tested_size=None if result.success else getattr(result, "tested_size", None),
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
     # the record first: a kill in between leaves the failure listed
     db.clear_failure(connection, movie, planned=True)
@@ -479,6 +540,9 @@ def save_encode(
     plan_created_at: str | None = None,
     outcome: str = "applied",
     outcome_reason: str | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    probes: list | None = None,
+    target_vmaf: float | None = None,
 ) -> int:
     """Stores an encode record for the given movie in the database.
 
@@ -516,6 +580,9 @@ def save_encode(
             ('plan' provenance only).
         outcome (str): What the artifact became (see db.add_encode).
         outcome_reason (str | None): Why, unless it was applied.
+        crop (tuple | None): The black bars removed (see db.add_encode).
+        probes (list | None): The search's sample probes.
+        target_vmaf (float | None): The quality target of the search.
     """
     file_id = ensure_file_row(connection, movie)
     saved_percent = round((1 - output_size / input_size) * 100, 2) if input_size else 0.0
@@ -557,6 +624,9 @@ def save_encode(
         plan_created_at=plan_created_at,
         outcome=outcome,
         outcome_reason=outcome_reason,
+        crop=crop,
+        probes=probes,
+        target_vmaf=target_vmaf,
     )
 
 
@@ -1214,7 +1284,10 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
     """Removes the partial an interrupted run left for `target`, under the slot.
 
     The source can have gone since the run listed its files. Then the partial
-    can be a whole encode, and the last copy: it stays.
+    can be a whole encode, and the last copy: it stays. The deterministic
+    subtitle-flags temporary file beside it is only a remux copy of that
+    encode, never the last copy, so it is removed even when the source is gone
+    (and a flags-temp-only leftover never blocks the target).
 
     Args:
         movie (Path): The source file.
@@ -1225,19 +1298,31 @@ def clear_stale_partial(movie: Path, target: Path) -> None:
         PartialStuck: The stale partial cannot be removed.
     """
     partial = partial_output_path(target)
-    if os.path.lexists(partial):
-        if not os.path.exists(movie):
-            raise TargetOccupied(
-                f"the source is gone or cannot be read any more, so '{partial}', which an "
-                "interrupted run left, can be its last copy"
-            )
+    flags_temp = flags_temp_path(partial)
+    leftovers = (
+        (partial, "partial output"),
+        (flags_temp, "subtitle-flags temporary file"),
+    )
+    existing = [(path, label) for path, label in leftovers if os.path.lexists(path)]
+    if not existing:
+        return
+    if os.path.lexists(partial) and not os.path.exists(movie):
+        if os.path.lexists(flags_temp):
+            try:
+                flags_temp.unlink()
+                log(f"Removed the interrupted subtitle-flags temporary file '{flags_temp}'")
+            except OSError as e:
+                log(f"Could not remove the subtitle-flags temporary file '{flags_temp}': {e}")
+        raise TargetOccupied(
+            f"the source is gone or cannot be read any more, so '{partial}', which an "
+            "interrupted run left, can be its last copy"
+        )
+    for path, label in existing:
         try:
-            partial.unlink()
+            path.unlink()
         except OSError as e:
-            raise PartialStuck(
-                f"the interrupted partial output '{partial}' cannot be removed: {e}"
-            ) from e
-        log(f"Removed the interrupted partial output '{partial}'")
+            raise PartialStuck(f"the interrupted {label} '{path}' cannot be removed: {e}") from e
+        log(f"Removed the interrupted {label} '{path}'")
 
 
 def clear_interrupted(
@@ -1245,12 +1330,12 @@ def clear_interrupted(
 ) -> None:
     """Clears up after a run that was killed at the output of `movie`.
 
-    A kill can leave a whole encode under the partial name, or under the
-    staging name of `_replace_output`, or an output without its record
-    (_complete_killed_run). A file that is skipped before its encode never
-    reaches `claim_target`, so every run asks here first, for each file. Taking
-    the folder's slot resolves the staging name (`replace.recover`). An encode
-    that another run may be writing stays.
+    A kill can leave a whole encode under the partial name, its subtitle-flags
+    temporary file beside it, or the staging name of `_replace_output`, or an
+    output without its record (_complete_killed_run). A file that is skipped
+    before its encode never reaches `claim_target`, so every run asks here
+    first, for each file. Taking the folder's slot resolves the staging name
+    (`replace.recover`). An encode that another run may be writing stays.
 
     Args:
         connection (sqlite3.Connection | None): The database connection, or
@@ -1265,7 +1350,8 @@ def clear_interrupted(
         target = layout.target(movie)
     except ValueError:
         return  # no run writes there; the caller names the reason
-    if not any(map(os.path.lexists, (partial_output_path(target), staging_path_for(target)))):
+    partial = partial_output_path(target)
+    if not any(map(os.path.lexists, (partial, flags_temp_path(partial), staging_path_for(target)))):
         return
     try:
         with contextlib.ExitStack() as slots:
@@ -1489,6 +1575,12 @@ def settle_partial(movie: Path, partial: Path, target: Path, input_seconds: floa
         # reported, not raised: the next encode of the file clears the name
         # again (claim_target)
         log_error(f"Could not remove the partial output '{partial}': {e}")
+    flags_temp = flags_temp_path(partial)
+    if os.path.lexists(flags_temp):
+        try:
+            flags_temp.unlink()
+        except OSError as e:
+            log_error(f"Could not remove the subtitle-flags temporary file '{flags_temp}': {e}")
 
 
 def finished_movies(
@@ -1663,6 +1755,10 @@ def record_quality_results(
             plan_created_at=result.plan_created_at,
             outcome="discarded" if unmoved else "applied",
             outcome_reason=ENDED_BEFORE_OUTPUT if unmoved else None,
+            # a success carries the bars it cut: None is "none removed"
+            crop=result.crop or (0, 0, 0, 0),
+            probes=result.probes,
+            target_vmaf=result.target_vmaf,
         )
         return EncodeOutcome(movie=str(movie), encoded=True, encode_id=encode_id)
     if result.skipped_reason is not None:
@@ -1685,6 +1781,28 @@ def record_quality_results(
                 "changed while the run was deciding it - the verdict is about "
                 "bytes that no longer exist; the file is re-decided on the next run"
             )
+        # issue #820: record the plan of a fresh target-unreachable skip from
+        # the encode path (`encode_with_quality` marks its fresh probe skip
+        # `crf_source == "probe"`), so the stored probes reach `/api/movie`
+        # (the dashboard's best-probe facts) and a later run reuses the
+        # verdict. Recorded before the skip row: a crash or database error
+        # between the two writes leaves the plan facts visible and never a
+        # skip row without its plan. A result from a reused plan already has
+        # its plan row (`crf_source == "plan"`), and a search prediction from
+        # the resident encode job was recorded by the job before this call -
+        # recording either here would rewrite the row with the encode
+        # result's defaults.
+        if (
+            result.skipped_reason == "target unreachable"
+            and result.probes
+            and result.crf_source == "probe"
+        ):
+            # record_plan writes only for a movie with a file row; the skip's
+            # ensure_file_row creates the minimal row for an uncatalogued movie
+            # (the watcher's failed scan-row fallback) a moment later, so
+            # create it first or the plan would be silently dropped
+            ensure_file_row(connection, movie)
+            record_plan(connection, movie, result, config)
         save_skip(
             connection,
             movie,
@@ -1807,18 +1925,37 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
             recover_command = retained_recover_command(path.parent)
             retained = retained_path_for(path)
             if retained.exists():
-                restorable = staging_path_for(path).exists()
+                mid_restore = restore_interrupted(path)
+                restorable = staging_path_for(path).exists() or mid_restore
+                if mid_restore:
+                    aside = restore_aside_path_for(path)
+                    restore_command = retained_restore_command(path)
+                    record_note = (
+                        " - the kept-original record stands"
+                        if db.kept_original_for(connection, path) is not None
+                        else ""
+                    )
+                    detail = (
+                        f"a restore stopped between its two renames: the original is retained "
+                        f"at '{retained}' and the smaller version at '{aside}'; finish it with: "
+                        f"{recover_command} (or {restore_command}){record_note}"
+                    )
+                elif restorable:
+                    detail = (
+                        f"the original is retained at '{retained}' (if the command "
+                        f"fails, rename it back to '{path}' by hand); restore it "
+                        f"with: {recover_command}"
+                    )
+                else:
+                    detail = (
+                        f"the original is retained at '{retained}'; the source path is empty "
+                        "- restore it by hand if wanted"
+                    )
                 findings.append(
                     DoctorFinding(
                         movie=row["path"],
                         issue="source missing, original retained",
-                        detail=(
-                            f"the original is retained at '{retained}' (if the command "
-                            f"fails, rename it back to '{path}' by hand); restore it "
-                            f"with: {recover_command}"
-                            if restorable
-                            else f"the original is retained at '{retained}'; the source path is empty - restore it by hand if wanted"
-                        ),
+                        detail=detail,
                         command=recover_command if restorable else None,
                     )
                 )
@@ -1920,6 +2057,25 @@ def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -
     return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
 
 
+def retained_restore_command(path: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained restore` command for one film, ready to paste.
+
+    Like `retained_recover_command`, the path is quoted for the host's shell:
+    a film name can carry quotes, spaces, `;`, `#` or a dollar sign, and an
+    unquoted suggestion would break or run something else when pasted (issue
+    #776 review).
+
+    Args:
+        path (Path): The film's path.
+        windows (bool): Quote for PowerShell instead of a POSIX shell; the
+            host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained restore {_shell_quoted(path, windows=windows)}"
+
+
 _POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 
@@ -1957,7 +2113,10 @@ def _stale_catalog_findings(
     is reported while the row still holds the swap's encode. Once a scan has
     recorded another version, further changes to it are ordinary ones. Before
     the first scan after the swap nothing is reported: the row still holds the
-    original, which is what a restore puts back.
+    original, which is what a restore puts back. A restored original the
+    operator kept (`kept_originals`, issue #776) is left out: ShrinkRay leaves
+    it alone until its bytes change, so the catalog catching up is no failing
+    finding.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -1973,6 +2132,8 @@ def _stale_catalog_findings(
     for source, swap in newest.items():
         if source not in files:
             continue
+        if db.kept_original_active(connection, Path(source)) is not None:
+            continue  # operator kept original: the next scan corrects the catalog
         cataloged = int(files[source]["size"])
         try:
             size = os.stat(source).st_size
@@ -1998,7 +2159,7 @@ def _stale_catalog_findings(
                     f"catalog: {recorded}, on disk: {found}; "
                     "the next scan that can read this file corrects the catalog: a plan run on it with "
                     "--db, or the resident app on one of its next passes (at its next start "
-                    "at the latest), which encodes the file again if it is still eligible"
+                    "at the latest), which decides the file again if it is still eligible"
                 ),
             )
         )
@@ -2012,38 +2173,108 @@ class RetainedState:
     Attributes:
         row (sqlite3.Row): The ledger row.
         status (str): "held" (the original this row describes is on disk),
-            "gone" (nothing is at its path), "superseded" (the original there
-            belongs to a newer swap of the same file) or "unchecked" (the path
-            cannot be read).
-        size (int): The bytes the row's original holds on disk; 0 unless held.
+            "gone" (nothing is at its path), "restored" (the original is back
+            at the source path and the smaller version is kept aside as
+            `<name>.shrinkray-previous`, issue #776), "superseded" (the
+            original there belongs to a newer swap of the same file) or
+            "unchecked" (the path cannot be read).
+        size (int): The bytes the row's original holds on disk; for "restored"
+            the bytes of the smaller version kept aside, or 0 when none is
+            kept; 0 otherwise.
         error (str | None): Why the path could not be read, or None.
+        kept (bool): For a "restored" row, True when the database holds an
+            active kept-original record matching the restored file's bytes
+            (issue #776 review); False when no record exists or the record
+            no longer matches the restored bytes (an inactive record).
     """
 
     row: sqlite3.Row
-    status: Literal["held", "gone", "superseded", "unchecked"]
+    status: Literal["held", "gone", "restored", "superseded", "unchecked"]
     size: int = 0
     error: str | None = None
+    kept: bool = False
 
 
-def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
+def _restored_state(
+    row: sqlite3.Row, kept: dict[str, tuple[float, int]] | None = None
+) -> RetainedState | None:
+    """Recognises a retained original that is back at its source path.
+
+    `shrinkray retained restore` puts the original back at the source path and
+    keeps the displaced smaller version as `<name>.shrinkray-previous` (issue
+    #776); a restore that found the source's place empty keeps no aside, and
+    a hand restore (`mv`) leaves the same disk pattern with no kept record; a
+    kept record whose stat no longer matches the source is just as inactive.
+    The retained path is then empty while the source has the original's size;
+    the row is reported as "restored" with the aside's size (0 when no aside
+    is kept) rather than as already removed. `kept` says whether an active
+    kept-original record matches the source's current bytes, so only that case
+    may promise ShrinkRay leaves the film alone (issue #776 review).
+
+    Args:
+        row (sqlite3.Row): The ledger row whose retained path is missing.
+        kept (dict[str, tuple[float, int]] | None): Resolved paths mapped to
+            the mtime and size of their recorded kept original.
+
+    Returns:
+        RetainedState | None: The restored state, or None when the disk does
+            not show this pattern (or cannot be read).
+    """
+    source = Path(row["source_path"])
+    try:
+        source_stat = os.stat(source)
+    except OSError:
+        return None
+    if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_size != int(row["size_before"]):
+        return None
+    record = kept.get(str(source.resolve())) if kept else None
+    is_kept = record is not None and record == (
+        source_stat.st_mtime,
+        source_stat.st_size,
+    )
+    aside = restore_aside_path_for(source)
+    try:
+        aside_stat = os.stat(aside)
+    except (FileNotFoundError, NotADirectoryError):
+        return RetainedState(row, "restored", size=0, kept=is_kept)
+    except OSError:
+        return None
+    if not stat.S_ISREG(aside_stat.st_mode):
+        return None
+    return RetainedState(row, "restored", size=aside_stat.st_size, kept=is_kept)
+
+
+def retained_states(
+    rows: Iterable[sqlite3.Row], *, kept_records: Iterable[sqlite3.Row] = ()
+) -> list[RetainedState]:
     """Checks retained-ledger rows against the disk (issue #790).
 
     The ledger only grows, so it says what was kept, not what is still held.
     The retained name derives from the source's name: a file that was encoded,
     restored and encoded again has several rows for one path, and the file
-    there belongs to the newest. An unmounted share reads like deleted files
-    (the path does not exist); only a path the system refuses to read is
-    "unchecked". One stat per path, which a slow share can hold up: a caller
-    that shares its database connection reads the rows first and calls this
-    after releasing it.
+    there belongs to the newest. A row whose retained file was restored with
+    `shrinkray retained restore` is "restored" and names the smaller version
+    kept aside; `kept` says whether an active kept-original record matches the
+    restored bytes. An unmounted share reads like deleted files (the path does
+    not exist); only a path the system refuses to read is "unchecked". One
+    stat per path, which a slow share can hold up: a caller that shares its
+    database connection reads the rows first and calls this after releasing
+    it.
 
     Args:
         rows (Iterable[sqlite3.Row]): The ledger rows, newest first
             (`db.list_retained`).
+        kept_records (Iterable[sqlite3.Row]): The kept-original rows
+            (`db.list_kept_originals`), to tell a recorded restore from a hand
+            restore whose row the dashboard must not promise to leave alone.
 
     Returns:
         list[RetainedState]: One entry per row, in the same order.
     """
+    kept: dict[str, tuple[float, int]] = {
+        str(Path(record["path"]).resolve()): (float(record["mtime"]), int(record["size"]))
+        for record in kept_records
+    }
     states: list[RetainedState] = []
     newest: dict[str, RetainedState] = {}
     for row in rows:
@@ -2052,13 +2283,13 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
         if current is not None:
             # only a file that is there can belong to the newer swap; with
             # nothing (or nothing readable) at the path, both rows lack it
-            status = "superseded" if current.status == "held" else current.status
+            status = "superseded" if current.status in ("held", "restored") else current.status
             states.append(RetainedState(row, status, error=current.error))
             continue
         try:
             size = os.stat(path).st_size
         except (FileNotFoundError, NotADirectoryError):
-            state = RetainedState(row, "gone")
+            state = _restored_state(row, kept) or RetainedState(row, "gone")
         except OSError as e:
             state = RetainedState(row, "unchecked", error=e.strerror or str(e))
         else:
@@ -2068,6 +2299,181 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
         newest[path] = state
         states.append(state)
     return states
+
+
+@dataclass(frozen=True)
+class RestoreOutcome:
+    """What `restore_retained` put back and what it kept aside.
+
+    Attributes:
+        source_path (Path): The library file that now holds the original.
+        smaller_path (Path | None): Where the displaced file was kept, or None
+            when the source path was already empty.
+    """
+
+    source_path: Path
+    smaller_path: Path | None
+
+
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    """Returns the path's lstat, or None when it cannot be read."""
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def _source_unchanged(before: os.stat_result | None, path: Path) -> bool:
+    """Whether `path` still holds the same file it held before a restore.
+
+    Used after a failed restore to tell a refusal or a rollback that put the
+    file that stood there back (nothing changed) from a half-restored state
+    (the source path is empty or holds the original).
+
+    Args:
+        before (os.stat_result | None): Its lstat before the rename, or None
+            when the place was empty.
+        path (Path): The source path.
+
+    Returns:
+        bool: True when the file state is the one before the restore.
+    """
+    now = _lstat_or_none(path)
+    if before is None or now is None:
+        return before is None and now is None
+    if before.st_ino != 0 and now.st_ino != 0:
+        return os.path.samestat(before, now)
+    return (before.st_size, before.st_mtime_ns, before.st_mode) == (
+        now.st_size,
+        now.st_mtime_ns,
+        now.st_mode,
+    )
+
+
+def _restore_kept_row(
+    connection: sqlite3.Connection, source: Path, previous: sqlite3.Row | None
+) -> None:
+    """Puts the kept-original row back as it was before a failed restore.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        source (Path): The source path the row belongs to.
+        previous (sqlite3.Row | None): The row that was there before, or None.
+    """
+    if previous is None:
+        db.drop_kept_original(connection, source)
+    else:
+        db.record_kept_original(
+            connection,
+            source,
+            float(previous["mtime"]),
+            int(previous["size"]),
+            created_at=str(previous["created_at"]),
+        )
+
+
+def restore_retained(
+    connection: sqlite3.Connection,
+    path: Path,
+    *,
+    claim_folder: FolderClaim,
+) -> RestoreOutcome:
+    """Restores a retained original and records that the operator kept it.
+
+    The original goes back to the film's path; a file that stood there (the
+    smaller version) is renamed aside under `RESTORE_ASIDE_SUFFIX`, never
+    deleted (invariant 1). A read-only check runs BEFORE the folder is claimed:
+    a missing or invalid retained original is refused without creating the
+    folder. Inside the encode slot the files are validated again and the kept
+    record is written before the renames (issue #776 review): a refused or
+    overlapping restore never writes or drops another call's record.
+    `restore_original` validates once more next to the renames, so a file that
+    appears at the aside name or replaces the retained original after the
+    record write is refused rather than overwritten (issue #776 review). If
+    the restore fails without changing the source path, the previous record is
+    restored (or the fresh one dropped); a half-restored state keeps the new
+    record so `recover` completes the restore as a kept original.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The film's path or its `.shrinkray-original` sibling.
+        claim_folder (FolderClaim): Holds the folder's encode slot
+            (`engine.lock.try_encode_slot`).
+
+    Returns:
+        RestoreOutcome: The restored path and the file kept aside, if any.
+
+    Raises:
+        RestoreError: The original is missing or not a regular file, the slot
+            is busy, a rename was refused, or the aside name is occupied.
+        ValueError: The path is not valid UTF-8 and cannot be recorded.
+        sqlite3.Error: The kept-original record could not be written.
+    """
+    source, _retained = resolve_restore_paths(path)
+    # refuse a missing or invalid original before claiming the folder: the
+    # claim creates missing parent folders, and a refused restore must not
+    # leave a directory behind (issue #776 review)
+    check_restore(source)
+    with claim_folder(source.parent) as refused:
+        if refused is not None:
+            raise RestoreError(f"cannot restore '{source}': {refused.reason}")
+        original = check_restore(source)
+        previous = db.kept_original_for(connection, source)
+        before = _lstat_or_none(source)
+        # record before the renames (invariant 4): a crash right after the
+        # original takes the path must still find it kept. A row whose stat
+        # does not match is inactive (not deleted) until a scan of the changed
+        # bytes clears it (`upsert_file`: only when the replaced catalog row
+        # described the kept bytes and the file on disk has changed).
+        db.record_kept_original(connection, source, original.st_mtime, original.st_size)
+        try:
+            smaller = restore_in_place(source)
+        except BaseException:
+            if _source_unchanged(before, source):
+                try:
+                    _restore_kept_row(connection, source, previous)
+                except (OSError, sqlite3.Error, ValueError) as e:
+                    log_error(
+                        "Restoring the kept-original record of "
+                        f"'{db.escaped_text(source.name)}' failed: {e}"
+                    )
+            raise
+    return RestoreOutcome(source_path=source, smaller_path=smaller)
+
+
+@dataclass(frozen=True)
+class KeptOriginal:
+    """One active `operator kept original` record (issue #776).
+
+    Attributes:
+        path (str): The library file, as stored.
+        size (int): The bytes of the kept version.
+    """
+
+    path: str
+    size: int
+
+
+def kept_originals(connection: sqlite3.Connection) -> list[KeptOriginal]:
+    """Lists kept originals whose file's stat still matches (issue #776).
+
+    The lookup is read-only: a record whose file changed or moved is inactive
+    and left out of the result (the next scan of the changed bytes clears the
+    row), and a missing or unreadable file is left out without deleting the
+    record either.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        list[KeptOriginal]: One entry per active record.
+    """
+    active: list[KeptOriginal] = []
+    for row in db.list_kept_originals(connection):
+        path = Path(row["path"])
+        if db.kept_original_active(connection, path) is not None:
+            active.append(KeptOriginal(path=row["path"], size=int(row["size"])))
+    return active
 
 
 FileState = Literal["there", "other", "gone"]
@@ -2099,10 +2505,14 @@ def file_state(path: str, size: int) -> FileState | None:
 def _stale_staging_finding(movie: str, path: Path) -> DoctorFinding | None:
     """Reports a dead staging copy beside a present source (issue #774).
 
-    A crash during `replace.stage` - the long copy of the verified output
-    next to the source - leaves a partial `<name>.shrinkray-staging` beside an
-    untouched source. A live copy writes continuously and the swap follows
-    it at once, so its mtime is a heartbeat: past the probe scratch's floor
+    A crash during `replace.stage` - which puts the verified output next to
+    the source, a rename on one filesystem and a copy across filesystems or
+    for the two-folder `--replace` form - or the two-folder `--replace`
+    form's swap refused after staging (issue #915) leave a
+    `<name>.shrinkray-staging` beside a present source: complete after a
+    rename, possibly partial while a copy stopped. A live copy writes
+    continuously and the swap follows it at once, so its mtime is a heartbeat:
+    past the probe scratch's floor
     (`SCRATCH_STALE_SECONDS`, one hour of silence) nobody is coming back, and
     younger it may be a running encode's, which must not exit doctor 1.
 

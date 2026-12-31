@@ -1,7 +1,10 @@
 {
   "status": {
+    "copying": [],
     "run": null,
     "first_scan_done": false,
+    "unreadable_folders": [],
+    "watcher_looked_at": null,
     "watcher": "stopped",
     "watcher_error": null,
     "worker": "stopped",

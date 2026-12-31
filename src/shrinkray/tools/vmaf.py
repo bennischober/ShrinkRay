@@ -16,8 +16,10 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from shrinkray.db import escaped_text
 from shrinkray.telemetry import save_failure
 from shrinkray.tools.ffprobe import FFPROBE_TIMEOUT
+from shrinkray.tools.handbrake import output_muxer
 from shrinkray.tools.process import Cancelled, _run, cpu_count
 
 FFMPEG_BINARY = "ffmpeg"
@@ -567,6 +569,159 @@ def measure_vmaf(
         return parse_vmaf_log(log_file.read_text(encoding="utf-8"))
     except (ValueError, json.JSONDecodeError) as e:
         raise RuntimeError(f"libvmaf log could not be parsed: {e}") from e
+
+
+def build_disposition_remux_command(
+    input_file: Path,
+    output_file: Path,
+    subtitle_dispositions: list[tuple[bool, bool]],
+    stream_titles: list[tuple[str, int, str]] | None = None,
+) -> list[str]:
+    """Builds the ffmpeg stream-copy command that rewrites subtitle dispositions.
+
+    HandBrake 1.11.2's muxer sets the forced disposition on every pass-through
+    subtitle it marks default and never propagates a source forced flag (issue
+    #889), and no HandBrake option separates the two. This command copies the
+    content streams (video, audio, subtitle, attachment), chapters and stream
+    metadata, sets the subtitle streams' default/forced disposition flags
+    (the list index is the subtitle stream's ordinal in the output file), and
+    for the MP4 muxer restores HandBrake's own output choices: the ``mp42``
+    major brand, ``strict=experimental`` (HandBrake 1.11.2 sets it in
+    libhb/muxavformat.c, and ffmpeg's mp4 muxer needs it for the TrueHD and
+    low-rate MP3 streams HandBrake can put in MP4-family outputs), and each
+    named audio/subtitle stream's ``title`` metadata from ``stream_titles``
+    (HandBrake writes track names there; ffmpeg's mp4 demuxer exposes them as
+    the ``name`` tag and its muxer writes ``title`` as the ``udta/name``
+    atom). The stream mapping names the content kinds instead of ``-map 0``
+    so a container's own chapter data track is not copied as a second,
+    mislabelled data stream beside the one ``-map_chapters 0`` writes. ``-f``
+    pins the muxer to HandBrake's container for the extension (ffmpeg's
+    suffix-derived muxer disagrees for .m4v, .3gp, .ts and .avi), and an MP4
+    output gets HandBrake's muxer flags (``--optimize`` is always passed) so
+    its ``colr`` atom and single chapter list survive. An MP4 remux also pins
+    ``-movie_timescale 1000``: without it ffmpeg's mov muxer uses the lcm of
+    the stream timebases as the movie timescale (180633600 for 1/16384 video
+    and 1/44100 audio), a long chapter's duration overflows the 32-bit
+    chapter sample and ffmpeg silently drops the chapter while exiting 0
+    (issue #889 review); 1000 (milliseconds) holds chapters up to ~24 days.
+    ``-progress pipe:1``
+    gives the copy loop a progress cadence so the stall watchdog protects it
+    even under ``-v error``; the muxer trailer (a faststart moov relocation
+    reads and rewrites the mdat) runs after the last progress line and is
+    silent, so a trailer that alone exceeds the stall window is reported as
+    stalled and leaves the output unchanged.
+
+    Args:
+        input_file (Path): The encoded file to rewrite.
+        output_file (Path): The file to write (must differ from input_file).
+        subtitle_dispositions (list[tuple[bool, bool]]): (default, forced)
+            for each subtitle stream, in stream order.
+        stream_titles (list[tuple[str, int, str]] | None): (kind, index,
+            title) for each named audio/subtitle stream (kind "audio" or
+            "subtitle"); written as title metadata for the MP4 muxer (other
+            muxers keep theirs).
+
+    Returns:
+        list[str]: The command as an argument list.
+    """
+    muxer = output_muxer(output_file)
+    command = [
+        FFMPEG_BINARY,
+        "-y",
+        "-v",
+        "error",
+        "-nostdin",
+        "-progress",
+        "pipe:1",
+        "-i",
+        str(input_file),
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-map",
+        "0:s?",
+        "-map",
+        "0:t?",
+        "-map_chapters",
+        "0",
+        "-map_metadata",
+        "0",
+        "-c",
+        "copy",
+    ]
+    for index, (default, forced) in enumerate(subtitle_dispositions):
+        flags: list[str] = []
+        if default:
+            flags.append("default")
+        if forced:
+            flags.append("forced")
+        command += [f"-disposition:s:{index}", "+".join(flags) if flags else "0"]
+    if muxer == "mp4":
+        command += [
+            "-movflags",
+            "+faststart+disable_chpl+write_colr",
+            "-brand",
+            "mp42",
+            "-strict",
+            "experimental",
+            "-movie_timescale",
+            "1000",
+        ]
+        # ffmpeg's stream specifiers use a letter (a/s/v/t), not the kind word
+        stream_codes = {"audio": "a", "subtitle": "s", "video": "v", "attachment": "t"}
+        for kind, index, title in stream_titles or ():
+            command += [f"-metadata:s:{stream_codes[kind]}:{index}", f"title={title}"]
+    command += ["-f", muxer, str(output_file)]
+    return command
+
+
+def remux_subtitle_dispositions(
+    input_file: Path,
+    output_file: Path,
+    subtitle_dispositions: list[tuple[bool, bool]],
+    cancel: threading.Event | None = None,
+    stream_titles: list[tuple[str, int, str]] | None = None,
+) -> None:
+    """Copies the content streams to a new file while setting subtitle dispositions.
+
+    The copy loop reports progress on stdout (``-progress pipe:1``) while
+    stderr stays at ``-v error``, so the stall watchdog stays enabled and a
+    hung copy is terminated and reported as a restore failure, not held
+    forever. The muxer trailer that runs after the last progress line is
+    silent (see build_disposition_remux_command): an MP4 faststart shift that
+    alone takes longer than the stall window is reported as stalled and
+    leaves the output file untouched.
+
+    Args:
+        input_file (Path): The encoded file to rewrite.
+        output_file (Path): The new file to write.
+        subtitle_dispositions (list[tuple[bool, bool]]): (default, forced)
+            for each subtitle stream, in stream order.
+        cancel (threading.Event | None): Cooperative cancellation.
+        stream_titles (list[tuple[str, int, str]] | None): (kind, index,
+            title) for each named audio/subtitle stream, see
+            build_disposition_remux_command.
+
+    Raises:
+        RuntimeError: If ffmpeg cannot spawn or fails or stalls.
+        Cancelled: When the cancel event fires.
+    """
+    command = build_disposition_remux_command(
+        input_file, output_file, subtitle_dispositions, stream_titles=stream_titles
+    )
+    try:
+        code, err = _run(command, cancel=cancel)
+    except OSError as e:
+        raise RuntimeError(f"cannot run '{command[0]}': {e}") from e
+    if code == -1:
+        raise Cancelled("cancelled while restoring subtitle flags")
+    if code == -2:
+        raise RuntimeError(f"ffmpeg stalled: {escaped_text(err)}")
+    if code != 0:
+        raise RuntimeError(f"ffmpeg failed: {escaped_text(err[-400:])}")
+    if not output_file.is_file() or output_file.stat().st_size == 0:
+        raise RuntimeError(f"ffmpeg wrote no file to '{escaped_text(str(output_file))}'")
 
 
 def _tool_versions(handbrake: str) -> str:

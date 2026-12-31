@@ -11,17 +11,22 @@
 # one boundary each:
 #
 #   bars-1080p.mkv    1080p h264, real pillarbox bars, smptehdbars at
-#                     1600x1080 -> the full happy path: gates pass, bars
-#                     detected, the encode lands 7.94% smaller (measured at
-#                     CRF 44, VMAF 97.4, ~2.3 MB source)
+#                     1600x1080, video only -> the full happy path: gates
+#                     pass, bars detected, the encode chooses a CRF (VMAF
+#                     97.4 at CRF 44, measured in #433) and crops; no audio
+#                     so the whole-file size gate judges the video's own
+#                     saving (issue #778)
 #   short.mkv         60 s 1080p h264 -> BELOW the 90 s duration floor:
 #                     plan must skip with the duration verdict
 #   small-720p.mkv    720p h264, long enough and big enough -> BELOW the
 #                     1080p class floor: plan must skip on resolution
 #   old-codec.mkv     mpeg2video 1080p -> OUTSIDE the codec whitelist:
 #                     plan must skip on codec
-#   tiny-size.mkv     1080p h264, 3 min of near-black -> a few MB, for
-#                     testing an explicit min_source_size_gb floor
+#   tiny-size.mkv     1080p h264, 2 min of near-black, video only -> a
+#                     few hundred KB, for testing an explicit
+#                     min_source_size_gb floor (video only, so the
+#                     corrected whole-file size gate counts its video's own
+#                     saving; issue #778)
 #
 # Usage:  tools/generate-test-media.sh [target-dir]
 #         (default: test_media/synthetic, created if missing)
@@ -49,26 +54,25 @@ gen() {
 }
 
 # 1. bars-1080p.mkv — the happy-path fixture: 1080p h264 with real 160 px
-#    pillarbox bars, 2 min, stereo AAC. The content is smptehdbars rendered
+#    pillarbox bars, 2 min, video only. The content is smptehdbars rendered
 #    at 1600x1080 and pillarboxed to 1920x1080 (measured, issue #433): the
 #    pattern's soft gradients are inside the plan's svt_av1 reach - VMAF 97.4
-#    (testsrc's fine geometry ceilings at ~86, 'target unreachable'; the grain
-#    doses that stay under 50 MB were not found - every level that produced a
-#    VMAF-reachable file measured 265+ MB per minute) - and
-#    x264 spends enough bits on those gradients that a whole-file encode at
-#    the chosen CRF 44 lands 7.94% smaller with the bars cropped (measured:
-#    2,277,368 -> 2,096,560 bytes, audio copied). Static content keeps the
-#    fixture small; the mux writes a random SegmentUID per run, so runs are
-#    not byte-identical; the bars are the fixture's point - the timeline
-#    detector reads them and the encode crops them.
+#    at CRF 44 (testsrc's fine geometry ceilings at ~86, 'target unreachable';
+#    the grain doses that stay under 50 MB were not found - every level that
+#    produced a VMAF-reachable file measured 265+ MB per minute). No audio
+#    track (issue #778): copied audio does not shrink, and the corrected
+#    whole-file size gate counts its bytes; a 128 kbit/s AAC track was ~55 %
+#    of this fixture's bytes (measured split: 1,586,309 video + 1,935,517
+#    copied of 3,521,826), which moved the gate's verdict away from the
+#    video's sample saving. Static content keeps the fixture small; the mux
+#    writes a random SegmentUID per run, so runs are not byte-identical; the
+#    bars are the fixture's point - the timeline detector reads them and the
+#    encode crops them.
 gen "bars-1080p.mkv" \
   -f lavfi -i "smptehdbars=duration=120:size=1600x1080:rate=30" \
-  -f lavfi -i "sine=frequency=440:duration=120" \
-  -f lavfi -i "sine=frequency=620:duration=120" \
-  -filter_complex "[0:v]scale=1600:1080:flags=bicubic,pad=1920:1080:(ow-iw)/2:0:black[v];[1:a][2:a]amix=inputs=2[a]" \
-  -map "[v]" -map "[a]" \
+  -vf "scale=1600:1080:flags=bicubic,pad=1920:1080:(ow-iw)/2:0:black" \
   -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
-  -c:a aac -b:a 128k
+  -an
 
 # 2. short.mkv — below the duration floor (MIN_ENCODE_SECONDS = 90).
 gen "short.mkv" \
@@ -96,14 +100,15 @@ gen "old-codec.mkv" \
   -c:v mpeg2video -b:v 1200k -pix_fmt yuv420p \
   -c:a mp2 -b:a 96k
 
-# 5. tiny-size.mkv — 1080p but nearly empty (near-black): a few MB, for
-#    exercising an explicit min_source_size_gb floor.
+# 5. tiny-size.mkv — 1080p but nearly empty (near-black): a few hundred KB,
+#    for exercising an explicit min_source_size_gb floor. No audio track
+#    (issue #778): the 64 kbit/s tone was 76 % of this tiny file's bytes
+#    (measured split: 309,916 video + 968,305 copied of 1,278,221), which put
+#    the corrected whole-file size gate under the default 15 % minimum.
 gen "tiny-size.mkv" \
   -f lavfi -i "color=c=black:s=1920x1080:rate=30:duration=120" \
-  -f lavfi -i "sine=frequency=440:duration=120" \
-  -map 0:v -map 1:a \
   -c:v libx264 -preset medium -crf 34 -pix_fmt yuv420p \
-  -c:a aac -b:a 64k
+  -an
 
 echo "done: $TARGET"
 ls -la "$TARGET"

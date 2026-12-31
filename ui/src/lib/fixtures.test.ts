@@ -45,9 +45,10 @@ function expectFields(rows: readonly object[], allowed: readonly (readonly strin
 
 const baseName = (path: string): string => path.split(/[\\/]/).pop()!
 const time = (value: string): number => Date.parse(`${value.replace(' ', 'T')}Z`)
-/** The probes of the search that ends on a CRF, as the server's `bisect_crf`
- * takes them (`tests/test_ui_fixtures.py` replays each one). */
-const searchOf = (crf: number): number[][] => (crfSearches as Record<string, number[][]>)[crf]
+/** The probes of every search that ends on a CRF, as the server's `bisect_crf`
+ * takes them (`tests/test_ui_fixtures.py` replays each one). Several searches
+ * can end on the same CRF: every target-unreachable search ends on the floor. */
+const searchesOf = (crf: number): number[][][] => (crfSearches as Record<string, number[][][]>)[crf] ?? []
 const entriesOf = (job: Job): JobOutcome[] => {
   const result = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
   return result?.outcomes ?? result?.plans ?? []
@@ -191,7 +192,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('fixture 
     expect([...created].sort((a, b) => b - a)).toEqual(created)
   })
 
-  it('tells the same story on the title page as in the library', () => {
+  it('tells the same story on the film page as in the films list', () => {
     const titles = [...library.slice(0, 50), ...library.filter((m) => m.encode).slice(0, 50)]
     for (const movie of titles) {
       const detail = get<MovieDetail>(`/api/movie?path=${encodeURIComponent(movie.path)}`)
@@ -250,14 +251,14 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
       // a plan is stale once its file is gone
       expect(plan!.stale, path).toBe(movie.missing)
       if (encode?.outcome === 'applied') {
-        // the server never predicts for its own output (issue #650)
+        // its own output: the search that led to it (issue #804), and never
+        // a prediction (issue #650)
         expect(plan, path).toMatchObject({
-          crf: null,
+          crf: encode.crf,
           estimated_size: null,
-          skipped_reason: 'already AV1 (the output format)',
-          encoder: null,
-          target_vmaf: null,
-          probes: [],
+          tested_size: null,
+          tested_black_bars: null,
+          skipped_reason: null,
         })
       } else {
         const crf = encode?.crf ?? outcome?.crf ?? plan!.crf
@@ -270,13 +271,32 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     }
   })
 
-  it('has a plan for every file a plan job decided, with a size only for a predicted encode', () => {
+  it('has a plan for every file a plan job decided, with a prediction only for an encode plan and a tested size only for a measured search skip', () => {
     const decided = runs.filter((job) => job.kind === 'plan' && job.state === 'done').flatMap(jobPaths)
     for (const path of decided) expect(planOf(path), path).toBeTruthy()
     const searched = [...jobOf.keys()].filter((path) => library.some((movie) => movie.path === path))
     for (const path of [...decided, ...searched]) {
       const plan = planOf(path)
-      if (plan) expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+      // the output of an applied encode has its real size, not an estimate
+      const made = library.some((movie) => movie.path === path && movie.encode?.outcome === 'applied')
+      if (plan && !made) {
+        // estimated_size is the conversion prediction only; every skip is null
+        expect(plan.estimated_size === null, path).toBe(plan.skipped_reason !== null)
+        if (plan.skipped_reason === null) expect(plan.tested_size, path).toBeNull()
+        else {
+          // a skip may carry the tested size its search measured (issue #946);
+          // gate skips and older records stay unknown
+          const tested = ['saving below minimum', 'no size gain'].includes(plan.skipped_reason)
+          if (!tested) expect(plan.tested_size, path).toBeNull()
+          else if (plan.tested_size !== null) expect(plan.tested_size, path).toBeGreaterThan(0)
+        }
+        // a would-crop result or null, never a shorter shape
+        expect(
+          plan.tested_black_bars === null ||
+            (Array.isArray(plan.tested_black_bars) && plan.tested_black_bars.length === 4),
+          path,
+        ).toBe(true)
+      }
     }
   })
 
@@ -317,7 +337,7 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     for (const { path, encode } of library) {
       if (encode?.outcome !== 'applied') continue
       const scanned = time(detailOf(path).file.scanned_at!)
-      // on a tie the title page lists the scan below the encode
+      // on a tie the film page lists the scan below the encode
       expect(scanned, path).toBeGreaterThan(time(encode.encoded_at!))
       expect(scanned, path).toBeLessThanOrEqual(Date.now())
     }
@@ -469,17 +489,22 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     ] as { crf?: number | null; vmaf?: number | null; probe_count?: number | null }[]
     for (const { crf, vmaf, probe_count } of settled) {
       if (crf == null) continue
-      expect(searchOf(crf), `CRF ${crf}`).toContainEqual([crf, vmaf])
-      if (probe_count != null) expect(probe_count, `CRF ${crf}`).toBe(searchOf(crf).length)
+      expect(searchesOf(crf).flat(), `CRF ${crf}`).toContainEqual([crf, vmaf])
+      if (probe_count != null)
+        expect(searchesOf(crf).map((trail) => trail.length), `CRF ${crf}`).toContain(probe_count)
     }
     for (const { path } of library) {
       const plan = planOf(path)
       if (plan?.crf == null) continue
-      expect(plan.probes!.map((probe) => [probe.crf, probe.vmaf]), path).toEqual(searchOf(plan.crf))
+      expect(searchesOf(plan.crf), path).toContainEqual(
+        plan.probes!.map((probe) => [probe.crf, probe.vmaf]),
+      )
     }
     // the number of probes is unknown until the search has settled
     for (const event of events.filter((event) => event.probe)) {
-      expect(event.probe.count).toBe(event.chosen ? searchOf(event.chosen.crf).length : null)
+      expect(event.probe.count).toBe(
+        event.chosen ? searchesOf(event.chosen.crf)[0]?.length : null,
+      )
     }
   })
 
@@ -623,5 +648,23 @@ describe('the fixture mock answers like the server (issue #767)', () => {
     expect([...states].sort()).toEqual(['already_encoded', 'encode', 'encoded', 'failed', 'skip', 'skipped'])
     const outcomes = new Set(library!.flatMap((movie) => (movie.encode ? [movie.encode.outcome] : [])))
     expect([...outcomes].sort()).toEqual(['applied', 'discarded', 'skipped'])
+  })
+
+  it('derives the best probe facts of a target-unreachable plan from its probes (issue #820)', () => {
+    const get = open('unreachable')
+    const library = get<Snapshot>('/api/snapshot?jobs_limit=100000').library!
+    const plans = library.filter((movie) => movie.plan?.skipped_reason === 'target unreachable')
+    expect(plans.length).toBeGreaterThanOrEqual(2)
+    const best: number[] = []
+    for (const movie of plans) {
+      const plan = get<MovieDetail>(`/api/movie?path=${encodeURIComponent(movie.path)}`).plan!
+      const probes = plan.probes!
+      const top = [...probes].sort((a, b) => b.vmaf - a.vmaf || a.crf - b.crf)[0]
+      expect(plan.best_probe_crf, movie.path).toBe(top.crf)
+      expect(plan.best_probe_vmaf, movie.path).toBe(top.vmaf)
+      best.push(plan.best_probe_vmaf!)
+    }
+    expect(best.some((vmaf) => vmaf > 80)).toBe(true)
+    expect(best.some((vmaf) => vmaf <= 80)).toBe(true)
   })
 })

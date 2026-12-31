@@ -516,6 +516,109 @@ def _run(
             popen.stderr.close()
 
 
+def run_captured(
+    command: list[str],
+    *,
+    cancel: threading.Event | None = None,
+    timeout: float | None = None,
+    max_stdout_bytes: int | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Runs a short child with a hard ceiling on its captured stdout.
+
+    The bounded-output sibling of `_run` for a read whose stdout is parsed
+    (ffprobe's packet json, issue #778): a crafted input can make the output
+    grow without bound, so stdout is drained by a daemon thread with an
+    optional byte ceiling, and the child tree is terminated when the ceiling
+    is exceeded, the timeout expires or the caller cancels. stderr is drained
+    the same way (and left uncapped: `-v quiet` keeps a healthy child silent).
+
+    Args:
+        command (list[str]): The command to run.
+        cancel (threading.Event | None): Cooperative cancellation.
+        timeout (float | None): Wall-clock ceiling in seconds, or None.
+        max_stdout_bytes (int | None): Hard ceiling on captured stdout bytes,
+            or None for no ceiling.
+
+    Returns:
+        tuple[int, bytes, bytes]: (returncode, stdout, stderr). The returncode
+        is -1 when cancelled, -2 when timed out, -3 when stdout exceeded
+        `max_stdout_bytes`, and the child's own exit code otherwise. Spawn
+        failures raise OSError, as `_run` does.
+    """
+    popen = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **session_kwargs(),
+        **spawn_kwargs(),
+    )
+    assert popen.stdout is not None and popen.stderr is not None
+    stdout_pipe = popen.stdout
+    stderr_pipe = popen.stderr
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_total = [0]
+    overflow = threading.Event()
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                chunk = stdout_pipe.read(65536)
+                if not chunk:
+                    break
+                stdout_total[0] += len(chunk)
+                if max_stdout_bytes is not None and stdout_total[0] > max_stdout_bytes:
+                    overflow.set()
+                    break
+                stdout_chunks.append(chunk)
+        except (ValueError, OSError):
+            pass  # pipe closed during shutdown (cancellation race)
+
+    def drain_stderr() -> None:
+        try:
+            for chunk in iter(lambda: stderr_pipe.read(4096), b""):
+                stderr_chunks.append(chunk)
+        except (ValueError, OSError):
+            pass
+
+    stdout_reader = threading.Thread(target=drain_stdout, daemon=True)
+    stderr_reader = threading.Thread(target=drain_stderr, daemon=True)
+    stdout_reader.start()
+    stderr_reader.start()
+    cancelled = False
+    timed_out = False
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    try:
+        while popen.poll() is None:
+            if cancel is not None and cancel.is_set():
+                terminate_tree(popen)
+                cancelled = True
+                break
+            if overflow.is_set():
+                terminate_tree(popen)
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                terminate_tree(popen)
+                timed_out = True
+                break
+            time.sleep(0.05)
+        stdout_reader.join(timeout=5)
+        stderr_reader.join(timeout=5)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            popen.wait(timeout=5)
+    finally:
+        stdout_pipe.close()
+        stderr_pipe.close()
+    if cancelled:
+        return -1, b"", b"cancelled by user"
+    if timed_out:
+        return -2, b"", b""
+    if overflow.is_set():
+        return -3, b"", b""
+    code = popen.returncode if popen.returncode is not None else -9
+    return code, b"".join(stdout_chunks), b"".join(stderr_chunks)
+
+
 class Cancelled(Exception):
     """Raised inside the engine when the job's cancel event fires.
 

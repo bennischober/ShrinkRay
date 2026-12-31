@@ -8,10 +8,10 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
-import contextlib
 import glob
 import os
 import sqlite3
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
@@ -30,12 +30,12 @@ from rich.progress import (
 from shrinkray import db
 from shrinkray.db import MovieRecord
 from shrinkray.engine.crop import get_crop_summary, has_black_bars
-from shrinkray.logger import log, log_warning
+from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import (
     STAGING_SUFFIX,
     is_staging_path,
-    staging_only,
-    swap_interrupted,
+    swap_behind_link,
+    unchecked_link_reason,
 )
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import get_data
@@ -126,8 +126,36 @@ def get_category(filename: Path, root: Path) -> str:
     return parts[0]
 
 
+def _report_unreadable_folders(
+    folders: list[Path], unreadable: list[Path] | None, *, report: bool = True
+) -> None:
+    """Sorts, deduplicates and logs the folders a listing could not read.
+
+    The one place that settles a listing's unreadable folders (issue #935):
+    callers that print the folder themselves (`plan`) pass `report=False` and
+    get the unique folders collected in `unreadable` without a log line.
+
+    Args:
+        folders (list[Path]): The folders the walk could not list.
+        unreadable (list[Path] | None): Extended with the unique folders when given.
+        report (bool): Log each folder with `log_error`, default True.
+    """
+    unique = sorted(set(folders))
+    if unreadable is not None:
+        unreadable.extend(unique)
+    if report:
+        for folder in unique:
+            log_error(unreadable_folder_message(folder))
+
+
 def resolve_input_paths(
-    argument: str, extensions: list[str], exclude: Path | None = None
+    argument: str,
+    extensions: list[str],
+    exclude: Path | None = None,
+    *,
+    unreadable: list[Path] | None = None,
+    warned: list[Path] | None = None,
+    report: bool = True,
 ) -> tuple[Path, list[Path], bool]:
     """Resolves a CLI path argument to a category root and its movie files.
 
@@ -144,10 +172,19 @@ def resolve_input_paths(
     the matching itself. A pattern that matches nothing is an error, not an empty
     run - silently doing nothing is the failure mode this refuses.
 
+    A folder the directory walk could not list is logged (unless `report` is
+    false) and, when `unreadable` is given, collected there (issue #935).
+    `plan` passes `report=False` and prints the folders itself.
+
     Args:
         argument (str): The path, directory or glob pattern from the CLI.
         extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude (e.g. the output dir).
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
+        warned (list[Path] | None): Extended with the folders that warned with
+            a read error that is not a permission refusal.
+        report (bool): Log each unreadable folder, default True.
 
     Returns:
         tuple[Path, list[Path], bool]: The category root, the resolved movie
@@ -160,34 +197,65 @@ def resolve_input_paths(
             exactly its files and reconciles only those rows.
 
     Raises:
-        FileNotFoundError: If the path does not exist, or the glob matches
-            no movie file.
+        FileNotFoundError: If the path does not exist, cannot be read,
+            or the glob matches no movie file.
     """
     if not any(char in argument for char in "*?"):
         path = Path(argument)
-        if path.is_file():
+        mode, error = _stat_mode(path)
+        if mode is not None and stat.S_ISREG(mode):
             # a single movie is one item: no walk, and no extension check -
-            # the operator named the file explicitly
-            return path.parent.resolve(), [path.resolve()], False
-        if not path.is_dir():
-            # a literal path that does not exist, OR a bracketed glob that
-            # happens to contain no * or ? (e.g. 'movies/[2024] film.mkv'):
-            # only treat it as a pattern when it has one to expand, else the
-            # error is the honest one (issue #200: '[' is legal in a name)
+            # the operator named the file explicitly; realpath: resolve()
+            # raises on a link loop on older Python versions
+            return Path(os.path.realpath(path.parent)), [Path(os.path.realpath(path))], False
+        if mode is None or not stat.S_ISDIR(mode):
+            # a literal path that does not exist or cannot be read, OR a
+            # bracketed glob that happens to contain no * or ? (e.g.
+            # 'movies/[2024] film.mkv'): only treat it as a pattern when it
+            # has one to expand, else the error is the honest one (issue
+            # #200: '[' is legal in a name)
             if not is_glob_argument(argument):
+                if error is not None:
+                    raise FileNotFoundError(
+                        f"'{db.escaped_text(argument)}'{_link_target_note(path)} could not be read: "
+                        f"{db.escaped_text(str(error))}"
+                    )
                 raise FileNotFoundError(f"'{argument}' does not exist")
-            bracketed = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+            skipped: list[OSError] = []
+            bracketed = [
+                Path(os.path.realpath(file))
+                for file in _pattern_files(argument, extensions, exclude, skipped=skipped)
+            ]
             if bracketed:
                 return (
-                    literal_folder(argument).resolve(),
+                    Path(os.path.realpath(literal_folder(argument))),
                     sorted(dict.fromkeys(bracketed)),
                     False,
                 )
+            reason = error if error is not None else (skipped[0] if skipped else None)
+            if reason is not None:
+                raise FileNotFoundError(
+                    f"'{db.escaped_text(argument)}' could not be read: "
+                    f"{db.escaped_text(str(reason))}"
+                )
             raise FileNotFoundError(f"'{argument}' does not exist")
-        return path.resolve(), find_movies(path, extensions, exclude=exclude), True
+        return (
+            Path(os.path.realpath(path)),
+            find_movies(
+                path,
+                extensions,
+                exclude=exclude,
+                unreadable=unreadable,
+                warned=warned,
+                report=report,
+            ),
+            True,
+        )
 
     # a glob: expand it here, because a quoted pattern arrives unexpanded
-    matches = [file.resolve() for file in _pattern_files(argument, extensions, exclude)]
+    matches = [
+        Path(os.path.realpath(file)) for file in _pattern_files(argument, extensions, exclude)
+    ]
     if not matches:
         suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
         raise FileNotFoundError(
@@ -195,7 +263,7 @@ def resolve_input_paths(
         )
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
-    return literal_folder(argument).resolve(), sorted(dict.fromkeys(matches)), False
+    return Path(os.path.realpath(literal_folder(argument))), sorted(dict.fromkeys(matches)), False
 
 
 def is_glob_argument(argument: str) -> bool:
@@ -204,7 +272,9 @@ def is_glob_argument(argument: str) -> bool:
     The shape rule `resolve_input_paths` applies (issue #839): an argument
     holding `*` or `?` is a pattern; one holding `[` is one only when it does
     not name an existing file or directory - a literal `[2024] film.mkv` is a
-    file name (issue #200).
+    file name (issue #200). os.path.isfile/isdir, not Path.is_file/is_dir: the
+    latter raises for a path below a folder that may not be entered up to
+    Python 3.13 (#898).
 
     Args:
         argument (str): The path or pattern from the CLI.
@@ -217,8 +287,7 @@ def is_glob_argument(argument: str) -> bool:
         return True
     if "[" not in argument:
         return False
-    path = Path(argument)
-    return not path.is_file() and not path.is_dir()
+    return not os.path.isfile(argument) and not os.path.isdir(argument)
 
 
 def literal_folder(pattern: str) -> Path:
@@ -239,7 +308,7 @@ def literal_folder(pattern: str) -> Path:
 
 def interrupted_sources(
     argument: str, extensions: list[str], exclude: Path | None = None
-) -> list[Path]:
+) -> tuple[list[Path], set[str]]:
     """The movie files a folder or glob reaches whose swap left a staging copy.
 
     A swap a crash interrupted leaves the source's path empty, so a glob
@@ -249,8 +318,9 @@ def interrupted_sources(
 
     A file the library holds as a link is swapped where the link leads: the
     staging copy is there, and the link in the library dangles. Those are
-    found by their link, for both shapes. A folder's other sources are not
-    listed: the recovery walk finds them itself.
+    found by their link, for both shapes, and a link that cannot be inspected
+    (no permission, a loop) is warned about once. A folder's other sources are
+    not listed: the recovery walk finds them itself.
 
     Args:
         argument (str): The existing folder or the glob pattern from the CLI.
@@ -258,9 +328,14 @@ def interrupted_sources(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
 
     Returns:
-        list[Path]: The sources (present or not), in their resolved folders.
+        tuple[list[Path], set[str]]: The sources (present or not), in their
+            resolved folders, and the canonical link paths (resolved parent,
+            link name not followed) whose swap could not be checked (already
+            warned about), so the recovery walk does not report the same link
+            a second time.
     """
     sources: set[Path] = set()
+    unchecked: set[str] = set()
     if is_glob_argument(argument):
         links = _pattern_files(argument, extensions, exclude, wanted=_is_dangling_link)
         # a closing `**` matches files at any depth; with a suffix appended it
@@ -276,38 +351,24 @@ def interrupted_sources(
             suffix=STAGING_SUFFIX,
             wanted=lambda path: not os.path.isdir(path),
         )
-        sources.update(source.parent.resolve() / source.name for source in staged)
+        sources.update(Path(os.path.realpath(source.parent)) / source.name for source in staged)
     else:
-        found = _walk_movies(Path(argument), extensions, exclude)
+        # the listing logs a non-permission read error once, while this walk
+        # only asks for staging sources
+        found = _walk_movies(Path(argument), extensions, exclude, errors=[])
         links = [path for path in found if _is_dangling_link(path)]
-    sources.update(target for link in links if (target := _swap_behind_link(link)) is not None)
-    return sorted(sources)
-
-
-def _swap_behind_link(link: Path) -> Path | None:
-    """Finds the interrupted swap a dangling link leads to.
-
-    A link that cannot be followed (no permission, a loop) says nothing about
-    a swap: it is named in a warning, and the other files go on.
-
-    Args:
-        link (Path): A link that leads to no file (`_is_dangling_link`).
-
-    Returns:
-        Path | None: The source with an empty path, or None when no
-            interrupted swap is known there.
-    """
-    try:
-        # stat, not exists: it tells a missing target from one that cannot be
-        # inspected on every Python version
-        with contextlib.suppress(FileNotFoundError):
-            link.stat()
-        target = link.resolve()
-        interrupted = swap_interrupted(target) or staging_only(target)
-    except (OSError, RuntimeError) as error:  # resolve: RuntimeError on a loop
-        log_warning(f"'{link}' was not checked for an interrupted swap: {error}")
-        return None
-    return target if interrupted else None
+    for link in links:
+        try:
+            target = swap_behind_link(link)
+        except (OSError, RuntimeError):  # resolve: RuntimeError on a loop
+            # a link that cannot be followed says nothing about a swap: the
+            # resolution names it once in a warning and the other files go on;
+            # remember it so the recovery walk does not report it again
+            unchecked.add(str(Path(os.path.realpath(link.parent)) / link.name))
+            continue
+        if target is not None:
+            sources.add(target)
+    return sorted(sources), unchecked
 
 
 def _is_dangling_link(path: Path) -> bool:
@@ -315,12 +376,100 @@ def _is_dangling_link(path: Path) -> bool:
     return os.path.islink(path) and not os.path.exists(path)
 
 
+def _stat_mode(path: Path) -> tuple[int | None, OSError | None]:
+    """The mode of a path, or why it could not be inspected.
+
+    Explicit stat, not Path.is_file/is_dir: up to Python 3.13 pathlib raises
+    PermissionError for a path below a folder that may not be entered, from
+    3.14 it says False without naming the reason (#898).
+
+    Args:
+        path (Path): The path to stat.
+
+    Returns:
+        tuple[int | None, OSError | None]: The st_mode, or None when the path
+            is missing or not a directory along the way; the OSError when the
+            path exists but cannot be inspected (no permission, a link loop).
+    """
+    try:
+        return path.stat().st_mode, None
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as error:
+        return None, error
+
+
+def _link_target_note(path: Path) -> str:
+    """The immediate target of a symbolic link, for a diagnostic (#898).
+
+    readlink, not realpath: a link loop's realpath is the link itself, while
+    readlink names the target the link points at, as `ls -l` shows it.
+
+    Args:
+        path (Path): The path that may be a symbolic link.
+
+    Returns:
+        str: `` (target '<escaped target>')`` for a link; an empty string for
+            any other path.
+    """
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return ""
+    return f" (target '{db.escaped_text(target)}')"
+
+
+def _warn_uninspectable(path: Path, error: OSError) -> None:
+    """Names a path that could not be read, with its link's target (#898).
+
+    The path and target are escaped so a name cannot forge a log line or
+    send a terminal sequence; the target tells the user which folder to check
+    when the link sits in a readable library.
+
+    Args:
+        path (Path): The path that could not be read.
+        error (OSError): The error raised while inspecting it.
+    """
+    log_warning(
+        f"skipped '{db.escaped_text(str(path))}'{_link_target_note(path)}: could not be read: "
+        f"{db.escaped_text(str(error))}; {db.escaped_text(unchecked_link_reason(error))}"
+    )
+
+
+def _is_file(path: Path, skipped: list[OSError] | None = None) -> bool:
+    """Tells whether a glob match is a file, naming one it cannot inspect.
+
+    Path.is_file raises for a link into a folder that may not be entered up to
+    Python 3.13 and skips it silently on newer versions; stat is asked here on
+    every version, and a link that cannot be followed (no permission, a loop)
+    is named in a warning and passed over so the other matches go on (#898).
+
+    Args:
+        path (Path): The matched path.
+        skipped (list[OSError] | None): Collects the error of a match that
+            could not be inspected, so the caller can tell an unreadable match
+            from a missing one (#898).
+
+    Returns:
+        bool: True for a regular file; False when it is missing, a directory,
+            a dangling link, or cannot be inspected (warned).
+    """
+    mode, error = _stat_mode(path)
+    if error is not None:
+        _warn_uninspectable(path, error)
+        if skipped is not None:
+            skipped.append(error)
+        return False
+    return mode is not None and stat.S_ISREG(mode)
+
+
 def _pattern_files(
     pattern: str,
     extensions: list[str],
     exclude: Path | None,
     suffix: str = "",
-    wanted: Callable[[Path], bool] = Path.is_file,
+    wanted: Callable[[Path], bool] | None = None,
+    skipped: list[OSError] | None = None,
 ) -> list[Path]:
     """The movie files a glob pattern matches, as the library shows them.
 
@@ -333,26 +482,39 @@ def _pattern_files(
         exclude (Path | None): Directory to exclude (e.g. the output dir).
         suffix (str): Match the files that carry this suffix after the movie's
             name instead, and return the movie paths without it.
-        wanted (Callable[[Path], bool]): Which of the matched paths count.
+        wanted (Callable[[Path], bool] | None): Which of the matched paths
+            count; None checks for a regular file and warns about one it
+            cannot inspect (#898).
+        skipped (list[OSError] | None): Collects the errors of matches the
+            default check could not inspect, so the caller can tell an
+            unreadable match from a missing one (#898).
 
     Returns:
         list[Path]: The matching paths; links in them are not followed.
     """
-    files = [
-        Path(match.removesuffix(suffix))
-        for match in glob.glob(pattern + suffix, recursive=True)
-        if wanted(Path(match))
-    ]
-    if not any(char in pattern for char in "*?"):
+    wildcards = any(char in pattern for char in "*?")
+    raw = glob.glob(pattern + suffix, recursive=True)
+    if wildcards:
+        # the extension filter runs before `wanted`, so a non-movie match is
+        # never reported as one the scan could not inspect
+        suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
+        raw = [
+            match for match in raw if Path(match.removesuffix(suffix)).suffix.lower() in suffixes
+        ]
+
+    def default_check(match: Path) -> bool:
+        return _is_file(match, skipped)
+
+    check = wanted if wanted is not None else default_check
+    files = [Path(match.removesuffix(suffix)) for match in raw if check(Path(match))]
+    if not wildcards:
         return files
-    suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
-    excluded = exclude.resolve() if exclude is not None else None
+    # realpath: resolve() raises on a link loop on older Python versions
+    excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
     return [
         file
         for file in files
-        if file.suffix.lower() in suffixes
-        # realpath: resolve() raises on a link loop on older Python versions
-        and not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
+        if not (excluded is not None and _is_within(Path(os.path.realpath(file)), excluded))
     ]
 
 
@@ -385,20 +547,21 @@ def linked_sources(
             becomes `film.mkv.mp4`, not the `film.mp4` another file may have.
     """
     named = None if any(char in argument for char in "*?") else Path(argument)
-    if named is not None and named.is_dir():
+    if named is not None and os.path.isdir(named):
         base = named
         found = _walk_movies(base, extensions, exclude)
-    elif named is not None and named.is_file():
+    elif named is not None and os.path.isfile(named):
         base, found = named.parent, [named]
     else:
         base = literal_folder(argument)
-        found = _pattern_files(argument, extensions, exclude)
+        # quiet: resolve_input_paths has already named an un-followable link
+        found = _pattern_files(argument, extensions, exclude, wanted=os.path.isfile)
     shown = sorted(path.relative_to(base) for path in found)
     linked = set(movies) - {root / place for place in shown}
     places: dict[Path, Path] = {}
     for place in shown:
-        real = (base / place).resolve()
-        if real in linked:
+        real = _resolved_movie(base / place, warn=False)
+        if real is not None and real in linked:
             same = place.suffix.lower() == real.suffix.lower()
             places.setdefault(real, place if same else place.with_name(place.name + real.suffix))
     return places
@@ -421,69 +584,268 @@ def _is_within(path: Path, directory: Path) -> bool:
     return True
 
 
-def find_movies(root: Path, extensions: list[str], exclude: Path | None = None) -> list[Path]:
-    """Finds all movie files with the given extensions recursively.
+def unreadable_folder_message(folder: Path) -> str:
+    """The one wording for a library folder a walk could not list (issue #935).
+
+    The folder name is escaped with `db.escaped_text`: a name with a newline or
+    a terminal escape must not forge a log line or reach the terminal raw.
+
+    Args:
+        folder (Path): The folder that could not be listed or entered.
+
+    Returns:
+        str: The operator-facing message naming the folder.
+    """
+    name = db.escaped_text(str(folder))
+    return (
+        f"Cannot list the folder '{name}': what it holds is unknown => "
+        "check that it is there and that ShrinkRay may enter and read it."
+    )
+
+
+def _other_read_error_message(folder: Path, error: OSError) -> str:
+    """The warning wording for a folder read error that is not a permission refusal.
+
+    Args:
+        folder (Path): The folder whose listing failed.
+        error (OSError): The failure.
+
+    Returns:
+        str: The operator-facing warning, with control characters escaped.
+    """
+    return (
+        f"Cannot list the folder '{db.escaped_text(str(folder))}': "
+        f"{db.escaped_text(error.strerror or str(error))}"
+    )
+
+
+def discover_movie_files(
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None = None,
+    *,
+    errors: list[str] | None = None,
+    warned: list[Path] | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """The movie files below a folder and the folders the walk could not list.
+
+    One walk for the scanner and the watcher (issue #935): a folder that cannot
+    be listed or entered is reported instead of silently dropped (the old
+    `Path.glob`/`Path.rglob` swallowed the `PermissionError`). Dot-directories
+    below `root` are not library content (issue #439); a dot-FILE is. The
+    staging directory and the swap's siblings are never library movies
+    (issue #237), scoped to the walk root (issue #286).
+
+    A folder that is listable without the right to enter it is reported and not
+    descended into: nothing below it can be read. A folder that fails with a
+    non-permission read error is logged as a warning (or collected in `errors`
+    when given) and not reported as unreadable. The walk root itself being
+    missing or not a folder is unreadable too (a watched root that vanished);
+    a subfolder that vanished between listing and descending is skipped.
 
     Args:
         root (Path): Root directory to search in.
         extensions (list[str]): Extensions to search for, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude from the search (e.g. the
             output directory of an encode run).
+        errors (list[str] | None): When given, extended with the warning
+            messages for read errors that are not a permission refusal instead
+            of logging them.
+        warned (list[Path] | None): When given, extended with the folders
+            whose read error was a warning rather than a permission refusal.
+
+    Returns:
+        tuple[list[Path], list[Path]]: Paths below `root` as given (directory
+            links in them are not followed), and the folders under `root` that
+            could not be listed or entered.
+    """
+    # glob is case sensitive on linux => check both cases; on windows the
+    # filesystem is case-insensitive (any mix of cases matches)
+    lowered: set[str] = set()
+    suffixes: set[str] = set()
+    for extension in extensions:
+        suffix = "." + extension.lower().lstrip(".")
+        lowered.add(suffix)
+        suffixes.add(suffix)
+        suffixes.add(suffix.upper())
+    windows = os.name == "nt"
+    search = lowered if windows else suffixes
+    excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
+    movies: list[Path] = []
+    unreadable: list[Path] = []
+
+    def refused(error: OSError) -> None:
+        path = Path(error.filename or root)
+        if isinstance(error, PermissionError):
+            unreadable.append(path)
+        elif isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            if path == root:
+                # the walk root itself is gone or not a folder: it cannot be
+                # listed, so the library was not looked through
+                unreadable.append(path)
+            # else: a folder that vanished between listing and descending left
+            # nothing unread behind (issue #935 review)
+        else:
+            # another read error is still reported, with its own reason rather
+            # than as a permission problem
+            if warned is not None:
+                warned.append(path)
+            message = _other_read_error_message(path, error)
+            if errors is not None:
+                errors.append(message)
+            else:
+                log_warning(message)
+
+    for folder, subfolders, names in os.walk(root, onerror=refused):
+        here = Path(folder)
+        if not os.access(here, os.X_OK) and os.path.isdir(here):
+            # listable without the right to enter it: its files cannot be read,
+            # and nothing below it can be listed or entered either
+            unreadable.append(here)
+            subfolders[:] = []
+            continue
+        # a dot-DIRECTORY inside the scan root is not library content (issue
+        # #439): backups, media-server previews, a .git checkout - the same
+        # convention every organizing tool uses. A path-SEGMENT rule, not a
+        # name rule: a dot-FILE is still a library file, and an explicit user
+        # ask (Mode A) is never second-guessed (this filter runs in the WALK only).
+        kept: list[str] = []
+        for name in sorted(subfolders):
+            if name.startswith("."):
+                continue
+            if excluded is not None:
+                try:
+                    # realpath: resolve() raises on a link loop on older versions
+                    Path(os.path.realpath(here / name)).relative_to(excluded)
+                    continue  # an excluded subtree is not walked (and not reported)
+                except ValueError:
+                    pass
+            kept.append(name)
+        subfolders[:] = kept
+        for name in sorted(names):
+            checked = name.lower() if windows else name
+            if not any(checked.endswith(suffix) for suffix in search):
+                continue
+            candidate = here / name
+            if excluded is not None:
+                try:
+                    # realpath: resolve() raises on a link loop on older versions
+                    Path(os.path.realpath(candidate)).relative_to(excluded)
+                    continue  # inside the excluded directory
+                except ValueError:
+                    pass
+            if is_staging_path(candidate, root):
+                continue
+            movies.append(candidate)
+    return movies, unreadable
+
+
+def find_movies(
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None = None,
+    *,
+    unreadable: list[Path] | None = None,
+    warned: list[Path] | None = None,
+    report: bool = True,
+) -> list[Path]:
+    """Finds all movie files with the given extensions recursively.
+
+    A folder that cannot be listed is reported with `log_error` unless the
+    caller reports it itself (`report=False`), and collected in `unreadable`
+    when given (issue #935). Another read error is logged as a warning only
+    when `report` is true.
+
+    Args:
+        root (Path): Root directory to search in.
+        extensions (list[str]): Extensions to search for, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude from the search (e.g. the
+            output directory of an encode run).
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
+        warned (list[Path] | None): Extended with the folders that warned with
+            a read error that is not a permission refusal.
+        report (bool): Log each unreadable folder and other read error, default True.
 
     Returns:
         list[Path]: List of movie files.
     """
     # absolute paths: the db cache is keyed by absolute path, so a relative scan
     # root must not produce relative cache misses.
-    # on windows glob is case insensitive => the same file is found twice.
     # sorted(): os.walk order is filesystem-dependent (alphabetical on NTFS,
     # hash order on ext4) => sort for deterministic output on every platform
-    found = _walk_movies(root, extensions, exclude)
-    return sorted(dict.fromkeys(movie.resolve() for movie in found))
+    folders: list[Path] = []
+    other_errors: list[str] = []
+    found = _walk_movies(
+        root, extensions, exclude, unreadable=folders, errors=other_errors, warned=warned
+    )
+    _report_unreadable_folders(folders, unreadable, report=report)
+    if report:
+        for message in sorted(set(other_errors)):
+            log_warning(message)
+    # dedupe before resolving: on Windows both extension globs find the same
+    # path, and one bad link must be named once (#898)
+    resolved = (_resolved_movie(movie, warn=True) for movie in dict.fromkeys(found))
+    return sorted(dict.fromkeys(movie for movie in resolved if movie is not None))
 
 
-def _walk_movies(root: Path, extensions: list[str], exclude: Path | None) -> list[Path]:
+def _resolved_movie(path: Path, *, warn: bool) -> Path | None:
+    """Resolves one library candidate through its links, passing over a bad one.
+
+    A link that cannot be followed fails the stat here on every Python
+    version. A link that points at itself (a loop) raises from Path.resolve
+    up to Python 3.12 and resolves to itself from 3.13; a link into a folder
+    that may not be entered fails stat() on every version, and Path.is_file
+    and Path.exists raise for it up to 3.13. The stat is asked here so all
+    versions pass the link over the same way (#898). A dangling link still
+    resolves to where it leads, as the swap recovery needs its target.
+
+    Args:
+        path (Path): The candidate as the library shows it.
+        warn (bool): Name a path that cannot be inspected in a warning; False
+            when another pass over the same path has already named it.
+
+    Returns:
+        Path | None: The real path, or None when the path cannot be inspected.
+    """
+    _, error = _stat_mode(path)
+    if error is not None:
+        if warn:
+            _warn_uninspectable(path, error)
+        return None
+    # realpath: resolve() raises on a link loop on older Python versions
+    return Path(os.path.realpath(path))
+
+
+def _walk_movies(
+    root: Path,
+    extensions: list[str],
+    exclude: Path | None,
+    *,
+    unreadable: list[Path] | None = None,
+    errors: list[str] | None = None,
+    warned: list[Path] | None = None,
+) -> list[Path]:
     """The movie files below a folder, as the library shows them.
 
     Args:
         root (Path): Root directory to search in.
         extensions (list[str]): Extensions to search for.
         exclude (Path | None): Directory to exclude from the search.
+        unreadable (list[Path] | None): Extended with the folders the walk
+            could not list or enter.
+        errors (list[str] | None): When given, extended with the warning
+            messages for read errors that are not a permission refusal.
+        warned (list[Path] | None): When given, extended with the folders that
+            warned with a read error that is not a permission refusal.
 
     Returns:
-        list[Path]: Paths below `root` as given; links in them are not
-            followed, and a file may be listed twice.
+        list[Path]: Paths below `root` as given; directory links in them are
+            not followed.
     """
-    excluded = exclude.resolve() if exclude is not None else None
-    movies: list[Path] = []
-    for extension in extensions:
-        extension = extension.lower().lstrip(".")
-        # glob is case sensitive on linux => check both cases
-        candidates = list(root.glob(f"**/*.{extension}"))
-        candidates.extend(root.glob(f"**/*.{extension.upper()}"))
-        for candidate in candidates:
-            if excluded is not None:
-                try:
-                    candidate.resolve().relative_to(excluded)
-                    continue  # inside the excluded directory
-                except ValueError:
-                    pass
-            if is_staging_path(candidate, root):
-                # ShrinkRay's own working state: an in-flight or crashed
-                # in-place run's staging directory and the swap's siblings are
-                # never library movies (issue #237). The prefix check is
-                # scoped to the walk root (issue #286): a library below an
-                # ancestor named .shrinkray-* is still a library.
-                continue
-            if any(part.startswith(".") for part in candidate.relative_to(root).parts[:-1]):
-                # a dot-DIRECTORY inside the scan root is not library
-                # content (issue #439): backups, media-server previews, a
-                # .git checkout - the same convention every organizing tool
-                # uses. A path-SEGMENT rule, not a name rule: a dot-FILE is
-                # still a library file, and an explicit user ask (Mode A)
-                # is never second-guessed (this filter runs in the WALK only).
-                continue
-            movies.append(candidate)
+    movies, folders = discover_movie_files(root, extensions, exclude, errors=errors, warned=warned)
+    if unreadable is not None:
+        unreadable.extend(folders)
     return movies
 
 
@@ -603,7 +965,7 @@ def process_movie(
     # run on a file a copy is still writing - a torn probe is exactly the cost
     # #437's witness exists to prevent, and the scan is the FIRST probe every
     # path runs. An unsettled file is catalogued from the stat() alone: the row
-    # carries no duration, so `is_unchanged` treats it as changed and the next
+    # carries no codec, so `is_unchanged` treats it as changed and the next
     # pass re-probes it; the entry point's own witness (#586/#587) still reports
     # the wait. (Function-local import: watch.py imports process_movie.)
     from shrinkray.engine.watch import check_stability
@@ -727,7 +1089,9 @@ def scan_movies(
 
     If a database connection is given, unchanged files (mtime + size) are
     taken from the cache instead of being probed again, and all results are
-    written back to the database.
+    written back to the database. A file whose path is not valid UTF-8 is not
+    probed or recorded: its escaped message is returned in the error list and
+    the file stays in the returned movie list, so the entry points report it.
 
     Args:
         root (Path): Root directory to search in.
@@ -780,7 +1144,14 @@ def scan_movies(
     movies_by_category: dict[str, list[dict]] = {}
 
     # search for movie files with the configured extensions, recursive
-    movies = files if files is not None else find_movies(root, config.extensions, exclude=exclude)
+    unreadable: list[Path] = []
+    movies = (
+        files
+        if files is not None
+        else find_movies(root, config.extensions, exclude=exclude, unreadable=unreadable)
+    )
+    # find_movies already settled the list (sorted, one entry per folder)
+    unreadable_errors = [unreadable_folder_message(folder) for folder in unreadable]
     # the implicit walk's reconcile carries the dot-directories the
     # discovery skipped (issue #439): the walk did not look there, so the
     # reconcile has no opinion about those rows either way - their
@@ -792,13 +1163,14 @@ def scan_movies(
     # hidden rows are bumped then hard-deleted after the grace).
     excluded_dirs: set[str] = set()
     if connection is not None and not (files is not None and not walked):
+        resolved_root = Path(os.path.realpath(root))
         excluded_dirs = {
             str(candidate)
-            for candidate in root.resolve().rglob("*")
-            if candidate.is_dir()
-            and candidate.name.startswith(".")
-            and candidate != root.resolve()
-            and not is_staging_path(candidate, root.resolve())
+            for candidate in resolved_root.rglob("*")
+            if candidate.name.startswith(".")
+            and os.path.isdir(candidate)
+            and candidate != resolved_root
+            and not is_staging_path(candidate, resolved_root)
         }
     if not movies:
         # nothing found: the folder may have been emptied or renamed — the
@@ -816,10 +1188,22 @@ def scan_movies(
                 )
             log_prune_result(prune)
         log_warning(f"No movie files found in '{root}' with extensions {config.extensions}!")
-        return movies_by_category, movies, []
+        return movies_by_category, movies, unreadable_errors
 
     error_messages: list[str | None] = [None] * len(movies)
     results: list[dict | None] = [None] * len(movies)
+
+    def scan_one(filename: Path) -> tuple[dict | None, str | None]:
+        """Probes one file; with a database, a name sqlite cannot hold is reported."""
+        if connection is not None and not db.is_storable_path(filename):
+            return None, db.unstorable_message(filename)
+        return process_movie(
+            filename,
+            root,
+            config,
+            compute_hash=compute_hash,
+            db_file=db_file,
+        )
 
     # cache lookup => which files can be taken from the database?
     cached: dict[str, object] = {}
@@ -860,13 +1244,7 @@ def scan_movies(
             for index, filename in enumerate(movies):
                 if results[index] is not None:
                     continue
-                results[index], error_messages[index] = process_movie(
-                    filename,
-                    root,
-                    config,
-                    compute_hash=compute_hash,
-                    db_file=db_file,
-                )
+                results[index], error_messages[index] = scan_one(filename)
                 if on_movie is not None:
                     on_movie(index, results[index], error_messages[index])
                 progress.advance(task)
@@ -875,14 +1253,7 @@ def scan_movies(
                 workers = min(8, resources.cpu_count())
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
-                    executor.submit(
-                        process_movie,
-                        filename,
-                        root,
-                        config,
-                        compute_hash=compute_hash,
-                        db_file=db_file,
-                    ): index
+                    executor.submit(scan_one, filename): index
                     for index, filename in enumerate(movies)
                     if results[index] is None
                 }
@@ -894,6 +1265,7 @@ def scan_movies(
 
     # collect in file order => deterministic output
     error_list = [error for error in error_messages if error is not None]
+    error_list.extend(unreadable_errors)
     for result in results:
         if result is None:
             continue
@@ -920,7 +1292,10 @@ def scan_movies(
         # probes ran, so a file removed DURING the scan would otherwise stay
         # in existing_paths and the reconcile would RESET its grace counter
         # instead of flagging the deletion.
-        existing = {str(m.resolve()) for m in movies if m.exists()}
+        # os.path.exists and realpath: a file that cannot be inspected (a
+        # folder may not be entered, a link loop) must not end the scan on
+        # older Python versions (#898)
+        existing = {os.path.realpath(m) for m in movies if os.path.exists(m)}
         if files is not None and not walked:
             prune = db.prune_missing(
                 connection,

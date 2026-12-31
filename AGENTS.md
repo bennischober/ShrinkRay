@@ -121,7 +121,15 @@ Run in the top folder of a checkout (the main checkout, a worktree or a reviewer
 - **If dependencies changed:** re-lock with `uv lock` when `pyproject.toml` changed (CI rejects a stale `uv.lock`), and run `uv audit --locked`.
 - **If the scan, probe, encode, watch or replace path changed:** `SHRINKRAY_SMOKE=1 uv run pytest tests/test_smoke.py --no-cov` (needs ffmpeg with libvmaf and HandBrakeCLI; a single file never reaches the coverage floor) — or say in the PR that you could not run it and why.
 
-A reviewer's copy is a fresh checkout too: clone it outside the repo or add a detached worktree, run `uv sync --dev --locked` there, verify the import line names the copy, run `tools/gate.sh`, and remove the copy afterwards. If the setup fails, report the blocker; do not run checks against another checkout's code.
+A reviewer's copy is a fresh checkout too: clone it outside the repo or add a detached worktree, run `uv sync --dev --locked` there, verify the import line names the copy, run what the review needs (the one reviewer that owes the full check runs `tools/gate.sh`), and remove the copy afterwards. If the setup fails, report the blocker; do not run checks against another checkout's code.
+
+### Trying a change
+
+How a change to the dashboard, the terminal UI or the resident process is tried in the running app. No container image is built and no real media is encoded.
+
+- **Dashboard:** in `ui/`, `npm ci`, then `npm run dev` (add `-- --port <free port>`) and open the URL it prints with `?fixture=<name>` (`ui/AGENTS.md`, "Fixtures and the browser check").
+- **Resident process:** `uv run shrinkray serve --db <new folder>/metadata.db --root <folder> --port <free port>` on synthetic files only (`tools/generate-test-media.sh`; needs ffmpeg).
+- **Terminal UI:** `uv run shrinkray setup --db <new folder>/metadata.db --config <new folder>/config.json`. It exits without a terminal: give it one with tmux (`tmux new-session -d -s <unique name> -x 120 -y 40 -c "$PWD" '<command>'`, then `tmux send-keys` and `tmux capture-pane -p` with `-t <name>`, and `tmux kill-session -t <name>` when done).
 
 ### Edge cases
 
@@ -150,16 +158,14 @@ Every change is thought through against these, as far as they apply to it:
 - **Markdown prose is one line per paragraph or list item** in issues, PRs and `CHANGELOG.md` — no hand-wrapped 80-column breaks.
 - **Every PR that changes code or docs adds a `CHANGELOG.md` bullet** under `## [Unreleased]` (`Added` / `Changed` / `Fixed` / `Removed`, or `Docs` for a change to nothing an installed ShrinkRay does: docs, CI, development scripts), phrased as the user-visible change, ending in a linked reference: `- **Short statement** ([#N](https://github.com/bennischober/ShrinkRay/issues/N), [#M](https://github.com/bennischober/ShrinkRay/pull/M)): ...` — the issue it closes, plus the PR that carried it (each is omitted when it does not exist). Plain `#N` autolinks in issues, PRs, comments and release bodies, but never in a repository file, so the file's own rendering shows dead text — references are always markdown links; the changelog's older bullets keep their plain-text form, and the links carry verbatim into the GitHub release notes. It becomes the release note, and its section sets the next release's class (`docs/releasing.md`): an `Added`/`Changed`/`Removed` bullet makes it a minor, so a fix that adds or changes a CLI flag, config key, API field or route, metric, default or migration goes under `Changed`, never `Fixed`. A purely internal change gets one only if a release reader would care. **New bullets go at the BOTTOM of their section**, directly above the next section header — two PRs then append to different ends of the file and merge cleanly instead of colliding on the top line (the convention that ended the per-merge CHANGELOG conflicts).
 - **`metadata.db` is user data.** Schema changes go through a migration in `db.py` (bump `SCHEMA_VERSION`; the v3 migration is the pattern). Never commit a `.db` file.
-- **External binaries**: argument lists, a `timeout`, the expected artifact verified after a zero exit, and graceful degradation when the binary is missing (`find_handbrake()`). `tools/` is that boundary by contract but not yet by fact: short ffprobe reads in `engine/crop.py`, `engine/samples.py` and `engine/pipeline.py`, the unwatched encode when the stall watchdog is off (#62), and the dashboard's folder opener in `server/app.py` still call `subprocess` directly. A new read belongs in the matching `tools/` module, not in another copy.
+- **External binaries**: argument lists, a `timeout`, the expected artifact verified after a zero exit, and graceful degradation when the binary is missing (`find_handbrake()`). `tools/` is that boundary by contract but not yet by fact: short ffprobe reads in `engine/crop.py`, `engine/samples.py` and `engine/pipeline.py`, the unwatched encode when the stall watchdog is off (#62), and the `POST /api/reveal` opener in `server/app.py` still call `subprocess` directly. A new read belongs in the matching `tools/` module, not in another copy.
 - **Background work** you start (an encode, a watch loop) never blocks the session and comes with a note on how to stop it.
 
 ### Frozen work
 
-The dashboard is being replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624)); `docs/dashboard-redesign/README.md` specifies the new one. Until the switch the pages of the old one are frozen:
+The dashboard was replaced ([#624](https://github.com/bennischober/ShrinkRay/issues/624), [#906](https://github.com/bennischober/ShrinkRay/issues/906)); `DESIGN.md` specifies it and the old pages are gone. The open issues labelled `old-ui` were written about the old pages and are checked one by one after the switch ([#907](https://github.com/bennischober/ShrinkRay/issues/907)):
 
-- **An issue labelled `old-ui` is not worked on by itself.** The new pages solve it: its acceptance criteria are their checklist, and it is closed after the switch, checked one by one. The issue workflow stops on such an issue before it claims it.
-- **The old pages change only** for an issue in the v0.9.0 milestone, or where they could mislead an operator into losing files. The maintainer decides the second case by removing the label; an agent never removes it.
-- **Not frozen:** the shared layer (`ui/src/lib/api.ts`, `ui/src/lib/progress.svelte.ts`, the formatters, the fixtures) and the server.
+- **An issue labelled `old-ui` is not worked on by itself.** It is checked after the switch ([#907](https://github.com/bennischober/ShrinkRay/issues/907)). The issue workflow stops on such an issue before it claims it.
 
 ### Merging and human review
 
@@ -181,8 +187,7 @@ Some changes always wait for a maintainer, whoever wrote them. The issue workflo
 | The test suite, fixtures, patch seams | `tests/AGENTS.md` |
 | The ignored real-media folder and its synthetic-fixture script | `test_media/README.md` |
 | The Svelte dashboard and its toolchain | `ui/AGENTS.md` |
-| The look of the current dashboard | `DESIGN.md` |
-| The new dashboard that replaces it: pages, wording, colours, the source of every value | `docs/dashboard-redesign/README.md` |
+| The dashboard: pages, wording, colours, the source of every value | `DESIGN.md` |
 | Product direction, modes, deployment target | `PRODUCT.md` |
 | Every gate of the encode decision | `docs/encode-decision.md` |
 | The plan cache | `docs/plan-reuse.md` |

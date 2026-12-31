@@ -11,7 +11,9 @@ The fixed-preset batch encoders were deleted with the fixed path itself
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -27,7 +29,7 @@ from shrinkray.config import (
     DEFAULT_MIN_SOURCE_HEIGHT,
     DEFAULT_MIN_SOURCE_WIDTH,
 )
-from shrinkray.db import OUTPUT_NOT_SMALLER
+from shrinkray.db import OUTPUT_NOT_SMALLER, escaped_text
 from shrinkray.engine.crop import (
     CROP_DETECT_LIMIT as CROP_DETECT_LIMIT,
 )
@@ -65,6 +67,9 @@ from shrinkray.engine.plan import (
     CANDIDATE_CODECS as CANDIDATE_CODECS,
 )
 from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_REASON as KEPT_ORIGINAL_REASON,
+)
+from shrinkray.engine.plan import (
     MIN_ENCODE_SECONDS as MIN_ENCODE_SECONDS,
 )
 from shrinkray.engine.plan import (
@@ -84,9 +89,15 @@ from shrinkray.engine.plan import (
 )
 from shrinkray.engine.plan import (
     encode_fingerprint,
+    kept_original_error,
+    predicted_size_from_split,
+    source_stream_split,
 )
 from shrinkray.engine.plan import (
     is_1080p_class as is_1080p_class,
+)
+from shrinkray.engine.plan import (
+    kept_original_skip as kept_original_skip,
 )
 from shrinkray.engine.plan import (
     plan_quality as plan_quality,
@@ -130,6 +141,9 @@ from shrinkray.engine.search import (
     _store_probe as _store_probe,
 )
 from shrinkray.engine.search import (
+    best_probe as best_probe,
+)
+from shrinkray.engine.search import (
     estimate_size_factor as estimate_size_factor,
 )
 from shrinkray.engine.search import (
@@ -153,7 +167,7 @@ from shrinkray.engine.search import (
 from shrinkray.engine.search import (
     sample_count_for as sample_count_for,
 )
-from shrinkray.engine.search import target_unreachable
+from shrinkray.engine.search import target_unreachable, unreachable_skip_text
 from shrinkray.logger import log, log_error
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import (
@@ -169,10 +183,22 @@ from shrinkray.tools.handbrake import (
     build_encode_command as build_encode_command,
 )
 from shrinkray.tools.handbrake import (
+    canonical_language as canonical_language,
+)
+from shrinkray.tools.handbrake import (
     find_handbrake as find_handbrake,
 )
 from shrinkray.tools.handbrake import (
+    output_muxer as output_muxer,
+)
+from shrinkray.tools.handbrake import (
     parse_progress_line as parse_progress_line,
+)
+from shrinkray.tools.handbrake import (
+    resolved_language_filter as resolved_language_filter,
+)
+from shrinkray.tools.handbrake import (
+    tag_lookup_language as tag_lookup_language,
 )
 from shrinkray.tools.process import (
     DEFAULT_STALL_MINUTES as DEFAULT_STALL_MINUTES,
@@ -194,6 +220,9 @@ from shrinkray.tools.process import (
 )
 from shrinkray.tools.vmaf import (
     _tool_versions as _tool_versions,
+)
+from shrinkray.tools.vmaf import (
+    remux_subtitle_dispositions as remux_subtitle_dispositions,
 )
 from shrinkray.tools.vmaf import (
     vmaf_recipe as vmaf_recipe,
@@ -332,6 +361,474 @@ class EncodeResult:
         return round((1 - self.output_size / self.input_size) * 100, 2)
 
 
+@dataclass(frozen=True)
+class _TrackInfo:
+    """One audio or subtitle stream's kind, language, flags and title."""
+
+    kind: str
+    language: str
+    default: bool
+    forced: bool
+    name: str = ""
+
+
+def _same_language(first: str, second: str) -> bool:
+    """Whether two tags name the same language as HandBrake resolves them.
+
+    Both sides go through HandBrake's lang_for_code2 rule: ISO 639-2/T and /B
+    spellings unify, while 2-letter tags, BCP 47 tags whose first three
+    characters are not a 639-2 code (such as "en-US") and unknown 3-letter
+    codes resolve to "und" (the code HandBrake writes for them). A 639-2
+    prefix such as "eng-US" resolves to that language.
+    """
+    return canonical_language(first) == canonical_language(second)
+
+
+def _kept_tracks(
+    tracks: list[_TrackInfo], kind: str, languages: list[str] | None
+) -> list[_TrackInfo]:
+    """Returns the tracks of one kind the configured language filter keeps.
+
+    With no filter (or only blank entries) every track of that kind is kept.
+    Otherwise the filter resolves once through resolved_language_filter (the
+    same codes HandBrake receives: ISO 639-2/T or "any" for an unknown entry)
+    and a track in the file's own order is kept when HandBrake's scan finds
+    its language, or when the raw tag itself names a filtered language even
+    though HandBrake's lang_for_code2 scan turns it into "und" (a 2-letter
+    tag such as "en", a BCP 47 tag whose first three characters are not a
+    639-2 code such as "en-US", or an obsolete 2-letter code such as "iw").
+    Keeping that expectation visible is what makes HandBrake dropping such a
+    track a reported lost track instead of a silently approved drop. Tracks
+    without a language tag count as "und" and a filter that does not list
+    "und" may drop them.
+
+    Args:
+        tracks (list): The probed tracks.
+        kind (str): 'audio' or 'subtitle'.
+        languages (list | None): The configured filter, None/empty for all.
+
+    Returns:
+        list[_TrackInfo]: The kept tracks in file order.
+    """
+    selected = [track for track in tracks if track.kind == kind]
+    wanted = set(resolved_language_filter(languages))
+    if not wanted or "any" in wanted:
+        return selected
+    return [
+        track
+        for track in selected
+        if canonical_language(track.language) in wanted
+        or tag_lookup_language(track.language) in wanted
+    ]
+
+
+def _match_source_track(
+    expected: list[_TrackInfo], used: set[int], output: _TrackInfo
+) -> int | None:
+    """Returns the next unused source track index matching the output's language."""
+    for index, source in enumerate(expected):
+        if index not in used and _same_language(source.language, output.language):
+            return index
+    return None
+
+
+def _pair_subtitle_tracks(
+    expected: list[_TrackInfo], output_subs: list[_TrackInfo]
+) -> list[tuple[_TrackInfo, _TrackInfo]] | None:
+    """Pairs each output subtitle stream with its source track by language.
+
+    HandBrake's --subtitle-lang-list emits kept tracks grouped by the filter's
+    language order while the source keeps its own order, so matching each
+    output stream to the next unused source track of the same HandBrake
+    language (source order within one language) pairs them independently of
+    that emission order. Returns None when the counts differ or a stream has
+    no unused counterpart (HandBrake lost or added a track).
+
+    Args:
+        expected (list): The source subtitle tracks the filter keeps.
+        output_subs (list): The output's subtitle streams in container order.
+
+    Returns:
+        list[tuple[_TrackInfo, _TrackInfo]] | None: (source, output) pairs in
+            output stream order, or None when the streams cannot be paired.
+    """
+    if len(expected) != len(output_subs):
+        return None
+    used: set[int] = set()
+    pairs: list[tuple[_TrackInfo, _TrackInfo]] = []
+    for output in output_subs:
+        match = _match_source_track(expected, used, output)
+        if match is None:
+            return None
+        used.add(match)
+        pairs.append((expected[match], output))
+    return pairs
+
+
+def _subtitle_pairing_detail(expected: list[_TrackInfo], output_subs: list[_TrackInfo]) -> str:
+    """Explains why the output's subtitle streams could not be paired."""
+    if len(expected) != len(output_subs):
+        return (
+            "unverifiable: subtitle tracks could not be matched for the flag check "
+            f"(expected {len(expected)} subtitle track(s), found {len(output_subs)})"
+        )
+    used: set[int] = set()
+    for index, output in enumerate(output_subs, 1):
+        match = _match_source_track(expected, used, output)
+        if match is None:
+            remaining = next((source for i, source in enumerate(expected) if i not in used), None)
+            source_tag = escaped_text(remaining.language) if remaining is not None else "?"
+            return (
+                "unverifiable: subtitle tracks could not be matched for the flag check "
+                f"(track {index}: source '{source_tag}', output '{escaped_text(output.language)}')"
+            )
+        used.add(match)
+    return (
+        "unverifiable: subtitle tracks could not be matched for the flag check "
+        f"(expected {len(expected)} subtitle track(s), found {len(output_subs)})"
+    )
+
+
+def _desired_subtitle_flags(
+    pairs: list[tuple[_TrackInfo, _TrackInfo]], output_file: Path
+) -> tuple[list[tuple[bool, bool]], bool]:
+    """Returns the desired (default, forced) flags and the container-default flag.
+
+    The source track's flags, except that a container whose muxer always
+    enables the first subtitle track (MP4/MOV family; HandBrake's MP4 output)
+    requires default on the first subtitle stream when no source subtitle is
+    default, so that container-required default is accepted as the desired
+    value there. The second return value says whether that rule replaced the
+    source flags, so the log line and the desired flags come from the same
+    rule.
+
+    Args:
+        pairs (list): (source, output) subtitle pairs in output stream order.
+        output_file (Path): The output file (its extension names the container).
+
+    Returns:
+        tuple[list[tuple[bool, bool]], bool]: Desired (default, forced) flags
+            per output subtitle stream, and whether the container-required
+            first-subtitle default was applied.
+    """
+    desired = [(source.default, source.forced) for source, _ in pairs]
+    container_default = (
+        _is_isobff(output_file) and bool(desired) and not any(default for default, _ in desired)
+    )
+    if container_default:
+        desired[0] = (True, desired[0][1])
+    return desired, container_default
+
+
+def _stream_tracks(file: Path) -> list[_TrackInfo]:
+    """Reads audio/subtitle stream languages, flags and names via ffprobe.
+
+    tools.ffprobe.run_ffprobe is the one ffprobe implementation (review
+    finding 5: no second subprocess copy in the engine); its RuntimeError
+    (missing binary, timeout, bad json) is the caller's unverifiable case.
+    The language is the raw tag lowercased ("und" when ffprobe tags none);
+    the HandBrake lang_for_code2 normalization happens in canonical_language
+    when tracks are paired. Any control characters in the tag are escaped
+    where it enters a message (issue #889 review). The disposition flags come
+    from the same probe, so track counts and the issue #889 flag check read
+    one external fact. The name is the stream's title metadata as ffprobe
+    exposes it (the `name` tag of an MP4 track, or `title`), used to keep
+    HandBrake's track names across the disposition remux.
+
+    Args:
+        file (Path): The media file to probe.
+
+    Returns:
+        list[_TrackInfo]: The audio and subtitle tracks in stream order.
+    """
+    streams = run_ffprobe(file).get("streams", [])
+    tracks: list[_TrackInfo] = []
+    for stream in streams:
+        kind = stream.get("codec_type")
+        if kind not in ("audio", "subtitle"):
+            continue
+        tags = stream.get("tags") or {}
+        language = (tags.get("language") or "und").strip().lower()
+        name = str(tags.get("name") or tags.get("title") or "")
+        disposition = stream.get("disposition") or {}
+        tracks.append(
+            _TrackInfo(
+                kind=kind,
+                language=language,
+                default=bool(disposition.get("default")),
+                forced=bool(disposition.get("forced")),
+                name=name,
+            )
+        )
+    return tracks
+
+
+@dataclass(frozen=True)
+class _StreamLayout:
+    """Content stream counts per kind and chapter count of one file."""
+
+    streams: dict[str, int]
+    chapters: int
+
+
+# the remux command maps exactly these content stream kinds (data streams
+# such as an MP4 chapter track are not mapped; -map_chapters 0 rewrites the
+# chapters), so these are the counts its verification compares
+_REMUX_STREAM_KINDS = ("video", "audio", "subtitle", "attachment")
+
+
+def _stream_layout(file: Path) -> _StreamLayout:
+    """Counts content streams per kind and chapters via one ffprobe call.
+
+    The disposition remux copies video, audio, subtitle and attachment
+    streams and rewrites the chapter list; comparing these counts between
+    the output and the remuxed temp file catches a remux that dropped a
+    chapter or track even when ffmpeg exits 0 (issue #889 review).
+
+    Args:
+        file (Path): The media file to probe.
+
+    Returns:
+        _StreamLayout: Content stream counts per kind and chapter count.
+    """
+    data = run_ffprobe(file)
+    counts: dict[str, int] = {}
+    for stream in data.get("streams", []):
+        kind = stream.get("codec_type")
+        if kind in _REMUX_STREAM_KINDS:
+            counts[kind] = counts.get(kind, 0) + 1
+    return _StreamLayout(counts, len(data.get("chapters") or []))
+
+
+def _is_isobff(path: Path) -> bool:
+    """Whether HandBrake writes this output's container as ISO base media (MP4/MOV)."""
+    return output_muxer(path) == "mp4"
+
+
+FLAGS_TEMP_PREFIX = ".shrinkray-flags-"
+
+# a same-container stream copy keeps every packet and differs only in a tiny
+# amount of container overhead (measured 0-40 bytes on Matroska/MP4 remuxes);
+# a drop of 2% or more means a truncated file whose header still states the
+# full duration (MKV and faststart MP4 keep the duration in the header).
+REMUX_MIN_SIZE_RATIO = 0.98
+
+
+def flags_temp_path(output: Path) -> Path:
+    """Returns the deterministic sibling temp name restore_subtitle_flags uses.
+
+    A fixed-length name derived from the output name (a 16-hex digest) keeps
+    it unique per output, short enough for long file names, and findable by
+    recovery after a kill mid-remux (clear_stale_partial/clear_interrupted).
+    The output's suffix is kept so the temp looks like the output it belongs
+    to; the remux pins its muxer with -f rather than relying on the suffix.
+
+    Args:
+        output (Path): The encoded output being rewritten.
+
+    Returns:
+        Path: `.shrinkray-flags-<16 hex digits><suffix>` beside `output`.
+    """
+    digest = hashlib.sha256(os.fsencode(output.name)).hexdigest()[:16]
+    return output.with_name(f"{FLAGS_TEMP_PREFIX}{digest}{output.suffix}")
+
+
+def _remove_quietly(path: Path) -> None:
+    """Removes a restore temp/output without masking the original failure."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        log_error(f"Could not remove '{path}' while restoring subtitle flags: {e}")
+
+
+def restore_subtitle_flags(
+    input_file: Path,
+    output_file: Path,
+    subtitle_languages: list[str] | None = None,
+    cancel: threading.Event | None = None,
+) -> str | None:
+    """Restores the source's subtitle default/forced flags on an encoded output.
+
+    HandBrake 1.11.2's muxer sets AV_DISPOSITION_FORCED on every pass-through
+    subtitle whose output config is marked default and never writes a source
+    forced flag as a disposition (libhb/muxavformat.c and libhb/stream.c,
+    issue #889), and no CLI option separates the two. When the output's kept
+    subtitle tracks differ from the source's flags, one ffmpeg stream-copy
+    remux writes the source flags into the deterministic sibling temporary
+    file and atomically replaces the output after verifying the temp file's
+    duration, size (a same-container stream copy is nearly identical, so a
+    big drop is a truncated file whose header still states the full duration),
+    chapter count, content stream counts and subtitle flags, and preserving
+    the output's mode and the MP4 brand and track names HandBrake wrote. In
+    an MP4/MOV-family container whose
+    muxer requires an enabled first subtitle track, a source with no default
+    subtitle keeps that container-required default (logged). The 1:1 check
+    that follows verifies the result; a restore that cannot run leaves the
+    output as HandBrake wrote it and returns the cause, which the 1:1 check
+    carries in its finding (which declines the swap).
+
+    Args:
+        input_file (Path): The source file (the flags to restore).
+        output_file (Path): The encoded output to rewrite in place.
+        subtitle_languages (list | None): The configured subtitle language
+            filter (same meaning as tracks_survived).
+        cancel (threading.Event | None): Cooperative cancellation.
+
+    Returns:
+        str | None: None when the flags already match or were restored; the
+            cause when the restore could not run.
+
+    Raises:
+        Cancelled: When the cancel event fires during the remux; the partial
+            temp file and the unverified output are removed first.
+    """
+    try:
+        tracks_in = _stream_tracks(input_file)
+        tracks_out = _stream_tracks(output_file)
+    except (RuntimeError, OSError, ValueError):
+        # tracks_survived probes again and reports the unverifiable artifact
+        return None
+    expected = _kept_tracks(tracks_in, "subtitle", subtitle_languages)
+    output_subs = [track for track in tracks_out if track.kind == "subtitle"]
+    pairs = _pair_subtitle_tracks(expected, output_subs)
+    if pairs is None:
+        return None
+    desired, container_default = _desired_subtitle_flags(pairs, output_file)
+    if container_default:
+        log(
+            "MP4/MOV enables the first subtitle track; the source had no "
+            f"default subtitle on '{escaped_text(input_file.name)}'"
+        )
+    if desired == [(track.default, track.forced) for track in output_subs]:
+        return None
+    stream_titles: list[tuple[str, int, str]] = []
+    for kind in ("audio", "subtitle"):
+        ordinal = 0
+        for track in tracks_out:
+            if track.kind != kind:
+                continue
+            if track.name:
+                stream_titles.append((kind, ordinal, track.name))
+            ordinal += 1
+    try:
+        info = output_file.stat()
+    except OSError as e:
+        return f"cannot read the encoded output: {e}"
+    size = info.st_size
+    mode = info.st_mode & 0o777
+    free = disk_free_bytes(output_file.parent)
+    if free is not None and free < size + DISK_FREE_FLOOR_BYTES:
+        return (
+            f"not enough disk space: {size / (1024**3):.1f} GB needed plus the "
+            f"{DISK_FREE_FLOOR_BYTES / (1024**3):.1f} GB free-space reserve, "
+            f"{free / (1024**3):.1f} GB free"
+        )
+    temp_path = flags_temp_path(output_file)
+    try:
+        temp_path.unlink(missing_ok=True)
+        fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.close(fd)
+    except OSError as e:
+        return f"cannot create the temporary file: {e}"
+    try:
+        remux_subtitle_dispositions(
+            output_file, temp_path, desired, cancel=cancel, stream_titles=stream_titles
+        )
+        if not durations_match(input_file, temp_path):
+            raise RuntimeError("the remuxed file is truncated (duration mismatch)")
+        remux_size = temp_path.stat().st_size
+        if remux_size < size * REMUX_MIN_SIZE_RATIO:
+            raise RuntimeError(
+                f"the remuxed file is truncated or incomplete ({remux_size} bytes, "
+                f"expected about {size})"
+            )
+        try:
+            expected_layout = _stream_layout(output_file)
+            remuxed_layout = _stream_layout(temp_path)
+        except (RuntimeError, OSError, ValueError) as e:
+            raise RuntimeError(f"could not verify the remuxed file: {e}") from e
+        if remuxed_layout.chapters != expected_layout.chapters:
+            raise RuntimeError(
+                f"the remuxed file has {remuxed_layout.chapters} chapter(s), "
+                f"expected {expected_layout.chapters}"
+            )
+        changed_streams = [
+            f"{kind}: {remuxed_layout.streams.get(kind, 0)} "
+            f"(expected {expected_layout.streams.get(kind, 0)})"
+            for kind in _REMUX_STREAM_KINDS
+            if remuxed_layout.streams.get(kind, 0) != expected_layout.streams.get(kind, 0)
+        ]
+        if changed_streams:
+            raise RuntimeError(
+                "the remuxed file changed the stream counts: " + ", ".join(changed_streams)
+            )
+        try:
+            remuxed = _stream_tracks(temp_path)
+        except (RuntimeError, OSError, ValueError) as e:
+            raise RuntimeError(f"could not verify the remuxed file: {e}") from e
+        remuxed_subs = [track for track in remuxed if track.kind == "subtitle"]
+        if len(remuxed_subs) != len(desired):
+            raise RuntimeError(
+                f"the remuxed file has {len(remuxed_subs)} subtitle track(s), "
+                f"expected {len(desired)}"
+            )
+        mismatches: list[str] = []
+        for index, (want, got) in enumerate(zip(desired, remuxed_subs, strict=True), 1):
+            if (got.default, got.forced) != want:
+                mismatches.append(
+                    f"track {index} ({escaped_text(got.language)}): "
+                    f"wanted default {int(want[0])} forced {int(want[1])}, "
+                    f"got default {int(got.default)} forced {int(got.forced)}"
+                )
+        if mismatches:
+            raise RuntimeError(
+                "the remuxed file did not take the requested subtitle flags: "
+                + "; ".join(mismatches)
+            )
+        os.chmod(temp_path, mode)
+        with temp_path.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temp_path, output_file)
+    except Cancelled:
+        _remove_quietly(temp_path)
+        _remove_quietly(output_file)
+        raise
+    except RuntimeError as e:
+        _remove_quietly(temp_path)
+        return str(e)
+    except OSError as e:
+        _remove_quietly(temp_path)
+        return f"could not write the restored output: {e}"
+    log(f"Restored subtitle flags from the source on '{escaped_text(input_file.name)}'")
+    return None
+
+
+def _subtitle_flags_restore_planned(input_file: Path, subtitle_languages: list[str] | None) -> bool:
+    """Whether HandBrake is expected to need the subtitle-flag remux.
+
+    HandBrake 1.11.2 sets forced on every source-default subtitle and drops a
+    source forced flag, so any kept subtitle track with a default or forced
+    flag is expected to need the stream-copy remux. A probe failure answers
+    False: the preflight only budgets the extra output-sized copy when the
+    remux is expected, and the restore itself reports its real outcome later.
+
+    Args:
+        input_file (Path): The source file.
+        subtitle_languages (list | None): The configured subtitle filter.
+
+    Returns:
+        bool: True when a kept subtitle track carries a default or forced flag.
+    """
+    try:
+        tracks = _stream_tracks(input_file)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    return any(
+        track.default or track.forced
+        for track in _kept_tracks(tracks, "subtitle", subtitle_languages)
+    )
+
+
 def tracks_survived(
     input_file: Path,
     output_file: Path,
@@ -344,6 +841,14 @@ def tracks_survived(
     testable (issue #240): HandBrake drops tracks silently when the muxer
     cannot carry them (PGS/DVB subtitles on MP4) or a filter removes them.
     A mismatch is a FAILURE of the 1:1 promise, reported per track kind.
+    Subtitle default and forced flags are part of that promise (issue #889):
+    HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a
+    source forced flag on a non-default track, so a changed flag is reported
+    as a verification finding too. An MP4/MOV-family output whose muxer
+    enables the first subtitle track when the source has no default subtitle
+    keeps that container-required default: _desired_subtitle_flags accepts
+    it (restore_subtitle_flags logs the difference) instead of refusing the
+    film after a full encode.
 
     The configured language filters (issue #240) set what the encode is
     ALLOWED to drop: a track whose language is outside an active filter is
@@ -359,116 +864,73 @@ def tracks_survived(
         subtitle_languages (list | None): Same, for subtitle tracks.
 
     Returns:
-        tuple: (True, "") when every track survived; (False, detail) naming
-            the missing tracks; (False, "unverifiable: ...") when the
-            streams could not be counted (a swap caller must treat that
-            like a failure - an unverified artifact does not enter the
-            library).
+        tuple: (True, "") when every track survived with its subtitle
+            default/forced flags; (False, detail) naming the missing tracks
+            or changed subtitle flags; (False, "unverifiable: ...") when the
+            streams could not be read (a swap caller must treat that like a
+            failure - an unverified artifact does not enter the library).
     """
     try:
-        counts_in = _stream_counts(input_file)
-        counts_out = _stream_counts(output_file)
+        tracks_in = _stream_tracks(input_file)
+        tracks_out = _stream_tracks(output_file)
     except (RuntimeError, OSError, ValueError) as e:
         # ffprobe missing/timed out/failed: unmeasured, not "passed" (review
         # finding 4) - and never a crash after the encode completed
         return False, f"unverifiable: {e}"
     missing: list[str] = []
+    misread: list[str] = []
+    seen_misread: set[tuple[str, str]] = set()
     for kind, kept_languages in (
         ("audio", audio_languages),
         ("subtitle", subtitle_languages),
     ):
-        if kept_languages:
-            # the filter narrows the promise: a language outside it may be
-            # dropped; a language inside it (B/T code spellings both) must
-            # survive. Tracks without a language tag count as "und" and a
-            # filter that does not list "und" may drop them.
-            wanted = {lang.strip().lower() for lang in kept_languages if lang.strip()}
-            wanted |= _639_2_variants(wanted)
-        else:
-            wanted = None
-        expected_in = sum(
-            n
-            for (k, lang), n in counts_in.items()
-            if k == kind and (wanted is None or lang in wanted)
-        )
-        got_out = sum(
-            n
-            for (k, lang), n in counts_out.items()
-            if k == kind and (wanted is None or lang in wanted)
-        )
-        if got_out < expected_in:
-            missing.append(f"{expected_in - got_out} {kind} track(s)")
+        # the filter narrows the promise: a language outside it may be
+        # dropped; a language inside it (B/T code spellings both) must
+        # survive. Tracks without a language tag count as "und" and a
+        # filter that does not list "und" may drop them. A track whose raw
+        # tag names a filtered language while HandBrake's scan reads it as
+        # "und" (a 2-letter tag, a BCP 47 tag without a 639-2 prefix, or an
+        # obsolete 2-letter code) is expected, so HandBrake dropping it is
+        # reported with the tag and what to change.
+        expected_tracks = _kept_tracks(tracks_in, kind, kept_languages)
+        got_out = len(_kept_tracks(tracks_out, kind, kept_languages))
+        if got_out < len(expected_tracks):
+            missing.append(f"{len(expected_tracks) - got_out} {kind} track(s)")
+            wanted = set(resolved_language_filter(kept_languages))
+            if wanted and "any" not in wanted:
+                for track in expected_tracks:
+                    key = (kind, track.language)
+                    if canonical_language(track.language) not in wanted and key not in seen_misread:
+                        seen_misread.add(key)
+                        misread.append(
+                            f"{kind} tag '{escaped_text(track.language)}' is read as 'und' by "
+                            "HandBrake; re-tag the track as a 3-letter ISO 639-2 code or "
+                            "change the language filter"
+                        )
     if missing:
-        return False, "output lost " + " and ".join(missing)
+        detail = "output lost " + " and ".join(missing)
+        if misread:
+            detail += " (" + "; ".join(misread) + ")"
+        return False, detail
+    expected_subs = _kept_tracks(tracks_in, "subtitle", subtitle_languages)
+    got_subs = [track for track in tracks_out if track.kind == "subtitle"]
+    pairs = _pair_subtitle_tracks(expected_subs, got_subs)
+    if pairs is None:
+        return False, _subtitle_pairing_detail(expected_subs, got_subs)
+    desired, _ = _desired_subtitle_flags(pairs, output_file)
+    changes: list[str] = []
+    for index, ((source, output), want) in enumerate(zip(pairs, desired, strict=True), 1):
+        if want == (output.default, output.forced):
+            continue
+        changed: list[str] = []
+        if want[0] != output.default:
+            changed.append(f"default {int(want[0])}->{int(output.default)}")
+        if want[1] != output.forced:
+            changed.append(f"forced {int(want[1])}->{int(output.forced)}")
+        changes.append(f"track {index} ({escaped_text(source.language)}): {', '.join(changed)}")
+    if changes:
+        return False, "output changed subtitle flags: " + "; ".join(changes)
     return True, ""
-
-
-# every ISO 639-2 language with distinct bibliographic (B) and terminology (T)
-# codes - the full list, so no language is reported "lost" because the muxer
-# tagged the output with the other spelling (review of #287)
-_639_2_B_TO_T = {
-    "alb": "sqi",
-    "arm": "hye",
-    "baq": "eus",
-    "bur": "mya",
-    "chi": "zho",
-    "cze": "ces",
-    "dut": "nld",
-    "fre": "fra",
-    "geo": "kat",
-    "ger": "deu",
-    "gre": "ell",
-    "ice": "isl",
-    "mac": "mkd",
-    "mao": "mri",
-    "may": "msa",
-    "per": "fas",
-    "rum": "ron",
-    "slo": "slk",
-    "tib": "bod",
-    "wel": "cym",
-}
-
-
-def _639_2_variants(codes: set[str]) -> set[str]:
-    """Adds the ISO 639-2/B spellings of the given T-code language set.
-
-    HandBrake's --audio-lang-list accepts both the B and the T code, but the
-    muxer and ffprobe tag the OUTPUT stream with whichever spelling the
-    container carried (mkv tags are B codes: ger/deu, fre/fra). The check
-    compares the SAME spelling on both sides by normalizing both to the set
-    of all variants.
-    """
-    bib = _639_2_B_TO_T
-    variants: set[str] = set()
-    for code in codes:
-        variants.add(code)
-        if code in bib:
-            variants.add(bib[code])
-        elif code in bib.values():
-            variants.add(next(k for k, v in bib.items() if v == code))
-    return variants
-
-
-def _stream_counts(file: Path) -> dict[tuple[str, str], int]:
-    """Counts audio/subtitle streams per (kind, language) via ffprobe.
-
-    tools.ffprobe.run_ffprobe is the one ffprobe implementation (review
-    finding 5: no second subprocess copy in the engine); its RuntimeError
-    (missing binary, timeout, bad json) is the caller's unverifiable case.
-    The language is the normalized ISO 639-2 code (uppercase -> lowercase,
-    a "und" default for a stream ffprobe tags no language); the per-language
-    shape is what lets the 1:1 check tell a muxer's drop from a track the
-    configured language filter removed on purpose (review finding 2).
-    """
-    streams = run_ffprobe(file).get("streams", [])
-    counts: dict[tuple[str, str], int] = {}
-    for s in streams:
-        kind = s.get("codec_type")
-        if kind in ("audio", "subtitle"):
-            lang = (s.get("tags") or {}).get("language", "und") or "und"
-            counts[(kind, lang.strip().lower())] = counts.get((kind, lang.strip().lower()), 0) + 1
-    return counts
 
 
 def durations_match(input_file: Path, output_file: Path) -> bool:
@@ -1022,6 +1484,10 @@ def _probe_movie(
     source_width: int | None = None,
     source_height: int | None = None,
     source_bit_depth: int | None = None,
+    estimated_bytes_out: list[int] | None = None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+    input_size: int | None = None,
 ) -> tuple[int, float, list[SampleProbe], tuple[int, int, int, int] | None]:
     """Shared probing pipeline of plan_quality and encode_with_quality.
 
@@ -1049,6 +1515,15 @@ def _probe_movie(
         source_height (int | None): The source frame height, same purpose.
         source_bit_depth (int | None): The source's bit depth (the recipe's
             analysis pixel format).
+        estimated_bytes_out (list[int] | None): When given, the predicted
+            output size (input size times the chosen size factor) is appended
+            for the pre-encode disk budget of the subtitle-flag remux.
+        audio_languages (list[str] | None): The configured audio filter; the
+            copied-share prediction counts only the tracks the encode keeps
+            (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
+        input_size (int | None): The source's total size in bytes (the run
+            identity's size); None stats the file once.
 
     Returns:
         tuple: The chosen CRF, its VMAF, all probes and the crop bars
@@ -1122,6 +1597,45 @@ def _probe_movie(
             height=source_height,
             bit_depth=source_bit_depth,
         )
+        if input_size is None:
+            input_size = input_file.stat().st_size
+        # gate 8's source split is measured BEFORE the samples and the CRF
+        # search (issue #778): an unmeasurable file is reported at once
+        # instead of spending probes; a probe failure raises (never a stored
+        # skip), so a transient error is reported and retried.
+        _check_cancel(cancel)
+        split = source_stream_split(
+            input_file,
+            input_size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+            cancel=cancel,
+        )
+        if split is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": None,
+                            "vmaf": None,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source([]),
+                        },
+                        source=probe_source([]),
+                        measured_at=None,
+                    )
+                )
+            raise SkipEncode(
+                "size prediction unmeasured (copied stream bytes could not be measured)",
+                chosen_crf=None,
+                achieved_vmaf=None,
+                probe_count=0,
+            )
+        _check_cancel(cancel)
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         crf, achieved, probes, skip, chosen_factor = find_optimal_crf_and_skip(
             input_file,
@@ -1161,11 +1675,26 @@ def _probe_movie(
                         measured_at=probe_measured_at(probes),
                     )
                 )
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            best = best_probe((probe.crf, probe.vmaf) for probe in probes)
+            if best is not None:
+                best_probe_crf, best_probe_vmaf = best
+                message = unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)
+            else:
+                message = (
+                    f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})"
+                )
             raise SkipEncode(
-                f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})",
+                message,
                 chosen_crf=crf,
                 achieved_vmaf=achieved,
                 probe_count=len(probes),
+                best_probe_vmaf=best_probe_vmaf,
+                best_probe_crf=best_probe_crf,
+                probes=probes,
+                crop=crop,
+                vmaf_recipe=recipe.fingerprint(),
             )
         if skip:
             if progress:
@@ -1193,8 +1722,11 @@ def _probe_movie(
             )
         # the minimum-saving threshold (issue #316): the decision to SPEND
         # the encode demands more than "smaller" - the same gate the plan
-        # applies, on the same factor the decision computed
-        saving_percent = (1.0 - chosen_factor) * 100.0
+        # applies, on the same whole-file prediction (issue #778: the
+        # video-only factor applies to the video stream's bytes, copied audio
+        # and subtitle streams keep their bytes).
+        predicted_size = predicted_size_from_split(split, chosen_factor)
+        saving_percent = (1.0 - predicted_size / input_size) * 100.0
         if saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1228,7 +1760,7 @@ def _probe_movie(
                     chosen={
                         "crf": crf,
                         "vmaf": achieved,
-                        "predicted_bytes": int(input_file.stat().st_size * chosen_factor),
+                        "predicted_bytes": predicted_size,
                         "reason": None,
                         "source": probe_source(probes),
                     },
@@ -1236,6 +1768,8 @@ def _probe_movie(
                     measured_at=probe_measured_at(probes),
                 )
             )
+        if estimated_bytes_out is not None:
+            estimated_bytes_out.append(int(input_file.stat().st_size * chosen_factor))
         return crf, achieved, probes, crop
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1305,8 +1839,10 @@ def encode_with_quality(
             of the running encode's percentage.
         cancel (threading.Event | None): Cooperative cancellation (checked
             between probe steps; the final encode aborts by termination).
-        db_file (Path | None): The database file, used to locate the logs
-            directory for failure evidence (None => cwd metadata.db).
+        db_file (Path | None): The database file, used to check whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only) and to locate the logs directory for
+            failure evidence (None => cwd metadata.db).
         encoder_threads (int | None): Thread limit for the probe encodes
             AND the final encode (None = no limit).
         min_source_height (int): Skip sources whose height AND width are both
@@ -1346,6 +1882,19 @@ def encode_with_quality(
     # #436): the encode-start recheck below compares against THIS capture,
     # so a CRF chosen from bytes-A is never encoded against bytes-B
     identity = capture_run_identity(input_file)
+    kept = kept_original_skip(input_file, db_file)
+    if kept is not None:
+        log(f"Encode for '{escaped_text(input_file.name)}': skip ({kept})")
+        return QualityResult(
+            input=input_file,
+            output=output_file,
+            success=False,
+            target_vmaf=target_vmaf,
+            error=kept_original_error(kept),
+            skipped_reason=kept,
+            input_size=identity.size,
+            input_mtime=identity.mtime,
+        )
     snapshot = _source_snapshot(input_file)
     from shrinkray.engine.plan import is_hdr_file as _is_hdr_file
 
@@ -1541,9 +2090,12 @@ def encode_with_quality(
                 bit_depth=snapshot["bit_depth"],
             ).fingerprint(),
             min_saving_percent=min_saving_percent,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     crf_source: str | None = None
     plan_created_at: str | None = None
+    estimated_output_size: int | None = None
     plan_event_probes: list[dict] = []
     if plan is not None:
         plan_probes = _plan_probes(plan)
@@ -1587,6 +2139,17 @@ def encode_with_quality(
                     )
                 )
             log(f"Using plan for '{input_file.name}' (probed {plan['created_at']}): {reason}")
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            error_text = f"skipped: {reason}"
+            if reason == "target unreachable":
+                best = best_probe((probe.crf, probe.vmaf) for probe in plan_probes)
+                if best is not None:
+                    best_probe_crf, best_probe_vmaf = best
+                    error_text = (
+                        f"skipped: "
+                        f"{unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)}"
+                    )
             return QualityResult(
                 input=input_file,
                 output=output_file,
@@ -1597,8 +2160,10 @@ def encode_with_quality(
                 probes=_plan_probes(plan),
                 input_size=identity.size,
                 output_size=identity.size,
-                error=f"skipped: {reason}",
+                error=error_text,
                 skipped_reason=reason,
+                best_probe_crf=best_probe_crf,
+                best_probe_vmaf=best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
@@ -1618,6 +2183,8 @@ def encode_with_quality(
         probe_seconds = 0.0
         crf_source = "plan"
         plan_created_at = plan["created_at"]
+        if plan["estimated_size"] is not None:
+            estimated_output_size = int(plan["estimated_size"])
         if progress is not None:
             progress(
                 progress_event(
@@ -1640,6 +2207,7 @@ def encode_with_quality(
             )
         log(f"Using plan for '{input_file.name}' (probed {plan['created_at']}): CRF {crf}")
     else:
+        estimated_bytes: list[int] = []
         try:
             crf, achieved, probes, crop = _probe_movie(
                 input_file,
@@ -1665,6 +2233,10 @@ def encode_with_quality(
                 source_width=(snapshot or {}).get("width"),
                 source_height=(snapshot or {}).get("height"),
                 source_bit_depth=(snapshot or {}).get("bit_depth"),
+                estimated_bytes_out=estimated_bytes,
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+                input_size=identity.size,
             )
         except SkipEncode as e:
             # the record-time recheck (issue #436): the skip verdict rides
@@ -1679,6 +2251,8 @@ def encode_with_quality(
                 skip_reason = "saving below minimum"
             elif "unreachable" in str(e):
                 skip_reason = "target unreachable"
+            elif "unmeasured" in str(e):
+                skip_reason = "size unmeasured"
             else:
                 skip_reason = "no size gain"
             # the line only for the cases no existing line covers (issue #471's
@@ -1686,32 +2260,40 @@ def encode_with_quality(
             # search layer; the threshold's own numbers come from its message
             if skip_reason == "target unreachable":
                 log(f"Encode for '{input_file.name}': skip (target unreachable)")
-            elif skip_reason == "saving below minimum":
+            elif skip_reason in ("saving below minimum", "size unmeasured"):
                 log(f"Encode for '{input_file.name}': skip ({e})")
             return QualityResult(
                 input=input_file,
                 output=output_file,
                 success=False,
                 target_vmaf=target_vmaf,
+                min_saving_percent=min_saving_percent,
                 error=f"skipped: {e}",
                 chosen_crf=e.chosen_crf,
                 achieved_vmaf=e.achieved_vmaf,
-                probes=[],
+                probes=list(e.probes),
                 input_size=identity.size,
                 output_size=identity.size,
                 skipped_reason=skip_reason,
+                best_probe_crf=e.best_probe_crf,
+                best_probe_vmaf=e.best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
+                crop=e.crop,
                 crf_range=crf_range,
                 sample_count=sample_count,
                 sample_seconds=sample_seconds,
+                crop_sample_count=crop_sample_count,
+                vmaf_recipe=e.vmaf_recipe or None,
                 crf_source="probe",
                 hdr=hdr,
                 encoder=effective_encoder,
             )
         crf_source = "probe"
         probe_seconds = _time.perf_counter() - run_started
+        if estimated_bytes:
+            estimated_output_size = estimated_bytes[0]
 
     log(f"'{input_file.name}': chosen CRF {crf} (VMAF {achieved})")
     # the encode-start recheck (issue #436): a CRF chosen from bytes-A and
@@ -1720,6 +2302,43 @@ def encode_with_quality(
     # cheapest insurance in the repo. Loud abort: the entry points catch
     # RuntimeError and report it per file.
     ensure_unchanged(input_file, identity, "encode")
+    # the subtitle-flag restore needs one more output-sized copy plus the
+    # free-space floor (issue #889 review); when HandBrake is expected to
+    # change a kept subtitle's flags, a drive that cannot hold the encode and
+    # that copy is refused before the hours-long encode instead of after it.
+    input_bytes = input_file.stat().st_size
+    free = disk_free_bytes(output_file.parent)
+    if (
+        free is not None
+        and free < 2 * input_bytes + DISK_FREE_FLOOR_BYTES
+        and _subtitle_flags_restore_planned(input_file, subtitle_languages)
+    ):
+        predicted = estimated_output_size
+        if predicted is None or predicted <= 0:
+            predicted = input_bytes
+        predicted = min(predicted, input_bytes)
+        needed = 2 * predicted + DISK_FREE_FLOOR_BYTES
+        if free < needed:
+            message = (
+                f"not enough disk space on '{output_file.parent}' to restore "
+                f"subtitle flags after the encode: {free / (1024**3):.1f} GB free, "
+                f"need up to {needed / (1024**3):.1f} GB (the encode plus one "
+                f"remux copy of the output, plus the "
+                f"{DISK_FREE_FLOOR_BYTES / (1024**3):.1f} GB floor)"
+            )
+            return QualityResult(
+                input=input_file,
+                output=output_file,
+                success=False,
+                target_vmaf=target_vmaf,
+                error=message,
+                disk_free_bytes=free,
+                disk_needed_bytes=needed,
+                input_size=identity.size,
+                input_mtime=identity.mtime,
+                hdr=hdr,
+                encoder=effective_encoder,
+            )
     handbrake = find_handbrake()
     if handbrake is None:  # already checked in _probe_movie, for mypy
         raise RuntimeError(f"'{HANDBRAKE_BINARY}' not found!")
@@ -1783,6 +2402,21 @@ def encode_with_quality(
         )
     final_input_size = input_file.stat().st_size
     final_output_size = output_file.stat().st_size
+    flag_problem: str | None = None
+    if final_output_size < final_input_size:
+        # restore the source's subtitle default/forced flags before
+        # verification (issue #889): HandBrake 1.11.2 marks a pass-through
+        # default subtitle forced and drops a source forced flag; an unrestored
+        # mismatch fails the 1:1 check below and declines the swap. Only an
+        # output that would be kept is remuxed; the size gate below re-checks
+        # the remuxed size.
+        flag_problem = restore_subtitle_flags(
+            input_file,
+            output_file,
+            subtitle_languages=subtitle_languages,
+            cancel=cancel,
+        )
+        final_output_size = output_file.stat().st_size
     if final_output_size >= final_input_size:
         output_file.unlink(missing_ok=True)
         log(f"Encode for '{input_file.name}': skip (output not smaller)")
@@ -1826,15 +2460,23 @@ def encode_with_quality(
     # result's error (and the record) - the artifact is NOT deleted: the
     # picture is fine, but the operator must see the muxer's silent drop
     # instead of discovering it at playback time. The configured language
-    # filters set what the encode may drop (review finding 2).
+    # filters set what the encode may drop (review finding 2). The subtitle
+    # default/forced flags are checked too (issue #889).
     tracks_ok, tracks_detail = tracks_survived(
         input_file,
         output_file,
         audio_languages=audio_languages,
         subtitle_languages=subtitle_languages,
     )
+    verification_detail = tracks_detail
+    if not tracks_ok and flag_problem is not None:
+        # the dashboard and result see the real cause (disk space, ffmpeg
+        # error) once, not only the changed flags it produced (issue #889 review)
+        verification_detail = f"{tracks_detail} (cause: {flag_problem})"
     if not tracks_ok:
-        log_error(f"'{input_file.name}': {tracks_detail} (issue #240's 1:1 check).")
+        log_error(f"'{input_file.name}': {verification_detail} (issue #240's 1:1 check).")
+    elif flag_problem is not None:
+        log_error(f"'{input_file.name}': {flag_problem}")
 
     # the encode's outcome line (issue #471): the transcript is silent from
     # 'chosen CRF' until this line at the end of the encode. The tracks check
@@ -1853,6 +2495,8 @@ def encode_with_quality(
         chosen_crf=crf,
         achieved_vmaf=achieved,
         probes=probes,
+        # what the encode cut off, for its record (issue #804)
+        crop=crop,
         # the encode succeeded against the bytes the run-start recheck
         # verified (issue #436): the input facts are the capture's, one
         # identity, not a post-encode size beside a run-start mtime
@@ -1877,5 +2521,5 @@ def encode_with_quality(
         plan_created_at=plan_created_at,
         # the 1:1 check's finding rides on the result (issue #240): success
         # stays true (the picture is fine), but the record and the UI see it
-        error=None if tracks_ok else tracks_detail,
+        error=None if tracks_ok else verification_detail,
     )

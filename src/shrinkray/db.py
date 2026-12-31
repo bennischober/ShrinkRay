@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 30
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS files (
     audio_languages TEXT,
     missing_scans INTEGER NOT NULL DEFAULT 0,
     missing_since TEXT,
-    scanned_at TEXT NOT NULL DEFAULT (datetime('now'))
+    scanned_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- when the film was first seen: when it was catalogued, or earlier by the
+    -- watcher while its copy was still in progress; NULL for a row older than
+    -- the column (unknown, never guessed when it is next scanned, issue #945)
+    first_seen TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
@@ -125,7 +129,14 @@ CREATE TABLE IF NOT EXISTS encodes (
     encoded_at TEXT NOT NULL DEFAULT (datetime('now')),
     -- what a finished encode was made from and with (engine.plan.encode_fingerprint);
     -- only the skip of an output that was not smaller names it
-    encode_fingerprint TEXT
+    encode_fingerprint TEXT,
+    -- what led to the encode, kept here because the plan of the output
+    -- replaces the source's (issue #804): the black bars removed
+    -- ('top,bottom,left,right', zeros for none), the search's probes (as in
+    -- plans.probes) and its quality target. NULL: not recorded
+    crop TEXT,
+    probes TEXT,
+    target_vmaf REAL
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -137,6 +148,7 @@ CREATE TABLE IF NOT EXISTS plans (
     probes TEXT,
     skipped_reason TEXT,
     estimated_size INTEGER,
+    tested_size INTEGER,
     input_mtime REAL NOT NULL,
     input_size INTEGER NOT NULL,
     encoder TEXT NOT NULL,
@@ -150,6 +162,8 @@ CREATE TABLE IF NOT EXISTS plans (
     vmaf_statistic TEXT NOT NULL DEFAULT 'min',
     vmaf_recipe TEXT NOT NULL DEFAULT '',
     min_saving_percent INTEGER NOT NULL DEFAULT 0,
+    audio_languages TEXT NOT NULL DEFAULT '*',
+    subtitle_languages TEXT NOT NULL DEFAULT '*',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -186,6 +200,13 @@ CREATE TABLE IF NOT EXISTS retained (
 );
 
 CREATE INDEX IF NOT EXISTS idx_retained_file ON retained(file_id);
+
+CREATE TABLE IF NOT EXISTS kept_originals (
+    path TEXT PRIMARY KEY,
+    mtime REAL NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -564,6 +585,69 @@ MIGRATIONS = {
         "UPDATE failures SET path_empty = 1 WHERE error LIKE 'the swap was declined%' "
         "AND instr(error, 'the original is at')",
     ],
+    26: [
+        # what an encode removed and was decided by (issue #804). Older rows
+        # cannot say bars and probes: NULL, which is unknown. Their target
+        # stands in the preset label
+        "ALTER TABLE encodes ADD COLUMN crop TEXT",
+        "ALTER TABLE encodes ADD COLUMN probes TEXT",
+        "ALTER TABLE encodes ADD COLUMN target_vmaf REAL",
+        "UPDATE encodes SET target_vmaf = CAST(substr(preset, 6) AS REAL) "
+        "WHERE preset LIKE 'VMAF>%'",
+    ],
+    27: [
+        # when a film was first seen (issue #945): scanned_at is the last scan,
+        # so it cannot say. Older rows keep NULL: unknown, never a guess.
+        "ALTER TABLE files ADD COLUMN first_seen TEXT",
+    ],
+    28: [
+        # the output size a search measured at a quality-passing CRF when it
+        # left the film alone (issue #946); plans.estimated_size stays the
+        # conversion prediction only, NULL on every skip. Older rows and gate
+        # skips keep NULL: unknown, never a guess.
+        "ALTER TABLE plans ADD COLUMN tested_size INTEGER",
+    ],
+    29: [
+        # the language filters decide which copied tracks the encode keeps, so
+        # they are part of the plan fingerprint (issue #778). Stored keys are
+        # prefixed `lang:` (empty string means no filter), so the default '*'
+        # is never a valid filter key: a row an older binary writes without
+        # the columns at all misses the lookup even for a config naming '*'.
+        "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '*'",
+        "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '*'",
+        # a plan stored before #778 predicted the output size as the WHOLE
+        # file times the video-only factor, and its gate-8 verdict was
+        # decided under that optimistic number: an old encode verdict can
+        # encode below the minimum saving, and the old estimated_size is the
+        # figure /api/movie, /api/library and /api/snapshot show. Dropping
+        # the rows re-plans them, as v15 and v21 did for earlier changes to
+        # the plan's meaning; the next plan run rewrites them.
+        "DELETE FROM plans",
+        # housekeeping: a finished plan job's result carries per-file
+        # estimated_size and saved_percent entries computed with the same
+        # pre-#778 whole-file formula, so clearing it keeps the job API from
+        # serving those optimistic predictions (the new dashboard's plan
+        # figures come from the plans row, not the job result). The job row
+        # stays; only its result is cleared (issue #778 review).
+        "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
+    ],
+    30: [
+        # a restored original the operator kept (issue #776): keyed to the
+        # file's bytes (path + size + mtime as read at restore time), so a
+        # changed stat makes the row inactive without deleting it (the lookup
+        # is read-only), and a scan that records different bytes clears it
+        # (`upsert_file`) when the catalog row it replaced described the kept
+        # bytes and the file on disk no longer matches them. A fresh table, no
+        # rewrites.
+        """
+        CREATE TABLE IF NOT EXISTS kept_originals (
+            path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """,
+    ],
 }
 
 
@@ -680,6 +764,10 @@ class MovieRecord:
         other_codecs (str): Comma separated other codec names.
         audio_languages (str): Comma separated audio languages.
         scanned_at (str | None): ISO timestamp of the last scan.
+        first_seen (str | None): When the film was first seen; None on insert
+            means now. An update keeps the stored value, or takes an earlier
+            known stamp, never moves it later, and never fills a stored NULL
+            (unknown).
     """
 
     path: Path
@@ -701,6 +789,7 @@ class MovieRecord:
     other_codecs: str = ""
     audio_languages: str = ""
     scanned_at: str | None = None
+    first_seen: str | None = None
 
 
 @dataclass
@@ -772,10 +861,14 @@ def connect(db_path: Path) -> SharedConnection:
 def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """Checks if a stored file entry is still valid (mtime and size match).
 
-    A row without probe metadata (duration_raw NULL) is never valid: the
-    stat-only row an unsettled file gets from the scan (issue #738) and a
-    probe that found no duration must both be re-probed on the next pass, or
-    their nulls would freeze behind a mtime+size match forever.
+    A row without probe metadata (`codec` NULL) is never valid: the stat-only
+    row an unsettled file gets from the scan (issue #738) has no codec and
+    must be re-probed on the next pass, or its nulls would freeze behind a
+    mtime+size match forever. `codec`, not `duration_raw`, is the marker: a
+    real probed Matroska file carries the duration tag and no frame-count
+    tags, so `get_raw_duration` returns None for it (issue #897), and a
+    successful probe that found no duration at all (codec set, both duration
+    fields NULL) was still probed and is cached.
 
     Args:
         row (sqlite3.Row): The stored file row.
@@ -787,14 +880,21 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     """
     stat = path.stat()
     return bool(
-        row["mtime"] == stat.st_mtime
-        and row["size"] == stat.st_size
-        and row["duration_raw"] is not None
+        row["mtime"] == stat.st_mtime and row["size"] == stat.st_size and row["codec"] is not None
     )
 
 
 def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     """Inserts or updates a movie record and returns the file id.
+
+    `first_seen` is written on insert (None means now); an update keeps the
+    stored value, takes an earlier one when both are known (a scan-written row
+    and the watcher's earlier sighting), never moves it later, and never fills
+    a stored NULL (unknown, issue #945).
+
+    The row's own id is read back by path in the same transaction, before the
+    commit; `lastrowid` is the connection's last insert, which on a conflict
+    can be another table's row (issue #883).
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -803,13 +903,20 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     Returns:
         int: The file id.
     """
-    cursor = connection.execute(
+    resolved = str(Path(record.path).resolve())
+    # the catalog row the upsert is about to replace, read first: a kept row
+    # is only cleared when that row described the kept bytes and the disk has
+    # changed too (see the delete below)
+    old_row = connection.execute(
+        "SELECT mtime, size FROM files WHERE path IN (?, ?)", (str(record.path), resolved)
+    ).fetchone()
+    connection.execute(
         """
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
             codec, bitrate, aspect_ratio, width, height, crop, hdr,
-            other_codecs, audio_languages, scanned_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            other_codecs, audio_languages, scanned_at, first_seen
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), COALESCE(?, datetime('now')))
         ON CONFLICT(path) DO UPDATE SET
             mtime = excluded.mtime,
             size = excluded.size,
@@ -830,6 +937,11 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             audio_languages = excluded.audio_languages,
             missing_scans = 0,
             missing_since = NULL,
+            first_seen = CASE
+                WHEN first_seen IS NULL OR ? IS NULL THEN first_seen
+                WHEN ? < first_seen THEN ?
+                ELSE first_seen
+            END,
             scanned_at = datetime('now')
         """,
         (
@@ -851,10 +963,43 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.hdr,
             record.other_codecs,
             record.audio_languages,
+            record.first_seen,
+            record.first_seen,
+            record.first_seen,
+            record.first_seen,
         ),
     )
+    # a changed file is a new question (issue #776): the kept version was
+    # about the old bytes, so a scan that records other bytes clears it - but
+    # only when the catalog row it replaces described those kept bytes AND
+    # the file on disk no longer has them. A scan that read the smaller
+    # version before a restore and writes its row after the kept record was
+    # committed must not drop the fresh record (issue #776 review), and two
+    # scans overlapping a restore in either order must not either: a stale
+    # scan's catalog row can match the kept row while the file on disk still
+    # holds the restored original (issue #776 review; a mismatched row is
+    # already inert by its stat, so the row is kept when the disk cannot be
+    # stat'ed, e.g. an unmounted share).
+    if old_row is not None and (
+        float(old_row["mtime"]) != record.mtime or int(old_row["size"]) != record.size
+    ):
+        try:
+            on_disk = os.stat(record.path)
+        except OSError:
+            on_disk = None
+        if on_disk is not None and (
+            on_disk.st_mtime != float(old_row["mtime"]) or on_disk.st_size != int(old_row["size"])
+        ):
+            connection.execute(
+                "DELETE FROM kept_originals WHERE path = ? AND mtime = ? AND size = ? "
+                "AND (mtime != ? OR size != ?)",
+                (resolved, old_row["mtime"], old_row["size"], record.mtime, record.size),
+            )
+    # the upsert holds SQLite's write lock until commit, so the row read here
+    # is the one just written and no other connection can change it in between
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(record.path),)).fetchone()
     connection.commit()
-    return int(cursor.lastrowid or 0)
+    return int(row[0])
 
 
 def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
@@ -865,12 +1010,55 @@ def get_file_by_path(connection: sqlite3.Connection, path: Path) -> sqlite3.Row 
         path (Path): The movie file path.
 
     Returns:
-        sqlite3.Row | None: The row, or None if not stored.
+        sqlite3.Row | None: The row, or None if not stored (including a name
+            sqlite cannot hold).
     """
+    stored = _storable(str(path))
+    if stored is None:
+        return None
     return cast(
         "sqlite3.Row | None",
-        connection.execute("SELECT * FROM files WHERE path = ?", (str(path),)).fetchone(),
+        connection.execute("SELECT * FROM files WHERE path = ?", (stored,)).fetchone(),
     )
+
+
+def _probes_json(probes: list) -> str:
+    """Serializes a search's probes for the `probes` columns.
+
+    Args:
+        probes (list): The sample probes ([SampleProbe]).
+
+    Returns:
+        str: [[crf, vmaf, measured_at, cached], ...] as JSON.
+    """
+    return json.dumps(
+        [
+            (p.crf, p.vmaf, getattr(p, "measured_at", None), bool(getattr(p, "cached", False)))
+            for p in probes
+        ]
+    )
+
+
+def _language_filter_key(languages: list[str] | None) -> str:
+    """Canonical fingerprint string of a configured language filter.
+
+    Order, case and surrounding whitespace do not change which tracks
+    HandBrake keeps, so the fingerprint compares the sorted lower-case set;
+    empty means no filter (every track is copied). Keys are prefixed with
+    `lang:` so the column default `'*'` (migration 29) can never be produced
+    by any configured value, not even a literal `'*'` (issue #778 review).
+
+    Args:
+        languages (list[str] | None): The configured ISO 639-2 codes.
+
+    Returns:
+        str: `lang:` followed by the comma-separated sorted codes, '' for no
+            filter.
+    """
+    codes = sorted({lang.strip().lower() for lang in languages or [] if lang.strip()})
+    if not codes:
+        return ""
+    return "lang:" + ",".join(codes)
 
 
 def save_plan(
@@ -895,6 +1083,9 @@ def save_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    tested_size: int | None = None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> int:
     """Stores (upserts) the plan decision for one file — one row per file.
 
@@ -909,8 +1100,8 @@ def save_plan(
         crop (tuple | None): The crop rect (None when no bars removed).
         probes (list): The sample probes ([SampleProbe], JSON-serialized).
         skipped_reason (str | None): Skip verdict, e.g. 'no size gain'.
-        estimated_size (int | None): The predicted output size (the plan
-            run's size estimate; None for skips without one).
+        estimated_size (int | None): The predicted output size for a plan that
+            encodes; NULL on every skip (issue #946).
         input_mtime (float): The file's mtime at plan time (fingerprint).
         input_size (int): The file's size at plan time (fingerprint).
         encoder (str): The encoder used (fingerprint).
@@ -929,6 +1120,13 @@ def save_plan(
             recipe existed.
         min_saving_percent (int): The minimum-saving threshold the verdict
             was decided under (fingerprint, issue #316).
+        tested_size (int | None): The output size a search measured at a
+            quality-passing CRF when it left the film alone (issue #946); None
+            when unknown (a plan that encodes, a gate skip, an unreachable
+            search, an older record).
+        audio_languages (list[str] | None): The audio language filter the
+            verdict was decided under (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         int: The plan row id.
@@ -938,29 +1136,21 @@ def save_plan(
         """
         INSERT INTO plans (
             file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
-            estimated_size, input_mtime, input_size, encoder, encoder_preset,
-            target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
-            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            estimated_size, tested_size, input_mtime, input_size, encoder,
+            encoder_preset, target_vmaf, crf_low, crf_high, sample_count,
+            sample_seconds, crop_sample_count, vmaf_statistic, vmaf_recipe,
+            min_saving_percent, audio_languages, subtitle_languages
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
             chosen_crf,
             achieved_vmaf,
             None if crop is None else ",".join(str(v) for v in crop),
-            json.dumps(
-                [
-                    (
-                        p.crf,
-                        p.vmaf,
-                        getattr(p, "measured_at", None),
-                        bool(getattr(p, "cached", False)),
-                    )
-                    for p in probes
-                ]
-            ),
+            _probes_json(probes),
             skipped_reason,
             estimated_size,
+            tested_size,
             input_mtime,
             input_size,
             encoder,
@@ -974,6 +1164,8 @@ def save_plan(
             vmaf_statistic,
             vmaf_recipe,
             min_saving_percent,
+            _language_filter_key(audio_languages),
+            _language_filter_key(subtitle_languages),
         ),
     )
     connection.commit()
@@ -1067,6 +1259,8 @@ def get_valid_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Returns the file's stored plan when the fingerprint matches.
 
@@ -1094,11 +1288,17 @@ def get_valid_plan(
             from other settings (issue #780).
         min_saving_percent (int): The pending encode's minimum-saving
             threshold (issue #316).
+        audio_languages (list[str] | None): The pending encode's audio
+            language filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
     """
     if not path.is_file():
+        return None
+    stored = _storable(str(path.resolve()))
+    if stored is None:
         return None
     row = connection.execute(
         """
@@ -1106,7 +1306,7 @@ def get_valid_plan(
         FROM plans p JOIN files f ON f.id = p.file_id
         WHERE f.path = ?
         """,
-        (str(path.resolve()),),
+        (stored,),
     ).fetchone()
     if row is None:
         return None
@@ -1129,6 +1329,8 @@ def get_valid_plan(
         or not row["vmaf_recipe"]
         or str(row["vmaf_recipe"]) != vmaf_recipe
         or int(row["min_saving_percent"]) != min_saving_percent
+        or str(row["audio_languages"]) != _language_filter_key(audio_languages)
+        or str(row["subtitle_languages"]) != _language_filter_key(subtitle_languages)
     ):
         return None
     return cast("sqlite3.Row", row)
@@ -1154,7 +1356,10 @@ def save_crop_summary(
         limit (int): The cropdetect threshold the summary was measured with
             (issue #637: part of the row's identity).
     """
-    row = connection.execute("SELECT id FROM files WHERE path = ?", (str(movie),)).fetchone()
+    stored = _storable(str(movie))
+    if stored is None:
+        return
+    row = connection.execute("SELECT id FROM files WHERE path = ?", (stored,)).fetchone()
     if row is None:
         # never scanned: the summary has no file to hang on (the scan owns
         # the file rows); compute-uncached callers lose the cache this run
@@ -1205,6 +1410,9 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
     """
     if not movie.is_file():
         return None
+    stored = _storable(str(movie))
+    if stored is None:
+        return None
     stat = movie.stat()
     row = connection.execute(
         """
@@ -1213,7 +1421,7 @@ def get_crop_row(connection: sqlite3.Connection, movie: Path, *, limit: int) -> 
         FROM crops c JOIN files f ON f.id = c.file_id
         WHERE f.path = ? AND c.detect_limit = ?
         """,
-        (str(movie), limit),
+        (stored, limit),
     ).fetchone()
     if row is None:
         return None
@@ -1262,6 +1470,82 @@ def _storable(path: str) -> str | None:
     return path
 
 
+# what a run with a database reports for a file whose path sqlite cannot hold;
+# the odd bytes are escaped when the path is shown, and a one-shot run without
+# a database handles the file like any other
+UNSTORABLE_REASON = (
+    "the path is not valid UTF-8, so ShrinkRay cannot handle it; "
+    "rename the file or folder to a valid UTF-8 name and run again"
+)
+
+
+def escaped_text(value: str) -> str:
+    """Text safe to write as UTF-8 and print: unencodable and control characters escaped.
+
+    Lone surrogates (from file names that are not valid UTF-8), C0/C1 control
+    characters, DEL and the Unicode line/paragraph separators are written as
+    backslash escapes, so a name cannot forge a log line or send a terminal
+    sequence. Valid non-ASCII text is kept as it is.
+
+    Args:
+        value (str): The text, which may carry lone surrogates or control characters.
+
+    Returns:
+        str: Text that encodes as UTF-8 and is safe for a message, log line or
+            table cell.
+    """
+    escaped: list[str] = []
+    for char in value:
+        code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            escaped.append(f"\\u{code:04x}")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            escaped.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            escaped.append(f"\\u{code:04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def _bad_path(path: Path) -> Path | None:
+    """The path the database cannot hold: the file itself or what it resolves to.
+
+    A link is stored under its target (the scan resolves links), so a valid link
+    name can still name a target that sqlite cannot hold.
+    """
+    if _storable(str(path)) is None:
+        return path
+    real = Path(os.path.realpath(path))
+    return real if _storable(str(real)) is None else None
+
+
+def is_storable_path(path: Path | str) -> bool:
+    """Whether the database can hold this path: sqlite text is valid UTF-8.
+
+    Args:
+        path (Path | str): A file or folder path.
+
+    Returns:
+        bool: True when the path, and the file it resolves to, encodes as
+            UTF-8 text.
+    """
+    return _bad_path(Path(path)) is None
+
+
+def unstorable_message(path: Path) -> str:
+    """What a run reports for a file whose path sqlite cannot hold.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str: The message, naming the path with its odd bytes escaped.
+    """
+    bad = _bad_path(path) or path
+    return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"
+
+
 # what a failure is, as the dashboard words it (issue #923): too little disk
 # space, a folder that cannot be written to, a finished encode that was not
 # used, an interrupted swap that could not be undone, or anything else
@@ -1304,7 +1588,12 @@ def record_failure(
     # not Path.resolve: it raises for a link to itself before Python 3.13
     resolved = os.path.realpath(path)
     if _storable(resolved) is None:
-        log_error(f"The failure of {resolved!a} cannot be kept, its name is not UTF-8: {error!a}")
+        shown = escaped_text(resolved)
+        message = escaped_text(error)
+        if shown in message:
+            log_error(f"{message} (not kept)")
+        else:
+            log_error(f"{message} (not kept: '{shown}' is not valid UTF-8)")
         return
     with shared_write(connection):
         connection.execute(
@@ -1314,8 +1603,10 @@ def record_failure(
             "?, ?, ?)",
             (
                 resolved,
-                # it can name another file, whose name is not valid UTF-8
-                error.encode("utf-8", "backslashreplace").decode(),
+                # it can name another file, whose name is not valid UTF-8;
+                # keep the prose (line breaks, tabs) for the dashboard, only
+                # backslash-replacing what UTF-8 cannot encode
+                error.encode("utf-8", "backslashreplace").decode("utf-8"),
                 encode_failed,
                 resolved,
                 path_empty,
@@ -1482,6 +1773,9 @@ def add_encode(
     outcome: str = "applied",
     outcome_reason: str | None = None,
     encode_fingerprint: str | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    probes: list | None = None,
+    target_vmaf: float | None = None,
 ) -> int:
     """Records an encode in the history table.
 
@@ -1520,6 +1814,11 @@ def add_encode(
             a skip marker.
         encode_fingerprint (str | None): What the output was made from and
             with (see add_skip).
+        crop (tuple | None): The black bars removed, (top, bottom, left,
+            right), all zero for none; None when not recorded.
+        probes (list | None): The search's sample probes; None when not
+            recorded.
+        target_vmaf (float | None): The quality target of the search.
 
     Returns:
         int: The encode id.
@@ -1533,9 +1832,13 @@ def add_encode(
             probe_count, probe_seconds, hdr, source_width, source_height,
             source_codec, source_bit_depth, source_duration, tool_versions,
             input_bitrate, output_bitrate, source_file, output_file, generation,
-            crf_source, plan_created_at, outcome, outcome_reason, encode_fingerprint
+            crf_source, plan_created_at, outcome, outcome_reason, encode_fingerprint,
+            crop, probes, target_vmaf
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?
+        )
         """,
         (
             file_id,
@@ -1568,6 +1871,9 @@ def add_encode(
             outcome,
             outcome_reason,
             encode_fingerprint,
+            None if crop is None else ",".join(str(v) for v in crop),
+            None if probes is None else _probes_json(probes),
+            target_vmaf,
         ),
     )
     connection.commit()
@@ -1584,10 +1890,12 @@ def set_encode_output(
 
     The row is written before the swap that decides where the artifact ends
     up (issue #232): a swap that succeeds leaves the row's path standing, one
-    that is declined discards the encode with its staging directory, and the
-    row must then record that the artifact no longer exists - otherwise
-    `doctor` reports a vanished file for every declined swap and the
-    generation chain links through a path that never held the artifact.
+    that is declined discards the encode (in place, removed from the working
+    folder at once while the source stands; a staging copy beside a vanished
+    source stays for recovery), and the row must then record that the artifact
+    no longer exists - otherwise `doctor` reports a vanished file for every
+    declined swap and the generation chain links through a path that never
+    held the artifact.
 
     Clearing the path IS the discard (issue #625): the outcome and its reason
     are written in the SAME statement, so a crash can never leave a row whose
@@ -1812,13 +2120,16 @@ def latest_ancestry(
     Returns:
         sqlite3.Row | None: The latest ancestry row, or None.
     """
+    stored = _storable(output_file)
+    if stored is None:
+        return None
     row = connection.execute(
         """
         SELECT * FROM encodes
         WHERE output_file = ? AND output_size = ? AND outcome = 'applied'
         ORDER BY id DESC LIMIT 1
         """,
-        (output_file, size),
+        (stored, size),
     ).fetchone()
     return cast("sqlite3.Row | None", row)
 
@@ -1961,6 +2272,187 @@ def add_retained(
     )
     connection.commit()
     return int(cursor.lastrowid or 0)
+
+
+def record_kept_original(
+    connection: sqlite3.Connection,
+    path: Path,
+    mtime: float,
+    size: int,
+    *,
+    created_at: str | None = None,
+) -> None:
+    """Records that the operator kept the original now at `path` (issue #776).
+
+    The record is version-keyed: the file's path, size and modification time as
+    read at restore time. A file whose stat no longer matches is a different
+    question; the record is inactive then. `upsert_file` clears the row when a
+    scan records different bytes and the catalog row it replaces described the
+    kept bytes while the file on disk has already changed.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The restored library file.
+        mtime (float): Its modification time as restored.
+        size (int): Its size in bytes as restored.
+        created_at (str | None): The row's creation time to keep (a failed
+            restore restores the row that was there before); None: now.
+
+    Raises:
+        ValueError: The path is not valid UTF-8 and cannot be stored.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        raise ValueError(unstorable_message(path))
+    connection.execute(
+        """
+        INSERT INTO kept_originals (path, mtime, size, created_at)
+        VALUES (?, ?, ?, COALESCE(?, datetime('now')))
+        ON CONFLICT(path) DO UPDATE SET
+            mtime = excluded.mtime,
+            size = excluded.size,
+            created_at = excluded.created_at
+        """,
+        (stored, mtime, size, created_at),
+    )
+    connection.commit()
+
+
+def kept_original_for(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the stored kept-original row for a path, without checking disk.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+
+    Returns:
+        sqlite3.Row | None: The row, or None when there is none.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return None
+    return cast(
+        "sqlite3.Row | None",
+        connection.execute("SELECT * FROM kept_originals WHERE path = ?", (stored,)).fetchone(),
+    )
+
+
+def drop_kept_original(connection: sqlite3.Connection, path: Path) -> None:
+    """Removes the kept-original record for a path, if one exists.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+    """
+    stored = _storable(str(path.resolve()))
+    if stored is None:
+        return
+    connection.execute("DELETE FROM kept_originals WHERE path = ?", (stored,))
+    connection.commit()
+
+
+def kept_original_active(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | None:
+    """Returns the kept-original record only while the file's stat still matches.
+
+    A mismatch means the file's bytes changed, so the record is inactive (issue
+    #776). This lookup is read-only: it never deletes the row (a concurrent
+    lookup during a restore must not drop the record the restore just wrote,
+    and `doctor` reads it too). `upsert_file` clears the row when a scan
+    records different bytes and the catalog row it replaces described the kept
+    bytes while the file on disk has already changed. A file that cannot be
+    stat'ed (a missing path, an unmounted share) is not a match and is left
+    for a later return of the same bytes.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The library file.
+
+    Returns:
+        sqlite3.Row | None: The matching row, or None.
+    """
+    row = kept_original_for(connection, path)
+    if row is None:
+        return None
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    if found.st_size != int(row["size"]) or found.st_mtime != float(row["mtime"]):
+        return None
+    return row
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Opens an existing database read-only for a lookup that must not write.
+
+    No schema setup, pragma or migration runs: a database that predates the
+    table simply has no record, and a database the system refuses to read
+    raises (the caller reports the failure instead of writing).
+
+    A database with no `-wal` sidecar beside it (a cleanly closed database, or
+    only a stale `-shm` left behind) is opened `immutable=1`: SQLite would
+    otherwise create sidecar files, which leaves them behind in a writable
+    folder and fails with `attempt to write a readonly database` in a
+    read-only one (issue #776 review). A database with a `-wal` sidecar (a
+    live writer or a crash-left WAL) opens `mode=ro` and needs the folder to
+    allow the shared-memory file; when the folder refuses it the open fails
+    and the caller treats the lookup as unreadable (fail-closed, `plan` and
+    `encode` leave the file alone as `kept-original check failed`).
+
+    Args:
+        db_path (Path): Path of an existing sqlite database file.
+
+    Returns:
+        sqlite3.Connection: A read-only connection with row_factory set.
+    """
+    resolved = db_path.resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    wal = Path(f"{resolved}-wal")
+    # a stale -shm without a -wal carries no WAL content: only a -wal file
+    # means the main database may be missing committed data (issue #776 review)
+    if not wal.exists():
+        uri += "&immutable=1"
+    connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def kept_original_active_in(db_path: Path, path: Path) -> bool:
+    """Whether an existing database file holds an active kept-original record.
+
+    Read-only for the stateless CLI's keep check (issue #776): no database is
+    created or migrated, and a database without the `kept_originals` table has
+    no record.
+
+    Args:
+        db_path (Path): An existing sqlite database file.
+        path (Path): The library file.
+
+    Returns:
+        bool: True when the database records an active keep for these bytes.
+    """
+    connection = connect_readonly(db_path)
+    try:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kept_originals'"
+        ).fetchone()
+        return table is not None and kept_original_active(connection, path) is not None
+    finally:
+        connection.close()
+
+
+def list_kept_originals(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Returns every kept-original record, newest first.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+
+    Returns:
+        list[sqlite3.Row]: The stored records.
+    """
+    return connection.execute(
+        "SELECT * FROM kept_originals ORDER BY created_at DESC, path"
+    ).fetchall()
 
 
 def list_retained(connection: sqlite3.Connection) -> list[sqlite3.Row]:

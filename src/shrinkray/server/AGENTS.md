@@ -29,7 +29,8 @@ product-rule violation, not a feature.
   as `/api/library` does (`_library_plan`, #802): `stale` is judged from the
   database alone (`_PLAN_STALE`: the scanned mtime and size, and a conversion in
   place recorded since the last scan), and a prediction for an AV1 file is answered as the
-  codec rule's skip, as `/api/movie` does. A plan stays stored after an encode
+  codec rule's skip, as `/api/movie` does (except for a file ShrinkRay made, for
+  which `/api/movie` answers the search that led to it, see below). A plan stays stored after an encode
   in place, so an AV1 row has a plan beside its applied record: a reader lets
   the record win (`recordStands` in `ui/src/lib/format.ts`).
 - `/api/events` is the only FLOW channel: `retry: 3000`, an `event: hello` frame
@@ -93,24 +94,57 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `source`/`measured_at`. `plans.probes` stores the per-probe measured_at/cached so a
   later reuse can say when the measurement was taken.
   `chosen.reason` is `null` for a prediction, else the skip reason (`no size gain`,
-  `target unreachable`, `saving below minimum`). The search does not compute a
+  `target unreachable`, `saving below minimum`, `size unmeasured`). The search does not compute a
   predicted size per probe, so `probe.predicted_bytes` is always `null`; the plan's
-  `estimated_size` is the whole-file prediction.
+  `estimated_size` is the whole-file prediction for a plan that encodes and `null`
+  on every skip. A search skip carries the tested output size at the chosen
+  quality-passing CRF in `plans.tested_size` (issue #946), and the plan payloads
+  send the measured crop as `tested_black_bars` (`[top, bottom, left, right]`, null
+  when absent) — a tested/would-crop result, not an encode result (that is
+  `history[].black_bars`). The plan payloads send `min_saving_percent` (the
+  threshold the verdict was decided under); a plan job's skip entry carries
+  `estimated_size: null` and the measured size in `tested_size` (null when unknown).
 - `encode.percent`/`fps`/`avg_fps`/`eta_seconds` are parsed from HandBrake's
   own line by `tools/handbrake.parse_progress_line`; a field the line does not
   print is `null`, never a guess. `sample` is the sample-extraction position and
   never rides `run.done`/`run.total`.
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
-  title page renders that trail.
+  film page reads that trail. For a `target unreachable` plan it also sends
+  `best_probe_vmaf` and `best_probe_crf`, built from that probes list (issue #820);
+  both are null for every other plan and absent from the list routes' plan shape.
 - Every per-file entry of a plan job's `plans` and an encode job's `outcomes` names its file twice (#801): `movie` is the file name, for display, and `path` is spelled as the library row's, which is what a page joins on (`jobs._file_of`). A row's `name` is the stem or the folder's name, so it never matches `movie`. Entries stored before this have no `path`. Neither have the entries that decide about no file: the `*` entry of a job that names no file, and those of a job refused for a stale output folder, whose `movie` is the payload's target (a file or a folder) in full.
 - The same entries say what they mean for the file's open failure (`db.record_failure` / `clear_failure`), because `state` does not: a failed decision or search is `skipped` in an encode job, like a busy slot. `failure` is `decision`, `encode` (recorded with `encode_failed`) or `not_used` (a lost version); `undecided: true` marks an entry that neither recorded nor settled anything; an entry with neither settled the file (a plan entry: only a failed decision). A new way out of either loop sets the mark that matches what it does to the failure.
+- For a file ShrinkRay made (`db.latest_ancestry`), `/api/movie` answers from the
+  encode's record, not from what the path holds now (#804): `file.generation`
+  counts the encodes of the content (0 for any other file), `plan` is the search
+  that led to it (`_plan_of_encode`: no estimate, stale when the file on disk
+  is no longer the output's size, `created_at` falls back to the record's
+  `encoded_at` where the search kept no time of its own) instead of the
+  output's "already AV1" verdict, and every skip row recorded after that encode
+  (a gate's verdict on the output, whichever gate) is left out of `history`. History rows carry `source_codec`, `source_resolution`,
+  `target_vmaf` and `black_bars` (`[top, bottom, left, right]`, zeros for none);
+  they are `null` on a skip record and where an older record does not say. The
+  record keeps them because the output's plan replaces the source's.
 - `/api/status` and `/api/snapshot` take why nothing is converted from one read
   (`_hold_fields`, #921): `paused` in words with `paused_by` and `paused_since`
   (`engine.pause.current_pause`), `space_wait_free_bytes`
   (`engine.watch.SPACE_WAIT_FREE_BYTES`, set only while the watcher waits for
   space; sent as `null` during a pause or outside the time window, which do not
   wake the watcher) and `in_container` (`true` or `null`, never `false`).
+- `/api/status` and `/api/snapshot` carry `copying` (#945): the files the watcher
+  is waiting for because they are still being copied, from its in-memory
+  `engine.watch.COPYING` as `[{path, first_seen}]` (UTC, resolved paths like the
+  library rows); a path leaves the list when the watcher has handled the
+  settled file (its row is written, or it skips or stalls it), and the list is
+  cleared while the watcher is held back or stops; a stat-only row from a scan
+  leaves it listed. They also carry `watcher_looked_at` (#945): when the
+  watcher last went through every candidate of a pass without being held back
+  (`engine.watch.WATCHER_LOOKED_AT`, UTC), `null` until then. A library row and
+  `/api/movie`'s file carry `first_seen` (#945), when the film was first seen
+  (when catalogued, or earlier by the watcher while its copy was in progress; a
+  later scan-written row takes an earlier watcher sighting; `NULL` for a
+  pre-migration row: unknown, never a guess).
 - `/api/status` and `/api/snapshot` carry `starting` (#773, #840): true from before
   the boot's swap-recovery thread starts until the worker and the watcher have had
   their first start. Both read `stopped` with a null error meanwhile, so a reader
@@ -122,9 +156,15 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   those queued, each file once (by path: a restart queues files twice), and once more when its modification time or size changed after a job for it began (`Job.version`); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
   counter). `first_scan_done` (`engine.watch.FIRST_SCAN_DONE`) is true once a
   watch pass got through every folder since the start; a folder that cannot be
-  read keeps it false and is logged (#935). It says nothing about the library: a
-  file the watcher skips has no row (#936). `probe.sample` and
-  `probe.samples` on a running probe's events name the test piece at work.
+  read keeps it false. It says nothing about the library: a file the watcher
+  skips has no row (#936). `unreadable_folders`
+  (`engine.watch.UNREADABLE_FOLDERS`, #935) names the sorted folders the watcher
+  could not list or enter in its last walk, updated on every full pass (also
+  after the first scan) and, while paused, outside the encode window or low on
+  disk, by a read-only walk every 4 minutes (the idle backoff), not on every
+  poll or fs event, while a newly unreadable folder is logged once per change,
+  and cleared when a continuous watch stops.
+  `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
   database's folder) and `output_folder` (the folder this start validated,
@@ -132,16 +172,20 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   No log path is sent: the running log goes to standard error only, and the
   failure reports are in `logs/` inside `data_folder` (`telemetry.logs_dir`).
 - `/api/status` and `/api/snapshot` carry `recent_encodes`: the last five
-  applied encodes ordered by `encoded_at DESC`. The queue outlook's rough time reads
-  this recency list; `/api/library` is category/name-ordered and must never be the
-  pace source.
+  applied encodes ordered by `encoded_at DESC`. `/api/library` is
+  category/name-ordered and must never be the pace source. No dashboard page
+  reads `recent_encodes` today.
 
 - What can change on disk without a row changing is read when asked, outside the
   database lock (#925): `/api/retained` sends one row per retained path (the
   newest), with `present` (`null`: unreadable) and `new_version`
   (`service.file_state` of the film's place against `size_after`: `there`,
   `other`, `gone`, `null`; a ledger row without a `file_id` never says `there`,
-  because no version is known to be made from it); `/api/movie`'s history rows
+  because no version is known to be made from it), and for a restored original
+  `restored`, `aside_path`/`aside_size` (the `.shrinkray-previous` file kept
+  aside, when one is there) and `kept` (an active kept-original record matches
+  the restored bytes; `retained_list` and `service.retained_states`, issue
+  #776); `/api/movie`'s history rows
   carry `output_elsewhere` and `output_state`, the same for a version put into
   another folder (an old in-place run's temporary `.shrinkray-` folder is not
   one). Library
@@ -152,7 +196,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 
 - The token comes from `$SHRINKRAY_TOKEN` (`app.py`) — never from `config.json`,
   which is tracked. It is a MIDDLEWARE, not a per-route dependency, so a new route
-  cannot be added unauthenticated. Comparison is `hmac.compare_digest`.
+  cannot be added unauthenticated. Comparison goes through `_tokens_match`
+  (ASCII-only `hmac.compare_digest`, issue #943): a non-ASCII presented key gets
+  401, and a non-ASCII configured token refuses startup (`run_app`); the
+  docstrings explain why.
   `/api/events` additionally accepts `?token=` because `EventSource` cannot set a
   header — only there. The SPA shell (`GET /`, `/assets/*`, the favicon routes) is
   the one path-shape exemption (issue #600): the browser navigation that loads the
@@ -209,7 +256,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `render_metrics` uses a gauge for anything that can fall (job counts, retained
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
   unreadable filesystem omits the disk gauge instead of reporting a misleading zero,
-  and an original that cannot be checked omits the retained gauges. The originals are
+  and an original that cannot be checked omits the retained gauges. The disk gauge
+  measures the output folder when `$SHRINKRAY_WATCH_OUTPUT` is set and the first
+  watched folder otherwise (`app.py`, [#940](https://github.com/bennischober/ShrinkRay/issues/940)). The originals are
   checked before the render, outside the database lock (`app.py`, #790).
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
   exits loudly when unwritable, when it overlaps an allowed root (the output folder
@@ -227,7 +276,7 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - Do not make `db_access` yield a lock — a generator-yielded lock is released by a
   different threadpool thread (`app.py`).
 - `JobRequest` (`app.py`) is dead: no route and no production importer (tests pin its
-  `target_vmaf` validator). Do not wire it up
+  `target_vmaf` validator, issues #596 and #785). Do not wire it up
   without a product decision; job creation today is the boot backlog
   (`auto_backlog`, when `app.auto_backlog` is on) and the watcher's
   discovered-file enqueue (`submit_watch_candidate`, `app.py`). Both may queue
