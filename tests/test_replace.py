@@ -692,6 +692,32 @@ class TestRecovery(unittest.TestCase):
         self.source.unlink()
         self.assertEqual(replace.recover(self.source), "source missing with its original retained")
 
+    def test_an_uninspectable_restore_marker_is_not_read_as_absent(self) -> None:
+        """A marker that cannot be stat'ed surfaces as an uninspected recovery
+        entry instead of demoting a genuine interrupted restore to a missing
+        source (issue #1034 review)."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        self.source.unlink()
+        real_stat = Path.stat
+
+        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", stat):
+            with self.assertRaises(OSError):
+                replace.recover(self.source)
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(report.resolved, {})
+        self.assertIn(str(aside), report.unchecked)
+        self.assertIn("Input/output error", report.unchecked[str(aside)])
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
     def test_recover_directory_resolves_every_interrupted_swap(self) -> None:
         second = self.root / "other.mkv"
         second.write_bytes(b"ORIGINAL")

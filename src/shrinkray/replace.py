@@ -57,6 +57,15 @@ STAGING_SUFFIX = ".shrinkray-staging"
 # distinct from the retained original it replaces.
 RESTORE_ASIDE_SUFFIX = ".shrinkray-previous"
 
+# the suffix of the in-flight restore marker: `restore_original` writes this
+# sibling empty file before its two renames and removes it afterwards. A marker
+# beside an empty source path with its retained original and restore aside is
+# how recovery tells a restore stopped between its renames from an old aside
+# left beside a later re-encode's retained original (issue #1034), without
+# relying on filesystem timestamps (Windows exposes creation time as ctime and
+# does not advance it on rename; some mounts behave the same).
+RESTORE_MARKER_SUFFIX = ".shrinkray-restore"
+
 # the name prefix of the in-place working directory created inside the library.
 # One constant for the sites that create it and the predicate that recognises
 # it (issues #237, #286), so the two cannot drift apart.
@@ -100,9 +109,10 @@ def is_staging_path(path: Path, root: Path) -> bool:
     renames must stay same-filesystem), and the encode it holds is named like
     the movie it will become - so a scan or a watcher pass that does not skip
     it treats an in-flight or crashed run's output as a library movie
-    (issue #237). The three suffixes cover the swap's own siblings (retained
-    and staging) and the restore aside (`.shrinkray-previous`, the smaller
-    version a restore keeps); the prefix covers the working directory. One
+    (issue #237). The four suffixes cover the swap's own siblings (retained
+    and staging), the restore aside (`.shrinkray-previous`, the smaller
+    version a restore keeps) and the in-flight restore marker
+    (`.shrinkray-restore`); the prefix covers the working directory. One
     predicate, shared by both walkers
     (`engine.scan.find_movies`, `engine.watch.find_new_movies`), so the two
     scans cannot drift apart again.
@@ -123,7 +133,9 @@ def is_staging_path(path: Path, root: Path) -> bool:
         bool: True when the path is ShrinkRay's own working state, never a
             library movie.
     """
-    if path.name.endswith((RETAINED_SUFFIX, STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX)):
+    if path.name.endswith(
+        (RETAINED_SUFFIX, STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX, RESTORE_MARKER_SUFFIX)
+    ):
         return True
     try:
         relative = path.relative_to(root)
@@ -172,6 +184,18 @@ def restore_aside_path_for(source: Path) -> Path:
         Path: The sibling path for the file that stood in the source's place.
     """
     return source.with_name(source.name + RESTORE_ASIDE_SUFFIX)
+
+
+def restore_marker_path_for(source: Path) -> Path:
+    """Returns the name of the in-flight restore marker beside a source.
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        Path: The sibling path `restore_original` writes while its renames run.
+    """
+    return source.with_name(source.name + RESTORE_MARKER_SUFFIX)
 
 
 def resolve_restore_paths(path: Path) -> tuple[Path, Path]:
@@ -349,6 +373,13 @@ def swap(source: Path, staged: Path) -> Path:
             f"'{retained.name}' already exists; move or delete the retained "
             "original before swapping again"
         )
+    # a marker left by a restore that crashed after its second rename would
+    # otherwise make a later retained original and old aside look like an
+    # interrupted restore (issue #1034); the folder slot serializes swap and
+    # restore, so a marker beside a present source is orphaned (an absent
+    # source keeps its marker for recovery, and the rename below fails)
+    if os.path.exists(source):
+        _discard_restore_marker(source)
     try:
         os.rename(source, retained)
     except OSError as error:
@@ -372,10 +403,10 @@ def swap(source: Path, staged: Path) -> Path:
 
 
 def _discard(path: Path) -> bool:
-    """Removes a temporary output this module or its caller created for a swap.
+    """Removes a temporary file this module or its caller created for a swap.
 
-    Never a source: only a staging path or the run's own refused in-place
-    output.
+    Never a source: only a staging path, the in-flight restore marker or the
+    run's own refused in-place output.
 
     Args:
         path (Path): The temporary file to remove.
@@ -391,6 +422,24 @@ def _discard(path: Path) -> bool:
         log_error(f"could not remove the temporary file '{path}': {error}")
         return False
     return True
+
+
+def _discard_restore_marker(source: Path) -> bool:
+    """Removes a restore's in-flight marker if one is left beside a source.
+
+    The marker only qualifies an interrupted restore while the restore is
+    stopped between its renames; once the source is back (or a later swap
+    starts), a marker left by a crash after the second rename would make a
+    later retained original and old aside look like one (issue #1034).
+
+    Args:
+        source (Path): The library file.
+
+    Returns:
+        bool: True when no marker remains; False when it could not be removed
+            (the error is logged).
+    """
+    return _discard(restore_marker_path_for(source))
 
 
 def discard_refused_output(source: Path, output: Path, staged: Path | None = None) -> None:
@@ -564,34 +613,6 @@ def staging_only_reason(source: Path) -> str:
     )
 
 
-def _aside_matches_interrupted_restore(source: Path) -> bool:
-    """Tells whether the aside sibling belongs to a restore stopped mid-way.
-
-    `restore_original` renames the source to the aside name after the retained
-    original already exists, so the aside's metadata change time
-    (`st_ctime_ns`, which a rename advances on POSIX) is not older than the
-    retained original's. A later re-encode renames its original into place
-    after an old aside from an earlier restore exists, making that old aside
-    older than the retained original; that state is a missing source with the
-    old aside, not an interrupted restore (issue #1034). Equal times count as
-    a match for filesystems with coarse timestamps; an uninspectable file is
-    not taken for one.
-
-    Args:
-        source (Path): The library file.
-
-    Returns:
-        bool: True when the aside exists and is not older than the retained
-            original.
-    """
-    try:
-        aside = os.stat(restore_aside_path_for(source))
-        retained = os.stat(retained_path_for(source))
-    except OSError:
-        return False
-    return aside.st_ctime_ns >= retained.st_ctime_ns
-
-
 def restore_interrupted(source: Path) -> bool:
     """Tells whether a restore stopped between its two renames.
 
@@ -599,25 +620,28 @@ def restore_interrupted(source: Path) -> bool:
     interrupted-swap branch first (restores the original and discards the
     staging copy), whatever an older restore-aside file says, so the state is
     not a restore interrupted between its renames (issue #776 review). The
-    aside must also belong to that restore (`_aside_matches_interrupted_restore`,
-    issue #1034): an old aside left beside a later re-encode's retained
-    original is not taken for an interrupted restore.
+    state is only an interrupted restore when `restore_original`'s in-flight
+    marker is still beside it (issue #1034): an old aside left beside a later
+    re-encode's retained original has no marker and is not taken for one.
 
     Args:
         source (Path): The library file.
 
     Returns:
-        bool: True when its path is empty while its retained original and the
-            smaller version put aside by `restore_original` (created after the
-            retained original) are both beside it, and no staging copy is
+        bool: True when its path is empty while the in-flight restore marker,
+            its retained original and the smaller version put aside by
+            `restore_original` are all beside it, and no staging copy is
             present.
+
+    Raises:
+        OSError: A sibling exists but cannot be inspected.
     """
     return (
-        not os.path.exists(source)
-        and not os.path.exists(staging_path_for(source))
-        and os.path.exists(retained_path_for(source))
-        and os.path.exists(restore_aside_path_for(source))
-        and _aside_matches_interrupted_restore(source)
+        _is_present(restore_marker_path_for(source))
+        and not _is_present(source)
+        and not _is_present(staging_path_for(source))
+        and _is_present(retained_path_for(source))
+        and _is_present(restore_aside_path_for(source))
     )
 
 
@@ -678,14 +702,49 @@ def check_restore(source: Path) -> os.stat_result:
     return original
 
 
+def _write_restore_marker(source: Path) -> None:
+    """Records beside a source that its restore is about to rename it.
+
+    The empty marker exists before the first rename and stays until the
+    restore completes or rolls back, so a crash between the renames is
+    recognisable without filesystem timestamps (issue #1034).
+
+    Args:
+        source (Path): The resolved library file.
+
+    Raises:
+        RestoreError: The marker could not be created; the source is untouched.
+    """
+    marker = restore_marker_path_for(source)
+    if not _discard(marker):
+        raise RestoreError(
+            f"could not mark the restore at '{marker}': the old marker could not be removed"
+        )
+    try:
+        # O_EXCL: a link or file that appears where the marker goes is refused,
+        # never opened and truncated (a crash-left marker was removed above)
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as error:
+        raise RestoreError(f"could not mark the restore at '{marker}': {error}") from error
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        os.close(descriptor)
+        _discard(marker)
+        raise RestoreError(f"could not mark the restore at '{marker}': {error}") from error
+    os.close(descriptor)
+
+
 def restore_original(source: Path) -> Path | None:
     """Puts the retained original back, keeping the displaced file beside it.
 
     Never deletes a source file: a file in the source's place is renamed to
     `restore_aside_path_for(source)` before the retained original takes the
-    path. A crash between the two renames leaves `restore_interrupted(source)`
-    - `recover` (and a repeated restore) completes it. A refused second rename
-    puts the displaced file back and raises.
+    path. Before the renames the restore writes its in-flight marker
+    (`restore_marker_path_for`), so a crash between the two renames leaves
+    `restore_interrupted(source)` - `recover` (and a repeated restore)
+    completes it. The marker is removed when the restore finishes or rolls
+    back. A refused second rename puts the displaced file back and raises.
 
     The validation runs here, next to the renames, every time: a caller's
     earlier check cannot see a file that appears in the meantime (the aside
@@ -702,7 +761,8 @@ def restore_original(source: Path) -> Path | None:
     Raises:
         RestoreError: No regular retained original exists, the source or
             retained path is not a regular file, the aside name is occupied,
-            or a rename failed. The source is left as it was found.
+            the restore marker cannot be created, or a rename failed. The
+            source is left as it was found.
     """
     check_restore(source)
     retained = retained_path_for(source)
@@ -713,10 +773,13 @@ def restore_original(source: Path) -> Path | None:
             os.rename(retained, source)
         except OSError as error:
             raise RestoreError(f"could not put the original back: {error}") from error
+        _discard_restore_marker(source)
         return aside if aside_exists else None
+    _write_restore_marker(source)
     try:
         os.rename(source, aside)
     except OSError as error:
+        _discard_restore_marker(source)
         raise RestoreError(f"could not move '{source.name}' aside: {error}") from error
     try:
         os.rename(retained, source)
@@ -736,7 +799,9 @@ def restore_original(source: Path) -> Path | None:
                 f"could not put the original back ({error}); the file that was in its "
                 f"place is at '{aside}' and the original at '{retained}'"
             ) from error
+        _discard_restore_marker(source)
         raise RestoreError(f"could not put the original back: {error}") from error
+    _discard_restore_marker(source)
     return aside
 
 
@@ -830,15 +895,15 @@ def recover(source: Path) -> str:
       succeeded and the second did not. Restore the original: an interrupted
       swap must not lose a source, and the staged file was never verified
       as being in place.
-    - source absent, retained present, aside present created after the
-      retained original: a restore stopped between its two renames. Put the
-      original back and keep the aside file (it is the displaced smaller
-      version, never discarded).
-    - source absent, retained present, aside present older than the retained
-      original: the aside is left from an earlier restore and the retained
-      original from a later re-encode whose new file is gone (issue #1034).
-      It is reported like the missing-source state below; the original is
-      not renamed back over a deliberate delete.
+    - source absent, retained present, aside present with the in-flight
+      restore marker: a restore stopped between its two renames. Put the
+      original back, remove the marker and keep the aside file (it is the
+      displaced smaller version, never discarded).
+    - source absent, retained present, aside present without the marker: the
+      aside is left from an earlier restore and the retained original from a
+      later re-encode whose new file is gone (issue #1034). It is reported
+      like the missing-source state below; the original is not renamed back
+      over a deliberate delete.
     - source absent, retained present, no staging: the second rename
       succeeded but the ledger row is missing. Report it so the caller can
       record it; the library is consistent either way.
@@ -868,10 +933,15 @@ def recover(source: Path) -> str:
     retained = retained_path_for(source)
     staged = staging_path_for(source)
     aside = restore_aside_path_for(source)
+    marker = restore_marker_path_for(source)
     source_exists = _is_present(source)
     retained_exists = _is_present(retained)
     staged_exists = _is_present(staged)
     aside_exists = _is_present(aside)
+    if source_exists:
+        # a marker beside a present source is an orphan from a restore that
+        # finished before removing it (or never reached its first rename)
+        _discard_restore_marker(source)
     if source_exists and not staged_exists:
         return "clean"
     if source_exists and staged_exists:
@@ -885,6 +955,7 @@ def recover(source: Path) -> str:
             # the one step that puts the file back: name it, so the operator
             # can do it by hand when it is refused (issue #774 round 24)
             raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
+        _discard_restore_marker(source)
         if not _discard(staged):
             raise OSError(
                 f"original restored, but the staging copy '{staged}' could not be "
@@ -896,11 +967,19 @@ def recover(source: Path) -> str:
             os.rename(retained, source)
         except OSError as error:
             raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
+        if not _discard_restore_marker(source):
+            raise OSError(
+                f"the original was restored, but the restore marker '{marker}' could "
+                "not be removed (logged above)"
+            )
         return "restored the original"
     if staged_exists:
+        _discard_restore_marker(source)
         raise StagingOnly(staging_only_reason(source))
     if retained_exists:
+        _discard_restore_marker(source)
         return "source missing with its original retained"
+    _discard_restore_marker(source)
     return "clean"
 
 
@@ -1346,7 +1425,12 @@ def _walk_recovery(
                 if not is_link and not entry.name.startswith("."):
                     subfolders.append(entry.name)
                 continue
-            if _is_recovery_sibling(folder_path, entry.name):
+            try:
+                recovery_sibling = _is_recovery_sibling(folder_path, entry.name)
+            except OSError as error:
+                report.unchecked[str(candidate)] = _unchecked_entry_reason(error)
+                continue
+            if recovery_sibling:
                 staged_names.append(entry.name)
                 continue
             try:
