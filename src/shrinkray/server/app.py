@@ -48,7 +48,7 @@ from shrinkray.engine.pause import (
     remove_cancel_request,
 )
 from shrinkray.engine.pipeline import cap_threads
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import DEFAULT_TARGET_VMAF, best_probe
 from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX, RecoveryReport, place_is_empty
 from shrinkray.server.jobs import (
@@ -2097,6 +2097,8 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "stale": False,
                 "estimate_note": None,
                 "probes": [],
+                "best_probe_crf": None,
+                "best_probe_vmaf": None,
             }
         elif plan_row is not None:
             try:
@@ -2107,6 +2109,12 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 )
             except OSError:
                 file_ok = False
+            plan_probes = _plan_probes(plan_row["probes"])
+            best = (
+                best_probe((probe["crf"], probe["vmaf"]) for probe in plan_probes)
+                if plan_row["skipped_reason"] == "target unreachable"
+                else None
+            )
             plan = {
                 "crf": plan_row["chosen_crf"],
                 "achieved_vmaf": plan_row["achieved_vmaf"],
@@ -2123,7 +2131,11 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 # compute a predicted size per probe, so the pairs carry only
                 # crf/vmaf (the plan's estimated_size is the whole-file
                 # prediction).
-                "probes": _plan_probes(plan_row["probes"]),
+                "probes": plan_probes,
+                # the target-unreachable skip's measured facts, built from the
+                # probes list (issue #820); None for every other plan
+                "best_probe_crf": None if best is None else best[0],
+                "best_probe_vmaf": None if best is None else best[1],
                 # the HDR estimate bias note (issue #98): derived, not stored -
                 # the files row's hdr flag is the same one the plan used
                 "estimate_note": (
@@ -2225,6 +2237,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),
+        "best_probe_crf": None,
+        "best_probe_vmaf": None,
     }
 
 

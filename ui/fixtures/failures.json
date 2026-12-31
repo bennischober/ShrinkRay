@@ -408,7 +408,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Da/Ersetzter Titel (2018) 1080p WEB-DL.mkv": {
       "crf": null,
@@ -422,7 +424,9 @@
       "target_vmaf": null,
       "stale": false,
       "probes": [],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Verschollen/Der verschwundene Film (2017) 1080p BluRay x264-GRP.mkv": {
       "crf": 27,
@@ -467,7 +471,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     }
   },
   "events": []

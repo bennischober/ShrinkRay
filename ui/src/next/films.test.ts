@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import type { EncodeInfo, FileFailure, LibraryPlan, Movie } from '../lib/api'
 import { filmIndex, findFilms } from './films'
-import { statusLine } from './status'
+import { lowerTargetExample, statusLine } from './status'
 
 const movie = (name: string, more: Partial<Movie> = {}): Movie =>
   ({
@@ -130,6 +130,16 @@ describe('the status line', () => {
     const plan = { skipped_reason: 'target unreachable', created_at: '2026-12-20 10:00:00', stale: false } as LibraryPlan
     expect(line(movie('a', { plan }))).toBe('Left alone. It can’t get smaller without visibly losing quality.')
     expect(line(movie('a', { plan: { ...plan, skipped_reason: 'something new' } }))).toBe('Left alone.')
+  })
+
+  it('computes the lower-target example below the best score and above the floor', () => {
+    expect(lowerTargetExample(95.87)).toBe(95.8)
+    expect(lowerTargetExample(95.8)).toBe(95.7)
+    expect(lowerTargetExample(80.01)).toBe(80.0)
+    expect(lowerTargetExample(80.004)).toBeNull()
+    expect(lowerTargetExample(80.001)).toBeNull()
+    expect(lowerTargetExample(80)).toBeNull()
+    expect(lowerTargetExample(79.5)).toBeNull()
   })
 
   it('says that another file has taken the place a smaller version was made from', () => {
