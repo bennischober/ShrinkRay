@@ -1229,6 +1229,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         # the share is readable again with the old/original bytes on disk
         watch_mod._sync_known_from_db(known, self.db_file, reconciled)
         self.assertEqual(known, set())
+        self.assertEqual(reconciled, {path: output})
         self.assertEqual(watch_mod.find_new_movies(self.root, [".mkv"], known), [self.movie])
 
     def test_sync_forgets_a_stale_identity_so_a_restored_original_is_seen(self) -> None:
