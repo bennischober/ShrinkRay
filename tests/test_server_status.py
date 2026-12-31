@@ -111,9 +111,9 @@ class TestTheStatusCarriesTheWatcherError(unittest.TestCase):
         self.assertIsNone(body["watcher_error"])
 
     def test_the_snapshot_status_carries_the_reason_too(self) -> None:
-        """The dashboard reads /api/snapshot's status dict (App.svelte's
-        strip and WATCHER chip), not /api/status - the field must survive
-        there as well (issue #648 round 2)."""
+        """The dashboard reads /api/snapshot's status dict (data.svelte.ts
+        and the Overview), not /api/status - the field must survive there as
+        well (issue #648 round 2)."""
         client = TestClient(fast_app)
         with mock.patch.object(
             watch_mod,
@@ -146,6 +146,22 @@ class TestTheJobRequestTargetPrecision(unittest.TestCase):
 
         request = JobRequest(kind=JobKind.PLAN, target_vmaf=95.5)
         self.assertEqual(request.target_vmaf, 95.5)
+
+    def test_a_target_below_80_is_refused_with_the_rule(self) -> None:
+        """Issue #785: the request model enforces the same floor as the loader."""
+        import pydantic
+
+        from shrinkray.server.app import JobKind, JobRequest
+
+        with self.assertRaises(pydantic.ValidationError) as ctx:
+            JobRequest(kind=JobKind.PLAN, target_vmaf=40)
+        self.assertIn("below the minimum 80", str(ctx.exception))
+
+    def test_a_target_in_the_warning_band_is_accepted(self) -> None:
+        from shrinkray.server.app import JobKind, JobRequest
+
+        request = JobRequest(kind=JobKind.PLAN, target_vmaf=85)
+        self.assertEqual(request.target_vmaf, 85)
 
 
 class TestTheAppWiring(unittest.TestCase):

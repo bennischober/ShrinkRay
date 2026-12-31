@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { deriveConnection, freshnessText, POLL_HIDDEN, STALE_AFTER_MS, type ConnectionInput } from './connection'
+import { deriveConnection, POLL_HIDDEN, STALE_AFTER_MS, type ConnectionInput } from './connection'
 
 const NOW = 1_000_000
 
@@ -45,21 +45,5 @@ describe('deriveConnection', () => {
 
   it('never reports live before a snapshot, even with a fresh timestamp', () => {
     expect(deriveConnection(input({ hasSnapshot: false, lastOkAt: NOW }))).toBe('loading')
-  })
-})
-
-describe('freshnessText', () => {
-  it('says Live only in the live state', () => {
-    expect(freshnessText('live', NOW, NOW)).toBe('Live')
-  })
-
-  it('states the age of the data in the stale state', () => {
-    expect(freshnessText('stale', NOW - 120_000, NOW)).toBe('Updated 2 min ago · reconnecting…')
-  })
-
-  it('says nothing about freshness when there is no data yet', () => {
-    expect(freshnessText('loading', null, NOW)).toBe('Connecting…')
-    expect(freshnessText('stale', null, NOW)).toBe('Reconnecting…')
-    expect(freshnessText('locked', null, NOW)).toBe('Locked')
   })
 })

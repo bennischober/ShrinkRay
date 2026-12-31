@@ -1,5 +1,7 @@
 /** Typed client for the resident app's API. */
 
+import { isFailedOutcome, isStageRow } from './format'
+
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
 export type JobKind = 'scan' | 'plan' | 'decision' | 'crf-search' | 'encode' | 'legacy'
 
@@ -13,8 +15,8 @@ export interface Job {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
-  /** the job list left `result` out of an older run (issue #799): `api.job`
-   * has it. Until it is loaded, nothing says whether the run is clean */
+  /** the job list left `result` out of an older run (issue #799); the server
+   * still sends the flag, while no page loads the omitted result */
   result_omitted?: boolean
 }
 
@@ -45,8 +47,7 @@ export function jobPaths(job: Job): string[] {
 }
 
 /** One per-movie entry inside a job's result payload (encode `outcomes`,
- * plan `plans`). The detail trail reads these to show THIS movie's
- * outcome inside a batch job — the job-level state alone hides it. */
+ * plan `plans`). */
 export interface JobOutcome {
   /** the file name, for display. The entries of a job refused for a stale
    * output folder have the payload's target (a file or a folder) in full */
@@ -65,10 +66,13 @@ export interface JobOutcome {
   crf?: number | null
   vmaf?: number | null
   /** the sizes the server writes on an encode outcome (`jobs.py`); a
-   * plan entry carries an estimate instead and no sizes */
+   * plan entry carries an estimate for an encoding plan and null for a skip,
+   * and the measured tested size of a search skip in `tested_size` (issue
+   * #946) */
   input_size?: number | null
   output_size?: number | null
   estimated_size?: number | null
+  tested_size?: number | null
   saved_percent?: number | null
   reason?: string
 }
@@ -103,43 +107,8 @@ export function failedRuns(jobs: readonly Job[], roots: readonly string[]): Job[
   })
 }
 
-/** The movie's own entry in a job's per-movie result list (null when the
- * job didn't touch this movie individually — scans, legacy rows). */
-export function movieOutcome(job: Job, moviePath: string): JobOutcome | null {
-  if (job.kind !== 'encode' && job.kind !== 'plan') return null
-  const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
-  if (!r) return null
-  const list = job.kind === 'encode' ? r.outcomes : r.plans
-  if (!Array.isArray(list)) return null
-  const key = pathKey(moviePath)
-  return list.find((o) => o.path != null && pathKey(o.path) === key) ?? null
-}
-
-import { isFailedOutcome, isStageRow } from './format'
-
-/** Re-exported so a page keeps importing the vocabulary from one module;
- * the definition lives in `format.ts` beside the rest of it. */
-export { isFailedOutcome }
-
-/** A DONE job whose per-movie outcomes failed is not a clean done: the
- * lifecycle completed, but the work did not. An encode writes `outcomes`, a
- * plan `plans` (`jobs.py`); both are read by kind. Shared by the jobs page
- * and the detail trail — two audit trails must speak one language. It names
- * the first files only: DETAIL lists them all, and with thousands of failures
- * the closed row would fill the page. */
-export function failedOutcomeNote(job: Job): string {
-  if (job.state !== 'done' || (job.kind !== 'encode' && job.kind !== 'plan')) return ''
-  const r = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
-  const list = job.kind === 'encode' ? r?.outcomes : r?.plans
-  if (!list) return ''
-  const failed = list.filter(isFailedOutcome)
-  if (failed.length === 0) return ''
-  const named = failed.slice(0, 3).map((o) => o.movie).join(', ')
-  const more = failed.length > 3 ? ` and ${failed.length - 3} more` : ''
-  return `__FAILED_OUTCOMES__${failed.length} of ${list.length} failed: ${named}${more}`
-}
-
-/** The last part of a path, after `/` or `\`. */
+/** A film's file name is the last part of its path, never the server's `name`
+ * (DESIGN.md, "On every page"). */
 export function fileName(path: string): string {
   const parts = path.includes('/') ? path.split('/') : path.split('\\')
   return parts[parts.length - 1] ?? ''
@@ -307,7 +276,6 @@ export function failedJobFiles(
   }
   return found
 }
-
 /** The stage enum of the structured progress event (issue #631): kept in
  * sync with the server's job kinds of #602 plus the pipeline's own stages and
  * the pause hold. Mirrored from `engine/progress.py`. */
@@ -482,18 +450,22 @@ export interface MovieDetail {
     /** how many encodes made the file's content: 0 for a file ShrinkRay did
      * not make */
     generation?: number
-    /** the file row's last scan timestamp (the title page's Scanned entry);
-     * `first_seen` is when the film was first seen (when catalogued, or earlier
-     * by the watcher while its copy was in progress, issue #945) */
+    /** the file row's last scan timestamp (the film page's Technical details
+     * and history); `first_seen` is when the film was first seen (when
+     * catalogued, or earlier by the watcher while its copy was in progress,
+     * issue #945) */
     scanned_at?: string | null
   }
   history: EncodeRecord[]
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's
-   * mtime/size changed since the plan was probed. For a file ShrinkRay made,
-   * the search that led to it (issue #804): no estimate, `stale` = the
-   * file on disk is no longer that conversion's output, and `created_at` is
-   * the conversion record's time where the search kept none of its own. */
+   * mtime/size changed since the plan was probed. For a search that left the
+   * film alone, `tested_size` is the tested output size it measured (or null
+   * when unknown), never a prediction of a conversion (issue #946). For a
+   * file ShrinkRay made, the search that led to it (issue #804): no estimate,
+   * `stale` = the file on disk is no longer that conversion's output, and
+   * `created_at` is the conversion record's time where the search kept none
+   * of its own. */
   plan?: MoviePlan | null
 }
 
@@ -503,11 +475,26 @@ export interface LibraryPlan {
   crf: number | null
   achieved_vmaf: number | null
   skipped_reason: string | null
+  /** For a plan that encodes: the predicted output size. Null on every skip
+   * (the tested size of a search skip is `tested_size`, issue #946). */
   estimated_size: number | null
+  /** For a search skip that measured a size at a quality-passing CRF: the
+   * tested output size in bytes; null on a plan that encodes and when unknown
+   * (a gate skip, an unreachable search, an older record). */
+  tested_size: number | null
+  /** The black bars the test measured and would remove, [top, bottom, left,
+   * right] in pixels; null when absent (no bars or not recorded). A
+   * tested/would-crop result, never a record of what an encode did (that is
+   * `movie.history[].black_bars`). */
+  tested_black_bars: [number, number, number, number] | null
   created_at: string | null
   encoder: string | null
   encoder_preset: string | null
   target_vmaf: number | null
+  /** the minimum-saving threshold the verdict was decided under
+   * (`plans.min_saving_percent`, issue #316); null where the record does not
+   * carry one (a file ShrinkRay made, the AV1 rule's plan) */
+  min_saving_percent: number | null
   /** the scanned file is not the one the plan was probed on */
   stale: boolean
 }
@@ -519,14 +506,19 @@ export interface MoviePlan extends LibraryPlan {
   probe_encoder_preset?: string | null
   /** the persisted CRF -> VMAF trail (issue #631): one entry per probe the
    * search measured, in stored order. The search does not compute a predicted
-   * size per probe, so the pairs carry only crf/vmaf (the plan's estimated_size
-   * is the whole-file prediction). */
+   * size per probe, so the pairs carry only crf/vmaf (estimated_size is the
+   * prediction of a plan that encodes; a skip's tested size is tested_size). */
   probes?: {
     crf: number
     vmaf: number
     measured_at?: string | null
     cached?: boolean
   }[]
+  /** the target-unreachable skip's measured facts, built from `probes` (issue
+   * #820): the probe with the highest recorded VMAF and its CRF; null for
+   * every other plan */
+  best_probe_vmaf?: number | null
+  best_probe_crf?: number | null
   /** the HDR estimate bias note (issue #98): present only for HDR titles with
    * a live estimate — the prediction comes from easy-content probe windows */
   estimate_note?: string | null
@@ -540,26 +532,26 @@ export interface Movie {
   codec: string | null
   resolution: [number, number] | null
   size: number | null
-  /** The dashboard's reclaimed figure (issue #646): the true per-title
-   * library delta for an in-place chain plus applied output-directory/legacy
-   * rows' own savings, clamped at 0. The server applies #625 (a discarded
-   * attempt reclaimed nothing) and #647 (a missing or restored file reclaimed
-   * nothing); the dashboard never re-derives a single hop. */
+  /** The figure the dashboard's space story reads (issue #646): the true
+   * per-title library delta for an in-place chain plus applied
+   * output-directory/legacy rows' own savings, clamped at 0. The server applies
+   * #625 (a discarded attempt reclaimed nothing) and #647 (a missing or restored
+   * file reclaimed nothing); the dashboard never re-derives a single hop. */
   reclaimed_bytes: number
   hdr: boolean
   missing?: boolean
   missing_since?: string | null
   /** The last scan that saw this file (only `/api/movie`'s file payload
-   * carries it today; the library list does not). The title page's
-   * timeline Scanned entry reads it. */
+   * carries it today; the library list does not). The film page's Technical
+   * details and history read it. */
   scanned_at?: string | null
   /** When the film was first seen (when catalogued, or earlier by the watcher
    * while its copy was in progress, issue #945), in UTC; null for a film
    * catalogued before the column existed (unknown, never a guess). */
   first_seen?: string | null
   encode: EncodeInfo | null
-  /** The stored plan per title (issue #634), which the status of a title
-   * reads. Null when the title has no plan. */
+  /** The stored plan per title (issue #634), which a film's status reads.
+   * Null when the title has no plan. */
   plan: LibraryPlan | null
 }
 
@@ -647,8 +639,7 @@ export interface Status {
   worker_error?: string | null
   /** true while the boot's interrupted-swap recovery walk holds the worker
    * and the watcher back; false once both have had their first start (issue
-   * #773). The current dashboard does not show it; the new one says
-   * "Starting" */
+   * #773). The Overview says "Starting" until it is done */
   starting?: boolean
   database: string
   /** the folders the server was started with */
@@ -656,8 +647,8 @@ export interface Status {
   /** the resident app's own memory (MiB), self-measured every 5 min —
    * staying lean is a measured fact (4534e07); null when unmeasurable */
   rss_mib?: number | null
-  /** the last real encodes by RECENCY, newest first (issue #631): the queue
-   * outlook's rough time must not use /api/library's category/name order */
+  /** the last real encodes by RECENCY, newest first (issue #631): no dashboard
+   * page reads it today */
   recent_encodes?: { encode_seconds: number; input_size: number }[]
   /** why the config.json on disk is NOT in effect (an edit that failed to
    * parse or validate; the app keeps its previous settings), null when it is
@@ -785,12 +776,6 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-/** True when a 401 came back: the UI shows the token prompt instead of an
- * error strip, because a missing token is not a failure to report as one. */
-export function isAuthFailure(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('401')
-}
-
 /** Raw error text → operator language. The audit trail keeps the raw
  * exception (diagnosis needs it); the surfaces that INTERRUPT (the red
  * strip) translate known cases into what happened and what to do.
@@ -806,7 +791,7 @@ const ERROR_TRANSLATIONS: [RegExp, (m: RegExpMatchArray) => string][] = [  [
   ],
   [
     /\[Errno 22\] Invalid argument/,
-    () => 'a file could not be read (invalid path or unreadable source) — check the title in FOLDER',
+    () => 'a file could not be read (invalid path or unreadable source) — check the film page',
   ],
   [
     /\[Errno 2\] No such file or directory: '([^']+)'/,
@@ -858,13 +843,6 @@ export function stripErrorTelemetry(raw: string): string {
     )
   if (lines.length === 0) return raw.trim()
   return lines[lines.length - 1]
-}
-
-/** The raw exception for surfaces that DIAGNOSE (the jobs DETAIL JSON) —
- * deliberately not humanized; translation is for the interrupting strip,
- * the raw text is for the operator reading a log. */
-export function rawErrorText(raw: string): string {
-  return raw.trim()
 }
 
 /** Known collection ETags: kept across polls, sent as If-None-Match (a

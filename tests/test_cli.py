@@ -174,6 +174,156 @@ class TestTargetVmafFlag(unittest.TestCase):
             self.assertNotIn("more than one decimal place", result.output)
 
 
+class TestTargetVmafBoundsCli(unittest.TestCase):
+    """Issue #785: the CLI refuses below 80, warns for 80-92.9 on stderr, and
+    plan/encode warn on every run whose configured target is in the band."""
+
+    def setUp(self) -> None:
+        config_helper.reset_config()
+
+    def tearDown(self) -> None:
+        config_helper.reset_config()
+
+    def test_plan_and_encode_refuse_a_target_below_80(self) -> None:
+        runner = CliRunner()
+        for command in ("encode", "plan"):
+            with self.subTest(command=command):
+                result = runner.invoke(app, [command, "/nonexistent/x.mkv", "--target-vmaf", "40"])
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn("below the minimum 80", result.output)
+                self.assertIn("refused", result.output)
+                self.assertIn("40", result.output)
+
+    def test_a_target_in_the_warning_band_warns_on_stderr(self) -> None:
+        runner = CliRunner()
+        for command in ("encode", "plan"):
+            with self.subTest(command=command):
+                result = runner.invoke(app, [command, "/nonexistent/x.mkv", "--target-vmaf", "85"])
+                self.assertNotEqual(result.exit_code, 2, result.output)
+                self.assertIn("below 93", result.stderr)
+                self.assertIn("lower targets trade visual quality", result.stderr)
+
+    def test_plan_and_encode_warn_once_per_run_for_a_config_in_the_band(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 85}}', encoding="utf-8")
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                for attempt in range(2):
+                    with self.subTest(command=command, attempt=attempt):
+                        with mock.patch("shrinkray.config.log_warning") as config_warn:
+                            result = runner.invoke(
+                                app,
+                                [command, str(root / "missing.mkv"), "--config", str(cfg)],
+                            )
+                        local_config_was_quiet = config_warn.call_count == 0
+                        self.assertTrue(
+                            local_config_was_quiet,
+                            "CLI printed the loader warning too: "
+                            + repr(config_warn.call_args_list),
+                        )
+                        self.assertEqual(
+                            result.stderr.count("target_vmaf 85 is below 93"),
+                            1,
+                            result.stderr,
+                        )
+
+    def test_a_flag_overrides_the_configured_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 85}}', encoding="utf-8")
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                with self.subTest(command=command, flag="96"):
+                    config_helper.reset_config()
+                    with mock.patch("shrinkray.config.log_warning") as config_warn:
+                        result = runner.invoke(
+                            app,
+                            [
+                                command,
+                                str(root / "missing.mkv"),
+                                "--config",
+                                str(cfg),
+                                "--target-vmaf",
+                                "96",
+                            ],
+                        )
+                    self.assertTrue(
+                        config_warn.call_count == 0,
+                        "a flag override still warned about the configured target",
+                    )
+                    text = result.output + result.stderr
+                    self.assertNotIn("below 93", text)
+                with self.subTest(command=command, flag="90"):
+                    config_helper.reset_config()
+                    with mock.patch("shrinkray.config.log_warning") as config_warn:
+                        result = runner.invoke(
+                            app,
+                            [
+                                command,
+                                str(root / "missing.mkv"),
+                                "--config",
+                                str(cfg),
+                                "--target-vmaf",
+                                "90",
+                            ],
+                        )
+                    self.assertTrue(config_warn.call_count == 0)
+                    self.assertIn("target_vmaf 90 is below 93", result.stderr)
+                    self.assertNotIn("target_vmaf 85 is below 93", result.stderr)
+                    self.assertEqual(result.stderr.count("below 93"), 1, result.stderr)
+
+    def test_the_flag_help_is_built_from_the_shared_bounds(self) -> None:
+        from shrinkray.config import MAX_TARGET_VMAF, MIN_TARGET_VMAF, WARN_BELOW_TARGET_VMAF
+
+        wanted = (
+            f"({MIN_TARGET_VMAF:g}-{MAX_TARGET_VMAF:g}, at most one decimal; "
+            f"below {WARN_BELOW_TARGET_VMAF:g} warns)."
+        )
+        runner = CliRunner()
+        for command in ("encode", "plan"):
+            with self.subTest(command=command):
+                result = runner.invoke(app, [command, "--help"], env={"COLUMNS": "240"})
+                self.assertEqual(result.exit_code, 0, result.output)
+                text = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+                self.assertIn(wanted, text)
+
+    def test_a_config_below_80_exits_with_one_rule_line_not_a_traceback(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 40}}', encoding="utf-8")
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                with self.subTest(command=command):
+                    config_helper.reset_config()
+                    captured: list[str] = []
+                    sink_id = logger.add(
+                        lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                    )
+                    try:
+                        result = runner.invoke(
+                            app,
+                            [command, str(root / "missing.mkv"), "--config", str(cfg)],
+                        )
+                    finally:
+                        logger.remove(sink_id)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                    self.assertEqual(len(captured), 1, captured)
+                    line = captured[0].rstrip("\n")
+                    self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                    self.assertIn(str(cfg), line)
+                    self.assertIn("below the minimum 80", line)
+                    self.assertIn("shrinkray setup", line)
+                    self.assertNotIn("pydantic", line.lower())
+                    self.assertNotIn("Traceback", result.output)
+
+
 class TestDoctorCli(unittest.TestCase):
     """The doctor command's CLI surface (service logic tested in TestDb)."""
 
@@ -684,10 +834,59 @@ class TestServeRefusalIsOneLine(unittest.TestCase):
         self.assertIn("--root", captured[0])
         self.assertNotIn("Traceback", result.output)
 
+    def test_serve_refuses_a_config_below_80_with_one_line_and_no_database(self) -> None:
+        """Issue #785: the 40 an older setup saved stops a fresh start as a
+        deliberate refusal naming the file and the remedy, not a traceback."""
+        from loguru import logger
+
+        captured: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            config_helper.reset_config()
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 40}}', encoding="utf-8")
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "serve",
+                        "--db",
+                        str(Path(tmp) / "x.db"),
+                        "--root",
+                        tmp,
+                        "--config",
+                        str(cfg),
+                    ],
+                )
+            finally:
+                logger.remove(sink_id)
+                config_helper.reset_config()
+            self.assertFalse((Path(tmp) / "x.db").exists(), "the refused start opened the database")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the refusal is one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("below the minimum 80", line)
+        self.assertIn("shrinkray setup", line)
+        self.assertNotIn("Traceback", result.output)
+
     def test_a_plain_value_error_from_run_app_is_not_swallowed(self) -> None:
-        """A ValueError that is not a StartupRefusal (a config load, the server,
-        the teardown) must reach the operator with its traceback, not be
-        rendered as a one-line refusal."""
+        """A ValueError that is not a StartupRefusal (the server, the teardown)
+        must reach the operator with its traceback, not be rendered as a
+        one-line refusal."""
         boom = ValueError("a real failure inside the resident app")
         with (
             patch("shrinkray.server.app.run_app", side_effect=boom),
@@ -875,7 +1074,7 @@ class TestTerminalCloseCancelsEncode(unittest.TestCase):
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  *show_entries=format=duration*) echo \'{"format":{"duration":"300.0"}}\';;\n'
-            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0"}]}\';;\n'
+            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0","bit_rate":"1"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0","bit_rate":"0"}]}\';;\n'
             '  *) echo \'{"format":{"duration":"300.0"},"streams":[]}\';;\n'
             "esac\n"
         )
@@ -2987,6 +3186,25 @@ class TestEncodeInPlace(unittest.TestCase):
         self.assertTrue((out / "one.mkv").exists(), "the output was not written")
         self.assertEqual(self.movie.read_bytes(), b"x" * 100, "the source was touched")
 
+    def test_a_source_that_vanishes_around_the_swap_leaves_the_staging_copy(self) -> None:
+        """Issue #915: when the source is removed after stage moved the encode
+        into the staging name, the staging copy survives the run's working
+        directory and waits for recovery."""
+        from shrinkray import replace
+
+        def vanishes(source: Path, staged: Path) -> Path:
+            source.unlink()
+            raise replace.SwapError("the source vanished")
+
+        with patch("shrinkray.service.swap_into_library", side_effect=vanishes):
+            result = self._encode("encode", str(self.library), "--quality")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse(self.movie.exists())
+        staged = replace.staging_path_for(self.movie)
+        self.assertEqual(staged.read_bytes(), b"y" * 50)
+        with self.assertRaises(replace.StagingOnly):
+            replace.recover(self.movie)
+
 
 class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
     """Issue #837: the two-folder mode writes each encode at its
@@ -3725,6 +3943,82 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertEqual(result.exit_code, 1, result.output)
                 self.assertEqual(calls, [])
                 self.assertNotIn("not encoded", "\n".join(self.messages))
+
+    def test_a_target_unreachable_skip_prints_the_measured_facts(self) -> None:
+        """Issue #820: the CLI encode run prints the best probe's VMAF and CRF
+        and the lower-target suggestion; no saving percentage or size factor."""
+        from shrinkray.engine.plan import QualityResult
+
+        def unreachable(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                input_size=Path(movie).stat().st_size,
+                output_size=Path(movie).stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=unreachable
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(
+            "x.mkv: Skipped: target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded.",
+            result.output,
+        )
+        for line in result.output.splitlines():
+            if "Skipped:" in line:
+                for fabricated in ("%", "saved", "factor"):
+                    self.assertNotIn(fabricated, line.lower())
+
+    def test_a_cancelled_encode_still_prints_the_decided_skip_notes(self) -> None:
+        """Round 2: a note for a skip already decided must not be lost when a
+        later file stops the run."""
+        import signal
+
+        from shrinkray.engine.plan import QualityResult
+
+        def fake(movie, output, **kwargs):
+            source = Path(movie)
+            if source.parent.name == "B":
+                os.kill(os.getpid(), signal.SIGINT)
+                return self._default_fake(movie, output, **kwargs)
+            return QualityResult(
+                input=source,
+                output=Path(output),
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                input_size=source.stat().st_size,
+                output_size=source.stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            sigs.append(signal.SIGHUP)
+        saved = {s: signal.getsignal(s) for s in sigs}
+        try:
+            result, _calls = self._encode(
+                "encode", str(self.library), str(self.out), "--quality", fake=fake
+            )
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("x.mkv: Skipped: target VMAF 96.0 unreachable.", result.output)
 
     def test_two_folder_leaves_no_empty_folders(self) -> None:
         """A file that is not encoded, or swapped into the library, leaves

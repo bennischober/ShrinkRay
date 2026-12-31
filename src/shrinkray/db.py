@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 30
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS plans (
     probes TEXT,
     skipped_reason TEXT,
     estimated_size INTEGER,
+    tested_size INTEGER,
     input_mtime REAL NOT NULL,
     input_size INTEGER NOT NULL,
     encoder TEXT NOT NULL,
@@ -161,6 +162,8 @@ CREATE TABLE IF NOT EXISTS plans (
     vmaf_statistic TEXT NOT NULL DEFAULT 'min',
     vmaf_recipe TEXT NOT NULL DEFAULT '',
     min_saving_percent INTEGER NOT NULL DEFAULT 0,
+    audio_languages TEXT NOT NULL DEFAULT '*',
+    subtitle_languages TEXT NOT NULL DEFAULT '*',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -598,6 +601,37 @@ MIGRATIONS = {
         "ALTER TABLE files ADD COLUMN first_seen TEXT",
     ],
     28: [
+        # the output size a search measured at a quality-passing CRF when it
+        # left the film alone (issue #946); plans.estimated_size stays the
+        # conversion prediction only, NULL on every skip. Older rows and gate
+        # skips keep NULL: unknown, never a guess.
+        "ALTER TABLE plans ADD COLUMN tested_size INTEGER",
+    ],
+    29: [
+        # the language filters decide which copied tracks the encode keeps, so
+        # they are part of the plan fingerprint (issue #778). Stored keys are
+        # prefixed `lang:` (empty string means no filter), so the default '*'
+        # is never a valid filter key: a row an older binary writes without
+        # the columns at all misses the lookup even for a config naming '*'.
+        "ALTER TABLE plans ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '*'",
+        "ALTER TABLE plans ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '*'",
+        # a plan stored before #778 predicted the output size as the WHOLE
+        # file times the video-only factor, and its gate-8 verdict was
+        # decided under that optimistic number: an old encode verdict can
+        # encode below the minimum saving, and the old estimated_size is the
+        # figure /api/movie, /api/library and /api/snapshot show. Dropping
+        # the rows re-plans them, as v15 and v21 did for earlier changes to
+        # the plan's meaning; the next plan run rewrites them.
+        "DELETE FROM plans",
+        # housekeeping: a finished plan job's result carries per-file
+        # estimated_size and saved_percent entries computed with the same
+        # pre-#778 whole-file formula, so clearing it keeps the job API from
+        # serving those optimistic predictions (the new dashboard's plan
+        # figures come from the plans row, not the job result). The job row
+        # stays; only its result is cleared (issue #778 review).
+        "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
+    ],
+    30: [
         # a restored original the operator kept (issue #776): keyed to the
         # file's bytes (path + size + mtime as read at restore time), so a
         # changed stat makes the row inactive without deleting it (the lookup
@@ -1005,6 +1039,28 @@ def _probes_json(probes: list) -> str:
     )
 
 
+def _language_filter_key(languages: list[str] | None) -> str:
+    """Canonical fingerprint string of a configured language filter.
+
+    Order, case and surrounding whitespace do not change which tracks
+    HandBrake keeps, so the fingerprint compares the sorted lower-case set;
+    empty means no filter (every track is copied). Keys are prefixed with
+    `lang:` so the column default `'*'` (migration 29) can never be produced
+    by any configured value, not even a literal `'*'` (issue #778 review).
+
+    Args:
+        languages (list[str] | None): The configured ISO 639-2 codes.
+
+    Returns:
+        str: `lang:` followed by the comma-separated sorted codes, '' for no
+            filter.
+    """
+    codes = sorted({lang.strip().lower() for lang in languages or [] if lang.strip()})
+    if not codes:
+        return ""
+    return "lang:" + ",".join(codes)
+
+
 def save_plan(
     connection: sqlite3.Connection,
     file_id: int,
@@ -1027,6 +1083,9 @@ def save_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    tested_size: int | None = None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> int:
     """Stores (upserts) the plan decision for one file — one row per file.
 
@@ -1041,8 +1100,8 @@ def save_plan(
         crop (tuple | None): The crop rect (None when no bars removed).
         probes (list): The sample probes ([SampleProbe], JSON-serialized).
         skipped_reason (str | None): Skip verdict, e.g. 'no size gain'.
-        estimated_size (int | None): The predicted output size (the plan
-            run's size estimate; None for skips without one).
+        estimated_size (int | None): The predicted output size for a plan that
+            encodes; NULL on every skip (issue #946).
         input_mtime (float): The file's mtime at plan time (fingerprint).
         input_size (int): The file's size at plan time (fingerprint).
         encoder (str): The encoder used (fingerprint).
@@ -1061,6 +1120,13 @@ def save_plan(
             recipe existed.
         min_saving_percent (int): The minimum-saving threshold the verdict
             was decided under (fingerprint, issue #316).
+        tested_size (int | None): The output size a search measured at a
+            quality-passing CRF when it left the film alone (issue #946); None
+            when unknown (a plan that encodes, a gate skip, an unreachable
+            search, an older record).
+        audio_languages (list[str] | None): The audio language filter the
+            verdict was decided under (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         int: The plan row id.
@@ -1070,10 +1136,11 @@ def save_plan(
         """
         INSERT INTO plans (
             file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
-            estimated_size, input_mtime, input_size, encoder, encoder_preset,
-            target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
-            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            estimated_size, tested_size, input_mtime, input_size, encoder,
+            encoder_preset, target_vmaf, crf_low, crf_high, sample_count,
+            sample_seconds, crop_sample_count, vmaf_statistic, vmaf_recipe,
+            min_saving_percent, audio_languages, subtitle_languages
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1083,6 +1150,7 @@ def save_plan(
             _probes_json(probes),
             skipped_reason,
             estimated_size,
+            tested_size,
             input_mtime,
             input_size,
             encoder,
@@ -1096,6 +1164,8 @@ def save_plan(
             vmaf_statistic,
             vmaf_recipe,
             min_saving_percent,
+            _language_filter_key(audio_languages),
+            _language_filter_key(subtitle_languages),
         ),
     )
     connection.commit()
@@ -1189,6 +1259,8 @@ def get_valid_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Returns the file's stored plan when the fingerprint matches.
 
@@ -1216,6 +1288,9 @@ def get_valid_plan(
             from other settings (issue #780).
         min_saving_percent (int): The pending encode's minimum-saving
             threshold (issue #316).
+        audio_languages (list[str] | None): The pending encode's audio
+            language filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -1254,6 +1329,8 @@ def get_valid_plan(
         or not row["vmaf_recipe"]
         or str(row["vmaf_recipe"]) != vmaf_recipe
         or int(row["min_saving_percent"]) != min_saving_percent
+        or str(row["audio_languages"]) != _language_filter_key(audio_languages)
+        or str(row["subtitle_languages"]) != _language_filter_key(subtitle_languages)
     ):
         return None
     return cast("sqlite3.Row", row)
@@ -1813,10 +1890,12 @@ def set_encode_output(
 
     The row is written before the swap that decides where the artifact ends
     up (issue #232): a swap that succeeds leaves the row's path standing, one
-    that is declined discards the encode with its staging directory, and the
-    row must then record that the artifact no longer exists - otherwise
-    `doctor` reports a vanished file for every declined swap and the
-    generation chain links through a path that never held the artifact.
+    that is declined discards the encode (in place, removed from the working
+    folder at once while the source stands; a staging copy beside a vanished
+    source stays for recovery), and the row must then record that the artifact
+    no longer exists - otherwise `doctor` reports a vanished file for every
+    declined swap and the generation chain links through a path that never
+    held the artifact.
 
     Clearing the path IS the discard (issue #625): the outcome and its reason
     are written in the SAME statement, so a crash can never leave a row whose
