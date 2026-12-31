@@ -26,6 +26,7 @@
   const only = $derived(!!original && original.new_version !== 'there')
   const other = $derived(original?.new_version === 'other')
   const restored = $derived(original?.restored === true)
+  const recorded = $derived(original?.kept === true)
   const command = $derived.by(() => {
     if (!container || !original || other) return null
     const source = quoted(original.source_path)
@@ -34,10 +35,11 @@
   const KEPT = 'ShrinkRay leaves the film alone until its bytes change.'
   const restoredText = $derived.by(() => {
     if (!original) return ''
-    const kept = original.aside_path
+    const aside = original.aside_path
       ? `the smaller version is kept as ${original.aside_path} (${fileSize(original.aside_size ?? original.size_after)})`
-      : 'no smaller version was kept aside'
-    return `You restored the original; ${kept}. ${KEPT}`
+      : 'no smaller version is kept aside'
+    if (recorded) return `You restored the original; ${aside}. ${KEPT}`
+    return `The original is back in place; no kept-original record exists for it, so ShrinkRay decides the film again and may replace it. ${aside.charAt(0).toUpperCase()}${aside.slice(1)}.`
   })
 
   const text = $derived.by(() => {
@@ -72,7 +74,7 @@
   {:else if original.present === null}
     <p>ShrinkRay could not check whether your original is still there.</p>
   {:else if restored}
-    <h2>You restored the original</h2>
+    <h2>{recorded ? 'You restored the original' : 'The original is back in the film’s place'}</h2>
     <p class="prose">{restoredText}</p>
     {#if original.aside_path}
       <p>Where the smaller version is</p>

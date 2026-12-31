@@ -1880,7 +1880,9 @@ def retained(
         raise typer.Exit(1)
     connection = db.connect(db_file)
     try:
-        states = retained_states(db.list_retained(connection))
+        states = retained_states(
+            db.list_retained(connection), kept_records=db.list_kept_originals(connection)
+        )
         if not states:
             console.print("No retained originals: nothing has been swapped in place yet.")
             return
@@ -1888,12 +1890,14 @@ def retained(
             row = state.row
             if state.status == "restored":
                 aside = restore_aside_path_for(Path(row["source_path"]))
-                note = (
-                    " (restored; the smaller version is kept as "
-                    f"'{db.escaped_text(str(aside))}' ({human_size(state.size)}))"
+                what = (
+                    "the smaller version is kept as "
+                    f"'{db.escaped_text(str(aside))}' ({human_size(state.size)})"
                     if state.size
-                    else " (restored; no smaller version was kept aside)"
+                    else "no smaller version is kept aside"
                 )
+                record = "kept original" if state.kept else "no kept-original record; decided again"
+                note = f" (restored; {record}; {what})"
             else:
                 note = {
                     "held": "",
@@ -1937,6 +1941,12 @@ def retained(
             console.print(
                 f"{len(restored) - len(restored_asides)} restored original(s) have no smaller "
                 "version kept aside."
+            )
+        unkept = [state for state in restored if not state.kept]
+        if unkept:
+            console.print(
+                f"{len(unkept)} restored original(s) have no kept-original record and are "
+                "decided again by ShrinkRay."
             )
         console.print(
             f"\n[green]{len(held)} retained original(s), "

@@ -567,7 +567,7 @@ def check_restore(source: Path) -> os.stat_result:
     return original
 
 
-def restore_original(source: Path, *, checked: os.stat_result | None = None) -> Path | None:
+def restore_original(source: Path) -> Path | None:
     """Puts the retained original back, keeping the displaced file beside it.
 
     Never deletes a source file: a file in the source's place is renamed to
@@ -576,11 +576,13 @@ def restore_original(source: Path, *, checked: os.stat_result | None = None) -> 
     - `recover` (and a repeated restore) completes it. A refused second rename
     puts the displaced file back and raises.
 
+    The validation runs here, next to the renames, every time: a caller's
+    earlier check cannot see a file that appears in the meantime (the aside
+    name or a non-regular retained original), and `os.rename(source, aside)`
+    would overwrite a file at the aside name on POSIX (issue #776 review).
+
     Args:
         source (Path): The resolved library file.
-        checked (os.stat_result | None): The retained original's stat from a
-            `check_restore` the caller just ran under its folder slot; None
-            validates here.
 
     Returns:
         Path | None: Where the displaced file was kept, or None when the source
@@ -591,8 +593,7 @@ def restore_original(source: Path, *, checked: os.stat_result | None = None) -> 
             retained path is not a regular file, the aside name is occupied,
             or a rename failed. The source is left as it was found.
     """
-    if checked is None:
-        check_restore(source)
+    check_restore(source)
     retained = retained_path_for(source)
     aside = restore_aside_path_for(source)
     aside_exists = _is_present(aside)

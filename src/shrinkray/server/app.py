@@ -1135,13 +1135,16 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
         cannot be read. `restored` says the original was put back at its path
         (`service.retained_states` status "restored", issue #776), with
         `aside_path`/`aside_size` naming the smaller version kept aside when
-        one was kept (None otherwise).
+        one was kept (None otherwise). `kept` says whether an active
+        kept-original record matches the restored bytes (so only that case may
+        promise ShrinkRay leaves the film alone; a hand restore has none).
     """
     s = get_state()
     # a file encoded, restored and encoded again has one row per swap, and the
     # file at the retained path belongs to the newest of them (issue #809)
+    rows, kept_rows = s.with_lock(lambda c: (db.list_retained(c), db.list_kept_originals(c)))
     newest: dict[str, RetainedState] = {}
-    for found in retained_states(s.with_lock(db.list_retained)):
+    for found in retained_states(rows, kept_records=kept_rows):
         newest.setdefault(found.row["retained_path"], found)
     return [
         {
@@ -1153,6 +1156,7 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
             "present": None if state.status == "unchecked" else state.status == "held",
             "new_version": _new_version(state.row),
             "restored": state.status == "restored",
+            "kept": state.kept,
             "aside_path": (
                 str(restore_aside_path_for(Path(state.row["source_path"])))
                 if state.status == "restored" and state.size

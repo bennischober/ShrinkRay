@@ -660,6 +660,7 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
       present: true,
       new_version: 'there' as const,
       restored: false,
+      kept: false,
       aside_path: null,
       aside_size: null,
     })),

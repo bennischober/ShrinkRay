@@ -579,10 +579,13 @@ export interface RetainedFile {
   new_version?: FileState
   /** the original was put back at its source path (issue #776) */
   restored?: boolean
+  /** an active kept-original record matches the restored bytes; false for a
+   * hand restore, so only `true` may promise ShrinkRay leaves the film alone */
+  kept?: boolean
   /** where the smaller version is kept aside as .shrinkray-previous, or null
-   * when none was kept */
+   * when none is */
   aside_path?: string | null
-  /** the bytes of the smaller version kept aside, or null when none was kept */
+  /** the bytes of the smaller version kept aside, or null when none is */
   aside_size?: number | null
 }
 

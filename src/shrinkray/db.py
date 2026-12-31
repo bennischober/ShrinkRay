@@ -602,7 +602,9 @@ MIGRATIONS = {
         # file's bytes (path + size + mtime as read at restore time), so a
         # changed stat makes the row inactive without deleting it (the lookup
         # is read-only), and a scan that records different bytes clears it
-        # (`upsert_file`). A fresh table, no rewrites.
+        # (`upsert_file`) when the catalog row it replaced described the kept
+        # bytes and the file on disk no longer matches them. A fresh table, no
+        # rewrites.
         """
         CREATE TABLE IF NOT EXISTS kept_originals (
             path TEXT PRIMARY KEY,
@@ -869,7 +871,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     """
     resolved = str(Path(record.path).resolve())
     # the catalog row the upsert is about to replace, read first: a kept row
-    # is only cleared when that row described the kept bytes
+    # is only cleared when that row described the kept bytes and the disk has
+    # changed too (see the delete below)
     old_row = connection.execute(
         "SELECT mtime, size FROM files WHERE path IN (?, ?)", (str(record.path), resolved)
     ).fetchone()
@@ -934,16 +937,30 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     )
     # a changed file is a new question (issue #776): the kept version was
     # about the old bytes, so a scan that records other bytes clears it - but
-    # only when the catalog row it replaces described those kept bytes. A
-    # scan that read the smaller version before a restore and writes its row
-    # after the kept record was committed must not drop the fresh record
-    # (issue #776 review); a mismatched row is already inert by its stat.
-    if old_row is not None:
-        connection.execute(
-            "DELETE FROM kept_originals WHERE path = ? AND mtime = ? AND size = ? "
-            "AND (mtime != ? OR size != ?)",
-            (resolved, old_row["mtime"], old_row["size"], record.mtime, record.size),
-        )
+    # only when the catalog row it replaces described those kept bytes AND
+    # the file on disk no longer has them. A scan that read the smaller
+    # version before a restore and writes its row after the kept record was
+    # committed must not drop the fresh record (issue #776 review), and two
+    # scans overlapping a restore in either order must not either: a stale
+    # scan's catalog row can match the kept row while the file on disk still
+    # holds the restored original (issue #776 review; a mismatched row is
+    # already inert by its stat, so the row is kept when the disk cannot be
+    # stat'ed, e.g. an unmounted share).
+    if old_row is not None and (
+        float(old_row["mtime"]) != record.mtime or int(old_row["size"]) != record.size
+    ):
+        try:
+            on_disk = os.stat(record.path)
+        except OSError:
+            on_disk = None
+        if on_disk is not None and (
+            on_disk.st_mtime != float(old_row["mtime"]) or on_disk.st_size != int(old_row["size"])
+        ):
+            connection.execute(
+                "DELETE FROM kept_originals WHERE path = ? AND mtime = ? AND size = ? "
+                "AND (mtime != ? OR size != ?)",
+                (resolved, old_row["mtime"], old_row["size"], record.mtime, record.size),
+            )
     # the upsert holds SQLite's write lock until commit, so the row read here
     # is the one just written and no other connection can change it in between
     row = connection.execute("SELECT id FROM files WHERE path = ?", (str(record.path),)).fetchone()
@@ -2190,8 +2207,9 @@ def record_kept_original(
 
     The record is version-keyed: the file's path, size and modification time as
     read at restore time. A file whose stat no longer matches is a different
-    question; the record is inactive then, and a scan of the changed bytes
-    clears the row (`upsert_file`).
+    question; the record is inactive then. `upsert_file` clears the row when a
+    scan records different bytes and the catalog row it replaces described the
+    kept bytes while the file on disk has already changed.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -2261,9 +2279,10 @@ def kept_original_active(connection: sqlite3.Connection, path: Path) -> sqlite3.
     #776). This lookup is read-only: it never deletes the row (a concurrent
     lookup during a restore must not drop the record the restore just wrote,
     and `doctor` reads it too). `upsert_file` clears the row when a scan
-    records the different bytes. A file that cannot be stat'ed (a missing path,
-    an unmounted share) is not a match and is left for a later return of the
-    same bytes.
+    records different bytes and the catalog row it replaces described the kept
+    bytes while the file on disk has already changed. A file that cannot be
+    stat'ed (a missing path, an unmounted share) is not a match and is left
+    for a later return of the same bytes.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -2291,12 +2310,15 @@ def connect_readonly(db_path: Path) -> sqlite3.Connection:
     table simply has no record, and a database the system refuses to read
     raises (the caller reports the failure instead of writing).
 
-    A database in WAL mode with no `-wal`/`-shm` sidecar beside it (no live
-    writer) is opened `immutable=1`: SQLite would otherwise create the
-    sidecar files, which leaves them behind in a writable folder and fails
-    with `attempt to write a readonly database` in a read-only one (issue
-    #776 review). A live WAL database (sidecars present) opens `mode=ro` and
-    needs the folder to allow the shared-memory file.
+    A database with no `-wal` sidecar beside it (a cleanly closed database, or
+    only a stale `-shm` left behind) is opened `immutable=1`: SQLite would
+    otherwise create sidecar files, which leaves them behind in a writable
+    folder and fails with `attempt to write a readonly database` in a
+    read-only one (issue #776 review). A database with a `-wal` sidecar (a
+    live writer or a crash-left WAL) opens `mode=ro` and needs the folder to
+    allow the shared-memory file; when the folder refuses it the open fails
+    and the caller treats the lookup as unreadable (fail-closed, `plan` and
+    `encode` leave the file alone as `kept-original check failed`).
 
     Args:
         db_path (Path): Path of an existing sqlite database file.
@@ -2307,8 +2329,9 @@ def connect_readonly(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     uri = f"{resolved.as_uri()}?mode=ro"
     wal = Path(f"{resolved}-wal")
-    shm = Path(f"{resolved}-shm")
-    if not wal.exists() and not shm.exists():
+    # a stale -shm without a -wal carries no WAL content: only a -wal file
+    # means the main database may be missing committed data (issue #776 review)
+    if not wal.exists():
         uri += "&immutable=1"
     connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
     connection.row_factory = sqlite3.Row

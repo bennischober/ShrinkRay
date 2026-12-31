@@ -179,7 +179,9 @@ export function history(input: HistoryInput): HistoryLine[] {
         at,
         row.outcome_reason === 'operator kept original'
           ? 'Restored the original. ShrinkRay leaves it alone until its bytes change.'
-          : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
+          : row.outcome_reason === 'kept-original check failed'
+            ? 'Decided to leave it alone. ShrinkRay tries again when it can read the kept-original record.'
+            : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
       )
     }
   }

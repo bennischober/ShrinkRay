@@ -386,7 +386,7 @@ def _record_kept_skip(
     movie: Path,
     record: Callable[[Path, QualityResult, Path | None], int | None] | None,
     db_file: Path,
-) -> None:
+) -> bool:
     """Records the skip verdict for a kept original through the caller's seam.
 
     The skip row and its reason are what the dashboard shows as "operator kept
@@ -396,47 +396,62 @@ def _record_kept_skip(
         movie (Path): The kept file.
         record (Callable | None): The persistence callback watch() received.
         db_file (Path): The sqlite database file.
+
+    Returns:
+        bool: True when the skip verdict was recorded (or there was no record
+            callback to write it through); False when writing it failed and the
+            next pass must retry.
     """
-    if record is not None:
-        try:
-            found = movie.stat()
-            result = QualityResult(
-                input=movie,
-                output=movie,
-                success=False,
-                target_vmaf=DEFAULT_TARGET_VMAF,
-                skipped_reason=KEPT_ORIGINAL_REASON,
-                error=kept_original_error(KEPT_ORIGINAL_REASON),
-                input_size=found.st_size,
-                input_mtime=found.st_mtime,
-            )
-            record(movie, result, None)
-            return
-        except (OSError, RuntimeError, sqlite3.Error) as e:
-            log_error(f"Recording the kept original '{db.escaped_text(movie.name)}' failed: {e}")
+    if record is None:
+        _set_failure(movie, None, db_file)
+        return True
+    try:
+        found = movie.stat()
+        result = QualityResult(
+            input=movie,
+            output=movie,
+            success=False,
+            target_vmaf=DEFAULT_TARGET_VMAF,
+            skipped_reason=KEPT_ORIGINAL_REASON,
+            error=kept_original_error(KEPT_ORIGINAL_REASON),
+            input_size=found.st_size,
+            input_mtime=found.st_mtime,
+        )
+        record(movie, result, None)
+        return True
+    except (OSError, RuntimeError, sqlite3.Error) as e:
+        log_error(f"Recording the kept original '{db.escaped_text(movie.name)}' failed: {e}")
     _set_failure(movie, None, db_file)
+    return False
 
 
-def _catalog_records_file(movie: Path, db_file: Path) -> bool:
+def _catalog_records_file(
+    movie: Path, db_file: Path, connection: sqlite3.Connection | None = None
+) -> bool:
     """Whether the catalog row for a file already holds its current stat.
 
     Args:
         movie (Path): The library file.
         db_file (Path): The sqlite database file.
+        connection (sqlite3.Connection | None): A connection the caller keeps
+            open, when it is checking several records in one pass.
 
     Returns:
         bool: True when the row's size and mtime match the file on disk.
     """
     try:
         found = movie.stat()
-        connection = db.connect(db_file)
+        close = connection is None
+        if connection is None:
+            connection = db.connect(db_file)
         try:
             row = connection.execute(
                 "SELECT mtime, size FROM files WHERE path IN (?, ?)",
                 (str(movie), str(movie.resolve())),
             ).fetchone()
         finally:
-            connection.close()
+            if close:
+                connection.close()
     except (OSError, sqlite3.Error):
         return False
     return (
@@ -446,6 +461,56 @@ def _catalog_records_file(movie: Path, db_file: Path) -> bool:
     )
 
 
+def _kept_skip_recorded(
+    movie: Path, db_file: Path, connection: sqlite3.Connection | None = None
+) -> bool:
+    """Whether the newest decision recorded for a file is its kept-original skip.
+
+    A crash between the scan row and the skip row, a failed skip write, or
+    another process's scan (`shrinkray plan --db`) can leave the catalog row
+    matching the restored bytes without the skip verdict the dashboards read
+    (issue #776 review).
+
+    Args:
+        movie (Path): The kept file.
+        db_file (Path): The sqlite database file.
+        connection (sqlite3.Connection | None): A connection the caller keeps
+            open, when it is checking several records in one pass.
+
+    Returns:
+        bool: True when the newest encode row for the file is a skip with
+            `operator kept original`.
+    """
+    try:
+        close = connection is None
+        if connection is None:
+            connection = db.connect(db_file)
+        try:
+            resolved = str(movie.resolve())
+            row = connection.execute(
+                """
+                SELECT e.outcome, e.outcome_reason, e.encoded_at,
+                       k.created_at AS kept_at
+                FROM encodes e
+                JOIN files f ON f.id = e.file_id
+                LEFT JOIN kept_originals k ON k.path = ?
+                WHERE f.path IN (?, ?)
+                ORDER BY e.id DESC
+                LIMIT 1
+                """,
+                (resolved, str(movie), resolved),
+            ).fetchone()
+        finally:
+            if close:
+                connection.close()
+    except (OSError, sqlite3.Error):
+        return False
+    if row is None or row["outcome"] != "skipped" or row["outcome_reason"] != KEPT_ORIGINAL_REASON:
+        return False
+    kept_at = row["kept_at"]
+    return kept_at is None or str(row["encoded_at"]) >= str(kept_at)
+
+
 def _handle_kept_original(
     movie: Path,
     root: Path,
@@ -453,31 +518,27 @@ def _handle_kept_original(
     db_file: Path,
     record: Callable[[Path, QualityResult, Path | None], int | None] | None,
     sighting: str | None = None,
-) -> bool:
+) -> None:
     """Refreshes the catalog and records the skip for a kept original.
 
-    A failed scan or row write drops the file's identity so nothing hides it
-    in between and the next pass retries it; the kept lookup keeps protecting
-    the file meanwhile (issue #776 review).
-
-    Returns:
-        bool: True when the scan recorded the file's current stat and the skip
-            was recorded; False when the next pass must retry.
+    A failed scan, catalog write or skip record drops the file's identity so
+    nothing hides it in between and the next pass retries it; the kept lookup
+    keeps protecting the file meanwhile (issue #776 review).
     """
-    if _scan_into_db(movie, root, db_file, sighting, kept_original=True) and _catalog_records_file(
-        movie, db_file
+    if (
+        _scan_into_db(movie, root, db_file, sighting, kept_original=True)
+        and _catalog_records_file(movie, db_file)
+        and _record_kept_skip(movie, record, db_file)
     ):
-        _record_kept_skip(movie, record, db_file)
         with suppress(OSError):
             _remember_identity(known, movie)
         log(f"Skipping '{db.escaped_text(movie.name)}': {KEPT_ORIGINAL_REASON}.")
-        return True
+        return
     with suppress(OSError):
         known.discard(_identity(movie))
     log_error(
         f"Skipping '{db.escaped_text(movie.name)}' as a kept original failed => retried next pass."
     )
-    return False
 
 
 def _refresh_kept_originals(
@@ -492,8 +553,11 @@ def _refresh_kept_originals(
     its skip recorded even while the watcher is paused, outside its encode
     window, or below the disk floor, so Library and Overview reflect the file
     within one poll (issue #776 review). A record whose catalog row already
-    matches the file is left alone; a failed scan or row write leaves its
-    identity unremembered so the next pass retries it.
+    matches the file and whose skip verdict is recorded is left alone; a
+    matching catalog row without the skip verdict (a crash, another process's
+    scan, a failed write) gets the skip recorded without re-scanning; a failed
+    scan, row write or skip record leaves its identity unremembered so the
+    next pass retries it.
 
     Args:
         roots (list[Path]): The watched folders.
@@ -508,51 +572,72 @@ def _refresh_kept_originals(
     attempted: set[str] = set()
     try:
         connection = db.connect(db_file)
-        try:
-            rows = db.list_kept_originals(connection)
-        finally:
-            connection.close()
     except (OSError, sqlite3.Error) as e:
         log_error(f"Reading the kept originals failed: {e} => retried next pass.")
         return attempted
-    resolved_roots = [root.resolve() for root in roots]
-    for row in rows:
-        movie = Path(row["path"])
+    try:
         try:
-            found = movie.stat()
-        except OSError:
-            continue
-        if (
-            not stat.S_ISREG(found.st_mode)
-            or int(row["size"]) != found.st_size
-            or float(row["mtime"]) != found.st_mtime
-        ):
-            continue
-        root = next(
-            (
-                candidate
-                for candidate, resolved in zip(roots, resolved_roots, strict=True)
-                if movie.is_relative_to(resolved)
-            ),
-            None,
-        )
-        if root is None or not db.is_storable_path(movie):
-            continue
-        if _catalog_records_file(movie, db_file):
-            with suppress(OSError):
-                _remember_identity(known, movie)
-            continue
-        try:
-            stability = check_stability(movie)
-        except OSError:
-            stability = None
-        if stability is None or stability.young_for > 0 or stability.incomplete is not None:
-            continue
-        attempted.add(str(movie))
-        key = str(movie)
-        sighting = COPYING.get(key)
-        _drop_copying(key)
-        _handle_kept_original(movie, root, known, db_file, record, sighting)
+            rows = db.list_kept_originals(connection)
+        except (OSError, sqlite3.Error) as e:
+            log_error(f"Reading the kept originals failed: {e} => retried next pass.")
+            return attempted
+        resolved_roots = [root.resolve() for root in roots]
+        for row in rows:
+            movie = Path(row["path"])
+            try:
+                found = movie.stat()
+            except OSError:
+                continue
+            if (
+                not stat.S_ISREG(found.st_mode)
+                or int(row["size"]) != found.st_size
+                or float(row["mtime"]) != found.st_mtime
+            ):
+                continue
+            root = next(
+                (
+                    candidate
+                    for candidate, resolved in zip(roots, resolved_roots, strict=True)
+                    if movie.is_relative_to(resolved)
+                ),
+                None,
+            )
+            if root is None or not db.is_storable_path(movie):
+                continue
+            if _catalog_records_file(movie, db_file, connection=connection):
+                if record is None or _kept_skip_recorded(movie, db_file, connection=connection):
+                    with suppress(OSError):
+                        _remember_identity(known, movie)
+                    continue
+                attempted.add(str(movie))
+                key = str(movie)
+                sighting = COPYING.get(key)
+                _drop_copying(key)
+                if _record_kept_skip(movie, record, db_file):
+                    with suppress(OSError):
+                        _remember_identity(known, movie)
+                    log(f"Skipping '{db.escaped_text(movie.name)}': {KEPT_ORIGINAL_REASON}.")
+                else:
+                    with suppress(OSError):
+                        known.discard(_identity(movie))
+                    log_error(
+                        f"Skipping '{db.escaped_text(movie.name)}' as a kept original failed "
+                        "=> retried next pass."
+                    )
+                continue
+            try:
+                stability = check_stability(movie)
+            except OSError:
+                stability = None
+            if stability is None or stability.young_for > 0 or stability.incomplete is not None:
+                continue
+            attempted.add(str(movie))
+            key = str(movie)
+            sighting = COPYING.get(key)
+            _drop_copying(key)
+            _handle_kept_original(movie, root, known, db_file, record, sighting)
+    finally:
+        connection.close()
     return attempted
 
 

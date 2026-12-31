@@ -362,7 +362,7 @@
             {#if waiting.length}
               {counted(smaller, 'film')} {smaller === 1 ? 'was' : 'were'} made smaller and {alone.toLocaleString('en-US')} {alone === 1 ? 'was' : 'were'} left alone.
             {:else}
-              {smaller.toLocaleString('en-US')} {smaller === 1 ? 'was' : 'were'} made smaller. {alone.toLocaleString('en-US')} {alone === 1 ? 'was' : 'were'} left alone, because they would not have gained enough or can’t be converted, or because you kept the original.
+              {smaller.toLocaleString('en-US')} {smaller === 1 ? 'was' : 'were'} made smaller. {alone.toLocaleString('en-US')} {alone === 1 ? 'was' : 'were'} left alone, because they would not have gained enough or can’t be converted, or because you kept the original, or because ShrinkRay couldn’t check the kept-original record.
             {/if}
           </p>
         {/if}

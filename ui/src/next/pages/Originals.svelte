@@ -229,7 +229,7 @@
                   <p>To bring it back:</p>
                   <Command text={command} />
                 {:else}
-                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps any file there as .shrinkray-previous (it refuses if that name is taken). ShrinkRay leaves the restored film alone until its bytes change.</p>
+                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps any file there as .shrinkray-previous (it refuses if that name is taken). ShrinkRay leaves the film alone until its bytes change.</p>
                 {/if}
               </div>
             {/if}
@@ -247,7 +247,11 @@
   <section class="restored">
     <h2>Restored originals</h2>
     <p class="prose">
-      ShrinkRay put the original back at the film’s place and kept the smaller version as <strong>.shrinkray-previous</strong>. Delete it in your file manager once you are satisfied.
+      {#if restored.some((row) => !!row.aside_path)}
+        ShrinkRay put the original back at the film’s place and kept the smaller version as <strong>.shrinkray-previous</strong>. Delete it in your file manager once you are satisfied.
+      {:else}
+        ShrinkRay put the original back at the film’s place; no smaller version is kept beside it.
+      {/if}
     </p>
     <ul>
       {#each restored as row (row.source_path)}
@@ -259,11 +263,20 @@
             <span class="head"><Bidi text={parts.head} /></span>
             {#if parts.tail}<span class="tail"><Bidi text={parts.tail} /></span>{/if}
             <span class="folder">In <Bidi text={folder} /></span>
-            <span class="info">{row.aside_path ? `Smaller version kept as ${row.aside_path}` : 'No smaller version was kept aside'}</span>
+            <span class="info"
+              >{row.aside_path ? `Smaller version kept as ${row.aside_path}` : 'No smaller version is kept aside'}{#if row.kept !== true}
+                · No kept-original record; ShrinkRay decides it again.{/if}</span
+            >
           </div>
           <span class="size">{row.aside_path ? fileSize(row.aside_size ?? row.size_after) : ''}</span>
           <div class="actions">
-            {#if row.aside_path}<Command text={row.aside_path} label="Copy path" />{/if}
+            {#if row.aside_path}
+              <Command
+                text={row.aside_path}
+                label="Copy path"
+                ariaLabel={`Copy path of the smaller version of ${name}`}
+              />
+            {/if}
           </div>
         </li>
       {/each}

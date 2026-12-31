@@ -189,6 +189,7 @@ describe('the Originals page', () => {
         present: false,
         new_version: 'other',
         restored: true,
+        kept: true,
         aside_path: '/media/Restored.mkv.shrinkray-previous',
         aside_size: 15e9,
       }),
@@ -196,9 +197,45 @@ describe('the Originals page', () => {
     await open()
     expect(heading()).toBe('1 original was restored')
     expect(text()).toContain('Restored originals')
+    expect(text()).toContain('ShrinkRay put the original back at the film’s place and kept the smaller version as .shrinkray-previous.')
     expect(text()).toContain('Smaller version kept as /media/Restored.mkv.shrinkray-previous')
     expect(text()).toContain('15 GB')
+    expect(text()).not.toContain('No kept-original record')
     expect(text()).not.toContain('No originals')
+    expect(buttons(/^Copy path$/).map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Copy path of the smaller version of Restored.mkv',
+    ])
+  })
+
+  it('does not name an aside when none is kept, and says a hand restore has no record', async () => {
+    retained.mockResolvedValue([
+      original('No Aside', {
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: true,
+      }),
+    ])
+    await open()
+    expect(text()).toContain('Restored originals')
+    expect(text()).toContain('ShrinkRay put the original back at the film’s place; no smaller version is kept beside it.')
+    expect(text()).not.toContain('.shrinkray-previous')
+    expect(text()).toContain('No smaller version is kept aside')
+    expect(text()).not.toContain('No kept-original record')
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained.mockResolvedValue([
+      original('Hand', {
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: false,
+      }),
+    ])
+    await open()
+    expect(text()).toContain('No kept-original record; ShrinkRay decides it again.')
+    expect(text()).not.toContain(KEPT)
+    expect(text()).not.toContain('.shrinkray-previous')
   })
 
   it('offers no command for a path that is not valid UTF-8', async () => {

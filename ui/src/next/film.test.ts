@@ -238,6 +238,7 @@ describe('the page of one film', () => {
         present: false,
         new_version: 'other',
         restored: true,
+        kept: true,
         aside_path: aside,
         aside_size: 10e9,
       },
@@ -251,6 +252,55 @@ describe('the page of one film', () => {
     expect(main()).not.toContain('probably brought back')
     expect(events()).toContain(
       'Restored the original. ShrinkRay leaves it alone until its bytes change.',
+    )
+  })
+
+  it('words a kept restore without an aside, and a hand restore without a kept record', async () => {
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: true,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('You restored the original')
+    expect(main()).toContain('You restored the original; no smaller version is kept aside. ShrinkRay leaves the film alone until its bytes change.')
+    void unmount(app!)
+    document.body.innerHTML = ''
+    retained = [
+      {
+        ...original,
+        present: false,
+        new_version: 'other',
+        restored: true,
+        kept: false,
+      },
+    ]
+    await open()
+    expect(headings()).toContain('The original is back in the film’s place')
+    expect(main()).toContain('The original is back in place; no kept-original record exists for it')
+    expect(main()).toContain('No smaller version is kept aside.')
+    expect(main()).not.toContain('You restored the original;')
+    expect(main()).not.toContain('ShrinkRay leaves the film alone until its bytes change.')
+  })
+
+  it('says in the history that a failed kept-original check is tried again', async () => {
+    const failed = record({
+      outcome: 'skipped',
+      outcome_reason: 'kept-original check failed',
+      encode_seconds: null,
+      output_size: 0,
+    })
+    detail = { ...detail, history: [failed] }
+    await open()
+    expect(events()).toContain(
+      'Decided to leave it alone. ShrinkRay tries again when it can read the kept-original record.',
+    )
+    expect(events()).not.toContain(
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
     )
   })
 

@@ -351,6 +351,7 @@
       "present": true,
       "new_version": "there",
       "restored": false,
+      "kept": false,
       "aside_path": null,
       "aside_size": null
     },
@@ -363,6 +364,7 @@
       "present": false,
       "new_version": "there",
       "restored": false,
+      "kept": false,
       "aside_path": null,
       "aside_size": null
     }

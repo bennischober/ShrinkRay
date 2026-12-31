@@ -486,8 +486,9 @@ existing instance database read-only for that record. Without a database (`resto
 the undo is the manual rename of the `.shrinkray-original` back to the film’s name; see
 [docs/docker.md](docs/docker.md#restoring-an-original) for the stateless fallback and the
 remaining restore notes. `doctor` names a kept original as `operator kept original` without
-making it a finding, and `retained list` marks a restored row `restored` and names the
-`.shrinkray-previous` file (or says no smaller version was kept aside). The dashboard’s
+making it a finding, and `retained list` marks a restored row `restored`, says whether a
+kept-original record exists, and names the `.shrinkray-previous` file (or says no smaller
+version is kept aside). The dashboard’s
 Originals page lists originals still at their `.shrinkray-original` path and a section with
 restored films and the smaller versions kept aside; the older Retained page marks a restored
 row `already removed`, and the older Title page says `no applied encode — the file on disk is

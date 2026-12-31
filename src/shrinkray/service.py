@@ -2092,29 +2092,40 @@ class RetainedState:
             original there belongs to a newer swap of the same file) or
             "unchecked" (the path cannot be read).
         size (int): The bytes the row's original holds on disk; for "restored"
-            the bytes of the smaller version kept aside, or 0 when none was
+            the bytes of the smaller version kept aside, or 0 when none is
             kept; 0 otherwise.
         error (str | None): Why the path could not be read, or None.
+        kept (bool): For a "restored" row, True when the database holds an
+            active kept-original record matching the restored file's bytes
+            (issue #776 review); False otherwise.
     """
 
     row: sqlite3.Row
     status: Literal["held", "gone", "restored", "superseded", "unchecked"]
     size: int = 0
     error: str | None = None
+    kept: bool = False
 
 
-def _restored_state(row: sqlite3.Row) -> RetainedState | None:
+def _restored_state(
+    row: sqlite3.Row, kept: dict[str, tuple[float, int]] | None = None
+) -> RetainedState | None:
     """Recognises a retained original that is back at its source path.
 
     `shrinkray retained restore` puts the original back at the source path and
     keeps the displaced smaller version as `<name>.shrinkray-previous` (issue
-    #776); a restore that found the source's place empty keeps no aside. The
-    retained path is then empty while the source has the original's size; the
-    row is reported as "restored" with the aside's size (0 when no aside was
-    kept) rather than as already removed.
+    #776); a restore that found the source's place empty keeps no aside, and
+    a hand restore (`mv`) leaves the same disk pattern with no kept record.
+    The retained path is then empty while the source has the original's size;
+    the row is reported as "restored" with the aside's size (0 when no aside
+    is kept) rather than as already removed. `kept` says whether an active
+    kept-original record matches the source's current bytes, so only that case
+    may promise ShrinkRay leaves the film alone (issue #776 review).
 
     Args:
         row (sqlite3.Row): The ledger row whose retained path is missing.
+        kept (dict[str, tuple[float, int]] | None): Resolved paths mapped to
+            the mtime and size of their recorded kept original.
 
     Returns:
         RetainedState | None: The restored state, or None when the disk does
@@ -2127,19 +2138,26 @@ def _restored_state(row: sqlite3.Row) -> RetainedState | None:
         return None
     if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_size != int(row["size_before"]):
         return None
+    record = kept.get(str(source.resolve())) if kept else None
+    is_kept = record is not None and record == (
+        source_stat.st_mtime,
+        source_stat.st_size,
+    )
     aside = restore_aside_path_for(source)
     try:
         aside_stat = os.stat(aside)
     except (FileNotFoundError, NotADirectoryError):
-        return RetainedState(row, "restored", size=0)
+        return RetainedState(row, "restored", size=0, kept=is_kept)
     except OSError:
         return None
     if not stat.S_ISREG(aside_stat.st_mode):
         return None
-    return RetainedState(row, "restored", size=aside_stat.st_size)
+    return RetainedState(row, "restored", size=aside_stat.st_size, kept=is_kept)
 
 
-def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
+def retained_states(
+    rows: Iterable[sqlite3.Row], *, kept_records: Iterable[sqlite3.Row] = ()
+) -> list[RetainedState]:
     """Checks retained-ledger rows against the disk (issue #790).
 
     The ledger only grows, so it says what was kept, not what is still held.
@@ -2147,19 +2165,27 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
     restored and encoded again has several rows for one path, and the file
     there belongs to the newest. A row whose retained file was restored with
     `shrinkray retained restore` is "restored" and names the smaller version
-    kept aside. An unmounted share reads like deleted files (the path does not
-    exist); only a path the system refuses to read is "unchecked". One stat
-    per path, which a slow share can hold up: a caller that shares its
+    kept aside; `kept` says whether an active kept-original record matches the
+    restored bytes. An unmounted share reads like deleted files (the path does
+    not exist); only a path the system refuses to read is "unchecked". One
+    stat per path, which a slow share can hold up: a caller that shares its
     database connection reads the rows first and calls this after releasing
     it.
 
     Args:
         rows (Iterable[sqlite3.Row]): The ledger rows, newest first
             (`db.list_retained`).
+        kept_records (Iterable[sqlite3.Row]): The kept-original rows
+            (`db.list_kept_originals`), to tell a recorded restore from a hand
+            restore whose row the dashboard must not promise to leave alone.
 
     Returns:
         list[RetainedState]: One entry per row, in the same order.
     """
+    kept: dict[str, tuple[float, int]] = {
+        str(Path(record["path"]).resolve()): (float(record["mtime"]), int(record["size"]))
+        for record in kept_records
+    }
     states: list[RetainedState] = []
     newest: dict[str, RetainedState] = {}
     for row in rows:
@@ -2174,7 +2200,7 @@ def retained_states(rows: Iterable[sqlite3.Row]) -> list[RetainedState]:
         try:
             size = os.stat(path).st_size
         except (FileNotFoundError, NotADirectoryError):
-            state = _restored_state(row) or RetainedState(row, "gone")
+            state = _restored_state(row, kept) or RetainedState(row, "gone")
         except OSError as e:
             state = RetainedState(row, "unchecked", error=e.strerror or str(e))
         else:
@@ -2271,8 +2297,11 @@ def restore_retained(
     a missing or invalid retained original is refused without creating the
     folder. Inside the encode slot the files are validated again and the kept
     record is written before the renames (issue #776 review): a refused or
-    overlapping restore never writes or drops another call's record. If the
-    restore fails without changing the source path, the previous record is
+    overlapping restore never writes or drops another call's record.
+    `restore_original` validates once more next to the renames, so a file that
+    appears at the aside name or replaces the retained original after the
+    record write is refused rather than overwritten (issue #776 review). If
+    the restore fails without changing the source path, the previous record is
     restored (or the fresh one dropped); a half-restored state keeps the new
     record so `recover` completes the restore as a kept original.
 
@@ -2305,10 +2334,11 @@ def restore_retained(
         # record before the renames (invariant 4): a crash right after the
         # original takes the path must still find it kept. A row whose stat
         # does not match is inactive (not deleted) until a scan of the changed
-        # bytes clears it.
+        # bytes clears it (`upsert_file`: only when the replaced catalog row
+        # described the kept bytes and the file on disk has changed).
         db.record_kept_original(connection, source, original.st_mtime, original.st_size)
         try:
-            smaller = restore_in_place(source, checked=original)
+            smaller = restore_in_place(source)
         except BaseException:
             if _source_unchanged(before, source):
                 try:
