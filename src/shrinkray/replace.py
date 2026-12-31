@@ -8,8 +8,8 @@ smaller when the verified output takes the original's place.
 The library is sacred, so this module has no code path that deletes a source.
 A swapped original is renamed aside and retained; the operator deletes it
 manually when they are satisfied. The one `unlink` in this module (`_discard`)
-removes a temporary file this module or its caller created for the swap (a
-staging copy or the run's refused in-place output), never a source.
+removes a temporary file this module or its caller created (a staging copy, the
+in-flight restore marker or the run's refused in-place output), never a source.
 
 The swap is deliberately small and serial:
 
@@ -378,8 +378,11 @@ def swap(source: Path, staged: Path) -> Path:
     # interrupted restore (issue #1034); the folder slot serializes swap and
     # restore, so a marker beside a present source is orphaned (an absent
     # source keeps its marker for recovery, and the rename below fails)
-    if os.path.exists(source):
-        _discard_restore_marker(source)
+    if os.path.exists(source) and not _discard_restore_marker(source):
+        raise SwapError(
+            f"'{restore_marker_path_for(source).name}' could not be removed; move or "
+            "delete it before swapping again"
+        )
     try:
         os.rename(source, retained)
     except OSError as error:
@@ -402,24 +405,35 @@ def swap(source: Path, staged: Path) -> Path:
     return retained
 
 
-def _discard(path: Path) -> bool:
-    """Removes a temporary file this module or its caller created for a swap.
+def _discard(
+    path: Path,
+    *,
+    on_error: Callable[[OSError], None] | None = None,
+) -> bool:
+    """Removes a temporary file this module or its caller created for a swap or a restore.
 
     Never a source: only a staging path, the in-flight restore marker or the
     run's own refused in-place output.
 
     Args:
         path (Path): The temporary file to remove.
+        on_error (Callable[[OSError], None] | None): Called with the error
+            instead of logging it when the file cannot be removed (the caller
+            words its own message).
 
     Returns:
         bool: True when the file is gone; False when it could not be removed
-        (the error is logged). `stage` raises its own error either way;
-        `recover` must not report a discard that did not happen.
+        (the error is logged, or passed to `on_error`). `stage` raises its own
+        error either way; `recover` must not report a discard that did not
+        happen.
     """
     try:
         path.unlink(missing_ok=True)
     except OSError as error:
-        log_error(f"could not remove the temporary file '{path}': {error}")
+        if on_error is None:
+            log_error(f"could not remove the temporary file '{path}': {error}")
+        else:
+            on_error(error)
         return False
     return True
 
@@ -440,6 +454,26 @@ def _discard_restore_marker(source: Path) -> bool:
             (the error is logged).
     """
     return _discard(restore_marker_path_for(source))
+
+
+def _marker_left_message(source: Path, *, restored: bool) -> str:
+    """Words a restore marker that could not be removed (the error is logged above).
+
+    Args:
+        source (Path): The library file.
+        restored (bool): Whether the original was just put back at the source
+            path.
+
+    Returns:
+        str: The message the caller raises.
+    """
+    marker = restore_marker_path_for(source)
+    if restored:
+        return (
+            f"the original was restored, but the restore marker '{marker}' could "
+            "not be removed (logged above)"
+        )
+    return f"the restore marker '{marker}' could not be removed (logged above)"
 
 
 def discard_refused_output(source: Path, output: Path, staged: Path | None = None) -> None:
@@ -482,6 +516,30 @@ class StagingOnly(RuntimeError):
     """
 
 
+def _stat_or_missing(path: Path) -> os.stat_result | None:
+    """Returns a path's stat, or None when it is missing or uninspectable as absent.
+
+    Args:
+        path (Path): The path to inspect.
+
+    Returns:
+        os.stat_result | None: The stat, or None when the path is missing, is
+        a link that leads nowhere, or has a name too long for the filesystem
+        to hold; other errors propagate.
+
+    Raises:
+        OSError: The path exists but cannot be inspected.
+    """
+    try:
+        return path.stat()
+    except OSError as error:
+        # too long: the retained suffix is one byte longer than the staging
+        # one, so a staging copy can exist where no original can be retained
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+            return None
+        raise
+
+
 def _is_present(path: Path) -> bool:
     """Tells whether a path holds a file, or raises when that cannot be read.
 
@@ -499,15 +557,25 @@ def _is_present(path: Path) -> bool:
     Raises:
         OSError: The path cannot be inspected.
     """
-    try:
-        path.stat()
-    except OSError as error:
-        # too long: the retained suffix is one byte longer than the staging
-        # one, so a staging copy can exist where no original can be retained
-        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
-            return False
-        raise
-    return True
+    return _stat_or_missing(path) is not None
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Tells whether a path holds a regular file, or raises when that cannot be read.
+
+    Args:
+        path (Path): The path to inspect.
+
+    Returns:
+        bool: True when the path is a regular file; False when it is missing,
+        a link that leads nowhere, too long for the filesystem, or another kind
+        of entry such as a directory.
+
+    Raises:
+        OSError: The path cannot be inspected.
+    """
+    info = _stat_or_missing(path)
+    return info is not None and stat.S_ISREG(info.st_mode)
 
 
 def _presence(sources: list[Path]) -> dict[Path, bool | OSError]:
@@ -622,7 +690,9 @@ def restore_interrupted(source: Path) -> bool:
     not a restore interrupted between its renames (issue #776 review). The
     state is only an interrupted restore when `restore_original`'s in-flight
     marker is still beside it (issue #1034): an old aside left beside a later
-    re-encode's retained original has no marker and is not taken for one.
+    re-encode's retained original has no marker and is not taken for one. The
+    marker counts only as a regular file (it is only ever created as one), so
+    a directory at that name is not taken for one either.
 
     Args:
         source (Path): The library file.
@@ -637,7 +707,7 @@ def restore_interrupted(source: Path) -> bool:
         OSError: A sibling exists but cannot be inspected.
     """
     return (
-        _is_present(restore_marker_path_for(source))
+        _is_regular_file(restore_marker_path_for(source))
         and not _is_present(source)
         and not _is_present(staging_path_for(source))
         and _is_present(retained_path_for(source))
@@ -707,7 +777,12 @@ def _write_restore_marker(source: Path) -> None:
 
     The empty marker exists before the first rename and stays until the
     restore completes or rolls back, so a crash between the renames is
-    recognisable without filesystem timestamps (issue #1034).
+    recognisable without filesystem timestamps (issue #1034). Like the rest
+    of this module's working files and renames, its directory entry is not
+    fsynced: after a power cut on a filesystem that does not order metadata
+    writes the marker can be lost while a rename persists, leaving `source
+    missing with its original retained`, which `shrinkray retained restore`
+    completes.
 
     Args:
         source (Path): The resolved library file.
@@ -716,22 +791,39 @@ def _write_restore_marker(source: Path) -> None:
         RestoreError: The marker could not be created; the source is untouched.
     """
     marker = restore_marker_path_for(source)
-    if not _discard(marker):
+    failures: list[OSError] = []
+    if not _discard(marker, on_error=failures.append):
+        error = failures[0]
+        cause = error.strerror or str(error)
+        if error.errno in (errno.EISDIR, errno.ENOTEMPTY):
+            raise RestoreError(
+                f"could not start the restore: '{marker}' is in the way ({cause}); "
+                "move it away and try again"
+            )
         raise RestoreError(
-            f"could not mark the restore at '{marker}': the old marker could not be removed"
+            f"could not start the restore: the restore marker '{marker}' could not be "
+            f"removed ({cause}); remove it and try again"
         )
     try:
         # O_EXCL: a link or file that appears where the marker goes is refused,
         # never opened and truncated (a crash-left marker was removed above)
         descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError as error:
-        raise RestoreError(f"could not mark the restore at '{marker}': {error}") from error
-    try:
-        os.fsync(descriptor)
-    except OSError as error:
-        os.close(descriptor)
-        _discard(marker)
-        raise RestoreError(f"could not mark the restore at '{marker}': {error}") from error
+        cause = error.strerror or str(error)
+        if error.errno == errno.ENOSPC:
+            raise RestoreError(
+                f"could not start the restore: the restore marker '{marker}' could not be "
+                f"written ({cause}); free some space and try again"
+            ) from error
+        if error.errno == errno.EEXIST:
+            raise RestoreError(
+                f"could not start the restore: '{marker}' is in the way ({cause}); "
+                "move it away and try again"
+            ) from error
+        raise RestoreError(
+            f"could not start the restore: the restore marker '{marker}' could not be "
+            f"written ({cause})"
+        ) from error
     os.close(descriptor)
 
 
@@ -761,8 +853,10 @@ def restore_original(source: Path) -> Path | None:
     Raises:
         RestoreError: No regular retained original exists, the source or
             retained path is not a regular file, the aside name is occupied,
-            the restore marker cannot be created, or a rename failed. The
-            source is left as it was found.
+            the restore marker cannot be created or removed, or a rename
+            failed. The source is left as it was found, except that the
+            original may have been put back when only the marker cleanup
+            failed.
     """
     check_restore(source)
     retained = retained_path_for(source)
@@ -773,13 +867,18 @@ def restore_original(source: Path) -> Path | None:
             os.rename(retained, source)
         except OSError as error:
             raise RestoreError(f"could not put the original back: {error}") from error
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise RestoreError(_marker_left_message(source, restored=True))
         return aside if aside_exists else None
     _write_restore_marker(source)
     try:
         os.rename(source, aside)
     except OSError as error:
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise RestoreError(
+                f"could not move '{source.name}' aside: {error}; "
+                f"{_marker_left_message(source, restored=False)}"
+            ) from error
         raise RestoreError(f"could not move '{source.name}' aside: {error}") from error
     try:
         os.rename(retained, source)
@@ -799,9 +898,14 @@ def restore_original(source: Path) -> Path | None:
                 f"could not put the original back ({error}); the file that was in its "
                 f"place is at '{aside}' and the original at '{retained}'"
             ) from error
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise RestoreError(
+                f"could not put the original back: {error}; "
+                f"{_marker_left_message(source, restored=False)}"
+            ) from error
         raise RestoreError(f"could not put the original back: {error}") from error
-    _discard_restore_marker(source)
+    if not _discard_restore_marker(source):
+        raise RestoreError(_marker_left_message(source, restored=True))
     return aside
 
 
@@ -888,7 +992,8 @@ def recover(source: Path) -> str:
     The states a crash can leave, and what each means:
 
     - source present, no staging: nothing happened (including a completed
-      restore whose displaced file is kept beside it).
+      restore whose displaced file is kept beside it); an orphaned in-flight
+      restore marker beside the source is removed.
     - source present AND retained present: the swap never started (or a
       previous one completed and the operator kept the original).
     - source absent, retained present, staging present: the first rename
@@ -914,6 +1019,9 @@ def recover(source: Path) -> str:
       crash between the renames. The staging copy is then the complete,
       size-verified encode and possibly the only bytes left for that path:
       it is never discarded (`StagingOnly`, issue #774 round 7).
+    - a restore marker alone, or beside a present source: an orphan from a
+      restore that crashed before its first rename or after its second, or
+      before removing the marker; the marker is removed and reported.
 
     Args:
         source (Path): The library file.
@@ -924,25 +1032,27 @@ def recover(source: Path) -> str:
 
     Raises:
         OSError: The files could not be inspected, a rename failed (the
-            message names the rename to do by hand), or the staging copy could
-            not be removed (the message says whether the original was restored
-            first).
+            message names the rename to do by hand), or the restore marker or
+            staging copy could not be removed (the message says whether the
+            original was restored first).
         StagingOnly: The source path is empty and only a staging copy
             remains; nothing was touched.
     """
     retained = retained_path_for(source)
     staged = staging_path_for(source)
     aside = restore_aside_path_for(source)
-    marker = restore_marker_path_for(source)
     source_exists = _is_present(source)
     retained_exists = _is_present(retained)
     staged_exists = _is_present(staged)
     aside_exists = _is_present(aside)
-    if source_exists:
-        # a marker beside a present source is an orphan from a restore that
-        # finished before removing it (or never reached its first rename)
-        _discard_restore_marker(source)
+    marker_exists = _is_present(restore_marker_path_for(source))
+    # a marker beside a present source is an orphan from a restore that
+    # finished before removing it (or never reached its first rename)
+    if source_exists and marker_exists and not _discard_restore_marker(source):
+        raise OSError(_marker_left_message(source, restored=False))
     if source_exists and not staged_exists:
+        if marker_exists:
+            return "discarded an orphaned restore marker"
         return "clean"
     if source_exists and staged_exists:
         if not _discard(staged):
@@ -955,7 +1065,8 @@ def recover(source: Path) -> str:
             # the one step that puts the file back: name it, so the operator
             # can do it by hand when it is refused (issue #774 round 24)
             raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise OSError(_marker_left_message(source, restored=True))
         if not _discard(staged):
             raise OSError(
                 f"original restored, but the staging copy '{staged}' could not be "
@@ -968,18 +1079,20 @@ def recover(source: Path) -> str:
         except OSError as error:
             raise OSError(f"{error}; rename '{retained}' back to '{source}' by hand") from error
         if not _discard_restore_marker(source):
-            raise OSError(
-                f"the original was restored, but the restore marker '{marker}' could "
-                "not be removed (logged above)"
-            )
+            raise OSError(_marker_left_message(source, restored=True))
         return "restored the original"
     if staged_exists:
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise OSError(_marker_left_message(source, restored=False))
         raise StagingOnly(staging_only_reason(source))
     if retained_exists:
-        _discard_restore_marker(source)
+        if not _discard_restore_marker(source):
+            raise OSError(_marker_left_message(source, restored=False))
         return "source missing with its original retained"
-    _discard_restore_marker(source)
+    if not _discard_restore_marker(source):
+        raise OSError(_marker_left_message(source, restored=False))
+    if marker_exists:
+        return "discarded an orphaned restore marker"
     return "clean"
 
 
@@ -1050,7 +1163,7 @@ class RecoveryReport:
 
 
 def _sources_for(folder: Path, names: list[str]) -> list[Path]:
-    """Maps staging and restore-aside siblings to their source files, once each.
+    """Maps staging, restore-aside and restore-marker siblings to their source files, once each.
 
     Args:
         folder (Path): The folder holding the siblings.
@@ -1065,6 +1178,8 @@ def _sources_for(folder: Path, names: list[str]) -> list[Path]:
             source = folder / name[: -len(STAGING_SUFFIX)]
         elif name.endswith(RESTORE_ASIDE_SUFFIX):
             source = folder / name[: -len(RESTORE_ASIDE_SUFFIX)]
+        elif name.endswith(RESTORE_MARKER_SUFFIX):
+            source = folder / name[: -len(RESTORE_MARKER_SUFFIX)]
         else:
             continue
         if source not in sources:
@@ -1077,7 +1192,8 @@ def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryRepor
 
     Args:
         folder (Path): The folder.
-        staged_names (list[str]): Its staging or restore-aside sibling names.
+        staged_names (list[str]): Its staging, restore-aside or restore-marker
+            sibling names.
         report (RecoveryReport): Where each outcome is recorded.
     """
     for source in _sources_for(folder, staged_names):
@@ -1096,10 +1212,13 @@ def _recover_staged(folder: Path, staged_names: list[str], report: RecoveryRepor
 def _is_recovery_sibling(folder: Path, name: str) -> bool:
     """Whether a file name marks work `recover` must resolve.
 
-    A staging file always does. A restore-aside sibling marks work only for an
-    interrupted restore (its source path is empty and the original is still
-    retained): a completed restore keeps that sibling beside a present source
-    and needs no recovery walk (issue #776).
+    A staging file and a restore marker always do: a marker either qualifies
+    an interrupted restore or is left orphaned beside a present source by a
+    restore that crashed after its second rename, and `recover` removes it
+    (issue #1034). A restore-aside sibling marks work only for an interrupted
+    restore (its source path is empty and the original is still retained): a
+    completed restore keeps that sibling beside a present source and needs no
+    recovery walk (issue #776).
 
     Args:
         folder (Path): The folder holding the file.
@@ -1108,33 +1227,52 @@ def _is_recovery_sibling(folder: Path, name: str) -> bool:
     Returns:
         bool: True when recovery has work for it.
     """
-    if name.endswith(STAGING_SUFFIX):
+    if name.endswith((STAGING_SUFFIX, RESTORE_MARKER_SUFFIX)):
         return True
     if name.endswith(RESTORE_ASIDE_SUFFIX):
         return restore_interrupted(folder / name[: -len(RESTORE_ASIDE_SUFFIX)])
     return False
 
 
-def _staged_names_in(folder: Path) -> list[str]:
+def _staged_names_in(folder: Path, report: RecoveryReport) -> list[str]:
     """Lists the recovery siblings directly in one folder that need recovery.
+
+    An entry whose kind or recovery state cannot be inspected is recorded in
+    `report.unchecked` and the folder's other siblings are still listed
+    (issue #1034 review).
 
     Args:
         folder (Path): The folder (not walked below).
+        report (RecoveryReport): Where an uninspectable entry is recorded.
 
     Returns:
-        list[str]: The staging and interrupted-restore file names, sorted.
+        list[str]: The staging, restore-marker and interrupted-restore file
+        names, sorted.
 
     Raises:
         OSError: The folder cannot be listed.
     """
+    names: list[str] = []
     with os.scandir(folder) as entries:
-        return sorted(
-            entry.name
-            for entry in entries
-            if entry.name.endswith((STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX))
-            and not entry.is_dir()
-            and _is_recovery_sibling(folder, entry.name)
-        )
+        for entry in entries:
+            if not entry.name.endswith(
+                (STAGING_SUFFIX, RESTORE_ASIDE_SUFFIX, RESTORE_MARKER_SUFFIX)
+            ):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                continue
+            try:
+                if not _is_recovery_sibling(folder, entry.name):
+                    continue
+            except OSError as error:
+                report.unchecked[str(folder / entry.name)] = _unchecked_entry_reason(error)
+                continue
+            names.append(entry.name)
+    return sorted(names)
 
 
 def recover_folder(folder: Path) -> RecoveryReport:
@@ -1155,7 +1293,7 @@ def recover_folder(folder: Path) -> RecoveryReport:
     """
     report = RecoveryReport()
     try:
-        names = _staged_names_in(folder)
+        names = _staged_names_in(folder, report)
     except OSError as error:
         report.unreadable[str(folder)] = f"could not be read: {error}"
         return report
@@ -1366,13 +1504,14 @@ def _walk_recovery(
     walk root (issue #439): a dot-directory (a snapshot, a backup, ShrinkRay's
     own `.shrinkray-*` working directory) is never entered. A folder that
     cannot be listed is recorded in `report.unreadable` and the walk goes on.
-    A `.shrinkray-staging` name is classified by its name before any link
-    check, so a folder that can be listed but not searched still yields its
-    staging files when an entry cannot be stat'ed (the #839 case); any other
-    entry whose kind or link target cannot be inspected is recorded in
-    `report.unchecked` rather than treated as absent.
+    A `.shrinkray-staging` or `.shrinkray-restore` name is classified by its
+    name before any link check, so a folder that can be listed but not
+    searched still yields its staging files when an entry cannot be stat'ed
+    (the #839 case); any other entry whose kind or link target cannot be
+    inspected is recorded in `report.unchecked` rather than treated as absent.
 
-    A folder that holds staging files is recovered with all of them. A file
+    A folder that holds staging files, restore markers or an interrupted
+    restore is recovered with all of its recovery siblings. A file
     link in a walked folder can lead to a swap state - an interrupted swap, a
     staging-only state, or an orphaned staging copy beside a present source
     (issue #896) - outside what the walk covers (another tree, a
@@ -1390,7 +1529,7 @@ def _walk_recovery(
 
     Returns:
         list[tuple[Path, list[str], bool]]: Each folder to recover, its
-            staging file names, and whether it is limited to the linked
+            recovery sibling names, and whether it is limited to the linked
             source (`True` only for a target folder the walk does not cover).
     """
     staged_in: dict[Path, list[str]] = {}
@@ -1471,7 +1610,7 @@ def _walk_recovery(
             extra.setdefault(folder, set()).add(source.name + STAGING_SUFFIX)
     for folder, names in sorted(extra.items()):
         try:
-            present = _staged_names_in(folder)
+            present = _staged_names_in(folder, report)
         except OSError as error:
             report.unreadable[str(folder)] = f"could not be read: {error}"
             continue
@@ -1530,7 +1669,7 @@ def preview_folder(
     """
     report = RecoveryReport()
     try:
-        staged_names = _staged_names_in(folder)
+        staged_names = _staged_names_in(folder, report)
     except OSError as error:
         report.unreadable[str(folder)] = f"could not be read: {error}"
         return report
@@ -1549,12 +1688,14 @@ def _preview_staged(
 
     Args:
         folder (Path): The folder.
-        staged_names (list[str]): Its staging file names.
+        staged_names (list[str]): Its staging, restore-aside or restore-marker
+            file names.
         folder_held (Callable[[Path], str | None] | None): As in
             `preview_recovery`.
         report (RecoveryReport): Collects the outcomes.
     """
     sources = _sources_for(folder, staged_names)
+    names = set(staged_names)
     presence = _presence(sources)
     for source, present in presence.items():
         if isinstance(present, OSError):
@@ -1568,16 +1709,25 @@ def _preview_staged(
     for source, present in presence.items():
         if isinstance(present, OSError):
             continue
+        has_staging = staging_path_for(source).name in names
+        has_marker = restore_marker_path_for(source).name in names
         try:
             if present:
                 # a staging copy beside a present source: recovery discards it
                 # (a restore-aside sibling of a completed restore is filtered
                 # out by `_is_recovery_sibling` before this call)
-                report.resolved[str(source)] = "would discard an orphaned staging copy"
+                if has_marker and not _is_present(restore_marker_path_for(source)):
+                    has_marker = False
+                if has_staging:
+                    report.resolved[str(source)] = "would discard an orphaned staging copy"
+                elif has_marker:
+                    report.resolved[str(source)] = "would discard an orphaned restore marker"
             elif swap_interrupted(source) or restore_interrupted(source):
                 report.resolved[str(source)] = "would restore the original"
             elif staging_only(source):
                 report.failed[str(source)] = f"left alone: {staging_only_reason(source)}"
+            elif has_marker and not _is_present(retained_path_for(source)):
+                report.resolved[str(source)] = "would discard an orphaned restore marker"
         except OSError as error:
             report.failed[str(source)] = f"could not be inspected: {error}"
 
@@ -1610,7 +1760,7 @@ def recover_claimed_folder(
     """
     report = RecoveryReport()
     try:
-        present = _staged_names_in(folder)
+        present = _staged_names_in(folder, report)
     except OSError as error:
         report.unreadable[str(folder)] = f"could not be read: {error}"
         return report

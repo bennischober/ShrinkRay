@@ -556,7 +556,9 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   re-encode's original has no marker and is not taken for an interrupted restore): the
   restore case names the recover/restore command and says the kept record stands; the
   finding names where the original is, and restoring it is your decision (no command
-  otherwise).
+  otherwise; when the aside is beside the original the detail names `shrinkray retained
+  restore <path>`, which also finishes a restore a crash stopped under an earlier
+  version that wrote no marker).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).

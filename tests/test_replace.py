@@ -101,6 +101,30 @@ class TestSwap(unittest.TestCase):
             replace.swap(self.source, staged)
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
 
+    def test_swap_refuses_when_an_orphan_restore_marker_cannot_be_removed(self) -> None:
+        """Issue #1034 review: a marker beside a present source that cannot be
+        removed must refuse the swap before a retained original is created, so
+        the stale marker cannot make a later delete look like an interrupted
+        restore."""
+        marker = replace.restore_marker_path_for(self.source)
+        marker.write_bytes(b"")
+        staged = replace.stage(self.output, self.source)
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == marker:
+                raise PermissionError(13, "in use", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        with (
+            mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink),
+            self.assertRaisesRegex(replace.SwapError, "could not be removed"),
+        ):
+            replace.swap(self.source, staged)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.retained_path_for(self.source).exists())
+        self.assertTrue(marker.exists())
+
     def test_a_source_changed_during_the_encode_declines_the_swap(self) -> None:
         """Issue #585: the swap is the most consequential write - a source whose
         size or mtime moved since the run identity must not be replaced by an
@@ -717,6 +741,93 @@ class TestRecovery(unittest.TestCase):
         self.assertIn(str(aside), report.unchecked)
         self.assertIn("Input/output error", report.unchecked[str(aside)])
         self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
+    def test_a_directory_at_the_restore_marker_is_not_an_interrupted_restore(self) -> None:
+        """Issue #1034 review: the marker is only ever a regular file; a
+        directory at that name is not evidence of a restore stopped between
+        its renames."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        aside.write_bytes(b"SMALLER")
+        marker.mkdir()
+        self.source.unlink()
+        self.assertFalse(replace.restore_interrupted(self.source))
+        with self.assertRaises(OSError):
+            replace.recover(self.source)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+        self.assertTrue(marker.is_dir())
+
+    def test_a_marker_left_by_a_finished_restore_is_discarded_by_recovery(self) -> None:
+        """Issue #1034 review: a restore that crashed after its second rename
+        (or before its first) leaves the marker beside a present source; the
+        recovery walk cleans it and reports it."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        preview = replace.preview_recovery(self.root)
+        self.assertEqual(
+            preview.resolved,
+            {str(self.source): "would discard an orphaned restore marker"},
+        )
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved,
+            {str(self.source): "discarded an orphaned restore marker"},
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(aside.read_bytes(), b"SMALLER")
+
+    def test_recover_directory_cleans_a_marker_left_before_the_first_rename(self) -> None:
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        marker.write_bytes(b"")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved,
+            {str(self.source): "discarded an orphaned restore marker"},
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
+    def test_recover_folder_keeps_recovering_when_one_marker_cannot_be_inspected(self) -> None:
+        """Issue #1034 review: one uninspectable marker is recorded, not a
+        whole folder reported unreadable, so the other swaps in it recover."""
+        other = self.root / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        real_stat = Path.stat
+
+        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", stat):
+            preview = replace.preview_folder(self.root)
+            report = replace.recover_folder(self.root)
+        self.assertEqual(preview.unreadable, {})
+        self.assertIn(str(aside), preview.unchecked)
+        self.assertEqual(
+            preview.resolved.get(str(other)),
+            "would restore the original",
+        )
+        self.assertEqual(report.unreadable, {})
+        self.assertIn(str(aside), report.unchecked)
+        self.assertEqual(
+            report.resolved.get(str(other)),
+            "restored the original",
+        )
+        self.assertEqual(other.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(other).exists())
 
     def test_recover_directory_resolves_every_interrupted_swap(self) -> None:
         second = self.root / "other.mkv"

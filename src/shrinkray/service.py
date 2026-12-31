@@ -1952,10 +1952,16 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                         f"with: {recover_command}"
                     )
                 elif inspect_failure is not None:
+                    why = inspect_failure.strerror or str(inspect_failure)
                     detail = (
-                        f"the original is retained at '{retained}'; whether a restore was "
-                        f"interrupted could not be inspected ({inspect_failure}) - restore it "
-                        "by hand if wanted"
+                        f"the original is retained at '{retained}'; the restore state beside it "
+                        f"could not be checked ({why}) - restore it by hand if wanted"
+                    )
+                elif restore_aside_path_for(path).exists():
+                    detail = (
+                        f"the original is retained at '{retained}'; the source path is empty "
+                        "- restore it by hand if wanted, or finish an interrupted restore "
+                        f"from an earlier version with: {retained_restore_command(path)}"
                     )
                 else:
                     detail = (
