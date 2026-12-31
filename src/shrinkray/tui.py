@@ -31,10 +31,17 @@ from typing import Any, ClassVar
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
 from textual.containers import Horizontal, VerticalScroll
+from textual.events import Resize
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Label, Static, Switch
 
-from shrinkray.config import Conf, TargetVmafPrecisionError, validate_target_vmaf
+from shrinkray.config import (
+    TARGET_VMAF_HINT,
+    Conf,
+    TargetVmafError,
+    target_vmaf_warning,
+    validate_target_vmaf,
+)
 from shrinkray.engine.pause import (
     operator_paused,
     pause_reason,
@@ -168,6 +175,7 @@ def fields_for(defaults: Conf) -> list[Field]:
             "Required VMAF",
             "float",
             defaults.target_vmaf,
+            TARGET_VMAF_HINT,
             remeasures=True,
         ),
         Field(
@@ -321,6 +329,11 @@ def to_text(field: Field, value: Any) -> str:
     return str(value)
 
 
+def _rule_text(error: TargetVmafError) -> str:
+    """The shared rule sentence without the config key, for a labelled field."""
+    return str(error).removeprefix("target_vmaf ")
+
+
 def parse(field: Field, text: str) -> Any:
     """Turns an input box's text into the config value.
 
@@ -333,9 +346,9 @@ def parse(field: Field, text: str) -> Any:
     if field.kind == "float":
         value = float(text)
         if field.key == "quality.target_vmaf":
-            # one decimal at most (issue #596): the shared validator's message
-            # names the rule and the editor shows it, so the config never gets
-            # a value the loader would refuse
+            # bounds and precision (issues #785, #596): the shared validator's
+            # message names the rule and the editor shows it, so the config
+            # never gets a value the loader would refuse
             validate_target_vmaf(value)
         return value
     if field.kind == "list":
@@ -463,6 +476,7 @@ class SetupApp(App[None]):
     """The `shrinkray setup` screen: settings, the pause switch, jobs, save."""
 
     TITLE = "ShrinkRay setup"
+    NARROW_WIDTH = 80
     CSS = """
     VerticalScroll { padding: 0 1; }
     .group { text-style: bold; margin-top: 1; }
@@ -472,9 +486,14 @@ class SetupApp(App[None]):
     .row .note { width: 1fr; padding-top: 1; color: $text-muted; }
     #pause-row { height: auto; margin-bottom: 1; }
     #pause-status { width: 1fr; padding-top: 1; }
-    #warning { color: $warning; height: auto; }
-    #message { height: auto; }
-    #buttons { height: auto; margin-top: 1; }
+    #warning { color: $warning; height: auto; padding: 0 1; }
+    #message { height: auto; padding: 0 1; }
+    #message.error { color: $error; }
+    #buttons { height: auto; margin-top: 1; padding: 0 1; }
+    .narrow .row { layout: vertical; height: auto; }
+    .narrow .row Label { width: 1fr; padding-top: 1; }
+    .narrow .row Input { width: 24; }
+    .narrow .row .note { width: 1fr; padding-top: 0; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [("ctrl+s", "save", "Save"), ("q", "quit", "Quit")]
 
@@ -528,16 +547,49 @@ class SetupApp(App[None]):
                     else:
                         yield Input(value=to_text(field, value), id=field.widget_id)
                     yield Static(field.note, classes="note")
-            yield Static("", id="warning", markup=False)
-            yield Static("", id="message", markup=False)
-            with Horizontal(id="buttons"):
-                yield Button("Save", id="save", variant="primary")
-                yield Button("Discard", id="discard")
-                yield Button("Quit", id="quit")
+        yield Static("", id="warning", markup=False)
+        yield Static("", id="message", markup=False)
+        with Horizontal(id="buttons"):
+            yield Button("Save", id="save", variant="primary")
+            yield Button("Discard", id="discard")
+            yield Button("Quit", id="quit")
         yield Footer()
 
     def on_mount(self) -> None:
+        self._fit_width(self.size.width)
         self._show_pause()
+        self._show_stored_target_error()
+
+    def on_resize(self, event: Resize) -> None:
+        self._fit_width(event.size.width)
+
+    def _fit_width(self, width: int) -> None:
+        """Stacks each note under its field on narrow terminals (issue #785).
+
+        Applies to the settings screen (the bottom of the stack), not a pushed
+        job list: resizing while Jobs is open must still update the form.
+        """
+        self.screen_stack[0].set_class(width < self.NARROW_WIDTH, "narrow")
+
+    def _set_message(self, text: str, *, error: bool = False) -> None:
+        """Shows the save result above the buttons, style distinct on refusal."""
+        widget = self.query_one("#message", Static)
+        widget.update(text)
+        widget.set_class(error, "error")
+
+    def _show_stored_target_error(self) -> None:
+        """Flags a config.json that already holds a refused target on open."""
+        field = next(f for f in self.fields if f.key == "quality.target_vmaf")
+        value = read_value(self.data, field.key, field.default)
+        try:
+            parse(field, to_text(field, value))
+        except TargetVmafError as e:
+            self._set_message(
+                f"Stored value refused: {field.label}: {_rule_text(e)} Change it and save.",
+                error=True,
+            )
+        except ValueError:
+            pass
 
     def _show_pause(self) -> None:
         if self.state_dir is None:
@@ -566,10 +618,11 @@ class SetupApp(App[None]):
                 text = self.query_one(f"#{field.widget_id}", Input).value
                 try:
                     value = parse(field, text)
-                except TargetVmafPrecisionError as e:
-                    # the rule's message names the fix (issue #596) - pass it
-                    # through with the field's label, not as a not-a-float wrap
-                    raise ValueError(f"{field.label}: {e}") from None
+                except TargetVmafError as e:
+                    # the rule's message names the fix (issues #596, #785) -
+                    # pass it through with the field's label, not as a
+                    # not-a-float wrap, and without repeating the config key
+                    raise ValueError(f"{field.label}: {_rule_text(e)}") from None
                 except ValueError:
                     raise ValueError(f"{field.label}: '{text}' is not a {field.kind}") from None
             if value != read_value(self.data, field.key, field.default):
@@ -602,24 +655,27 @@ class SetupApp(App[None]):
         self._refresh_warning()
 
     def action_save(self) -> None:
-        message = self.query_one("#message", Static)
         try:
             data = self.edited()
             # the same schema as a file loaded from disk: a value the app
             # would refuse is never written
-            Conf(data)
+            conf = Conf(data)
         except ValueError as e:
-            message.update(f"Not saved: {e}")
+            self._set_message(f"Not saved: {e}", error=True)
             return
         save_config(self.config_path, data)
         self.data = data
         self._refresh_warning()
-        message.update(
+        saved = (
             "Saved. The resident app uses it at the next file "
             "(priority and “Work the backlog on start” at the next start). A film it already "
             "left alone is looked at again when the file changes, or on a restart with "
             "“Work the backlog on start” on."
         )
+        warning = target_vmaf_warning(conf.target_vmaf)
+        if warning is not None:
+            saved = f"{saved} {warning}"
+        self._set_message(saved)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "save":
@@ -631,7 +687,7 @@ class SetupApp(App[None]):
                     self.query_one(f"#{field.widget_id}", Switch).value = bool(value)
                 else:
                     self.query_one(f"#{field.widget_id}", Input).value = to_text(field, value)
-            self.query_one("#message", Static).update("Changes discarded.")
+            self._set_message("Changes discarded.")
         elif event.button.id == "quit":
             self.exit()
         elif event.button.id == "pause":

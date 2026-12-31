@@ -44,7 +44,12 @@ window.
   again only when the file changes or on a restart with “Work the backlog on start”
   on). A saved change
   applies at the next file; priority, “Work the backlog on start” and the file
-  extensions at the next start. On a native install it edits that install's config.
+  extensions at the next start. The required VMAF field says what the value means
+  and carries the hint `Default 96. Values below 93 warn; values below 80 are
+  refused.`, and a value below 80 is refused before saving with the same rule the
+  config loader enforces; saving a value below 93 appends the trade-off warning to
+  the Saved message, and a stored refused value is flagged when the screen opens
+  (issue #785). On a native install it edits that install's config.
 - **`shrinkray encode <path>`** — the existing Mode A command, unchanged, as the
   single-file path. By path for now; a file picker inside the TUI may come later. It
   warns at start that closing the terminal cancels the encode, and the resident
