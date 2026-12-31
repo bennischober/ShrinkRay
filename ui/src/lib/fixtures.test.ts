@@ -45,9 +45,10 @@ function expectFields(rows: readonly object[], allowed: readonly (readonly strin
 
 const baseName = (path: string): string => path.split(/[\\/]/).pop()!
 const time = (value: string): number => Date.parse(`${value.replace(' ', 'T')}Z`)
-/** The probes of the search that ends on a CRF, as the server's `bisect_crf`
- * takes them (`tests/test_ui_fixtures.py` replays each one). */
-const searchOf = (crf: number): number[][] => (crfSearches as Record<string, number[][]>)[crf]
+/** The probes of every search that ends on a CRF, as the server's `bisect_crf`
+ * takes them (`tests/test_ui_fixtures.py` replays each one). Several searches
+ * can end on the same CRF: every target-unreachable search ends on the floor. */
+const searchesOf = (crf: number): number[][][] => (crfSearches as Record<string, number[][][]>)[crf] ?? []
 const entriesOf = (job: Job): JobOutcome[] => {
   const result = job.result as { outcomes?: JobOutcome[]; plans?: JobOutcome[] } | null
   return result?.outcomes ?? result?.plans ?? []
@@ -471,17 +472,22 @@ describe.each(FIXTURES.filter((name) => !WITHOUT_DATA.includes(name)))('the stor
     ] as { crf?: number | null; vmaf?: number | null; probe_count?: number | null }[]
     for (const { crf, vmaf, probe_count } of settled) {
       if (crf == null) continue
-      expect(searchOf(crf), `CRF ${crf}`).toContainEqual([crf, vmaf])
-      if (probe_count != null) expect(probe_count, `CRF ${crf}`).toBe(searchOf(crf).length)
+      expect(searchesOf(crf).flat(), `CRF ${crf}`).toContainEqual([crf, vmaf])
+      if (probe_count != null)
+        expect(searchesOf(crf).map((trail) => trail.length), `CRF ${crf}`).toContain(probe_count)
     }
     for (const { path } of library) {
       const plan = planOf(path)
       if (plan?.crf == null) continue
-      expect(plan.probes!.map((probe) => [probe.crf, probe.vmaf]), path).toEqual(searchOf(plan.crf))
+      expect(searchesOf(plan.crf), path).toContainEqual(
+        plan.probes!.map((probe) => [probe.crf, probe.vmaf]),
+      )
     }
     // the number of probes is unknown until the search has settled
     for (const event of events.filter((event) => event.probe)) {
-      expect(event.probe.count).toBe(event.chosen ? searchOf(event.chosen.crf).length : null)
+      expect(event.probe.count).toBe(
+        event.chosen ? searchesOf(event.chosen.crf)[0]?.length : null,
+      )
     }
   })
 
@@ -625,5 +631,23 @@ describe('the fixture mock answers like the server (issue #767)', () => {
     expect([...states].sort()).toEqual(['already_encoded', 'encode', 'encoded', 'failed', 'skip', 'skipped'])
     const outcomes = new Set(library!.flatMap((movie) => (movie.encode ? [movie.encode.outcome] : [])))
     expect([...outcomes].sort()).toEqual(['applied', 'discarded', 'skipped'])
+  })
+
+  it('derives the best probe facts of a target-unreachable plan from its probes (issue #820)', () => {
+    const get = open('unreachable')
+    const library = get<Snapshot>('/api/snapshot?jobs_limit=100000').library!
+    const plans = library.filter((movie) => movie.plan?.skipped_reason === 'target unreachable')
+    expect(plans.length).toBeGreaterThanOrEqual(2)
+    const best: number[] = []
+    for (const movie of plans) {
+      const plan = get<MovieDetail>(`/api/movie?path=${encodeURIComponent(movie.path)}`).plan!
+      const probes = plan.probes!
+      const top = [...probes].sort((a, b) => b.vmaf - a.vmaf || a.crf - b.crf)[0]
+      expect(plan.best_probe_crf, movie.path).toBe(top.crf)
+      expect(plan.best_probe_vmaf, movie.path).toBe(top.vmaf)
+      best.push(plan.best_probe_vmaf!)
+    }
+    expect(best.some((vmaf) => vmaf > 80)).toBe(true)
+    expect(best.some((vmaf) => vmaf <= 80)).toBe(true)
   })
 })

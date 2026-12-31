@@ -1,7 +1,7 @@
 /** The wording of an error follows what the server said about it, and never
  * says more (issues #764, #808). */
 import { describe, expect, it } from 'vitest'
-import type { FileFailure, Movie, RetainedFile, Status } from '../lib/api'
+import type { FileFailure, Job, Movie, RetainedFile, Status } from '../lib/api'
 import { errorList } from './errors'
 
 const path = '/media/A - 1080p.mkv'
@@ -21,10 +21,15 @@ const movie = (more: Partial<Movie> = {}) => ({ path, missing: false, ...more })
 
 function list(
   newest: FileFailure[],
-  { library = [movie()], originals = null as RetainedFile[] | null, container = true } = {},
+  {
+    library = [movie()],
+    originals = null as RetainedFile[] | null,
+    container = true,
+    jobs = [] as Job[],
+  } = {},
 ) {
   const status = { roots: ['/media'], in_container: container ? true : null } as Status
-  return errorList({ status, library, originals, jobs: [], failures: { ids: newest.map((f) => f.id), newest } })
+  return errorList({ status, library, originals, jobs, failures: { ids: newest.map((f) => f.id), newest } })
 }
 
 const said = (entry: ReturnType<typeof list>['entries'][number]) =>
@@ -138,5 +143,211 @@ describe('errors', () => {
   it('keeps the text where there is no film page', () => {
     expect(list([failure()], { library: [] }).entries[0]).toMatchObject({ path: null, details: 'raw text' })
     expect(list([failure()]).entries[0]).toMatchObject({ path, details: 'raw text' })
+  })
+
+  const job = (more: Partial<Job> = {}): Job => ({
+    id: 1,
+    kind: 'encode',
+    payload: { paths: ['/media'] },
+    state: 'done',
+    result: null,
+    error: null,
+    ...more,
+  })
+  const odd = '/media/caf\\udce9.mkv'
+  const oddMessage = `'${odd}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
+
+  it('shows a file a finished run reports failed when no failure or library row names it (issue #966)', () => {
+    const result = list([], {
+      library: [],
+      jobs: [
+        job({
+          result: {
+            outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+          },
+        }),
+      ],
+    })
+    expect(result.count).toBe(1)
+    expect(result.entries).toHaveLength(1)
+    expect(result.entries[0]).toMatchObject({ path: null, details: oddMessage })
+    expect(said(result.entries[0])).toContain('File name not valid: caf\\udce9')
+    expect(said(result.entries[0])).toContain(
+      'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
+    )
+    expect(said(result.entries[0])).toContain(
+      'Rename the file or its folder to a valid UTF-8 name. If Settings says “After a restart: every unfinished film”, restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones. If it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, save, then restart ShrinkRay: it scans your folder again, tests the films and converts the unfinished ones. The error clears when a scan finishes without reporting the file.',
+    )
+    expect(said(result.entries[0])).toContain('ShrinkRay did not change the file.')
+    expect(said(result.entries[0])).not.toContain('It is still in your folder')
+    expect(said(result.entries[0])).toContain('docker restart shrinkray')
+  })
+
+  it('offers docker restart shrinkray in a container for a failed file a run reports', () => {
+    const outcome = { movie: 'A - 1080p.mkv', path, state: 'failed', error: 'boom' }
+    const jobs = [job({ result: { outcomes: [outcome] } })]
+    const inside = list([], { library: [], jobs }).entries[0]
+    expect(inside.extras).toEqual([{ type: 'command', text: 'docker restart shrinkray' }])
+    const outside = list([], { library: [], jobs, container: false }).entries[0]
+    expect(outside.extras).toEqual([])
+    const unstorableJob = job({
+      result: { outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }] },
+    })
+    const unstorableOutside = list([], { library: [], jobs: [unstorableJob], container: false }).entries[0]
+    expect(unstorableOutside.extras).toEqual([])
+  })
+
+  it('keeps the error when the backlog is off and the renamed file has no newer run, and tells how to start a scan', () => {
+    const oldJob = job({
+      id: 1,
+      result: {
+        outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+      },
+    })
+    // renamed and restarted with app.auto_backlog off: the library has the new
+    // name, no newer job ran, so the old entry stays and the action says how to
+    // make a scan run
+    const kept = list([], { library: [movie({ path: '/media/cafe.mkv' })], jobs: [oldJob] })
+    expect(kept.count).toBe(1)
+    const action = kept.entries[0].answers.find((a) => a.label === 'Action')!.text
+    expect(action).toContain('open shrinkray setup in a terminal')
+    expect(action).toContain('“Work the backlog on start”')
+    expect(action).toContain('save, then restart ShrinkRay')
+    expect(action).toContain('“After a restart: every unfinished film”')
+    expect(action).toContain('scans your folder again, tests the films and converts the unfinished ones')
+    // a newer finished scan over the folder clears it
+    const scan = job({ id: 2, kind: 'scan', payload: { paths: ['/media'] }, result: { errors: [] } })
+    expect(list([], { library: [movie({ path: '/media/cafe.mkv' })], jobs: [scan, oldJob] })).toMatchObject({
+      count: 0,
+      entries: [],
+    })
+  })
+
+  it('blames the folder when only a folder in the path is not valid UTF-8', () => {
+    const folder = '/media/bad\\udce9 folder/Folder Film (2003).mkv'
+    const message = `'${folder}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
+    const entry = list([], {
+      library: [],
+      jobs: [
+        job({
+          result: {
+            outcomes: [{ movie: 'Folder Film (2003).mkv', path: folder, state: 'failed', error: message }],
+          },
+        }),
+      ],
+    }).entries[0]
+    expect(entry.title).toBe('Folder name not valid: Folder Film (2003).mkv')
+    expect(said(entry)).toContain(
+      'The file’s name or one of its folders is not valid UTF-8, so ShrinkRay cannot handle it.',
+    )
+    expect(said(entry)).toContain('Rename the file or its folder to a valid UTF-8 name')
+  })
+
+  it('shows a scan error by its name and what to do', () => {
+    const read = list([], {
+      library: [],
+      jobs: [
+        job({
+          kind: 'scan',
+          result: {
+            movies: 0,
+            categories: 0,
+            errors: ["A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"],
+            cancelled: false,
+          },
+        }),
+      ],
+    })
+    expect(read.count).toBe(1)
+    expect(said(read.entries[0])).toContain('Could not read: x.mkv')
+    expect(said(read.entries[0])).toContain('ShrinkRay could not read the file, so it is not in your list.')
+    expect(said(read.entries[0])).toContain('ShrinkRay did not change the file.')
+    expect(said(read.entries[0])).toContain('open shrinkray setup in a terminal')
+    expect(said(read.entries[0])).toContain('“Work the backlog on start”')
+    expect(read.entries[0].details).toContain('boom')
+    expect(
+      list([], {
+        library: [],
+        jobs: [job({ kind: 'scan', result: { errors: [oddMessage] } })],
+      }).entries[0].title,
+    ).toBe('File name not valid: caf\\udce9.mkv')
+  })
+
+  it('does not call a read error of a valid name "File name not valid"', () => {
+    const named = list([], {
+      library: [],
+      jobs: [
+        job({
+          kind: 'scan',
+          result: {
+            errors: [
+              "A reading error occured in 'not valid UTF-8' at '/media/not valid UTF-8.mkv'. Exception: boom",
+            ],
+          },
+        }),
+      ],
+    }).entries[0]
+    expect(named.title).toBe('Could not read: not valid UTF-8.mkv')
+    expect(said(named)).toContain('ShrinkRay could not read the file, so it is not in your list.')
+    expect(named.details).toContain('boom')
+  })
+
+  it('does not double a file a failure or library row already names', () => {
+    const outcome = { movie: 'A - 1080p.mkv', path, state: 'failed', error: 'boom' }
+    const withJob = (library: Movie[], newest: FileFailure[]) =>
+      list(newest, { library, jobs: [job({ result: { outcomes: [outcome] } })] })
+    expect(withJob([movie()], [])).toMatchObject({ count: 0, entries: [] })
+    const failureRow = withJob([], [failure({ path })])
+    expect(failureRow.count).toBe(1)
+    expect(failureRow.entries.map((e) => e.title)).toEqual(['Conversion failed: A'])
+    expect(withJob([], [])).toMatchObject({ count: 1 })
+  })
+
+  it('settles a run-reported file when a newer run of its kind or a finished scan reports none', () => {
+    const older = job({
+      id: 1,
+      result: {
+        outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+      },
+    })
+    const clean = job({
+      id: 2,
+      result: {
+        outcomes: [{ movie: 'other.mkv', path: '/media/other.mkv', state: 'encoded' }],
+      },
+    })
+    expect(list([], { library: [], jobs: [clean, older] })).toMatchObject({ count: 0, entries: [] })
+    // a stopped newer run settles nothing
+    const stopped = job({ id: 2, state: 'cancelled', result: { outcomes: [] } })
+    expect(list([], { library: [], jobs: [stopped, older] }).count).toBe(1)
+    // a newer finished scan settles the old file; a failed scan does not
+    const scan = job({ id: 2, kind: 'scan', payload: { paths: ['/media'] }, result: { errors: [] } })
+    expect(list([], { library: [], jobs: [scan, older] })).toMatchObject({ count: 0, entries: [] })
+    const failedScan = { ...scan, state: 'failed' as const, result: null, error: 'mount gone' }
+    const afterFailed = list([], { library: [], jobs: [failedScan, older] })
+    expect(afterFailed.entries.map((e) => e.title)).toContain('File name not valid: caf\\udce9.mkv')
+    // nor does a failed scan settle an older scan's file
+    const olderScan = job({
+      id: 3,
+      kind: 'scan',
+      payload: { paths: ['/media'] },
+      result: { errors: [oddMessage] },
+    })
+    const afterFailedSameKind = list([], { library: [], jobs: [failedScan, olderScan] })
+    expect(afterFailedSameKind.entries.map((e) => e.title)).toContain('File name not valid: caf\\udce9.mkv')
+    expect(afterFailedSameKind.entries.map((e) => e.key)).toContain('run 2')
+  })
+
+  it('keeps failed runs first and counts run-reported files with the failures', () => {
+    const run = job({ id: 3, kind: 'scan', state: 'failed', result: null, error: 'the mount went away' })
+    const oddJob = job({
+      id: 4,
+      result: {
+        outcomes: [{ movie: 'caf\\udce9.mkv', path: odd, state: 'failed', error: oddMessage }],
+      },
+    })
+    const result = list([failure()], { library: [], jobs: [oddJob, run] })
+    expect(result.count).toBe(3)
+    expect(result.entries.map((e) => e.key)).toEqual(['run 3', path, `job 4:${odd}`])
   })
 })

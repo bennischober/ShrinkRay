@@ -1737,6 +1737,28 @@ def record_quality_results(
                 "changed while the run was deciding it - the verdict is about "
                 "bytes that no longer exist; the file is re-decided on the next run"
             )
+        # issue #820: record the plan of a fresh target-unreachable skip from
+        # the encode path (`encode_with_quality` marks its fresh probe skip
+        # `crf_source == "probe"`), so the stored probes reach `/api/movie`
+        # (the dashboard's best-probe facts) and a later run reuses the
+        # verdict. Recorded before the skip row: a crash or database error
+        # between the two writes leaves the plan facts visible and never a
+        # skip row without its plan. A result from a reused plan already has
+        # its plan row (`crf_source == "plan"`), and a search prediction from
+        # the resident encode job was recorded by the job before this call -
+        # recording either here would rewrite the row with the encode
+        # result's defaults.
+        if (
+            result.skipped_reason == "target unreachable"
+            and result.probes
+            and result.crf_source == "probe"
+        ):
+            # record_plan writes only for a movie with a file row; the skip's
+            # ensure_file_row creates the minimal row for an uncatalogued movie
+            # (the watcher's failed scan-row fallback) a moment later, so
+            # create it first or the plan would be silently dropped
+            ensure_file_row(connection, movie)
+            record_plan(connection, movie, result, config)
         save_skip(
             connection,
             movie,
