@@ -1,233 +1,126 @@
-/*
- * ShrinkRay console — design tokens.
- *
- * A home-lab operator console: one dark cinematic ground and one light
- * working ground, switched by [data-theme] on <html> (default: dark).
- * Color is meaning-first: teal = measured/confirmed/selected, amber =
- * work in progress, red = failure/destruction only. Data is mono tabular,
- * labels are tracked caps. State is density: solid = done, hatch =
- * in progress, empty = untouched.
- */
+/* The dashboard's look: DESIGN.md, "Look".
+ * The theme follows the device; there is no switch. */
 
-/* ── self-hosted faces (localhost must not depend on a CDN) ── */
+/* self-hosted: localhost must not depend on a CDN. Licence beside the files. */
 @font-face {
-  font-family: 'IBM Plex Sans';
-  src: url('./fonts/plex-sans.woff2') format('woff2');
-  font-weight: 400 700;
-  font-style: normal;
+  font-family: 'Atkinson Hyperlegible Next';
+  src: url('./fonts/atkinson-next-latin.woff2') format('woff2');
+  font-weight: 200 800;
   font-display: swap;
+  unicode-range: U+20-7E, U+A0-AC, U+AE-B4, U+B6-FF, U+131, U+152-153, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308, U+2009, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+2215;
 }
 @font-face {
-  font-family: 'IBM Plex Mono';
-  src: url('./fonts/plex-mono-400.woff2') format('woff2');
-  font-weight: 400;
-  font-style: normal;
+  font-family: 'Atkinson Hyperlegible Next';
+  src: url('./fonts/atkinson-next-latin-ext.woff2') format('woff2');
+  font-weight: 200 800;
   font-display: swap;
+  unicode-range: U+100-107, U+10A-113, U+116-11B, U+11E-123, U+126-127, U+12A-12B, U+12E-130, U+132-133, U+136-137, U+139-13E, U+141-148, U+150-151, U+154-155, U+158-15B, U+15E-165, U+16A-16B, U+16E-17E, U+192, U+218-21B, U+237, U+2C7, U+2C9, U+2DD, U+1E80-1E85, U+1E9E, U+1EF2-1EF3, U+2020, U+20B9, U+2113;
 }
 @font-face {
-  font-family: 'IBM Plex Mono';
-  src: url('./fonts/plex-mono-600.woff2') format('woff2');
-  font-weight: 500 600;
-  font-style: normal;
+  font-family: 'Atkinson Hyperlegible Next';
+  src: url('./fonts/atkinson-next-extra.woff2') format('woff2');
+  font-weight: 200 800;
   font-display: swap;
+  unicode-range: U+2D8-2D9, U+2DB, U+302, U+306-307, U+30A-30C, U+312, U+326-328, U+394, U+3A9, U+3BC, U+3C0, U+2021, U+2030, U+212E, U+2202, U+220F, U+2211, U+2219-221A, U+221E, U+222B, U+2248, U+2260, U+2264-2265, U+25CA, U+266A;
 }
 
-/* ════════════════════════ dark (the cinema ground) ═══════════════════════ */
-:root,
-:root[data-theme='dark'] {
-  --ground: #101216;           /* page ground */
-  --panel: #16191e;            /* cards, sheets */
-  --panel-raised: #1b1f25;     /* hover/active cards */
-  --panel-active: #1c2a28;     /* the panel under work (teal-tinted) */
-  --row-alt: #14171b;          /* zebra rows */
-  --seam: #262c34;             /* hairline seams */
-  --row-line: #1f242b;         /* inner table rules */
-  --rail: #0b0d10;             /* the sidebar rail */
+:root {
+  --bg: #FFFFFF;
+  --soft: #F1F2F4;
+  --line: #D3D7DB;
+  --ink: #141A20;
+  --mut: #515A63;
+  --copy-edge: var(--mut);
+  --fill: #FFB347;
+  --ok: #2E7D4F;
+  --err: #C62828;
+  --side: #141A20;
+  --side-selected: #29323A;
+  --side-ink: #C5CACF;
+  --side-ink-selected: #FFFFFF;
+  --bar-mark: var(--ink);
+  --badge: #C62828;
+  --badge-ink: #FFFFFF;
+  --hatch: repeating-linear-gradient(135deg, var(--fill) 0 5px, transparent 5px 10px);
+  color-scheme: light dark;
+}
 
-  --ink: #e6e9ec;              /* primary text */
-  --ink-dim: #9aa3ad;          /* secondary text */
-  /* contrast audit (#636): #838b93 measured 4.31:1 on --panel-active (the
-     linked Jobs entry's id) — below the 4.5:1 floor. #8b8e93 clears 4.5:1
-     on every dark ground while staying clearly fainter than --ink-dim. */
-  --ink-faint: #8b8e93;        /* disabled/ghost (contrast-floor safe) */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141A20;
+    --soft: #212930;
+    --line: #3A444D;
+    --ink: #F4F1EC;
+    --mut: #AEB6BD;
+    --ok: #6CC08B;
+    --err: #FF8A80;
+    --side: #0D1216;
+    --bar-mark: var(--fill);
+  }
+}
 
-  --teal: #2dd4bf;             /* accent (dark: brighter for contrast) */
-  --teal-ink: #2dd4bf;         /* teal as text on dark */
-  --teal-glow: rgba(45, 212, 191, 0.12);
-  --amber: #e0a45e;            /* work in progress */
-  --red: #f27265;              /* failure/destruction */
-  --ok: #57c98a;
-
-  /* the boundary a form control is identified by (issue #636, SC 1.4.11):
-     >= 3:1 against every ground a control sits on. The panel/card seams
-     stay --seam — grouping hairlines are decoration, not identification. */
-  --control-border: #696f72;
-
-  --poster-ground: #1a1e24;    /* poster card ground */
-  --poster-line: #2a3138;
-
+/* the access-key page is always dark */
+:root:has(main.locked) {
+  --bg: #141A20;
+  --soft: #0D1216;
+  --line: #66717B;
+  --ink: #F4F1EC;
+  --mut: #C5CACF;
+  --copy-edge: var(--line);
   color-scheme: dark;
 }
 
-/* ════════════════════════ light (the working bench) ══════════════════════ */
-:root[data-theme='light'] {
-  --ground: #eef0f2;
-  --panel: #f8f9fa;
-  --panel-raised: #ffffff;
-  --panel-active: #e2f0ee;
-  --row-alt: #f1f3f5;
-  --seam: #c9ced3;
-  --row-line: #dde1e4;
-  --rail: #dfe3e7;
-
-  --ink: #1e2328;
-  --ink-dim: #5b6470;
-  /* round-6: #6d757d measured 3.62:1 on the light rail — below the 4.5:1
-     floor. #565d66 holds ≥ 4.5:1 on every light ground (rail/panel/ground)
-     and keeps faint visually lighter than --ink-dim on the panel. */
-  --ink-faint: #565d66;
-
-  --teal: #0f766e;
-  --teal-ink: #0b5952;
-  --teal-glow: rgba(15, 118, 110, 0.1);
-  /* round-6: #b45309 measured 3.89:1 on the light rail (warn badges);
-     #8a4307 clears 4.5:1 there and stays amber. */
-  --amber: #8a4307;
-  --red: #b3382c;
-  /* contrast audit (#636): #15803d measured 3.89:1 on the light rail
-     (worst ground) — below the 4.5:1 floor. #14702c clears it with margin
-     on every light ground. */
-  --ok: #14702c;
-
-  /* the boundary a form control is identified by (issue #636, SC 1.4.11);
-     see the dark block's comment. */
-  --control-border: #757b7f;
-
-  --poster-ground: #ffffff;
-  --poster-line: #c9ced3;
-
-  color-scheme: light;
-}
-
-/* ════════════════════════ shared ─═══════════════════════ */
-:root {
-  --font-ui: 'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif;
-  --font-mono: 'IBM Plex Mono', Consolas, ui-monospace, monospace;
-
-  --fs-data: 13px;
-  --fs-legend: 12px;
-  --fs-body: 14px;
-  --fs-title: 15px;
-  --fs-page: 19px;
-
-  --track-legend: 1.4px;
-
-  --radius: 4px;               /* console chrome: small, consistent */
-
-  /* density hatch patterns (state as density). --hatch-progress's amber
-     sits at 20% (was 22%): the running row's ink-dim text measured 4.48:1
-     on the 22% composite — a hair under the 4.5:1 floor (#636). */
-  --hatch-work: repeating-linear-gradient(45deg, rgba(128, 140, 152, 0.18) 0 4px, transparent 4px 8px);
-  --hatch-progress: repeating-linear-gradient(45deg, rgba(224, 164, 94, 0.2) 0 4px, transparent 4px 8px);
-  --hatch-skip: repeating-linear-gradient(90deg, rgba(224, 164, 94, 0.18) 0 6px, transparent 6px 12px);
-  --hatch-select: repeating-linear-gradient(45deg, var(--teal-glow) 0 4px, transparent 4px 8px);
-}
-
-/* ── shared text voices ── */
-.legend {
-  font-size: var(--fs-legend);
-  letter-spacing: var(--track-legend);
-  text-transform: uppercase;
-  color: var(--ink-dim);
-}
-
-.mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--fs-data);
-}
-
-/* ── density state chips ── */
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border: 1px solid var(--seam);
-  border-radius: 2px;
-  background: var(--panel);
-  font-size: var(--fs-legend);
-  letter-spacing: var(--track-legend);
-  text-transform: uppercase;
-  color: var(--ink);
-}
-.chip .swatch {
-  width: 10px;
-  height: 10px;
-  border: 1px solid var(--ink-dim);
-}
-.chip.done .swatch { background: var(--ok); border-color: var(--ok); }
-.chip.progress .swatch { background: var(--hatch-progress); }
-.chip.skip .swatch { background: var(--hatch-skip); }
-.chip.untouched .swatch { background: transparent; }
-/* untouched as bare swatch (no bordered chip): the 354-row default must
-   not out-shout the states that need action */
-.chip.bare-swatch {
-  /* the chip IS the swatch (empty span): size it or nothing paints —
-     0×0 was the round-5 "void" (untouched read as a broken cell) */
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  padding: 0;
-  border: 1px solid var(--row-line);
-  /* legible body, not a void: a hairline dash inside the box — the em-dash
-     vocabulary, so untouched reads as a state, not an absence */
-  background: linear-gradient(var(--ink-dim), var(--ink-dim)) center / 6px 1px no-repeat;
-}
-.chip.failed .swatch { background: var(--red); border-color: var(--red); }
-.chip.neutral .swatch { background: var(--seam); border-color: var(--ink-dim); }
-.chip.planned .swatch { background: var(--hatch-select); border-color: var(--teal); }
-.chip.missing .swatch { background: transparent; border-style: dashed; border-color: var(--red); }
-
-/* ── browser surfaces, themed ── */
-::selection {
-  background: var(--teal-glow);
-}
-input {
-  caret-color: var(--teal);
-}
-::placeholder {
-  color: var(--ink-faint);
-  opacity: 1;
-}
 * {
-  scrollbar-width: thin;
-  scrollbar-color: var(--seam) transparent;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
 }
-*::-webkit-scrollbar { width: 10px; height: 10px; }
-*::-webkit-scrollbar-thumb { background: var(--seam); border-radius: 5px; }
-*::-webkit-scrollbar-thumb:hover { background: var(--ink-faint); }
-*::-webkit-scrollbar-track { background: transparent; }
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'Atkinson Hyperlegible Next', Verdana, sans-serif;
+  font-size: 17px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+h1, h2 {
+  font-weight: 700;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+h1 { font-size: 26px; letter-spacing: -0.01em; }
+h2 { font-size: 20px; }
+
+button, input {
+  font: inherit;
+  color: inherit;
+}
+code { font-family: monospace; }
+
+.button {
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1.5px solid var(--ink);
+  border-radius: 4px;
+  background: transparent;
+  font-weight: 600;
+  cursor: pointer;
+}
+.button:disabled, .button[aria-disabled='true'] {
+  border: 1.5px dashed var(--mut);
+  color: var(--mut);
+  cursor: default;
+}
+
+a { color: inherit; }
+
+/* a heading takes the focus when its page opens, so that a screen reader says
+   where the operator is; it is no control and draws no ring */
+h1[tabindex='-1']:focus { outline: none; }
 
 :focus-visible {
-  outline: 2px solid var(--teal);
-  outline-offset: 1px;
-}
-
-/* ── motion: one authored moment (annotations draw in) ── */
-@media (prefers-reduced-motion: no-preference) {
-  .leader-in {
-    animation: leader-draw 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-  @keyframes leader-draw {
-    from { opacity: 0; transform: translateX(-6px); }
-    to { opacity: 1; transform: none; }
-  }
-  .page-in {
-    animation: page-fade 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-  @keyframes page-fade {
-    from { opacity: 0; transform: translateY(4px); }
-    to { opacity: 1; transform: none; }
-  }
+  outline: 3px solid currentColor;
+  outline-offset: 3px;
 }

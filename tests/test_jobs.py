@@ -557,7 +557,7 @@ class TestJobs(unittest.TestCase):
     def test_a_plan_job_records_the_per_file_stages(self):
         """Issue #602: a file's pipeline is its own job rows - the decision
         (the gates) and the CRF search - each with its own state and outcome,
-        so the Jobs page can follow a file stage by stage."""
+        so the dashboard can follow a file stage by stage."""
         from pathlib import Path as _Path
         from unittest.mock import patch as _patch
 
@@ -1177,8 +1177,8 @@ class TestJobs(unittest.TestCase):
 
     def test_an_encode_job_records_the_three_stages(self):
         """Issue #602: the encode pipeline is three consecutive rows - the
-        decision, the CRF search and the encode - so the Jobs page shows each
-        stage with its own state and outcome."""
+        decision, the CRF search and the encode - so the film page's history
+        shows each stage with its own state and outcome."""
         from pathlib import Path as _Path
         from types import SimpleNamespace as _NS
         from unittest.mock import patch as _patch
@@ -1672,9 +1672,8 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(events[0], (1, {"percent": 100 - jobs.MAILBOX_SIZE}))
 
     def test_cancelled_job_keeps_partial_result(self):
-        """A graceful cancel carries the engine's partial result — the UI
-        renders outcomes on cancelled encode rows (App.svelte reads
-        outcomes from done OR cancelled rows)."""
+        """A graceful cancel carries the engine's partial result — a client
+        reads outcomes from done OR cancelled rows."""
         self.queue.enqueue(jobs.Job(kind=jobs.JobKind.ENCODE, payload={}))
         taken = self.queue.take_next()
         self.queue.mark_cancelled(taken, {"outcomes": [{"movie": "a.mkv", "state": "encoded"}]})

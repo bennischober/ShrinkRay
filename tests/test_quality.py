@@ -2731,7 +2731,7 @@ class TestRecordedScoreKeepsTheSearchVerdict(unittest.TestCase):
         result = self._plan(95.996)
         self.assertFalse(result.success)
         self.assertEqual(result.skipped_reason, "target unreachable")
-        self.assertIn(f"best 95.99 at CRF {self.FLOOR}", result.error)
+        self.assertIn(f"Best probe VMAF 95.99 at CRF {self.FLOOR}", result.error)
         self.assertEqual(result.achieved_vmaf, 95.99)
 
     def test_encode_reports_a_floor_miss_as_unreachable(self) -> None:
@@ -2740,7 +2740,7 @@ class TestRecordedScoreKeepsTheSearchVerdict(unittest.TestCase):
         with self.assertRaises(SkipEncode) as ctx:
             self._probe(95.996)
         self.assertIn("unreachable", str(ctx.exception))
-        self.assertIn(f"best 95.99 at CRF {self.FLOOR}", str(ctx.exception))
+        self.assertIn(f"Best probe VMAF 95.99 at CRF {self.FLOOR}", str(ctx.exception))
 
     def test_a_floor_pass_just_above_the_target_still_encodes(self) -> None:
         """The guard: 96.004 met the target, records as 96.0 and goes on to

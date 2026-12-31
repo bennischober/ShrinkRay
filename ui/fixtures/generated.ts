@@ -61,7 +61,7 @@ interface Search {
 
 /** The CRF search that ends on a CRF: the server's own probes, in its order. */
 function searchFor(chosen: keyof typeof crfSearches): Search {
-  const probes = crfSearches[chosen].map(([crf, vmaf]) => ({ crf, vmaf }))
+  const probes = crfSearches[chosen][0].map(([crf, vmaf]) => ({ crf, vmaf }))
   return { ...probes.find((probe) => probe.crf === Number(chosen))!, probes }
 }
 const SEARCH = searchFor('24')
@@ -224,12 +224,13 @@ const fileName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 function planResult(index: number, file: Row, hdr: boolean): Record<string, unknown> {
   const { input_size, output_size } = sizes(index)
   const entry = hdr
-    ? { state: 'skip', crf: null, vmaf: null, estimated_size: 0, saved_percent: 0, reason: 'hdr not supported' }
+    ? { state: 'skip', crf: null, vmaf: null, estimated_size: null, tested_size: null, saved_percent: 0, reason: 'hdr not supported' }
     : {
         state: 'encode',
         crf: SEARCH.crf,
         vmaf: SEARCH.vmaf,
         estimated_size: output_size,
+        tested_size: null,
         saved_percent: (1 - output_size / input_size) * 100,
       }
   return { plans: [{ movie: fileName(file.path), path: file.path, ...entry }], cancelled: false }
@@ -376,14 +377,19 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
       achieved_vmaf: null,
       skipped_reason: 'already AV1 (the output format)',
       estimated_size: null,
+      tested_size: null,
+      tested_black_bars: null,
       created_at,
       encoder: null,
       encoder_preset: null,
       probe_encoder_preset: null,
       target_vmaf: null,
+      min_saving_percent: null,
       stale: false,
       probes: [],
       estimate_note: null,
+      best_probe_crf: null,
+      best_probe_vmaf: null,
     }
   }
   const hdr = state === 'planned-hdr'
@@ -393,17 +399,23 @@ function storedPlan(index: number, finished: number): MoviePlan | null {
     crf: hdr ? null : crf,
     achieved_vmaf: hdr ? null : vmaf,
     skipped_reason,
-    // only a predicted encode has a size
+    // only a predicted encode has a size; these states keep the unknown
+    // tested size of an older record or a bound growth probe (issue #946)
     estimated_size: skipped_reason ? null : sizes(index).output_size,
+    tested_size: null,
+    tested_black_bars: null,
     created_at,
     encoder: 'svt_av1',
     encoder_preset: '5',
     probe_encoder_preset: '5',
     target_vmaf: 96,
+    min_saving_percent: 15,
     stale: false,
     // measured by this search, so without the time of an earlier measurement
     probes: hdr ? [] : probes.map((probe) => ({ ...probe, measured_at: null, cached: false })),
     estimate_note: null,
+    best_probe_crf: null,
+    best_probe_vmaf: null,
   }
 }
 
@@ -673,66 +685,9 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
 
 /** `busy`: one file mid-encode, 40 queued files, 300 finished jobs with mixed
  * outcomes and a 2 000-title library. The newest encodes took 60 s each, so the
- * queue outlook has a pace (issue #631). */
+ * recent encodes have a pace (issue #631). */
 export function busy(): Fixture {
   return workload({ titles: 2_000, finished: 300 })
-}
-
-/** `busy-history`: the busy stream with the encode at 8 percent, so almost two
- * hours are left and the summary shows a `finishes ≈ HH:MM` line (issue #631). */
-export function busyHistory(): Fixture {
-  const fixture = busy()
-  const running = fixture.jobs.find((row) => row.state === 'running' && row.payload.pipeline)!
-  const [path] = running.payload.paths as string[]
-  const encode = encodeProgress(8, fixture.library.find((file) => file.path === path)!.duration!)
-  return {
-    ...fixture,
-    events: fixture.events.map((event) => {
-      const frame = event as { stage?: string }
-      return frame.stage === 'encode' ? { ...frame, encode } : event
-    }),
-  }
-}
-
-/** `busy-cached`: the busy stream with every probe reused from the probe cache
- * (cached=true, measured_at; maintainer 2026-11-14, issue #631). The events, the
- * search's stage row and the stored plan come from the same probes, so all three
- * say it. The encode's own reuse of the plan stays the last word, as in `busy`. */
-export function busyCached(): Fixture {
-  const fixture = busy()
-  const measuredAt = minutesAgo(228)
-  const search = fixture.jobs.find((row) => row.kind === 'crf-search')!
-  const [path] = search.payload.paths as string[]
-  const plan = fixture.plans[path]
-  return {
-    ...fixture,
-    jobs: fixture.jobs.map((row) =>
-      row === search
-        ? { ...row, result: { ...row.result, source: 'cache', measured_at: measuredAt } }
-        : row,
-    ),
-    plans: {
-      ...fixture.plans,
-      [path]: {
-        ...plan,
-        probes: plan.probes?.map((probe) => ({ ...probe, cached: true, measured_at: measuredAt })),
-      },
-    },
-    events: fixture.events.map((event) => {
-      const frame = event as {
-        source?: string
-        probe?: Record<string, unknown>
-        probes?: Record<string, unknown>[]
-        chosen?: Record<string, unknown>
-      }
-      const cached = { cached: true, measured_at: measuredAt }
-      const next = { ...frame }
-      if (frame.probe) next.probe = { ...frame.probe, ...cached }
-      if (frame.probes) next.probes = frame.probes.map((probe) => ({ ...probe, ...cached }))
-      if (frame.source !== 'measured') return next
-      return { ...next, chosen: { ...frame.chosen, source: 'cache' }, source: 'cache', measured_at: measuredAt }
-    }),
-  }
 }
 
 /** `huge`: 20 000 titles and 1 500 finished jobs — scale and performance. */

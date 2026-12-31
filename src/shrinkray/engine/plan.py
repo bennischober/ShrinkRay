@@ -49,11 +49,13 @@ from shrinkray.engine.search import (
     DEFAULT_TARGET_VMAF,
     VMAF_STATISTIC,
     SampleProbe,
+    best_probe,
     find_optimal_crf_and_skip,
     probe_measured_at,
     probe_source,
     sample_count_for,
     target_unreachable,
+    unreachable_skip_text,
 )
 from shrinkray.logger import log
 from shrinkray.tools.ffprobe import (
@@ -411,6 +413,10 @@ class QualityResult:
         probes (list[SampleProbe]): All CRF probes performed during the search.
         input_size (int): Size of the input file in bytes.
         output_size (int): Size of the output file in bytes.
+        tested_size (int | None): The output size the search measured at the
+            chosen CRF when the film was left alone after a test (issue #946).
+            None when no size at a quality-passing CRF was measured (a gate
+            skip, an unreachable search, or the top-of-range growth probe).
         error (str | None): The error message if the encode failed.
         input_bit_depth (int | None): The source's bit depth (issue #234).
         input_mtime (float | None): The run-start st_mtime (issue #436): the
@@ -423,6 +429,10 @@ class QualityResult:
             decision was made under (None/empty keeps every track); part of
             the plan fingerprint (issue #778).
         subtitle_languages (list[str] | None): Same, for subtitle tracks.
+        best_probe_crf (int | None): On a `target unreachable` skip, the CRF
+            of the probe with the highest measured VMAF, built from the probes
+            list (issue #820).
+        best_probe_vmaf (float | None): The recorded VMAF of that best probe.
     """
 
     input: Path
@@ -435,6 +445,7 @@ class QualityResult:
     probes: list[SampleProbe] = field(default_factory=list)
     input_size: int = 0
     output_size: int = 0
+    tested_size: int | None = None
     error: str | None = None
     skipped_reason: str | None = None
     encoder_preset: str | None = None
@@ -479,6 +490,10 @@ class QualityResult:
     # set when the space check before the encode refused it (issue #923)
     disk_free_bytes: int | None = None
     disk_needed_bytes: int | None = None
+    # a 'target unreachable' skip's measured facts, built from the probes
+    # list (issue #820); None on every other outcome
+    best_probe_crf: int | None = None
+    best_probe_vmaf: float | None = None
 
     @property
     def saved_percent(self) -> float:
@@ -493,7 +508,7 @@ class Decision:
     """The eligibility gates' verdict for one file (issue #602).
 
     A decision is the first stage of the per-file pipeline and a job kind of
-    its own: nothing here measures or encodes, so the Jobs page can show whether
+    its own: nothing here measures or encodes, so the dashboard can show whether
     a file is a candidate before the expensive work starts.
 
     Attributes:
@@ -1144,6 +1159,20 @@ def search_quality(
             # #436): the same record-time recheck applies
             ensure_unchanged(input_file, identity, "plan")
             log(f"Plan for '{input_file.name}': skip (target unreachable)")
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            best = best_probe((probe.crf, probe.vmaf) for probe in probes)
+            if best is not None:
+                best_probe_crf, best_probe_vmaf = best
+                error = (
+                    f"skipped: "
+                    f"{unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)}"
+                )
+            else:
+                error = (
+                    f"skipped: target VMAF {target_vmaf} unreachable "
+                    f"(best {achieved} at CRF {crf_range[0]})"
+                )
             return QualityResult(
                 input=input_file,
                 output=input_file,
@@ -1155,11 +1184,10 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
-                error=(
-                    f"skipped: target VMAF {target_vmaf} unreachable "
-                    f"(best {achieved} at CRF {crf_range[0]})"
-                ),
+                error=error,
                 skipped_reason="target unreachable",
+                best_probe_crf=best_probe_crf,
+                best_probe_vmaf=best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
@@ -1222,6 +1250,7 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                tested_size=predicted_size,
                 error=(
                     f"skipped: predicted saving {saving_percent:.1f}% "
                     f"< required {min_saving_percent}%"
@@ -1277,6 +1306,13 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                # the bound probe (top CRF) measures no VMAF, so no size at a
+                # quality-passing CRF exists; a chosen-CRF growth does
+                tested_size=(
+                    predicted_size
+                    if achieved > 0 and achieved >= target_vmaf
+                    else None
+                ),
                 error="skipped: re-encode would not shrink the file",
                 skipped_reason="no size gain",
                 input_mtime=identity.mtime,

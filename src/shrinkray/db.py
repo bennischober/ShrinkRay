@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS plans (
     probes TEXT,
     skipped_reason TEXT,
     estimated_size INTEGER,
+    tested_size INTEGER,
     input_mtime REAL NOT NULL,
     input_size INTEGER NOT NULL,
     encoder TEXT NOT NULL,
@@ -593,6 +594,13 @@ MIGRATIONS = {
         "ALTER TABLE files ADD COLUMN first_seen TEXT",
     ],
     28: [
+        # the output size a search measured at a quality-passing CRF when it
+        # left the film alone (issue #946); plans.estimated_size stays the
+        # conversion prediction only, NULL on every skip. Older rows and gate
+        # skips keep NULL: unknown, never a guess.
+        "ALTER TABLE plans ADD COLUMN tested_size INTEGER",
+    ],
+    29: [
         # the language filters decide which copied tracks the encode keeps, so
         # they are part of the plan fingerprint (issue #778). Stored keys are
         # prefixed `lang:` (empty string means no filter), so the default '*'
@@ -979,7 +987,7 @@ def _language_filter_key(languages: list[str] | None) -> str:
     Order, case and surrounding whitespace do not change which tracks
     HandBrake keeps, so the fingerprint compares the sorted lower-case set;
     empty means no filter (every track is copied). Keys are prefixed with
-    `lang:` so the column default `'*'` (migration 28) can never be produced
+    `lang:` so the column default `'*'` (migration 29) can never be produced
     by any configured value, not even a literal `'*'` (issue #778 review).
 
     Args:
@@ -1017,6 +1025,7 @@ def save_plan(
     vmaf_statistic: str = "mean",
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    tested_size: int | None = None,
     audio_languages: list[str] | None = None,
     subtitle_languages: list[str] | None = None,
 ) -> int:
@@ -1033,8 +1042,8 @@ def save_plan(
         crop (tuple | None): The crop rect (None when no bars removed).
         probes (list): The sample probes ([SampleProbe], JSON-serialized).
         skipped_reason (str | None): Skip verdict, e.g. 'no size gain'.
-        estimated_size (int | None): The predicted output size (the plan
-            run's size estimate; None for skips without one).
+        estimated_size (int | None): The predicted output size for a plan that
+            encodes; NULL on every skip (issue #946).
         input_mtime (float): The file's mtime at plan time (fingerprint).
         input_size (int): The file's size at plan time (fingerprint).
         encoder (str): The encoder used (fingerprint).
@@ -1053,6 +1062,10 @@ def save_plan(
             recipe existed.
         min_saving_percent (int): The minimum-saving threshold the verdict
             was decided under (fingerprint, issue #316).
+        tested_size (int | None): The output size a search measured at a
+            quality-passing CRF when it left the film alone (issue #946); None
+            when unknown (a plan that encodes, a gate skip, an unreachable
+            search, an older record).
         audio_languages (list[str] | None): The audio language filter the
             verdict was decided under (fingerprint, issue #778).
         subtitle_languages (list[str] | None): Same, for subtitle tracks.
@@ -1065,11 +1078,11 @@ def save_plan(
         """
         INSERT INTO plans (
             file_id, chosen_crf, achieved_vmaf, crop, probes, skipped_reason,
-            estimated_size, input_mtime, input_size, encoder, encoder_preset,
-            target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
-            crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent,
-            audio_languages, subtitle_languages
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            estimated_size, tested_size, input_mtime, input_size, encoder,
+            encoder_preset, target_vmaf, crf_low, crf_high, sample_count,
+            sample_seconds, crop_sample_count, vmaf_statistic, vmaf_recipe,
+            min_saving_percent, audio_languages, subtitle_languages
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1079,6 +1092,7 @@ def save_plan(
             _probes_json(probes),
             skipped_reason,
             estimated_size,
+            tested_size,
             input_mtime,
             input_size,
             encoder,
@@ -1818,10 +1832,12 @@ def set_encode_output(
 
     The row is written before the swap that decides where the artifact ends
     up (issue #232): a swap that succeeds leaves the row's path standing, one
-    that is declined discards the encode with its staging directory, and the
-    row must then record that the artifact no longer exists - otherwise
-    `doctor` reports a vanished file for every declined swap and the
-    generation chain links through a path that never held the artifact.
+    that is declined discards the encode (in place, removed from the working
+    folder at once while the source stands; a staging copy beside a vanished
+    source stays for recovery), and the row must then record that the artifact
+    no longer exists - otherwise `doctor` reports a vanished file for every
+    declined swap and the generation chain links through a path that never
+    held the artifact.
 
     Clearing the path IS the discard (issue #625): the outcome and its reason
     are written in the SAME statement, so a crash can never leave a row whose

@@ -226,6 +226,7 @@ class TestThePlanCommand(InvalidUtf8Case):
         *argv: str,
         use_db: bool = True,
         failing: frozenset[str] = frozenset(),
+        unreachable: bool = False,
         console: object | None = None,
     ) -> "object":
         seen: list[Path] = []
@@ -238,14 +239,29 @@ class TestThePlanCommand(InvalidUtf8Case):
             if movie.name in failing:
                 raise RuntimeError(f"ffprobe failed for '{movie}'")
             seen.append(movie)
+            fields: dict[str, object] = {}
+            if unreachable:
+                fields = {
+                    "target_vmaf": 96.0,
+                    "chosen_crf": 14,
+                    "achieved_vmaf": 95.5,
+                    "skipped_reason": "target unreachable",
+                    "error": "skipped: target VMAF 96.0 unreachable.",
+                    "best_probe_crf": 22,
+                    "best_probe_vmaf": 95.87,
+                }
+            else:
+                fields = {
+                    "skipped_reason": "below min size",
+                    "error": "skipped: below min size",
+                }
             return QualityResult(
                 input=movie,
                 output=movie,
                 success=False,
-                skipped_reason="below min size",
-                error="skipped: below min size",
                 input_size=movie.stat().st_size,
                 output_size=movie.stat().st_size,
+                **fields,
             )
 
         previous = os.getcwd()
@@ -394,6 +410,52 @@ class TestThePlanCommand(InvalidUtf8Case):
                 self.assertIn("ffprobe failed for", output)
                 self.assertNotIn("\x1b", output)
 
+    def test_a_target_unreachable_note_escapes_a_control_character_name(self) -> None:
+        control_name = "bad\n\x1b[31m.mkv"
+        self._file(control_name)
+        for extra in ((), ("--no-table",)):
+            with self.subTest(extra=extra):
+                buffer = io.BytesIO()
+                stream = io.TextIOWrapper(buffer, encoding="utf-8", errors="strict")
+                try:
+                    result = self._plan(
+                        str(self.root),
+                        *extra,
+                        unreachable=True,
+                        console=Console(file=stream, force_terminal=False, width=300),
+                    )
+                    stream.flush()
+                    output = buffer.getvalue().decode("utf-8")
+                finally:
+                    stream.close()
+                self.assertEqual(result.exit_code, 0, output)
+                self.assertIn(
+                    "bad\\x0a\\x1b[31m.mkv: Skipped: target VMAF 96.0 unreachable.", output
+                )
+                self.assertNotIn("\x1b", output)
+
+    def test_a_target_unreachable_note_escapes_a_surrogate_name_without_a_database(self) -> None:
+        self._odd()
+        for extra in ((), ("--no-table",)):
+            with self.subTest(extra=extra):
+                buffer = io.BytesIO()
+                stream = io.TextIOWrapper(buffer, encoding="utf-8", errors="strict")
+                try:
+                    result = self._plan(
+                        str(self.root),
+                        *extra,
+                        use_db=False,
+                        unreachable=True,
+                        console=Console(file=stream, force_terminal=False, width=300),
+                    )
+                    stream.flush()
+                    output = buffer.getvalue().decode("utf-8")
+                finally:
+                    stream.close()
+                self.assertEqual(result.exit_code, 0, output)
+                self.assertIn("caf\\udce9.mkv: Skipped: target VMAF 96.0 unreachable.", output)
+                self.assertNotIn("\udce9", output)
+
 
 class TestTheEncodeCommand(InvalidUtf8Case):
     def test_encode_reports_it_encodes_the_others_and_exits_1(self) -> None:
@@ -449,6 +511,82 @@ class TestTheEncodeCommand(InvalidUtf8Case):
         self.assertIn("rename the file or folder to a valid UTF-8 name", said)
         self.assertIn("failed 1", result.output)
         self.assertEqual(self._file_paths(), [str(self.good)])
+
+    def _encode_unreachable(self, *, use_db: bool = True) -> str:
+        """Runs encode with every file returning the unreachable skip; returns
+        the decoded console output (strict UTF-8, so a raw surrogate fails)."""
+        out = self.tmp_root / "out"
+
+        def unreachable(movie: Path, output: Path, **kwargs: object) -> QualityResult:
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                error="skipped: target VMAF 96.0 unreachable.",
+                input_size=Path(movie).stat().st_size,
+                output_size=Path(movie).stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        buffer = io.BytesIO()
+        stream = io.TextIOWrapper(buffer, encoding="utf-8", errors="strict")
+        previous = os.getcwd()
+        os.chdir(self.tmp_root)
+        try:
+            with (
+                patch.object(
+                    scan,
+                    "process_movie",
+                    side_effect=lambda movie, *a, **k: (_movie_data(movie.name), None),
+                ),
+                patch(
+                    "shrinkray.engine.pipeline.encode_with_quality",
+                    side_effect=unreachable,
+                ),
+                patch("shrinkray.__main__.log", side_effect=lambda *a, **k: None),
+                patch("shrinkray.__main__.log_error", side_effect=lambda *a, **k: None),
+                patch(
+                    "shrinkray.__main__.console",
+                    Console(file=stream, force_terminal=False, width=300),
+                ),
+                patch("shrinkray.tools.handbrake.find_handbrake", return_value="hb"),
+                patch("shrinkray.tools.handbrake.supports_svt_av1", return_value=True),
+                patch("shrinkray.tools.vmaf.detect_vmaf_style", return_value="modern"),
+                patch("shrinkray.service.shutil.which", return_value="ffprobe"),
+                patch.object(watch, "STABLE_MIN_AGE", 0.0),
+                patch.object(watch, "STABLE_CHECK_INTERVAL", 0.0),
+            ):
+                args = ["encode", str(self.root), str(out), "--quality"]
+                if use_db:
+                    args += ["--db", str(self.db_file)]
+                result = CliRunner().invoke(app, args)
+            stream.flush()
+            output = buffer.getvalue().decode("utf-8")
+        finally:
+            stream.close()
+            os.chdir(previous)
+        self.assertEqual(result.exit_code, 0, result.output)
+        return output
+
+    def test_a_target_unreachable_skip_note_escapes_a_control_character_name(self) -> None:
+        control_name = "bad\n\x1b[31m.mkv"
+        self._file(control_name)
+        output = self._encode_unreachable()
+        self.assertIn("bad\\x0a\\x1b[31m.mkv: Skipped: target VMAF 96.0 unreachable.", output)
+        self.assertNotIn("\x1b", output)
+
+    def test_a_target_unreachable_note_escapes_a_surrogate_name_without_a_database(
+        self,
+    ) -> None:
+        self._odd()
+        output = self._encode_unreachable(use_db=False)
+        self.assertIn("caf\\udce9.mkv: Skipped: target VMAF 96.0 unreachable.", output)
+        self.assertNotIn("\udce9", output)
 
     def test_encode_without_a_database_encodes_the_odd_file(self) -> None:
         odd = self._odd()

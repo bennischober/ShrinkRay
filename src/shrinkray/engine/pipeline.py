@@ -132,6 +132,9 @@ from shrinkray.engine.search import (
     _store_probe as _store_probe,
 )
 from shrinkray.engine.search import (
+    best_probe as best_probe,
+)
+from shrinkray.engine.search import (
     estimate_size_factor as estimate_size_factor,
 )
 from shrinkray.engine.search import (
@@ -155,7 +158,7 @@ from shrinkray.engine.search import (
 from shrinkray.engine.search import (
     sample_count_for as sample_count_for,
 )
-from shrinkray.engine.search import target_unreachable
+from shrinkray.engine.search import target_unreachable, unreachable_skip_text
 from shrinkray.logger import log, log_error
 from shrinkray.tools import process as resources
 from shrinkray.tools.ffprobe import (
@@ -1168,11 +1171,26 @@ def _probe_movie(
                         measured_at=probe_measured_at(probes),
                     )
                 )
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            best = best_probe((probe.crf, probe.vmaf) for probe in probes)
+            if best is not None:
+                best_probe_crf, best_probe_vmaf = best
+                message = unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)
+            else:
+                message = (
+                    f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})"
+                )
             raise SkipEncode(
-                f"target VMAF {target_vmaf} unreachable (best {achieved} at CRF {crf_range[0]})",
+                message,
                 chosen_crf=crf,
                 achieved_vmaf=achieved,
                 probe_count=len(probes),
+                best_probe_vmaf=best_probe_vmaf,
+                best_probe_crf=best_probe_crf,
+                probes=probes,
+                crop=crop,
+                vmaf_recipe=recipe.fingerprint(),
             )
         if skip:
             if progress:
@@ -1599,6 +1617,17 @@ def encode_with_quality(
                     )
                 )
             log(f"Using plan for '{input_file.name}' (probed {plan['created_at']}): {reason}")
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            error_text = f"skipped: {reason}"
+            if reason == "target unreachable":
+                best = best_probe((probe.crf, probe.vmaf) for probe in plan_probes)
+                if best is not None:
+                    best_probe_crf, best_probe_vmaf = best
+                    error_text = (
+                        f"skipped: "
+                        f"{unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)}"
+                    )
             return QualityResult(
                 input=input_file,
                 output=output_file,
@@ -1609,8 +1638,10 @@ def encode_with_quality(
                 probes=_plan_probes(plan),
                 input_size=identity.size,
                 output_size=identity.size,
-                error=f"skipped: {reason}",
+                error=error_text,
                 skipped_reason=reason,
+                best_probe_crf=best_probe_crf,
+                best_probe_vmaf=best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
@@ -1710,19 +1741,25 @@ def encode_with_quality(
                 output=output_file,
                 success=False,
                 target_vmaf=target_vmaf,
+                min_saving_percent=min_saving_percent,
                 error=f"skipped: {e}",
                 chosen_crf=e.chosen_crf,
                 achieved_vmaf=e.achieved_vmaf,
-                probes=[],
+                probes=list(e.probes),
                 input_size=identity.size,
                 output_size=identity.size,
                 skipped_reason=skip_reason,
+                best_probe_crf=e.best_probe_crf,
+                best_probe_vmaf=e.best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,
+                crop=e.crop,
                 crf_range=crf_range,
                 sample_count=sample_count,
                 sample_seconds=sample_seconds,
+                crop_sample_count=crop_sample_count,
+                vmaf_recipe=e.vmaf_recipe or None,
                 crf_source="probe",
                 hdr=hdr,
                 encoder=effective_encoder,

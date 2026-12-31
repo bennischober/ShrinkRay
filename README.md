@@ -48,8 +48,8 @@ is re-encoded in place. The original is renamed aside and kept; nothing is delet
 It scans the collection into its own sqlite database, detects black bars for every file,
 runs the CRF search for the ones that pass the gates, works through the backlog on its
 own, and keeps a watchdog on the folder so new and changed files are picked up within
-seconds. The dashboard is its status window — what is running, what is planned, what is
-left, what was reclaimed — not a control panel. Configuration and control belong to the
+seconds. The dashboard is its status window — what is running, what was made smaller or
+left alone, what is left and which originals are kept — not a control panel. Configuration and control belong to the
 terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 
 > [!IMPORTANT]
@@ -92,6 +92,23 @@ encode is quality-measured — there is no fixed-preset mode:
 Nothing is guessed: every decision is measured, and movies that cannot profit
 (already efficient sources) are skipped — not wasted. With a database (`--db`, or
 the resident app) every decision is also recorded, so it is not measured twice.
+
+**Grainy, high-bitrate sources are typically skipped at the default 96.** On two real
+1080p H.264 films (29 and 34 GiB, letterboxed, with visible film grain) the product's
+CRF search reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped
+as `target unreachable`; the default stays 96
+([#820](https://github.com/bennischober/ShrinkRay/issues/820)). A one-window check of
+the first film reached VMAF 96.06 only at CRF 6, 36.0 MB against that window's 26.3 MB
+of source video; whether a lower CRF floor would reach 96 on the product path was not
+measured, and the 8-window sweep in
+[docs/av1-encoder-rate-quality.md](docs/av1-encoder-rate-quality.md) read differently
+(96.6621 at CRF 14, a 63.8 % saving over its sampled windows). A `target unreachable`
+skip reports the best measured probe — its VMAF and CRF — in the `plan` output, the
+`encode` output and the dashboard, says that no size was measured at that
+CRF, and when the best score is above 80 suggests a lower required VMAF (for example
+95.8 below 95.87), to be set in `shrinkray setup` or with `--target-vmaf`, that lets
+ShrinkRay measure whether the file can be encoded. At a required VMAF of 94 the second
+film encoded to 12.26 GB (67 % smaller).
 
 > [!NOTE]
 > **HDR sources are not supported yet** (issue
@@ -289,7 +306,7 @@ removed it: an unmeasured encode can take a library file's path).
 
 | Option | Effect |
 |---|---|
-| `--target-vmaf N` | quality floor, at most one decimal (default: `96`) |
+| `--target-vmaf N` | quality floor, 80-100, at most one decimal (default: `96`; below 93 warns, below 80 is refused) |
 | `--probe-encoder-preset N` | the PROBES' encoder speed preset (default: the `handbrake.probe_encoder_preset` config value, shipped as `5`; SVT-AV1 speed -1 to 10, higher = faster (a lower preset is slower and compresses better); a measurement setting — changing it invalidates stored plans) |
 | `--encoder-preset N` | the FINAL encode's speed preset (default: the `handbrake.encoder_preset` config value, shipped as `5`; an output setting — the probes run `--probe-encoder-preset`) |
 | `--replace` | with an output directory: encode there, then swap the verified output into the path of the source, renaming the original aside (never deleted); no copy stays in the output directory, unless something else removed the source meanwhile: then the complete encode is kept there as `<name>.shrinkray-kept`. Implied when no output directory is given |
@@ -320,18 +337,33 @@ empty, the original is kept as `<name>.shrinkray-original`, and the summary says
 Any other source that is missing or unreadable at the end of the run, tried or not,
 is named in an error line and counted in the summary.
 
+**Links that cannot be followed:** a movie held as a symbolic link whose target lies in a folder
+you may not enter, or whose link points at itself, is named in a warning (with the link's target)
+and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
+supported Python version, and the other files are processed. A literal file path naming such a
+link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
+a folder you may not enter, is reported as unreadable (`could not be read`) and exits 1
+instead of ending in a traceback.
+
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
 restored and takes part in the run. For a glob the recovery covers everything below the
-folder in front of the first wildcard, not only what the pattern matches. A movie the
-folder or glob holds as a symbolic link is recovered in the folder the link leads to. A
-folder another encoder is working in is named and left alone, a source with only its
-staging copy left is named and never discarded, and `--dry-run` reports what a real run
-would resolve without taking a lock or touching a file. A folder left alone or a recovery
-that failed does not change the exit code, which is about the files the run itself
-encoded (a glob left with no file to match still exits 1): the error is printed, and the
-summary line counts and names every source whose path is still empty.
+folder in front of the first wildcard, not only what the pattern matches. A movie held as
+a symbolic link — named directly as `encode <link>`, or in a folder or a glob — is
+recovered at the file the link leads to, under that target folder's encode lock;
+`--dry-run` names its swap without touching anything. When the link leads outside the
+folder or glob being recovered, only the linked source is restored, not another
+interrupted swap beside it — `shrinkray retained recover --dir <target folder>` recovers
+the rest. A link that cannot be inspected is reported (a warning for a movie link the
+scan matches, an error line for a link the scan does not match) and the run goes on
+with the other files. A folder another encoder is working
+in is named and left alone, a source with only its staging copy left is named and never
+discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
+touching a file. A folder left alone or a recovery that failed does not change the exit
+code, which is about the files the run itself encoded (a glob left with no file to match
+still exits 1): the error is printed, and the summary line counts and names every source
+whose path is still empty.
 
 ### `plan` — look before you leap
 
@@ -378,7 +410,10 @@ presets, thread cap and stall watchdog, the eligibility gates, the file extensio
 backlog-on-start switch; and, where the resident app keeps its data (the container's
 `/data`, or `--db`), a pause/resume switch. Values go through the same schema as a config
 file loaded from disk, so a value the app would refuse is shown and never written (the 1080p
-floor, for example, can be raised but not lowered). A change to a setting that is part of
+floor, for example, can be raised but not lowered). The required VMAF field says what the
+value means and the decided bounds (`Default 96. Values below 93 warn; values below 80 are
+refused.`), and refuses a value below 80 with the same rule the config loader enforces
+([#785](https://github.com/bennischober/ShrinkRay/issues/785)). A change to a setting that is part of
 every stored plan (the VMAF, the minimum saving, the probe preset, the probe density, the probe window length, the language filters) says that it re-measures
 the library before you save it. The resident app applies a save at its next file. The
 dashboard cannot do any of this: it only observes.
@@ -395,13 +430,17 @@ files under them in place, or into `$SHRINKRAY_WATCH_OUTPUT` when that is set, s
 [docs/docker.md](docs/docker.md)), plus the **web dashboard** (open the printed URL).
 Terminal and browser are just two consumers of the same engine and database:
 
-- the dashboard shows live job status (running/queued with progress and
-  elapsed time), the scanned library with decision chips, plan/encode results
-  and job history
-- the dashboard is read-only: it starts, cancels and reconfigures nothing
-  (issue #134). The resident app plans and encodes its backlog and watches
-  for changes on its own; settings and pause/resume live in the terminal
-  (`shrinkray setup`)
+- the dashboard has four pages: **Overview** (one sentence on what ShrinkRay
+  is doing, the film at work with its progress and time left, errors with
+  what they mean and what to do, the space the smaller versions and originals
+  take, how far the collection is, what comes next and what finished last),
+  **Films** (search, filters and a page per film with its result, sizes,
+  measured quality, original and history), **Originals** and **Settings** (the
+  settings in effect and the command that changes them)
+- the dashboard is read-only: it starts, cancels, reconfigures and deletes
+  nothing (issue #134). The resident app plans and encodes its backlog and
+  watches for changes on its own; settings and pause/resume live in the
+  terminal (`shrinkray setup`)
 - jobs survive restarts; a job a shutdown interrupted is re-queued as the
   same row on the next start (issue #622), while a job the operator
   cancelled stays cancelled
@@ -441,14 +480,22 @@ nothing, so its originals are found by that suffix on disk. Its total covers the
 that are still on disk; it says separately how many recorded swaps have no original left,
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
-swap a crash interrupted; a folder another encoder is working in is left alone and named,
-and the command then exits 1 (as it does when a folder could not be read or locked, or a
-file could not be moved). The resident app runs the same walk over its folders in the
-background at every start, and every encode first resolves an interrupted swap in the
-folder it works in; a one-shot `encode` of a folder or glob first runs this
-walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
-renames is renamed back, and the unfinished copy of an interrupted staging step beside a
-present file is removed. Each folder is resolved while holding its encode lock; on a full
+swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
+file the link leads to, under that target folder's encode lock (when the target folder
+lies outside the walked folder, only the linked source is recovered there, not another
+swap beside it), and a link that cannot be inspected is reported (the command exits 1); a
+folder another encoder is working in is
+left alone and named, and the command then exits 1 (as it does when a folder could not be
+read or locked, or a file could not be moved). The resident app runs the same walk over
+its allowed roots in the background at every start, staying inside those roots: a link
+whose target folder lies outside them is not written to, and the log names the
+`shrinkray retained recover --dir <target folder>` command that restores it. Every encode
+first resolves an interrupted swap in the folder it works in; a one-shot `encode` of a
+folder or glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)).
+Resolving means: an original whose swap stopped between its two renames is renamed back,
+and a staging copy beside a present file - left by an interrupted staging step or by an
+encode into an output directory (`--replace`) whose swap was refused after staging - is
+removed. Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to
@@ -484,8 +531,9 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
 - **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
-  for more than an hour (an interrupted staging step); the finding names the recover
-  command that removes it.
+  for more than an hour (from an interrupted staging step or an encode into an output
+  directory (`--replace`) whose swap was refused after staging); the finding names the
+  recover command that removes it.
 
 For a swap recorded in the database, once a scan has read the encode, `doctor` also compares
 the file's size with the catalog. It reports when they differ because you put the original
@@ -570,13 +618,15 @@ package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
 that fails validation is not applied, is logged, and is shown on the dashboard
-while the previous settings stay in effect (issue #247). The dashboard's Config
-page shows the settings **in effect** — the loader's own values, never a second
-parse of the file (issue #541): a broken `config.json` renders as a banner naming
-the reason (the same sentence `docker logs` carries) above those values, and the
-open dashboard's poll notices a broken edit within seconds rather than waiting for
-the watcher's next file boundary. There is deliberately no fall-back to the code
-defaults on a broken file: the defaults can widen what gets encoded.
+while the previous settings stay in effect (issue #247). The dashboard's
+Settings page shows the settings **in effect** — the loader's own values, never a
+second parse of the file (issue #541): a broken `config.json` renders as a
+"Settings not applied" block naming the reason (the same sentence `docker logs`
+carries) above those values, and the open dashboard's poll notices a broken edit
+within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
+defaults on a broken file: the defaults can widen what gets encoded. A file that
+fails validation on a fresh start or a one-shot command stops it with one line naming
+the file, the rule and the remedy (`shrinkray setup`).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
@@ -605,7 +655,7 @@ Example [config.json](config.json):
         "max_threads": 0                  // per-encode thread cap (0 = all cores)
     },
     "quality": {
-        "target_vmaf": 96,            // the required VMAF, at most one decimal (--target-vmaf overrides it)
+        "target_vmaf": 96,            // the required VMAF, 80-100 at most one decimal (below 93 warns; --target-vmaf overrides it)
         "min_saving_percent": 15      // skip when the predicted saving is below this (0 = any shrink)
     },
     "resources": {
@@ -764,6 +814,7 @@ npm ci             # once (the locked dependencies)
 npm run dev        # dev server with hot reload (API proxied to :8420)
 npm run check      # svelte-check (type checking)
 npm run test       # the UI tests
+npm run test:e2e   # the browser checks (Playwright, fixture mock)
 npm run build      # production build to ui/dist (served by the app)
 ```
 
@@ -791,8 +842,9 @@ gets it there.
 The concrete target is an **Unraid Community App** (issue #244), built on two surfaces
 with separate jobs:
 
-- **The dashboard observes.** The WebUI button opens it: what is running, planned,
-  remaining, reclaimed and retained. It cannot start, stop or reconfigure anything.
+- **The dashboard observes.** The WebUI button opens it: what is running, what was
+  made smaller or left alone, how far it is, the space smaller versions and originals
+  take, and which originals are kept. It cannot start, stop or reconfigure anything.
 - **The terminal controls.** The Console button opens a shell in the container that
   prints what to type: `shrinkray setup`, a terminal UI that configures everything
   (required VMAF, thread caps, eligibility gates) and pauses or resumes the backlog;
@@ -835,7 +887,8 @@ The behaviour, per file:
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding
 replaces a file in place — the original is renamed aside and kept, and the
-dashboard lists it for manual deletion. ShrinkRay never deletes a source file.
+dashboard's Originals page lists it for manual deletion in the operator's file
+manager. ShrinkRay never deletes a source file.
 Everything else — naming, moving, organizing, matching, deduplicating, acquiring —
 belongs to the tooling that already built the collection, and is out of scope here.
 
@@ -866,7 +919,7 @@ on your `PATH` (the tool also checks the default install locations).
 
 - [Changelog](CHANGELOG.md) — what shipped in each release
 - **Project docs**: [PRODUCT.md](PRODUCT.md) (the contract) ·
-  [DESIGN.md](DESIGN.md) (the dashboard's design system) ·
+  [DESIGN.md](DESIGN.md) (the dashboard specification) ·
   [docs/docker.md](docs/docker.md) (deployment) ·
   [docs/encode-decision.md](docs/encode-decision.md) (every decision gate,
   walked through) · [docs/plan-reuse.md](docs/plan-reuse.md) (the plan

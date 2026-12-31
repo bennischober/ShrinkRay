@@ -270,7 +270,7 @@ class TestDb(unittest.TestCase):
             }
             self.assertIn("min_saving_percent", columns)
             self.assertEqual(str(columns["min_saving_percent"]["dflt_value"]), "0")
-            # the later #778 migration (v28) drops every stored plan, so the
+            # the later #778 migration (v29) drops every stored plan, so the
             # pre-#316 row does not survive to the current schema either
             row = migrated.execute("SELECT min_saving_percent FROM plans").fetchone()
             self.assertIsNone(row)
@@ -372,7 +372,7 @@ class TestDb(unittest.TestCase):
                 ).fetchall()
             ]
             # v21 kept the 8-bit and gate-skip rows; the later #778 migration
-            # (v28) drops every stored plan, so none survives to the current
+            # (v29) drops every stored plan, so none survives to the current
             # schema
             self.assertEqual(kept, [])
             migrated.close()
@@ -637,6 +637,75 @@ class TestDb(unittest.TestCase):
             self.assertEqual({(row["crop"], row["probes"]) for row in rows}, {(None, None)})
             migrated.close()
 
+    def test_migration_v27_to_v28_adds_tested_size_as_unknown(self):
+        """Issue #946: an older plan has no tested size; NULL, never a guess.
+
+        The v27->v28 step is checked on its own (issue #778 renumbered its
+        own migration to v29), then the same database opens at the current
+        schema where v29 drops the pre-#778 plan and adds the filter columns.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            old = db.connect(db_path)
+            old.execute(
+                "INSERT INTO files (path, mtime, size, name, category) "
+                "VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+            )
+            db.save_plan(
+                old,
+                file_id=1,
+                chosen_crf=24,
+                achieved_vmaf=96.4,
+                crop=None,
+                probes=[],
+                skipped_reason="saving below minimum",
+                estimated_size=None,
+                input_mtime=1.0,
+                input_size=1,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=70,
+                sample_count=3,
+                sample_seconds=4.0,
+            )
+            old.execute("ALTER TABLE plans DROP COLUMN tested_size")
+            old.execute("ALTER TABLE plans DROP COLUMN audio_languages")
+            old.execute("ALTER TABLE plans DROP COLUMN subtitle_languages")
+            old.execute("UPDATE schema_version SET version = 27")
+            old.commit()
+            old.close()
+
+            with patch.object(db, "SCHEMA_VERSION", 28):
+                at_28 = db.connect(db_path)
+                self.assertEqual(
+                    at_28.execute("SELECT version FROM schema_version").fetchone()["version"], 28
+                )
+                columns = {
+                    row["name"] for row in at_28.execute("PRAGMA table_info(plans)").fetchall()
+                }
+                self.assertIn("tested_size", columns)
+                existing = at_28.execute("SELECT tested_size FROM plans").fetchone()
+                self.assertIsNone(existing["tested_size"])
+                at_28.close()
+
+            migrated = db.connect(db_path)
+            self.assertEqual(
+                migrated.execute("SELECT version FROM schema_version").fetchone()["version"],
+                db.SCHEMA_VERSION,
+            )
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
+            }
+            self.assertIn("tested_size", columns)
+            self.assertIn("audio_languages", columns)
+            self.assertIn("subtitle_languages", columns)
+            # v29 dropped the pre-#778 plan; the file row stays
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+            migrated.close()
+
     def test_migration_to_v23_marks_the_watchers_older_jobs(self):
         """Issue #799: without the mark a one-file job from before the upgrade
         would count as a run, for 100 runs."""
@@ -702,13 +771,13 @@ class TestDb(unittest.TestCase):
         self.assertEqual([row["stage"] for row in rows], [0, 1])
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
 
-    def test_migration_v27_to_v28_drops_stored_plans(self):
+    def test_migration_v28_to_v29_drops_stored_plans(self):
         """Issue #778: every pre-#778 plan predicted the size with the old
         whole-file formula and its gate-8 verdict was decided under that
-        optimistic number, so migration 28 drops every stored plan (it
-        re-plans them), clears finished plan-job results, and adds the
-        language-filter fingerprint columns with a default no newer row can
-        match."""
+        optimistic number, so migration 29 (on top of #946's v28 tested-size
+        column) drops every stored plan (it re-plans them), clears finished
+        plan-job results, and adds the language-filter fingerprint columns
+        with a default no newer row can match. File and other job rows stay."""
         path = Path(self.tmp.name) / "test.db"
         movie = Path(self.tmp.name) / "a.mkv"
         movie.write_bytes(b"x")
@@ -749,9 +818,13 @@ class TestDb(unittest.TestCase):
             audio_languages=["eng"],
             subtitle_languages=["deu"],
         )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'done', ?)",
+            (json.dumps({"outcomes": [{"movie": "a.mkv", "state": "encoded"}]}),),
+        )
         self.connection.execute("ALTER TABLE plans DROP COLUMN audio_languages")
         self.connection.execute("ALTER TABLE plans DROP COLUMN subtitle_languages")
-        self.connection.execute("UPDATE schema_version SET version = 27")
+        self.connection.execute("UPDATE schema_version SET version = 28")
         self.connection.commit()
         with contextlib.closing(db.connect(path)) as migrated:
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
@@ -760,6 +833,12 @@ class TestDb(unittest.TestCase):
             job = migrated.execute("SELECT state, result FROM jobs WHERE kind = 'plan'").fetchone()
             self.assertEqual(job["state"], "done")
             self.assertIsNone(job["result"], "old plan-job predictions must not survive")
+            kept_file = migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            self.assertEqual(kept_file, 1, "migration 29 must not delete file rows")
+            kept_job = migrated.execute(
+                "SELECT result FROM jobs WHERE kind = 'encode'"
+            ).fetchone()
+            self.assertIsNotNone(kept_job["result"], "non-plan job results stay")
             # an older binary writing a pre-#778-shape plan row leaves the
             # new filter columns at their default, which must never match
             migrated.execute(
@@ -822,7 +901,7 @@ class TestDb(unittest.TestCase):
 
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'
-        (migration 28) is not producible by any configured value."""
+        (migration 29) is not producible by any configured value."""
         self.assertEqual(db._language_filter_key(None), "")
         self.assertEqual(db._language_filter_key([]), "")
         self.assertEqual(db._language_filter_key(["  "]), "")
@@ -1479,9 +1558,9 @@ class TestDb(unittest.TestCase):
 
     def test_the_library_entry_carries_the_stored_plan(self):
         """Issue #634: the library's entry carries the latest stored plan
-        (the Status column's "Planned — ~x GB saving at CRF y" reads it);
-        stale = the file's mtime moved since the plan was probed; a title
-        with no plan reads null."""
+        (the snapshot's library rows carry it too; the Films list and film
+        page read its skipped reason and staleness); stale = the file's mtime
+        moved since the plan was probed; a title with no plan reads null."""
         from fastapi.testclient import TestClient
 
         import shrinkray.server.app as app_module
@@ -2118,7 +2197,7 @@ class TestDb(unittest.TestCase):
                 app_module.state = None
 
     def test_recent_encodes_are_the_newest_five_by_recency(self):
-        """Issue #631: the queue outlook's pace is the last real encodes by
+        """Issue #631: `recent_encodes` is the last real encodes by
         `encoded_at`, not the last five titles alphabetically. A discarded
         attempt reclaimed nothing and is not a pace sample."""
         from shrinkray.server.app import _recent_encodes
@@ -2521,14 +2600,14 @@ class TestDb(unittest.TestCase):
             # self-monitoring: the app reports its own memory
             self.assertIn("rss_mib", body["status"])
             # issue #323: the snapshot IS the UI's one state channel
-            # (App.svelte reads snap.status alone), so its status must carry
-            # EVERY key /api/status does - the config-error strip (#247),
-            # the pause notice (#250) and the reveal button (#239) were
-            # unreachable when these three were missing
+            # (data.svelte.ts reads snap.status alone), so its status must
+            # carry EVERY key /api/status does - the config-error block
+            # (#247) and the state sentence's pause and space reasons
+            # (#250, #921) were unreachable when these were missing
             status_only = client.get("/api/status").json()
             for key in status_only:
                 self.assertIn(key, body["status"], f"snapshot.status lost /api/status key {key!r}")
-            # the queue outlook's recency source rides both status surfaces
+            # the recent-encodes list rides both status surfaces
             # (issue #631): the library list is category/name-ordered
             self.assertIn("recent_encodes", status_only)
             self.assertEqual(status_only["recent_encodes"], body["status"]["recent_encodes"])

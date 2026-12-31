@@ -11,7 +11,7 @@ import signal
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -28,8 +28,14 @@ from shrinkray import db
 from shrinkray.config import (
     DEFAULT_ENCODER_PRESET,
     DEFAULT_PROBE_ENCODER_PRESET,
+    DEFAULT_TARGET_VMAF,
+    MAX_TARGET_VMAF,
+    MIN_TARGET_VMAF,
+    WARN_BELOW_TARGET_VMAF,
+    ConfigError,
     load_config,
     seed_config_from_env,
+    target_vmaf_warning,
     validate_target_vmaf,
 )
 from shrinkray.engine.encoders import HDR_ESTIMATE_NOTE
@@ -54,7 +60,7 @@ from shrinkray.engine.scan import (
     resolve_input_paths,
     scan_movies,
 )
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import unreachable_skip_text
 from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import (
     RETAINED_SUFFIX,
@@ -69,6 +75,8 @@ from shrinkray.replace import (
     staging_only,
     staging_only_reason,
     swap_interrupted,
+    swap_source_for,
+    unchecked_link_reason,
 )
 from shrinkray.tools.process import (
     Cancelled as _EncodeCancelled,
@@ -82,6 +90,7 @@ if TYPE_CHECKING:
 
     from shrinkray import service
     from shrinkray.config import Conf
+    from shrinkray.engine.plan import QualityResult
 
 from shrinkray.service import (
     MirroredLayout,
@@ -122,6 +131,30 @@ _PROGRESS_COLUMNS = (
 )
 
 DB_FILE = Path("metadata.db")
+
+
+def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
+    """The CLI line for a target-unreachable skip (issue #820).
+
+    Args:
+        name (str): The movie's display name (escaped for output here, so
+            control characters and lone surrogates cannot forge the line).
+        result (QualityResult): The plan or encode result.
+
+    Returns:
+        str | None: The measured-facts line, or None when the result is not a
+            target-unreachable skip or recorded no best probe.
+    """
+    if (
+        result.skipped_reason != "target unreachable"
+        or result.best_probe_vmaf is None
+        or result.best_probe_crf is None
+    ):
+        return None
+    return (
+        f"{db.escaped_text(name)}: Skipped: "
+        f"{unreachable_skip_text(result.target_vmaf, result.best_probe_crf, result.best_probe_vmaf)}"
+    )
 
 
 def _resolve_cli_db(db_file: Path | None) -> Path:
@@ -286,21 +319,52 @@ def _totals(movies_by_category: dict) -> tuple:
     return total_time, total_size
 
 
-def _target_vmaf_option(value: float | None) -> float | None:
-    """The --target-vmaf flag's callback: one decimal at most (issue #596).
+_TARGET_VMAF_HELP = (
+    f"The required VMAF ({MIN_TARGET_VMAF:g}-{MAX_TARGET_VMAF:g}, at most one decimal; "
+    f"below {WARN_BELOW_TARGET_VMAF:g} warns). "
+    f"Default: the quality.target_vmaf config value ({DEFAULT_TARGET_VMAF:g} unless changed)."
+)
 
-    The rule lives in the config's shared validator; the flag rejects at parse
-    time with exit code 2 and the message naming the rule.
+
+def _target_vmaf_option(value: float | None) -> float | None:
+    """The --target-vmaf flag's callback: the shared target rules (issues
+    #596, #785).
+
+    The rules live in the config's shared validator; a refused target rejects
+    at parse time with exit code 2 and the message naming the rule. A target
+    in the warning band prints the shared warning to stderr.
 
     Raises:
-        typer.BadParameter: More than one decimal place.
+        typer.BadParameter: More than one decimal place or outside the bounds.
     """
     if value is None:
         return value
     try:
-        return validate_target_vmaf(value)
+        checked = validate_target_vmaf(value)
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
+    warning = target_vmaf_warning(checked)
+    if warning is not None:
+        typer.echo(warning, err=True)
+    return checked
+
+
+def _config_for_cli(config_file: Path | None) -> "Conf":
+    """Loads the config for a one-shot run, or exits on a refused file.
+
+    The loader's 80-92.9 warning is suppressed here: the command prints one
+    warning for its effective target (the flag's value or, without the flag,
+    the configured one), so a run never shows the sentence twice (issue #785).
+
+    Raises:
+        typer.Exit: The config file fails validation (exit code 1); the
+            one-line error names the file, the rule and the remedy.
+    """
+    try:
+        return load_config(config_file=config_file, warn_target=False)
+    except ConfigError as error:
+        log_error(str(error))
+        raise typer.Exit(1) from None
 
 
 @app.command()
@@ -340,11 +404,8 @@ def encode(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -442,9 +503,16 @@ def encode(
     least one file failed or the run was cancelled or aborted.
     """
 
-    config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    config = _config_for_cli(config_file)
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys
     # (handbrake.probe_encoder_preset / handbrake.encoder_preset - what the
     # TUI saves and the resident app honours) are the defaults, an explicit
@@ -476,20 +544,41 @@ def encode(
         # a dot-directory the folder walk skips (round 5, finding 1).
         if not any(char in path for char in "*?"):
             named = Path(path)
-            if dry_run and swap_interrupted(named):
-                log_warning(
-                    f"'{path}' has an interrupted swap (its original is retained beside "
-                    "the empty path); a real run restores it first - this dry run "
-                    "leaves it untouched"
-                )
-                raise typer.Exit(0)
-            if dry_run and staging_only(named):
-                log_error(f"'{path}': {staging_only_reason(named)}")
-                raise typer.Exit(1)
-            refused = None if dry_run else restore_interrupted_source(named, "encode-cli")
-            if refused is not None:
-                log_error(f"'{path}': interrupted swap not recovered: {refused}")
-                raise typer.Exit(1)
+            # a path below a folder that may not be entered (or a link loop)
+            # cannot be inspected: up to Python 3.13 the swap helpers raise
+            # PermissionError for it, so leave it to the resolution below,
+            # which names it and exits 1 (#898)
+            try:
+                named.stat()
+                inspectable = True
+            except (FileNotFoundError, NotADirectoryError):
+                inspectable = True  # an empty source path may still have swap siblings
+            except OSError as error:
+                inspectable = False
+                log_warning(f"'{db.escaped_text(path)}' {unchecked_link_reason(error)}")
+            if inspectable:
+                if dry_run:
+                    try:
+                        source = swap_source_for(named)
+                    except (OSError, RuntimeError) as error:
+                        log_warning(f"'{path}' {unchecked_link_reason(error)}")
+                        source = named
+                    if swap_interrupted(source):
+                        where = "" if source == named else f" at '{source}'"
+                        log_warning(
+                            f"'{path}' has an interrupted swap{where} (its original is retained "
+                            "beside the empty path); a real run restores it first - this dry run "
+                            "leaves it untouched"
+                        )
+                        raise typer.Exit(0)
+                    if staging_only(source):
+                        log_error(f"'{path}': {staging_only_reason(source)}")
+                        raise typer.Exit(1)
+                else:
+                    refused = restore_interrupted_source(named, "encode-cli")
+                    if refused is not None:
+                        log_error(f"'{path}': interrupted swap not recovered: {refused}")
+                        raise typer.Exit(1)
         # a folder or glob gets the recovery `retained recover --dir` and the
         # boot walk run (issue #839). It runs BEFORE resolve_input_paths: an
         # interrupted source is not a file discovery finds, so it would be
@@ -521,7 +610,7 @@ def encode(
         # would make the layout's inside-library guard refuse an output folder
         # beside the source. library_root_of treats an existing file as its
         # own folder, so the single-file target stays `output_dir / name`.
-        named_file = not is_glob_argument(path) and Path(path).is_file()
+        named_file = not is_glob_argument(path) and os.path.isfile(path)
         layout: MirroredLayout | None = None
         if output_dir is not None:
             layout = MirroredLayout.of(
@@ -591,6 +680,7 @@ def _swap_into_place(
     error: str | None = None,
     input_size: int | None = None,
     input_mtime: float | None = None,
+    in_place: bool = False,
 ) -> "service.SwapOutcome":
     """Swaps a verified encode into the source's path, reporting it to the console.
 
@@ -610,11 +700,15 @@ def _swap_into_place(
         input_size: The source's size in the run identity (issue #436), passed
             through to the swap gate (issue #585).
         input_mtime: The source's mtime in the run identity (issue #436).
+        in_place: False by default, the safe mode, for the two-folder
+            `--replace` form which keeps its output until settled; True for
+            the in-place form (no output folder), where a refused encode is
+            removed at once while the source stands.
     """
     from shrinkray import service
 
     outcome = service.swap_encode_into_place(
-        connection, source, output, encode_id, error, input_size, input_mtime
+        connection, source, output, encode_id, error, input_size, input_mtime, in_place=in_place
     )
     if not outcome.replaced:
         return outcome
@@ -756,6 +850,17 @@ def _record_encodes(
         failed_count = 0
         bytes_before = 0
         bytes_after = 0
+        # measured-facts lines for target-unreachable skips (issue #820):
+        # printed after the progress bar so the bar cannot swallow them, or
+        # flushed in the cancellation/failure handlers so completed skips are
+        # not lost when a later file stops the run
+        unreachable_notes: list[str] = []
+
+        def print_unreachable_notes() -> None:
+            for note in unreachable_notes:
+                console.print(escape(note), emoji=False, soft_wrap=True)
+            unreachable_notes.clear()
+
         # sources whose path a failed swap left empty: the summary must never
         # call those untouched
         left_missing: set[Path] = set()
@@ -1030,7 +1135,7 @@ def _record_encodes(
                                         # source's own path once the swap succeeds
                                         # (issue #232); the row records it up front and
                                         # a DECLINED swap clears it, because the encode
-                                        # is then discarded with its staging directory
+                                        # is then discarded
                                         final_output=movie if replace else None,
                                         unmoved=layout is not None and not replace,
                                     )
@@ -1073,6 +1178,7 @@ def _record_encodes(
                                         error=result.error,
                                         input_size=result.input_size,
                                         input_mtime=getattr(result, "input_mtime", None),
+                                        in_place=in_place,
                                     ).replaced
                                 bytes_before += result.input_size
                                 if swapped:
@@ -1116,6 +1222,9 @@ def _record_encodes(
                                 # so future runs do not re-probe
                                 if connection is not None:
                                     record_quality_results(connection, movie, result, config)
+                                note = _unreachable_skip_note(movie.name, result)
+                                if note is not None:
+                                    unreachable_notes.append(note)
                                 skipped_count += 1
                                 bytes_before += result.input_size
                                 bytes_after += result.input_size
@@ -1128,15 +1237,18 @@ def _record_encodes(
             # the disk watchdog fired (free space hit the floor mid-encode)
             # or the job/user cancel event set in - the partial output is
             # already removed by the engine, so exit honestly
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
         except (RuntimeError, FileNotFoundError) as e:
+            print_unreachable_notes()
             log_error(str(e))
             raise typer.Exit(1) from e
 
         # the closing line is printed AFTER the Progress context: its transient
         # bar would swallow a line printed inside it. markup=False keeps an output
         # directory's brackets literal in the console output.
+        print_unreachable_notes()
         if bytes_before:
             saved_percent = round((1 - bytes_after / bytes_before) * 100, 1)
             totals = (
@@ -1220,11 +1332,8 @@ def plan(
     target_vmaf: float | None = typer.Option(
         None,
         "--target-vmaf",
-        min=1.0,
-        max=100.0,
         callback=_target_vmaf_option,
-        help="The required VMAF. Default: the quality.target_vmaf config value "
-        f"({DEFAULT_TARGET_VMAF:g} unless changed).",
+        help=_TARGET_VMAF_HELP,
     ),
     crop_samples: int = typer.Option(
         10,
@@ -1300,9 +1409,16 @@ def plan(
     from shrinkray.engine.plan import plan_quality
     from shrinkray.engine.watch import check_stability
 
-    config = load_config(config_file=config_file)
-    # the flag wins; without it the config's required VMAF applies (issue #252)
-    target_vmaf = config.target_vmaf if target_vmaf is None else target_vmaf
+    config = _config_for_cli(config_file)
+    # the flag wins; without it the config's required VMAF applies (issue #252).
+    # The loader is silent about the configured target so this run warns once
+    # for its effective target (issue #785); the flag's own callback already
+    # warned for a flag value.
+    if target_vmaf is None:
+        target_vmaf = config.target_vmaf
+        warning = target_vmaf_warning(target_vmaf)
+        if warning is not None:
+            typer.echo(warning, err=True)
     # the presets follow the same rule (issue #328): the config keys are the
     # defaults, an explicit flag wins (the TUI saves them; the resident app
     # and now the CLI honour them alike)
@@ -1327,6 +1443,16 @@ def plan(
             log_error(problem)
         raise typer.Exit(1)
     connection = db.connect(db_file) if db_file is not None else None
+    # measured-facts lines for target-unreachable skips (issue #820): printed
+    # with the table, or flushed in the cancellation handler so completed
+    # skips are not lost when a later file stops the run
+    unreachable_notes: list[str] = []
+
+    def print_unreachable_notes() -> None:
+        for note in unreachable_notes:
+            console.print(escape(note), emoji=False, soft_wrap=True)
+        unreachable_notes.clear()
+
     # the probes are the expensive part: closing the terminal cancels them
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
@@ -1474,6 +1600,9 @@ def plan(
                     "-",
                     Text(result.skipped_reason),
                 )
+                note = _unreachable_skip_note(movie.name, result)
+                if note is not None:
+                    unreachable_notes.append(note)
                 # a gate skip carries its real size with no output: counting
                 # only the input made every skipped movie read as fully saved
                 # (#788)
@@ -1507,6 +1636,7 @@ def plan(
                     emoji=False,
                     soft_wrap=True,
                 )
+        print_unreachable_notes()
         if waits:
             # a wait row is not an error row, but a scripted run (--no-table)
             # during a copy must still say WHAT it did not decide, with the
@@ -1549,6 +1679,7 @@ def plan(
     except _EncodeCancelled as e:
         # the plan is cut short: no table and no totals for a partial run,
         # and a nonzero exit, the same contract as an encode's cancel
+        print_unreachable_notes()
         log_error(str(e))
         raise typer.Exit(1) from e
     finally:
@@ -1622,9 +1753,9 @@ def _recover_covered_swaps(
     """Resolves the interrupted swaps in the folders an `encode` argument covers.
 
     A folder is walked as `retained recover --dir` walks it, a glob from its
-    leading literal folder. That walk follows no links and enters no
-    dot-directory, but a glob can match a file in either and a folder can hold
-    a movie as a link, so the folders of the swaps reached that way
+    leading literal folder. That walk follows file links to a swap but does not
+    follow directory links and enters no dot-directory, but a glob can match a
+    file in either, so the folders of the swaps reached that way
     (`interrupted_sources`) are recovered as well, each without its subfolders.
     A named file is not handled here.
 
@@ -1640,10 +1771,10 @@ def _recover_covered_swaps(
     """
     recovery = _CoveredRecovery()
     is_glob = is_glob_argument(path)
-    if not is_glob and not Path(path).is_dir():
+    if not is_glob and not os.path.isdir(path):
         return recovery
     # looked up before the recovery, which removes the staging copies
-    matched = interrupted_sources(path, extensions, exclude)
+    matched, scan_unchecked = interrupted_sources(path, extensions, exclude)
     # realpath: resolve() raises on a link loop on older Python versions
     root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
     unlisted: set[str] = set()
@@ -1652,7 +1783,10 @@ def _recover_covered_swaps(
         return try_encode_slot(folder, "encode-cli")
 
     def take_over(report: RecoveryReport) -> None:
-        _print_recovery_report(report)
+        # a link the scan's lookup already warned about is not reported
+        # again; a link it did not match (a non-movie name, or one below a
+        # non-recursive glob) is still printed here
+        _print_recovery_report(report, skip_unchecked=scan_unchecked)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
         unlisted.update(report.unreadable)
@@ -1686,14 +1820,19 @@ def _recover_covered_swaps(
     return recovery
 
 
-def _print_recovery_report(report: RecoveryReport) -> None:
+def _print_recovery_report(
+    report: RecoveryReport, *, skip_unchecked: Collection[str] = frozenset()
+) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
     The one wording for both commands (issue #839).
 
     Args:
-        report (RecoveryReport): What the walk resolved, held, failed or
-            could not read.
+        report (RecoveryReport): What the walk resolved, held, failed,
+            could not read or could not check.
+        skip_unchecked (Collection[str]): Link paths already named by another
+            layer (the scan's warning in a folder/glob encode); their
+            `report.unchecked` entries are not printed again.
     """
     for source, outcome in report.resolved.items():
         # a library path is data, not markup: "[director cut]" in a
@@ -1707,6 +1846,9 @@ def _print_recovery_report(report: RecoveryReport) -> None:
         log_error(f"'{path}' {reason}")
     for path, reason in report.unreadable.items():
         log_warning(f"skipped '{path}': {reason}")
+    for path, reason in report.unchecked.items():
+        if path not in skip_unchecked:
+            log_error(f"'{path}' {reason}")
 
 
 @app.command("retained")
@@ -1748,7 +1890,7 @@ def retained(
             directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
         )
         _print_recovery_report(report)
-        if report.held or report.failed or report.unreadable:
+        if report.held or report.failed or report.unreadable or report.unchecked:
             # a folder left unrecovered, or not even inspected, is not success
             # for a command asked to inspect exactly this tree
             raise typer.Exit(1)
