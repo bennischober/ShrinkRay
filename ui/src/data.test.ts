@@ -102,4 +102,40 @@ describe('what the shell knows from the poll', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(data.locked).toBe(true)
   })
+
+  it('counts a file a finished job reports failed in the state sentence (issue #966)', async () => {
+    snapshot.mockResolvedValue(
+      answer({
+        status: { watcher: 'running', roots: ['/media'] },
+        library: [
+          {
+            path: '/media/a.mkv',
+            missing: false,
+            encode: { outcome: 'applied', encoded_at: '2026-12-27 09:00:00' },
+          },
+        ],
+        failures: { ids: [], newest: [] },
+        jobs: [
+          {
+            id: 1,
+            kind: 'encode',
+            payload: { paths: ['/media'] },
+            state: 'done',
+            result: {
+              outcomes: [
+                { movie: 'odd.mkv', path: '/media/caf\\udce9.mkv', state: 'failed', error: 'not valid UTF-8' },
+              ],
+            },
+            error: null,
+          },
+        ],
+      }),
+    )
+    const data = await start()
+    await vi.advanceTimersByTimeAsync(0)
+    // the badge on "Films" names library films only; the state sentence adds the file
+    expect(data.errorFilms).toBe(0)
+    expect(data.jobFailures).toHaveLength(1)
+    expect(data.state.sentence).toBe('Idle, 1 error')
+  })
 })

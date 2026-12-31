@@ -4,6 +4,7 @@
  * start, after unlocking and every `CONFIG_MS`. */
 import {
   api,
+  failedJobFiles,
   failedRuns,
   storedToken,
   storeToken,
@@ -40,9 +41,11 @@ export const TROUBLE_LINES: Record<Trouble, string> = {
   answer: 'The server answers with an error',
 }
 
-/** Printable ASCII, the only keys the server can accept. Outside it `fetch`
- * either refuses to send, which would read as a server that is not there, or
- * the server answers 500 instead of 401. */
+/** Printable ASCII, the only keys the server can accept: configured tokens are
+ * ASCII-only, and a non-ASCII presented key now gets 401. Keys outside it are
+ * still refused here because `fetch` cannot encode every character outside
+ * latin-1 in a header (it rejects before sending, which would read as a server
+ * that is not there). */
 const SENDABLE = /^[\x20-\x7e]+$/
 
 export class DashboardData {
@@ -120,6 +123,15 @@ export class DashboardData {
 
   failedRuns = $derived(failedRuns(this.jobs, this.status?.roots ?? []))
 
+  /** Files the newest finished (`done`) scan, plan or encode run reports
+   * failed that no failure or library row names (issue #966). */
+  jobFailures = $derived(
+    failedJobFiles(this.jobs, this.status?.roots ?? [], {
+      failures: this.failures.newest,
+      library: this.library ?? [],
+    }),
+  )
+
   /** The films with an open error, by path. */
   errorPaths = $derived(
     new Set([
@@ -178,7 +190,9 @@ export class DashboardData {
       config: this.config,
       view: fileProgressFor,
       eventsUp: eventsConnected(),
-      errors: this.errorFilms + (this.connection === 'live' ? this.failedRuns.length : 0),
+      errors:
+        this.errorFilms +
+        (this.connection === 'live' ? this.failedRuns.length + this.jobFailures.length : 0),
       failedRuns: this.failedRuns,
       waiting: waiting.length,
       waitingOutsideCopying: waiting.filter((movie) => !this.copyingOf.has(movie.path)).length,

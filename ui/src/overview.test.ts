@@ -134,7 +134,7 @@ describe('the Overview', () => {
     expect(main()).toContain('See all 58 waiting films')
   })
 
-  it('counts a film still being copied in the first-day found line and heading', async () => {
+  it('lists a film still being copied on the first day and counts it once', async () => {
     const path = '/media/Copying.mkv'
     const first_seen = new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ')
     await open('overview-first-day', (snapshot) => {
@@ -143,6 +143,18 @@ describe('the Overview', () => {
     })
     expect(heading()).toBe('Testing film 1 of 54')
     expect(main()).toContain('ShrinkRay found 54 films')
+    // no "Up next" on the first day, so the two newest waiting films stand here beside the copying film
+    expect(rowsIn('New in your folder')).toEqual([
+      path,
+      '/media/Serien/Titel 1 (2001).mkv',
+      '/media/Dokumentationen/Titel 2 (2002).mkv',
+    ])
+    const row = [...document.querySelectorAll('main section a')].find(
+      (a) => a.getAttribute('data-key') === path,
+    )!
+    expect(clean(row.textContent!)).toMatch(
+      /Seen (today|yesterday|on .+) at \d\d:\d\d, still being copied\. Its turn comes once the copy is complete\./,
+    )
   })
 
   it('counts a stat-only library row still being copied once in the first-day numbers', async () => {
@@ -345,7 +357,7 @@ describe('the Overview', () => {
     await open('overview-first-day')
     // the run's own total (18) never falls below the 53 films the found line names
     expect(heading()).toBe('Testing film 1 of 53')
-    expect(sections()).toEqual(['No results yet'])
+    expect(sections()).toEqual(['No results yet', 'New in your folder'])
     expect(main()).toMatch(/ShrinkRay found 53 films, .+ in all\. It takes them one at a time\./)
     expect(main()).toContain('Testing the first film')
   })

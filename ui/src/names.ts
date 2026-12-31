@@ -1,9 +1,8 @@
+import { fileName } from './lib/api'
+
 /** A film's file name is the last part of its path, never the server's `name`
  * (DESIGN.md, "On every page"). */
-export function fileName(path: string): string {
-  const parts = path.includes('/') ? path.split('/') : path.split('\\')
-  return parts[parts.length - 1]
-}
+export { fileName }
 
 /** What stands before the file name in a path. */
 export function folderName(path: string): string {

@@ -93,6 +93,23 @@ Nothing is guessed: every decision is measured, and movies that cannot profit
 (already efficient sources) are skipped — not wasted. With a database (`--db`, or
 the resident app) every decision is also recorded, so it is not measured twice.
 
+**Grainy, high-bitrate sources are typically skipped at the default 96.** On two real
+1080p H.264 films (29 and 34 GiB, letterboxed, with visible film grain) the product's
+CRF search reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped
+as `target unreachable`; the default stays 96
+([#820](https://github.com/bennischober/ShrinkRay/issues/820)). A one-window check of
+the first film reached VMAF 96.06 only at CRF 6, 36.0 MB against that window's 26.3 MB
+of source video; whether a lower CRF floor would reach 96 on the product path was not
+measured, and the 8-window sweep in
+[docs/av1-encoder-rate-quality.md](docs/av1-encoder-rate-quality.md) read differently
+(96.6621 at CRF 14, a 63.8 % saving over its sampled windows). A `target unreachable`
+skip reports the best measured probe — its VMAF and CRF — in the `plan` output, the
+`encode` output and the dashboard, says that no size was measured at that
+CRF, and when the best score is above 80 suggests a lower required VMAF (for example
+95.8 below 95.87), to be set in `shrinkray setup` or with `--target-vmaf`, that lets
+ShrinkRay measure whether the file can be encoded. At a required VMAF of 94 the second
+film encoded to 12.26 GB (67 % smaller).
+
 > [!NOTE]
 > **HDR sources are not supported yet** (issue
 > [#518](https://github.com/bennischober/ShrinkRay/issues/518), the maintainer's
@@ -320,18 +337,33 @@ empty, the original is kept as `<name>.shrinkray-original`, and the summary says
 Any other source that is missing or unreadable at the end of the run, tried or not,
 is named in an error line and counted in the summary.
 
+**Links that cannot be followed:** a movie held as a symbolic link whose target lies in a folder
+you may not enter, or whose link points at itself, is named in a warning (with the link's target)
+and passed over when a folder or a glob is scanned — `encode` and `plan` behave the same on every
+supported Python version, and the other files are processed. A literal file path naming such a
+link, a bracket pattern that matches only such a link, or a literal path or bracket pattern below
+a folder you may not enter, is reported as unreadable (`could not be read`) and exits 1
+instead of ending in a traceback.
+
 **Interrupted swaps:** before it resolves its input, a folder or glob run does the same
 recovery as `shrinkray retained recover --dir`, each folder under its encode lock and
 including folders with nothing else to encode. A source a crash left mid-swap is
 restored and takes part in the run. For a glob the recovery covers everything below the
-folder in front of the first wildcard, not only what the pattern matches. A movie the
-folder or glob holds as a symbolic link is recovered in the folder the link leads to. A
-folder another encoder is working in is named and left alone, a source with only its
-staging copy left is named and never discarded, and `--dry-run` reports what a real run
-would resolve without taking a lock or touching a file. A folder left alone or a recovery
-that failed does not change the exit code, which is about the files the run itself
-encoded (a glob left with no file to match still exits 1): the error is printed, and the
-summary line counts and names every source whose path is still empty.
+folder in front of the first wildcard, not only what the pattern matches. A movie held as
+a symbolic link — named directly as `encode <link>`, or in a folder or a glob — is
+recovered at the file the link leads to, under that target folder's encode lock;
+`--dry-run` names its swap without touching anything. When the link leads outside the
+folder or glob being recovered, only the linked source is restored, not another
+interrupted swap beside it — `shrinkray retained recover --dir <target folder>` recovers
+the rest. A link that cannot be inspected is reported (a warning for a movie link the
+scan matches, an error line for a link the scan does not match) and the run goes on
+with the other files. A folder another encoder is working
+in is named and left alone, a source with only its staging copy left is named and never
+discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
+touching a file. A folder left alone or a recovery that failed does not change the exit
+code, which is about the files the run itself encoded (a glob left with no file to match
+still exits 1): the error is printed, and the summary line counts and names every source
+whose path is still empty.
 
 ### `plan` — look before you leap
 
@@ -413,6 +445,7 @@ SHRINKRAY_TOKEN='a-long-random-secret' uv run shrinkray serve --root /srv/media 
 ```
 
 The token lives in the environment, never in `config.json` (which is a tracked file).
+It must be ASCII-only (a token file must be UTF-8): a token with a non-ASCII character stops the start with a message that says why.
 With it set, every `/api/*` route and `/metrics` require `Authorization: Bearer <token>`.
 The dashboard's document and its static assets (`GET /`, `/assets/*`, the favicon routes)
 load without the header, so the page can ask for the token once and keep it in the browser
@@ -436,14 +469,22 @@ nothing, so its originals are found by that suffix on disk. Its total covers the
 that are still on disk; it says separately how many recorded swaps have no original left,
 and how many could not be checked (a folder that cannot be read). `recover` walks the folder
 and every subfolder (skipping dot-folders below it, as the scan does) and resolves each
-swap a crash interrupted; a folder another encoder is working in is left alone and named,
-and the command then exits 1 (as it does when a folder could not be read or locked, or a
-file could not be moved). The resident app runs the same walk over its folders in the
-background at every start, and every encode first resolves an interrupted swap in the
-folder it works in; a one-shot `encode` of a folder or glob first runs this
-walk itself (see [`encode`](#encode--shrink-your-library)). Resolving means: an original whose swap stopped between its two
-renames is renamed back, and the unfinished copy of an interrupted staging step beside a
-present file is removed. Each folder is resolved while holding its encode lock; on a full
+swap a crash interrupted; a movie the folder holds as a symbolic link is recovered at the
+file the link leads to, under that target folder's encode lock (when the target folder
+lies outside the walked folder, only the linked source is recovered there, not another
+swap beside it), and a link that cannot be inspected is reported (the command exits 1); a
+folder another encoder is working in is
+left alone and named, and the command then exits 1 (as it does when a folder could not be
+read or locked, or a file could not be moved). The resident app runs the same walk over
+its allowed roots in the background at every start, staying inside those roots: a link
+whose target folder lies outside them is not written to, and the log names the
+`shrinkray retained recover --dir <target folder>` command that restores it. Every encode
+first resolves an interrupted swap in the folder it works in; a one-shot `encode` of a
+folder or glob first runs this walk itself (see [`encode`](#encode--shrink-your-library)).
+Resolving means: an original whose swap stopped between its two renames is renamed back,
+and a staging copy beside a present file - left by an interrupted staging step or by an
+encode into an output directory (`--replace`) whose swap was refused after staging - is
+removed. Each folder is resolved while holding its encode lock; on a full
 disk, where that lock file cannot be written, a folder with no lock file in it (so no encoder
 is working there) is still resolved - renaming needs no free space - and the log says so. A
 rename that is refused names the one to do by hand: `<name>.shrinkray-original` back to
@@ -479,8 +520,9 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
 - **orphaned staging copy**: a `<name>.shrinkray-staging` beside a present file, silent
-  for more than an hour (an interrupted staging step); the finding names the recover
-  command that removes it.
+  for more than an hour (from an interrupted staging step or an encode into an output
+  directory (`--replace`) whose swap was refused after staging); the finding names the
+  recover command that removes it.
 
 For a swap recorded in the database, once a scan has read the encode, `doctor` also compares
 the file's size with the catalog. It reports when they differ because you put the original

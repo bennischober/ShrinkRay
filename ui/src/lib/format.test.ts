@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bitrate, bytes, crf, duration, durationFromClock, finishesAt, fps, isStageRow, measuredAtLabel, percent, reasonText, recordStands, vmaf } from './format'
+import { bitrate, bytes, crf, duration, durationFromClock, finishesAt, fps, isFailedOutcome, isStageRow, measuredAtLabel, percent, reasonText, recordStands, vmaf } from './format'
 import type { LibraryPlan, Movie } from './api'
 
 describe('duration', () => {
@@ -119,6 +119,20 @@ describe('isStageRow', () => {
     expect(isStageRow({ payload: { pipeline: 'encode' } })).toBe(true)
     expect(isStageRow({ payload: {} })).toBe(false)
     expect(isStageRow({})).toBe(false)
+  })
+})
+
+describe('isFailedOutcome', () => {
+  it('counts a failed movie or plan entry and a declined swap, never a busy or HDR skip', () => {
+    expect(isFailedOutcome({ movie: 'a', state: 'failed' })).toBe(true)
+    expect(
+      isFailedOutcome({ movie: 'b', state: 'skipped', error: 'the swap was declined: subtitles' }),
+    ).toBe(true)
+    expect(isFailedOutcome({ movie: 'c', state: 'skipped', error: 'hdr not supported' })).toBe(false)
+    expect(isFailedOutcome({ movie: 'd', state: 'skipped', error: 'the file was busy' })).toBe(false)
+    expect(isFailedOutcome({ movie: 'e', state: 'encoded' })).toBe(false)
+    expect(isFailedOutcome({ movie: 'f', state: 'skip' })).toBe(false)
+    expect(isFailedOutcome({ movie: 'g', state: 'error' })).toBe(true)
   })
 })
 

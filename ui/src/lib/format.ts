@@ -1,4 +1,4 @@
-import type { LibraryPlan, Movie } from './api'
+import type { JobOutcome, LibraryPlan, Movie } from './api'
 
 const LOCALE = 'en-GB'
 
@@ -137,6 +137,19 @@ export function reasonText(reason: string): string {
 export function isStageRow(job: { payload?: unknown }): boolean {
   const p = job.payload as { pipeline?: unknown } | null
   return typeof p?.pipeline === 'string'
+}
+
+/** A job outcome that is work lost, not work done: a failed movie (an
+ * encode outcome's `failed`, a plan entry's `error`), or a swap the operator
+ * declined — which the server reports as `skipped` plus a decline error
+ * (`src/shrinkray/server/jobs.py`). A busy or HDR skip is neither. One
+ * definition, so no surface can disagree with another. */
+export function isFailedOutcome(o: JobOutcome): boolean {
+  return (
+    o.state === 'failed' ||
+    o.state === 'error' ||
+    (o.state === 'skipped' && (o.error ?? '').includes('declined'))
+  )
 }
 
 /** A stored timestamp in milliseconds; NaN when there is none, so that no

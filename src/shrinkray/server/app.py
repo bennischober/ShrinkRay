@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -48,7 +48,7 @@ from shrinkray.engine.pause import (
     remove_cancel_request,
 )
 from shrinkray.engine.pipeline import cap_threads
-from shrinkray.engine.search import DEFAULT_TARGET_VMAF
+from shrinkray.engine.search import DEFAULT_TARGET_VMAF, best_probe
 from shrinkray.logger import log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX, RecoveryReport, place_is_empty
 from shrinkray.server.jobs import (
@@ -68,6 +68,7 @@ from shrinkray.service import (
     RetainedState,
     file_state,
     library_root_of,
+    retained_recover_command,
     retained_states,
 )
 from shrinkray.tools.process import apply_config, apply_reloaded_config
@@ -249,6 +250,29 @@ def _configured_token() -> str | None:
     return token or _file_token
 
 
+def _tokens_match(presented: str, token: str) -> bool:
+    """Whether a presented key matches the configured token, in constant time.
+
+    `hmac.compare_digest` raises `TypeError` for str arguments with non-ASCII
+    characters (issue #943): a header value arrives decoded as latin-1 and a
+    query value as UTF-8, so a mistyped key such as `schlüssel` must be
+    rejected as not matching instead of turning into a 500. A configured token
+    is ASCII-only (`run_app` refuses any other), so a non-ASCII key can never
+    match; the check also keeps a direct middleware call from raising when a
+    non-ASCII token was configured without the boot check.
+
+    Args:
+        presented (str): The key the request sent.
+        token (str): The configured token.
+
+    Returns:
+        bool: True only when both are ASCII and equal.
+    """
+    if not presented.isascii() or not token.isascii():
+        return False
+    return hmac.compare_digest(presented, token)
+
+
 def ensure_token_file(path: Path) -> str:
     """Returns the token stored in `path`, generating it first when missing.
 
@@ -328,7 +352,11 @@ async def require_token(
     stays gated, and the exemption is GET only.
 
     The comparison is constant-time (`hmac.compare_digest`) so a wrong token
-    leaks nothing through timing, and the response never echoes the token.
+    leaks nothing through timing, and the response never echoes the token. A
+    presented key with a character outside ASCII is rejected without comparing
+    (`_tokens_match`, issue #943): `compare_digest` raises `TypeError` for
+    non-ASCII strings, while the configured token is ASCII-only (`run_app`
+    refuses any other at startup).
 
     Args:
         request: The incoming request.
@@ -346,7 +374,7 @@ async def require_token(
         return await call_next(request)
     presented = request.headers.get("authorization", "")
     prefix = "Bearer "
-    if presented.startswith(prefix) and hmac.compare_digest(presented[len(prefix) :], token):
+    if presented.startswith(prefix) and _tokens_match(presented[len(prefix) :], token):
         return await call_next(request)
     # EventSource cannot set a request header, so the SSE stream passes the
     # token as a query parameter instead. It is accepted only here: a token in
@@ -355,7 +383,7 @@ async def require_token(
     if (
         request.url.path == "/api/events"
         and query_token is not None
-        and hmac.compare_digest(query_token, token)
+        and _tokens_match(query_token, token)
     ):
         return await call_next(request)
     return JSONResponse(
@@ -1046,7 +1074,12 @@ def metrics(conn: sqlite3.Connection = Depends(db_access)) -> Response:
         Response: The metrics in Prometheus text exposition format.
     """
     s = get_state()
-    root = _allowed_roots[0] if _allowed_roots else None
+    # $SHRINKRAY_WATCH_OUTPUT sends every conversion to the output folder, so
+    # that is the disk whose free space matters; in place it is the first
+    # watched folder (issue #940)
+    root = s.queue.output_folder
+    if root is None and _allowed_roots:
+        root = _allowed_roots[0]
     # the gauges answer the same questions /api/status does (issue #773): is
     # the worker serving, is the watcher watching, is the pause on, is the
     # boot window still open. The window is read FIRST: it closes only after
@@ -2067,6 +2100,8 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "stale": False,
                 "estimate_note": None,
                 "probes": [],
+                "best_probe_crf": None,
+                "best_probe_vmaf": None,
             }
         elif plan_row is not None:
             try:
@@ -2077,6 +2112,12 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 )
             except OSError:
                 file_ok = False
+            plan_probes = _plan_probes(plan_row["probes"])
+            best = (
+                best_probe((probe["crf"], probe["vmaf"]) for probe in plan_probes)
+                if plan_row["skipped_reason"] == "target unreachable"
+                else None
+            )
             plan = {
                 "crf": plan_row["chosen_crf"],
                 "achieved_vmaf": plan_row["achieved_vmaf"],
@@ -2093,7 +2134,11 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 # the job rows are gone. The search does not compute a
                 # predicted size per probe, so the pairs carry only crf/vmaf
                 # (the plan's estimated_size is the whole-file prediction).
-                "probes": _plan_probes(plan_row["probes"]),
+                "probes": plan_probes,
+                # the target-unreachable skip's measured facts, built from the
+                # probes list (issue #820); None for every other plan
+                "best_probe_crf": None if best is None else best[0],
+                "best_probe_vmaf": None if best is None else best[1],
                 # the HDR estimate bias note (issue #98): derived, not stored -
                 # the files row's hdr flag is the same one the plan used
                 "estimate_note": (
@@ -2195,6 +2240,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),
+        "best_probe_crf": None,
+        "best_probe_vmaf": None,
     }
 
 
@@ -2283,56 +2330,86 @@ def _recent_encodes(
     ]
 
 
-def _recover_swaps_under(directories: list[Path]) -> list[Path]:
+@dataclass(frozen=True)
+class _HeldFolder:
+    """A folder the boot walk left alone because a live encoder held its slot.
+
+    Attributes:
+        folder: The held folder.
+        staged_names: The staging file names the retry is limited to when the
+            folder was listed for a file link outside the walked tree only;
+            None retries every staging file directly in the folder (a folder
+            the walk itself covered).
+    """
+
+    folder: Path
+    staged_names: tuple[str, ...] | None = None
+
+
+def _recover_swaps_under(directories: list[Path]) -> list[_HeldFolder]:
     """Runs the first swap-recovery walk over each directory and logs it.
 
+    The walk follows a file link only while its target folder lies inside one
+    of `directories` (the allowed roots): a target outside them is logged
+    with the command that restores it and never written to (issue #896).
+
     Args:
-        directories (list[Path]): The trees to walk.
+        directories (list[Path]): The trees to walk, and the allowed roots a
+            linked target folder must lie inside.
 
     Returns:
-        list[Path]: The folders left alone because a live encoder held their
-        slot (a folder whose slot cannot be taken at all is a failure, logged
-        here, and not returned).
+        list[_HeldFolder]: The folders left alone because a live encoder held
+        their slot (a folder whose slot cannot be taken at all is a failure,
+        logged here, and not returned).
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_directory
 
-    held: list[Path] = []
+    held: list[_HeldFolder] = []
     for directory in directories:
         report = recover_directory(
-            directory, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+            directory,
+            claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery"),
+            allowed_roots=directories,
         )
         _log_recovery(report, held)
     return held
 
 
-def _retry_held_folders(folders: list[Path]) -> list[Path]:
+def _retry_held_folders(folders: Sequence[_HeldFolder]) -> list[_HeldFolder]:
     """Retries each folder a live lock held at the first walk, itself only.
 
     Not the subtree below it (issue #774 round 12): the first walk already
     recovered or reported every subfolder, and the worker runs by now and
     may hold one - the retry neither repeats the walk's lines nor claims a
-    folder it has no business in.
+    folder it has no business in. A folder the first walk listed for a file
+    link outside the walked tree only is retried for that linked source only,
+    and keeps that restriction if it is still held for a later retry (issue
+    #896).
 
     Args:
-        folders (list[Path]): The held folders.
+        folders (Sequence[_HeldFolder]): The held folders and, for a
+            linked-only folder, the staging names the retry is limited to.
 
     Returns:
-        list[Path]: The folders still held by a live encoder.
+        list[_HeldFolder]: The folders still held by a live encoder, with
+        their staged-name restriction preserved.
     """
     from shrinkray.engine.lock import try_encode_slot
     from shrinkray.replace import recover_claimed_folder
 
-    held: list[Path] = []
-    for folder in folders:
+    held: list[_HeldFolder] = []
+    for item in folders:
         report = recover_claimed_folder(
-            folder, claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery")
+            item.folder,
+            claim_folder=lambda claimed: try_encode_slot(claimed, "swap-recovery"),
+            staged_names=item.staged_names,
         )
         _log_recovery(report, held)
     return held
 
 
-def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
+def _log_recovery(report: RecoveryReport, held: list[_HeldFolder]) -> None:
     """Logs one recovery report by full path and collects what it left.
 
     Every path recovery touched, and every path it could not, is logged with
@@ -2340,13 +2417,22 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
     be able to find each file without guessing its folder. A folder that
     cannot be listed (a system folder on a drive root, another user's
     trash) is a warning, not an error: the scan skips such folders silently.
+    A linked target outside the allowed roots is named with the command that
+    restores it (issue #896); a link that could not be inspected is an error.
 
     Args:
         report (RecoveryReport): The outcomes.
-        held (list[Path]): Collects the folders a live encoder held.
+        held (list[_HeldFolder]): Collects the folders a live encoder held.
     """
     for source, outcome in report.resolved.items():
         log(f"swap recovery: '{source}' {outcome}")
+    for path, reason in report.unchecked.items():
+        log_error(f"swap recovery: '{path}' {reason}")
+    for source, reason in report.outside.items():
+        log_warning(
+            f"swap recovery: '{source}' is {reason}; run: "
+            f"{retained_recover_command(Path(source).parent)}"
+        )
     for source, reason in report.failed.items():
         log_error(f"swap recovery: '{source}' {reason}")
         if Path(source) in report.left_empty:
@@ -2355,7 +2441,8 @@ def _log_recovery(report: RecoveryReport, held: list[Path]) -> None:
         log_warning(f"swap recovery skipped '{path}': {reason}")
     for folder, reason in report.held.items():
         log_warning(f"swap recovery left '{folder}' alone: {reason}")
-        held.append(Path(folder))
+        names = report.held_staged.get(folder)
+        held.append(_HeldFolder(Path(folder), tuple(names) if names is not None else None))
 
 
 def _record_empty_path(source: Path, reason: str) -> None:
@@ -2397,6 +2484,11 @@ def _recover_interrupted_swaps(
     background thread: a walk of a large library on a slow mount takes
     minutes (issue #774 round 4, finding 2), and the dashboard must answer -
     and the container's healthcheck pass - meanwhile.
+
+    The walk follows a file link to its target folder only while that folder
+    lies inside an allowed root; a target outside them is named with the
+    `shrinkray retained recover --dir` command that restores it instead of
+    being written to (issue #896).
 
     Encodes and the watcher wait for the first walk (issue #774 round 11).
     The order is: the interrupted jobs are resumed on the main thread before
@@ -2463,9 +2555,8 @@ def _recover_interrupted_swaps(
         start_watcher (Callable[[], object]): Starts the watcher.
     """
     from shrinkray.engine.lock import stale_window_seconds
-    from shrinkray.service import retained_recover_command
 
-    held: list[Path] = []
+    held: list[_HeldFolder] = []
     try:
         held = _recover_swaps_under(list(_allowed_roots))
     except Exception as e:
@@ -2497,14 +2588,15 @@ def _recover_interrupted_swaps(
     )
     if stop.wait(stale_window_seconds()):
         return
-    still_held: list[Path] = []
+    still_held: list[_HeldFolder] = []
     try:
         still_held = _retry_held_folders(held)
     except Exception as e:
         # broad on purpose, as for the backlog above: the thread's exception
         # would reach stderr only, and the still-held folders are named below
         log_error(f"swap recovery: the retry crashed: {e}")
-    for folder in still_held:
+    for item in still_held:
+        folder = item.folder
         log_warning(
             f"swap recovery: '{folder}' is still held by a live encoder after the "
             "retry; that holder recovers it on taking the slot - if a source there "
@@ -2770,6 +2862,10 @@ def run_app(
             must read the same file, issue #58).
 
     Raises:
+        ValueError: If the configured token contains characters outside ASCII
+            (issue #943): HTTP headers carry bytes and arrive decoded as
+            latin-1, so such a token cannot be matched reliably and every
+            request would fail.
         ValueError: If the app is bound to a non-loopback address with no
             token: neither $SHRINKRAY_TOKEN nor $SHRINKRAY_TOKEN_FILE (issue #36,
             #249; the file is read, or generated when missing). An open dashboard on a
@@ -2785,10 +2881,27 @@ def run_app(
             the working directory.
     """
     global _file_token
+    env_token = os.environ.get(AUTH_TOKEN_ENV, "")
     token_file = os.environ.get(TOKEN_FILE_ENV, "")
-    if not os.environ.get(AUTH_TOKEN_ENV) and token_file:
+    if not env_token and token_file:
         _file_token = ensure_token_file(Path(token_file))
-    if not _is_loopback(host) and _configured_token() is None:
+    token = _configured_token()
+    if token is not None and not token.isascii():
+        if env_token:
+            source = f"${AUTH_TOKEN_ENV}"
+            remedy = "set it to an ASCII-only token (for example `openssl rand -hex 24`)."
+        else:
+            source = f"the token file '{token_file}' (${TOKEN_FILE_ENV})"
+            remedy = (
+                "write an ASCII-only token into it (for example `openssl rand -hex 24`), "
+                "or delete it to have a new one generated."
+            )
+        raise StartupRefusal(
+            f"refusing to start: the dashboard token in {source} contains characters "
+            f"outside ASCII. HTTP headers carry bytes, so a token with such characters "
+            f"cannot be matched reliably; {remedy}"
+        )
+    if not _is_loopback(host) and token is None:
         raise StartupRefusal(
             f"refusing to bind {host} without authentication: set "
             f"${AUTH_TOKEN_ENV} to a secret token, or bind 127.0.0.1. "

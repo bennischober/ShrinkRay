@@ -29,8 +29,11 @@ verified. You will be credited in the release notes unless you ask not to be.
 
 The resident server has token-based authentication (issue #36). How it works:
 
-- The token comes from $SHRINKRAY_TOKEN. Never from `config.json`, which is a
-  tracked file.
+- The token comes from $SHRINKRAY_TOKEN or $SHRINKRAY_TOKEN_FILE. Never from
+  `config.json`, which is a tracked file.
+- **ASCII-only token:** the token must be ASCII-only and a token file must be
+  UTF-8 - a token with a non-ASCII character stops the start with a message
+  that says why.
 - **Loopback default:** with no token set, the server assumes a local
   development session, binds to `127.0.0.1` only, and does NOT authenticate:
   every route is open to any process or user on that machine. Authentication

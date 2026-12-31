@@ -103,7 +103,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   never rides `run.done`/`run.total`.
 - `/api/movie` returns `plan.probes` as
   `[{crf, vmaf, measured_at, cached}]` from the persisted `plans.probes` column; the
-  film page reads that trail.
+  film page reads that trail. For a `target unreachable` plan it also sends
+  `best_probe_vmaf` and `best_probe_crf`, built from that probes list (issue #820);
+  both are null for every other plan and absent from the list routes' plan shape.
 - Every per-file entry of a plan job's `plans` and an encode job's `outcomes` names its file twice (#801): `movie` is the file name, for display, and `path` is spelled as the library row's, which is what a page joins on (`jobs._file_of`). A row's `name` is the stem or the folder's name, so it never matches `movie`. Entries stored before this have no `path`. Neither have the entries that decide about no file: the `*` entry of a job that names no file, and those of a job refused for a stale output folder, whose `movie` is the payload's target (a file or a folder) in full.
 - The same entries say what they mean for the file's open failure (`db.record_failure` / `clear_failure`), because `state` does not: a failed decision or search is `skipped` in an encode job, like a busy slot. `failure` is `decision`, `encode` (recorded with `encode_failed`) or `not_used` (a lost version); `undecided: true` marks an entry that neither recorded nor settled anything; an entry with neither settled the file (a plan entry: only a failed decision). A new way out of either loop sets the mark that matches what it does to the failure.
 - For a file ShrinkRay made (`db.latest_ancestry`), `/api/movie` answers from the
@@ -177,7 +179,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 
 - The token comes from `$SHRINKRAY_TOKEN` (`app.py`) — never from `config.json`,
   which is tracked. It is a MIDDLEWARE, not a per-route dependency, so a new route
-  cannot be added unauthenticated. Comparison is `hmac.compare_digest`.
+  cannot be added unauthenticated. Comparison goes through `_tokens_match`
+  (ASCII-only `hmac.compare_digest`, issue #943): a non-ASCII presented key gets
+  401, and a non-ASCII configured token refuses startup (`run_app`); the
+  docstrings explain why.
   `/api/events` additionally accepts `?token=` because `EventSource` cannot set a
   header — only there. The SPA shell (`GET /`, `/assets/*`, the favicon routes) is
   the one path-shape exemption (issue #600): the browser navigation that loads the
@@ -234,7 +239,9 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
 - `render_metrics` uses a gauge for anything that can fall (job counts, retained
   totals) and a counter only for never-deleted aggregates (`metrics.py`); an
   unreadable filesystem omits the disk gauge instead of reporting a misleading zero,
-  and an original that cannot be checked omits the retained gauges. The originals are
+  and an original that cannot be checked omits the retained gauges. The disk gauge
+  measures the output folder when `$SHRINKRAY_WATCH_OUTPUT` is set and the first
+  watched folder otherwise (`app.py`, [#940](https://github.com/bennischober/ShrinkRay/issues/940)). The originals are
   checked before the render, outside the database lock (`app.py`, #790).
 - `$SHRINKRAY_WATCH_OUTPUT` is validated at boot, before the database opens, and
   exits loudly when unwritable, when it overlaps an allowed root (the output folder

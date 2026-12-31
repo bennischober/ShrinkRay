@@ -1131,6 +1131,14 @@ class TestTheJobs(FailuresCase):
         state = SimpleNamespace(with_lock=lambda fn: fn(self.connection))
         refused = PermissionError(13, "Permission denied")
         for walk in (app_module._recover_swaps_under, app_module._retry_held_folders):
+            folders = (
+                [self.movie.parent, self.twin.parent]
+                if walk is app_module._recover_swaps_under
+                else [
+                    app_module._HeldFolder(self.movie.parent),
+                    app_module._HeldFolder(self.twin.parent),
+                ]
+            )
             with (
                 self.subTest(walk.__name__),
                 patch.object(app_module, "state", state),
@@ -1138,7 +1146,7 @@ class TestTheJobs(FailuresCase):
                 patch("shrinkray.replace._discard", return_value=False),
             ):
                 self.connection.execute("DELETE FROM failures")
-                walk([self.movie.parent, self.twin.parent])
+                walk(folders)
                 ((path, error),) = self._open()
                 self.assertEqual(path, "A/S01E01.mkv")
                 self.assertIn("interrupted swap not recovered", error)
@@ -1164,6 +1172,11 @@ class TestTheJobs(FailuresCase):
         folder = self.movie.parent
         state = SimpleNamespace(with_lock=lambda fn: fn(self.connection))
         for walk in (app_module._recover_swaps_under, app_module._retry_held_folders):
+            folders = (
+                [folder]
+                if walk is app_module._recover_swaps_under
+                else [app_module._HeldFolder(folder)]
+            )
             with (
                 self.subTest(walk.__name__),
                 patch.object(app_module, "state", state),
@@ -1171,7 +1184,7 @@ class TestTheJobs(FailuresCase):
             ):
                 folder.chmod(0o444)
                 try:
-                    walk([folder])
+                    walk(folders)
                 finally:
                     folder.chmod(0o755)
                 self.assertEqual(self._open(), [])

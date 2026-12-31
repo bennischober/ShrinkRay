@@ -315,6 +315,15 @@ The target participates in the stored plan fingerprint: raising it from the 95.0
 before deliberately invalidated every cached plan, so a library planned under the old default re-probes
 once.
 
+**Grainy high-bitrate sources are typically skipped at the default 96.** On two real 1080p H.264
+films the best probes reached VMAF 95.87 and 95.82 at the CRF floor of 14, so both were skipped as
+`target unreachable`; the default stays 96 (the maintainer's 2026-12-29 decision, issue #820).
+A `target unreachable` skip reports only measured facts — the best probe's VMAF and CRF, built
+from the probes list — in the CLI and the dashboard, says that no size was
+measured at that CRF, and suggests a lower required VMAF (in `shrinkray setup` or with
+`--target-vmaf`) only when the best score is above the refusal floor of 80 (issue #785). It
+never prints a saving percentage or a size estimate on that path.
+
 In practice it fuses two steps an operator would otherwise run by hand per file — an
 `ab-av1`-style CRF search, then the encode at the CRF it found — into one, and applies
 that to an entire library on its own. It is meant to be **fire and forget**: point it
@@ -423,7 +432,9 @@ to its quality** and whether its **frame matches its content**.
   decision can be explained and any run repeated.
 - **Authentication: an opt-in shared-secret token** (issue #36). With a token
   configured (`SHRINKRAY_TOKEN`, or the file named by `SHRINKRAY_TOKEN_FILE`) every
-  `/api/*` route and `/metrics` require it. The dashboard document and its static assets
+  `/api/*` route and `/metrics` require it. The token must be ASCII-only and a token
+  file must be UTF-8: a token with a non-ASCII character stops the start with a message
+  that says why. The dashboard document and its static assets
   load without the header (issue #600), so a browser can open the page and paste the
   token. With no token configured, the dashboard is open, which is allowed only on a
   loopback bind - a non-loopback bind without a token is refused at startup. The

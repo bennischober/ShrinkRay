@@ -65,6 +65,9 @@ export interface HistoryInput {
   original: RetainedFile | undefined
   /** the sentence a discarded attempt's reason reads as, with its space */
   notUsedReason: (reason: string) => string
+  /** `config.app.auto_backlog`: a restart re-plans every unfinished film only
+   * when it is on (default off) */
+  autoBacklog?: boolean
   now: number
 }
 
@@ -178,7 +181,9 @@ export function history(input: HistoryInput): HistoryLine[] {
       if (row.encode_seconds) add(at, converted)
       add(
         at,
-        'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
+        input.autoBacklog
+          ? 'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.'
+          : 'Decided to leave it alone. ShrinkRay looks at it again if the file changes.',
       )
     }
   }
@@ -245,6 +250,15 @@ export function technical(
       add('Black bars', applied.black_bars.every((side) => side === 0) ? 'none' : 'removed')
   }
   add('Skip reason', skipReason)
+  const plan = detail?.plan
+  if (
+    skipReason === 'target unreachable' &&
+    plan?.skipped_reason === 'target unreachable' &&
+    !plan.stale
+  ) {
+    if (plan.best_probe_vmaf != null) add('Best probe VMAF', plan.best_probe_vmaf.toFixed(2))
+    if (plan.best_probe_crf != null) add('Best probe CRF', plan.best_probe_crf)
+  }
   add('Error', error)
   // without an open failure nothing else holds why a version was not used
   if (error === null && movie.encode?.outcome === 'discarded') add('Not used because', movie.encode.outcome_reason)

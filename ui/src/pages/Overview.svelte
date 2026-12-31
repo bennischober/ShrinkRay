@@ -130,8 +130,9 @@
     ).length,
   )
   const next = $derived(upNext(data.jobs, waiting, atWork).slice(0, 3))
-  /** a film already shown in "Up next" is not repeated in "New in your folder" */
-  const upNextPaths = $derived(new Set(next.map((m) => m.path)))
+  /** a film already shown in "Up next" is not repeated in "New in your folder";
+   * the first day shows no "Up next", so nothing is left out there */
+  const upNextPaths = $derived(firstDay ? new Set<string>() : new Set(next.map((m) => m.path)))
   const newest = $derived(
     newestArrivals(data.displayFilms, data.copyingOf, data.errorPaths, atWork, 3, upNextPaths),
   )
@@ -165,6 +166,19 @@
 </script>
 
 <svelte:document onvisibilitychange={lookedAtAgain} />
+
+{#snippet newestSection()}
+  {#if newest.length}
+    <section>
+      <h2>New in your folder</h2>
+      <ul>
+        {#each newest as { movie, copying } (movie.path)}
+          <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
 
 {#snippet hint()}
   <p class="note">If your container has another name, use that in place of the first “shrinkray”.</p>
@@ -327,6 +341,7 @@
         </section>
       {/if}
     {/if}
+    {@render newestSection()}
   {:else}
     {#if story}
       <SpaceStorySection {story} failed={originals.failed} />
@@ -354,16 +369,7 @@
       </section>
     {/if}
 
-    {#if newest.length}
-      <section>
-        <h2>New in your folder</h2>
-        <ul>
-          {#each newest as { movie, copying } (movie.path)}
-            <li><FilmRow path={movie.path} size={movie.size ? fileSize(movie.size) : ''} status={statusLine(movie, { failure: data.failureOf.get(movie.path), work: data.state.work, copying, arrival: true, config: data.config, now })} /></li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
+    {@render newestSection()}
 
     {#if next.length && kind !== 'done'}
       <section>
