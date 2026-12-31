@@ -918,6 +918,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
                         name="movie",
                         category="C",
                     ),
+                    from_swap=True,
                 )
             finally:
                 connection.close()
@@ -1151,6 +1152,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
             db.upsert_file(
                 connection,
                 db.MovieRecord(path=self.movie, mtime=3.0, size=400, name="movie", category="C"),
+                from_swap=True,
             )
         finally:
             connection.close()
@@ -1171,6 +1173,63 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
             connection.close()
         watch_mod._sync_known_from_db(known, self.db_file, reconciled)
         self.assertEqual(known, {f"{path}:3.0:400"})
+
+        # a scan row with different bytes of the SAME size as the swap output
+        # is not the swap's output either (issue #1037)
+        self.movie.write_bytes(b"D" * 400)
+        os.utime(self.movie, (5.0, 5.0))
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=self.movie, mtime=5.0, size=400, name="movie", category="C"),
+            )
+        finally:
+            connection.close()
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, {f"{path}:3.0:400"})
+
+    def test_sync_retries_a_catalog_change_after_a_transient_identity_read_error(self) -> None:
+        """Issue #1037: an unreadable disk must not reconcile the changed row."""
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie, mtime=self.old, size=1000, name="movie", category="C"
+                ),
+            )
+        finally:
+            connection.close()
+        path = str(self.movie.resolve())
+        original = f"{path}:{self.old}:1000"
+        output = f"{path}:{self.old - 100.0}:400"
+        known = {original}
+        reconciled = {path: original}
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie,
+                    mtime=self.old - 100.0,
+                    size=400,
+                    name="movie",
+                    category="C",
+                ),
+            )
+        finally:
+            connection.close()
+        with mock.patch.object(watch_mod, "_identity", side_effect=OSError("share unavailable")):
+            watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, {original})
+        self.assertEqual(
+            reconciled, {path: original}, "a failed identity read is retried next pass"
+        )
+        # the share is readable again with the old/original bytes on disk
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, set())
+        self.assertEqual(watch_mod.find_new_movies(self.root, [".mkv"], known), [self.movie])
 
     def test_sync_forgets_a_stale_identity_so_a_restored_original_is_seen(self) -> None:
         connection = db.connect(self.db_file)

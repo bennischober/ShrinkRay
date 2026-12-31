@@ -508,6 +508,32 @@ class TestTheWatcherAfterASwap(unittest.TestCase):
         self._watch(3, between=between)
         self.assertEqual(self.submitted, [self.movie, self.movie])
 
+    def test_a_same_size_file_that_replaces_the_output_is_queued(self) -> None:
+        """Issue #1037: a scan row of the same size as the swap output is not
+        the swap's output, so the changed bytes are queued from a fresh scan."""
+        rescanned = [False]
+
+        def between() -> None:
+            if not self._swapped():
+                self._swap()
+            elif not rescanned[0]:
+                rescanned[0] = True
+                self.movie.write_bytes(b"OLD" * 10)
+                os.utime(self.movie, (3_000_000, 3_000_000))
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=self.movie,
+                        mtime=3_000_000,
+                        size=30,
+                        name="movie",
+                        category="C",
+                    ),
+                )
+
+        self._watch(3, between=between)
+        self.assertEqual(self.submitted, [self.movie, self.movie])
+
     def test_a_file_that_was_only_scanned_is_queued(self) -> None:
         """A row says that a file was scanned, not that anything decided it."""
 

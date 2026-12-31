@@ -958,10 +958,29 @@ class TestDb(unittest.TestCase):
                 "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
             }
         self.assertEqual(version["version"], db.SCHEMA_VERSION)
-        self.assertEqual(db.SCHEMA_VERSION, 30)
+        self.assertEqual(db.SCHEMA_VERSION, 31)
         self.assertIn("kept_originals", tables)
         self.assertEqual(columns, {"path", "mtime", "size", "created_at"})
         self.assertEqual(counts, {"files": 1, "plans": 1, "retained": 1, "jobs": 1})
+
+    def test_migration_v30_to_v31_adds_the_swap_marker_defaulting_off(self) -> None:
+        """Issue #1037: a v30 database gains files.from_swap, off for old rows."""
+        path = Path(self.tmp.name) / "test.db"
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+        )
+        self.connection.execute("ALTER TABLE files DROP COLUMN from_swap")
+        self.connection.execute("UPDATE schema_version SET version = 30")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(files)").fetchall()
+            }
+            row = migrated.execute("SELECT path, from_swap FROM files").fetchone()
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertIn("from_swap", columns)
+        self.assertEqual((row["path"], row["from_swap"]), ("/m/a.mkv", 0))
 
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'
