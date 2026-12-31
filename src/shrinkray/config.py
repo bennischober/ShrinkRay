@@ -107,7 +107,10 @@ DEFAULT_TARGET_VMAF = 96.0
 # values below MIN_TARGET_VMAF are refused (a typo or a guess would silently
 # degrade a whole library); values below WARN_BELOW_TARGET_VMAF are accepted
 # with one warning as an explicit quality trade-off. MAX_TARGET_VMAF is the
-# top of VMAF's 0-100 scale.
+# top of VMAF's 0-100 scale. The "target unreachable" skip's lower-target
+# suggestion is offered only above MIN_TARGET_VMAF (issue #820); the new
+# dashboard's `UNREACHABLE_SUGGESTION_FLOOR` in ui/src/next/status.ts mirrors
+# this constant for the same suggestion; change both together.
 MIN_TARGET_VMAF = 80.0
 WARN_BELOW_TARGET_VMAF = 93.0
 MAX_TARGET_VMAF = 100.0

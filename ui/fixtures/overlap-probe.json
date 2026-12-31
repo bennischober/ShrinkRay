@@ -400,7 +400,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     },
     "/media/Filme/Anderer Probe Titel (2021).mkv": {
       "crf": 27,
@@ -445,7 +447,9 @@
           "cached": false
         }
       ],
-      "estimate_note": null
+      "estimate_note": null,
+      "best_probe_crf": null,
+      "best_probe_vmaf": null
     }
   },
   "events": [

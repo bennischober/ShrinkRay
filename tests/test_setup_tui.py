@@ -281,8 +281,13 @@ class TestSetupApp(unittest.TestCase):
             self.assertEqual(str(warning.render()), "", "a thread cap re-measures nothing")
             self._set(app, "f-quality-target_vmaf", "95")
             await pilot.pause()
-            self.assertIn("re-measures the whole library", str(warning.render()))
+            self.assertIn("invalidates every stored plan", str(warning.render()))
             self.assertIn("Required VMAF", str(warning.render()))
+            self.assertIn("“Work the backlog on start” on", str(warning.render()))
+            await pilot.press("ctrl+s")
+            message = str(app.query_one("#message", Static).render())
+            self.assertIn("“Work the backlog on start” on", message)
+            self.assertIn("looked at again", message)
 
         run(app, steps)
 
