@@ -60,6 +60,7 @@ from shrinkray.engine.scan import (
     literal_folder,
     resolve_input_paths,
     scan_movies,
+    unreadable_folder_message,
 )
 from shrinkray.engine.search import unreachable_skip_text
 from shrinkray.logger import file_scope, log, log_error, log_warning
@@ -596,9 +597,36 @@ def encode(
         recovery = _recover_covered_swaps(path, config.extensions, output_dir, dry_run)
         # the output directory must never be a scan target (previous outputs
         # would be re-encoded/re-probed)
+        unreadable_folders: list[Path] = []
+        warned_folders: list[Path] = []
+
+        def report_recovery_unlisted() -> None:
+            """Prints the recovery's unreadable folders the listing did not report.
+
+            Both walks see the same folder; its `skipped ... could not be read`
+            warning would otherwise repeat the listing's own line (issue #935
+            review). A folder whose read error was not a permission refusal is
+            suppressed too when the listing already warned about it.
+            """
+            listed = [
+                Path(os.path.realpath(folder)) for folder in (*unreadable_folders, *warned_folders)
+            ]
+            for folder, reason in recovery.unlisted.items():
+                real = Path(os.path.realpath(folder))
+                if any(real == one or real.is_relative_to(one) for one in listed):
+                    continue
+                _warn_skipped_unreadable(folder, reason)
+
         try:
-            root, files, walked = resolve_input_paths(path, config.extensions, exclude=output_dir)
+            root, files, walked = resolve_input_paths(
+                path,
+                config.extensions,
+                exclude=output_dir,
+                unreadable=unreadable_folders,
+                warned=warned_folders,
+            )
         except FileNotFoundError as e:
+            report_recovery_unlisted()
             if recovery.would_match:
                 # a dry run of a glob whose only matches are the interrupted
                 # sources it says it would restore: a real run restores them
@@ -606,6 +634,12 @@ def encode(
                 raise typer.Exit(0) from None
             log_error(str(e))
             raise typer.Exit(1) from e
+        except BaseException:
+            # an interrupt before the listing returns must not swallow the
+            # recovery's unreadable folders (issue #935 review)
+            report_recovery_unlisted()
+            raise
+        report_recovery_unlisted()
         # a folder scan hands on the target of a link even when it is missing;
         # one the recovery just named as still empty has nothing to encode, and
         # waiting for it to settle would only run into the timeout
@@ -675,6 +709,7 @@ def encode(
                 layout=layout,
                 restored=len(recovery.restored),
                 left_empty=recovery.left_empty,
+                unreadable=unreadable_folders,
             )
     finally:
         if connection is not None:
@@ -804,6 +839,7 @@ def _record_encodes(
     layout: MirroredLayout | None = None,
     restored: int = 0,
     left_empty: Sequence[Path] = (),
+    unreadable: Sequence[Path] = (),
 ) -> None:
     """Runs the encoding and records the results in the database.
 
@@ -836,6 +872,9 @@ def _record_encodes(
             (issue #839), for the summary.
         left_empty (Sequence[Path]): The sources that recovery left with an
             empty path; the summary names the ones still empty at the end.
+        unreadable (Sequence[Path]): Folders the listing could not read; the
+            closing summary counts them apart from the failed files and the
+            exit status is non-zero (issue #935).
     """
     # one precedence for every entry point (issue #526): an explicit flag,
     # then quality.sample_count when set, then quality.sample_every (density,
@@ -857,6 +896,7 @@ def _record_encodes(
         encoded_count = 0
         skipped_count = 0
         failed_count = 0
+        unreadable_folders = sorted(set(unreadable))
         bytes_before = 0
         bytes_after = 0
         # measured-facts lines for target-unreachable skips (issue #820):
@@ -1310,14 +1350,22 @@ def _record_encodes(
         else:
             subject = "Other sources" if recovered else "Sources"
             clause = f"{subject} are untouched; outputs are in '{output_dir}'."
+        # a folder the listing could not read is counted apart from the failed
+        # files: it is no film, and the operator has to look at the error lines
+        # above for its name (issue #935 review)
+        unlisted = ""
+        if unreadable_folders:
+            unlisted = (
+                f"{len(unreadable_folders)} folder(s) could not be listed (see the errors above). "
+            )
         console.print(
             f"Encoded {encoded_count} file(s), skipped {skipped_count}, "
-            f"failed {failed_count}: {totals}. {recovered}{clause}",
+            f"failed {failed_count}: {totals}. {recovered}{unlisted}{clause}",
             markup=False,
             emoji=False,
             soft_wrap=True,
         )
-        if failed_count:
+        if failed_count or unreadable_folders:
             # raised outside the try: typer.Exit subclasses RuntimeError, and a
             # raise inside would be caught by the handler above and logged as a
             # bogus error line
@@ -1467,10 +1515,17 @@ def plan(
     # the probes are the expensive part: closing the terminal cancels them
     # too (issue #326); entered once the input is resolved
     signals = contextlib.ExitStack()
+    unreadable_folders: list[Path] = []
     try:
         try:
-            root, files, walked = resolve_input_paths(path, config.extensions)
+            # plan prints each unreadable folder itself (table row or --no-table
+            # error line), so the resolver does not log it a second time
+            root, files, walked = resolve_input_paths(
+                path, config.extensions, unreadable=unreadable_folders, report=False
+            )
         except FileNotFoundError as e:
+            for folder in sorted(set(unreadable_folders)):
+                log_error(unreadable_folder_message(folder))
             log_error(str(e))
             raise typer.Exit(1) from e
         _, movies, _ = scan_movies(root, config, connection=connection, files=files, walked=walked)
@@ -1496,6 +1551,12 @@ def plan(
         waits = 0
         wait_rows: list[tuple[str, str]] = []
         error_rows: list[tuple[str, str]] = []
+        folders_unreadable = sorted(set(unreadable_folders))
+        for folder in folders_unreadable:
+            name = db.escaped_text(str(folder))
+            reason = unreadable_folder_message(folder)
+            table.add_row(Text(name), "[red]error[/red]", "", "", "", "", Text(reason))
+            error_rows.append((name, reason))
         cancel = signals.enter_context(_cancel_on_terminal_close())
         for movie in movies:
             # a signal that landed while no child ran (recording the previous
@@ -1663,15 +1724,24 @@ def plan(
             console.print(
                 f"[yellow]{waits} file(s) not complete yet; plan them again later.[/yellow]"
             )
-        if errors:
+        if errors or folders_unreadable:
+            where = "the errors above" if no_table else "the error rows above"
+            problems: list[str] = []
+            if errors:
+                problems.append(f"{errors} of {len(movies)} movie(s) could not be planned")
+            if folders_unreadable:
+                problems.append(f"{len(folders_unreadable)} folder(s) could not be listed")
             if plans:
-                where = "the errors above" if no_table else "the error rows above"
-                console.print(
-                    f"[yellow]{errors} of {len(movies)} movie(s) could not be planned; "
-                    f"see {where}.[/yellow]"
-                )
+                console.print(f"[yellow]{' and '.join(problems)}; see {where}.[/yellow]")
             else:
-                log_error(f"None of the {errors} movie(s) could be planned; see the errors above.")
+                if errors and not folders_unreadable:
+                    log_error(
+                        f"None of the {errors} movie(s) could be planned; see the errors above."
+                    )
+                else:
+                    log_error(
+                        f"Nothing could be planned: {' and '.join(problems)}; see the errors above."
+                    )
                 raise typer.Exit(1)
         if total_input > 0 and total_output > 0:
             # the percentage comes from the byte totals, not the rounded GB
@@ -1688,9 +1758,12 @@ def plan(
             # the HDR estimate bias (issue #98): say so where the estimate is shown
             console.print(f"[yellow]{HDR_ESTIMATE_NOTE}[/yellow]")
     except _EncodeCancelled as e:
-        # the plan is cut short: no table and no totals for a partial run,
-        # and a nonzero exit, the same contract as an encode's cancel
+        # the plan is cut short: no table and no totals for a partial run, so
+        # the folders the listing could not read are named here instead, and
+        # the measured-facts lines of completed skips are not lost
         print_unreachable_notes()
+        for folder in sorted(set(unreadable_folders)):
+            log_error(unreadable_folder_message(folder))
         log_error(str(e))
         raise typer.Exit(1) from e
     finally:
@@ -1751,11 +1824,14 @@ class _CoveredRecovery:
         restored: The sources put back at their path.
         left_empty: The sources whose path the recovery left empty (all of the
             interrupted ones in a dry run).
+        unlisted: The folders the recovery could not read, by path => why; the
+            run prints the ones the listing does not report itself (issue #935).
     """
 
     would_match: bool = False
     restored: list[Path] = field(default_factory=list)
     left_empty: list[Path] = field(default_factory=list)
+    unlisted: dict[str, str] = field(default_factory=dict)
 
 
 def _recover_covered_swaps(
@@ -1788,19 +1864,21 @@ def _recover_covered_swaps(
     matched, scan_unchecked = interrupted_sources(path, extensions, exclude)
     # realpath: resolve() raises on a link loop on older Python versions
     root = Path(os.path.realpath(literal_folder(path) if is_glob else path))
-    unlisted: set[str] = set()
 
     def claim(folder: Path) -> contextlib.AbstractContextManager[ClaimRefused | None]:
         return try_encode_slot(folder, "encode-cli")
 
     def take_over(report: RecoveryReport) -> None:
-        # a link the scan's lookup already warned about is not reported
-        # again; a link it did not match (a non-movie name, or one below a
-        # non-recursive glob) is still printed here
-        _print_recovery_report(report, skip_unchecked=scan_unchecked)
+        # a folder's unreadable line is printed after the input is resolved,
+        # where the listing's own report is known: the same folder is not
+        # named twice (issue #935 review). A link the scan's lookup already
+        # warned about is not reported again; a link it did not match (a
+        # non-movie name, or one below a non-recursive glob) is still printed
+        # here
+        _print_recovery_report(report, skip_unreadable=True, skip_unchecked=scan_unchecked)
         recovery.restored.extend(report.restored)
         recovery.left_empty.extend(report.left_empty)
-        unlisted.update(report.unreadable)
+        recovery.unlisted.update(report.unreadable)
         recovery.would_match = recovery.would_match or any(
             report.resolved.get(str(source)) == "would restore the original" for source in matched
         )
@@ -1822,7 +1900,7 @@ def _recover_covered_swaps(
     # a folder that can be entered but not listed: the recovery saw no file in
     # it, but a link or the glob led to this source by name
     for source in matched:
-        if str(source.parent) in unlisted and not os.path.exists(source):
+        if str(source.parent) in recovery.unlisted and not os.path.exists(source):
             log_error(
                 f"'{source}' not recovered: the source path is empty after an "
                 "interrupted swap, and its folder could not be listed"
@@ -1832,7 +1910,10 @@ def _recover_covered_swaps(
 
 
 def _print_recovery_report(
-    report: RecoveryReport, *, skip_unchecked: Collection[str] = frozenset()
+    report: RecoveryReport,
+    *,
+    skip_unreadable: bool = False,
+    skip_unchecked: Collection[str] = frozenset(),
 ) -> None:
     """Prints a recovery walk's outcomes (`retained recover`, `encode`).
 
@@ -1841,6 +1922,9 @@ def _print_recovery_report(
     Args:
         report (RecoveryReport): What the walk resolved, held, failed,
             could not read or could not check.
+        skip_unreadable (bool): Leave the unreadable folders to the caller;
+            `encode` prints those the listing does not report itself (issue
+            #935).
         skip_unchecked (Collection[str]): Link paths already named by another
             layer (the scan's warning in a folder/glob encode); their
             `report.unchecked` entries are not printed again.
@@ -1855,11 +1939,17 @@ def _print_recovery_report(
         log_error(f"left '{folder}' alone: {reason}")
     for path, reason in report.failed.items():
         log_error(f"'{path}' {reason}")
-    for path, reason in report.unreadable.items():
-        log_warning(f"skipped '{path}': {reason}")
+    if not skip_unreadable:
+        for path, reason in report.unreadable.items():
+            _warn_skipped_unreadable(path, reason)
     for path, reason in report.unchecked.items():
         if path not in skip_unchecked:
             log_error(f"'{path}' {reason}")
+
+
+def _warn_skipped_unreadable(path: str, reason: str) -> None:
+    """The one warning line for a recovery folder it could not read."""
+    log_warning(f"skipped '{path}': {reason}")
 
 
 @app.command("retained")

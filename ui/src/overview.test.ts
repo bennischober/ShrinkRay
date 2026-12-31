@@ -278,6 +278,16 @@ describe('the Overview', () => {
     expect(clean(document.querySelector('header .state')!.textContent!)).toBe('Converting, 88% done')
   })
 
+  it('names a folder the watcher could not list as an error (issue #935)', async () => {
+    await open('overview', (snapshot) => {
+      snapshot.status.unreadable_folders = ['/media/Movies']
+    })
+    expect(heading()).toBe('Converting, 1 error')
+    expect(sections()[0]).toBe('Errors (1)')
+    expect(unfolded()).toContain('Folder cannot be read: /media/Movies')
+    expect(unfolded()).toContain("ShrinkRay cannot list the folder '/media/Movies'.")
+  })
+
   it('counts the errors in the sentence and shows each with three answers', async () => {
     await open('overview-errors')
     expect(heading()).toMatch(/^Converting, \d+ errors$/)

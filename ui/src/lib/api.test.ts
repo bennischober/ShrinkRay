@@ -310,6 +310,15 @@ describe('failedJobFiles (issue #966)', () => {
       find([{ result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'boom' }] } }]),
     ).toEqual([])
   })
+
+  it('leaves out a scan error that names an unreadable folder, not a file', () => {
+    const folderMessage = `Cannot list the folder '/media/Movies': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const readMessage = "A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"
+    expect(find([{ kind: 'scan', result: { errors: [folderMessage] } }])).toEqual([])
+    expect(find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }])).toEqual([
+      expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: readMessage }),
+    ])
+  })
 })
 
 describe('server message forms (issue #966)', () => {
@@ -322,6 +331,8 @@ describe('server message forms (issue #966)', () => {
     expect(db).toContain(`return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"`)
     const scan = readFileSync(resolve(server, 'engine/scan.py'), 'utf8')
     expect(scan).toContain(`f"A reading error occured in '{name}' at '{filename}'. Exception: {e}"`)
+    expect(scan).toContain(`f"Cannot list the folder '{name}': what it holds is unknown => "`)
+    expect(scan).toContain('"check that it is there and that ShrinkRay may enter and read it."')
   })
 })
 

@@ -350,4 +350,66 @@ describe('errors', () => {
     expect(result.count).toBe(3)
     expect(result.entries.map((e) => e.key)).toEqual(['run 3', path, `job 4:${odd}`])
   })
+
+  it('names a folder the watcher could not list', () => {
+    const status = { roots: ['/media'], unreadable_folders: ['/media/Movies'] } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(1)
+    expect(said(result.entries[0])).toBe(
+      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
+    )
+    expect(result.entries[0]).toMatchObject({ path: null, details: null })
+  })
+
+  it('names a folder with an apostrophe or escaped bytes as the server sent it', () => {
+    const status = {
+      roots: ['/media'],
+      unreadable_folders: ["/media/Bob's Movies", '/media/Bad\\udcff'],
+    } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(2)
+    expect(said(result.entries.find((entry) => entry.name === "/media/Bob's Movies")!)).toBe(
+      "Folder cannot be read: /media/Bob's Movies | ShrinkRay cannot list the folder /media/Bob's Movies. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
+    )
+    expect(said(result.entries.find((entry) => entry.name === '/media/Bad\\udcff')!)).toBe(
+      "Folder cannot be read: /media/Bad\\udcff | ShrinkRay cannot list the folder '/media/Bad\\udcff'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
+    )
+  })
+
+  it('shows an unreadable folder once, not also as a scan job file failure', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const status = { roots: ['/media'], unreadable_folders: [folder] } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [
+        job({
+          id: 4,
+          kind: 'scan',
+          payload: { paths: ['/media'] },
+          result: { errors: [folderMessage] },
+        }),
+      ],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(1)
+    expect(result.entries).toHaveLength(1)
+    expect(result.entries[0].title).toBe('Folder cannot be read: /media/Movies')
+    expect(said(result.entries[0])).not.toContain('damaged')
+    expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
+  })
 })

@@ -2452,7 +2452,12 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                self.assertEqual(result.exit_code, int(argv[0] == "retained"), result.output)
+                # issue #935: a folder encode counts the unreadable folder
+                # apart from the failed files and exits non-zero; a dry run
+                # still only reports it (a glob listing does not report it)
+                folder = argv[-1] == str(self.root)
+                expected = 1 if argv[0] == "retained" or (folder and "--dry-run" not in argv) else 0
+                self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
                 named = [m for m in self.messages if f"'{locked}'" in m]
                 self.assertEqual(len(named), 1, self.messages)
@@ -2550,6 +2555,22 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         loop = self.root / "loop"
         self._link(loop, loop)
         self._assert_unreachable_root(loop)
+
+    def test_an_interrupted_resolve_still_names_the_recovery_unreadable_folder(self) -> None:
+        locked = self.root / "Locked"
+        locked.mkdir()
+        self._lock_folder(locked, 0)
+        try:
+            with patch("shrinkray.__main__.resolve_input_paths", side_effect=KeyboardInterrupt):
+                result, _scanned = self._run("encode", str(self.root))
+        finally:
+            locked.chmod(0o755)
+        self.assertIsInstance(result.exception, SystemExit)
+        self.assertEqual(result.exit_code, 130, result.output)
+        named = [m for m in self.messages if str(locked) in m]
+        self.assertEqual(len(named), 1, self.messages)
+        self.assertIn("skipped '", named[0])
+        self.assertIn("could not be read", named[0])
 
     def _longest_staged(self, folder: Path) -> Path:
         """A source whose staging name just fits a 255-byte limit, so that its

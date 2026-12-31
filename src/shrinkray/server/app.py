@@ -1379,6 +1379,21 @@ def _copying_field() -> dict:
     }
 
 
+def _unreadable_folders_field() -> dict:
+    """The library folders the watcher could not list in its last walk.
+
+    One read for both /api/status and /api/snapshot (issue #935). The watcher
+    updates the list on every full pass, and on held-back passes on the idle
+    backoff (every 4 minutes by default), so a folder that becomes unreadable
+    after the first scan is named too; a continuous watch clears it when it
+    stops. Odd bytes are escaped like every other response string.
+
+    Returns:
+        dict: `unreadable_folders`: the sorted paths, empty when all can be read.
+    """
+    return {"unreadable_folders": servable(list(watch_mod.UNREADABLE_FOLDERS))}
+
+
 def _setup_fields(s: "AppState") -> dict:
     """What this server is and where it writes (issue #924).
 
@@ -1441,6 +1456,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return {
         "run": s.queue.run_position(),
         "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+        **_unreadable_folders_field(),
         # when the watcher last went through its files without being held back
         # (UTC), null until it has (issue #945)
         "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
@@ -1758,6 +1774,7 @@ def snapshot(
         "status": {
             "run": s.queue.run_position(),
             "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+            **_unreadable_folders_field(),
             "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
             "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null

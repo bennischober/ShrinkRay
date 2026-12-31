@@ -164,6 +164,19 @@ function readingErrorPath(message: string, watched: ReadonlySet<string>): string
   return path
 }
 
+/** The server's unreadable-folder message (`engine/scan.py`, issue #935): a
+ * folder the walk could not list, not a file. `status.unreadable_folders` shows
+ * it as its own folder entry, so a scan job's copy must not become a per-file
+ * failure with film advice. The name may hold quotes or escaped bytes; the
+ * message's own prefix and suffix identify it. */
+const FOLDER_UNREADABLE_PREFIX = "Cannot list the folder '"
+const FOLDER_UNREADABLE_SUFFIX =
+  "': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it."
+
+function isFolderUnreadableMessage(message: string): boolean {
+  return message.startsWith(FOLDER_UNREADABLE_PREFIX) && message.endsWith(FOLDER_UNREADABLE_SUFFIX)
+}
+
 /** The file a scan message names: the server writes two forms, a read error
  * (`A reading error occured in '<name>' at '<path>'. Exception: ...`) and a
  * path sqlite cannot hold (`'<escaped path>': the path is not valid UTF-8...`).
@@ -181,7 +194,8 @@ function scanErrorFile(
 /** The files a finished run's result reports failed (issue #966): a scan
  * writes `errors` strings, a plan `plans` and an encode `outcomes`. A plan or
  * encode result entry without a path names no file whose other rows can be
- * checked and is left out. */
+ * checked and is left out. A scan's unreadable-folder message names a folder,
+ * not a file, and is left out too (`status.unreadable_folders` shows it). */
 function jobFileFailures(
   job: Job,
   watched: ReadonlySet<string>,
@@ -196,6 +210,7 @@ function jobFileFailures(
     if (!Array.isArray(result.errors)) return []
     return result.errors
       .filter((error): error is string => typeof error === 'string')
+      .filter((error) => !isFolderUnreadableMessage(error))
       .map((error) => ({ ...scanErrorFile(error, watched), error }))
   }
   if (job.kind !== 'plan' && job.kind !== 'encode') return []
@@ -622,6 +637,11 @@ export interface Status {
    * folder that cannot be read keeps it false. A file the watcher skips is not
    * in the library, so an empty one does not mean an empty folder */
   first_scan_done?: boolean
+  /** the library folders the watcher could not list in its last look (issue
+   * #935), sorted; empty when it can read all. Updated on every walk, also
+   * after the first scan; a folder that cannot be read keeps `first_scan_done`
+   * false until a pass gets through every folder */
+  unreadable_folders?: string[]
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null
    * while it runs. Stopped with null also means not started yet: at every
