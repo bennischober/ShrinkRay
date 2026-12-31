@@ -587,7 +587,7 @@ class TestTheSwapRecordsTheNewFile(unittest.TestCase):
             if got:
                 self.connection.lock.release()
 
-        def ask(*args) -> None:
+        def ask(*args, **kwargs) -> None:
             other = threading.Thread(target=try_lock)
             other.start()
             other.join()
