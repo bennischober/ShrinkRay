@@ -155,7 +155,8 @@ def run_ffprobe(path: Path) -> dict:
         path (Path): Path to the media file.
 
     Returns:
-        dict: The parsed ffprobe output with 'streams' and 'format'.
+        dict: The parsed ffprobe output with 'streams', 'format' and
+            'chapters' (when the container has chapters).
 
     Raises:
         RuntimeError: If ffprobe fails or returns invalid json.
@@ -169,6 +170,7 @@ def run_ffprobe(path: Path) -> dict:
             "json",
             "-show_streams",
             "-show_format",
+            "-show_chapters",
             str(path),
         ],
         path,

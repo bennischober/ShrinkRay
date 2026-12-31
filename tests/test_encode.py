@@ -31,6 +31,17 @@ def _track(kind: str, language: str, default: bool = False, forced: bool = False
     )
 
 
+def _layout(
+    streams: dict[str, int] | None = None,
+    chapters: int = 0,
+) -> engine_pipeline._StreamLayout:
+    """Builds one pipeline file layout for the mocked ffprobe seam."""
+    return engine_pipeline._StreamLayout(
+        streams=streams if streams is not None else {"video": 1, "audio": 1, "subtitle": 1},
+        chapters=chapters,
+    )
+
+
 class TestEncode(unittest.TestCase):
     def test_tracks_survived_reports_a_lost_track(self):
         """Issue #240's verification: an output with fewer audio/subtitle
@@ -2593,6 +2604,7 @@ class TestSubtitleFlags(unittest.TestCase):
         self.assertEqual(command[command.index("-disposition:s:2") + 1], "0")
         self.assertEqual(command[command.index("-f") + 1], "matroska")
         self.assertNotIn("-movflags", command)
+        self.assertNotIn("-movie_timescale", command)
 
     def test_remux_command_pins_handbrakes_muxer_and_mp4_options(self):
         """HandBrake picks the container by extension (libhb/common.c and the
@@ -2625,10 +2637,16 @@ class TestSubtitleFlags(unittest.TestCase):
                     self.assertNotIn("-movflags", command)
                     self.assertNotIn("-brand", command)
                     self.assertNotIn("-strict", command)
+                    self.assertNotIn("-movie_timescale", command)
                 else:
                     self.assertEqual(command[command.index("-movflags") + 1], movflags)
                     self.assertEqual(command[command.index("-brand") + 1], "mp42")
                     self.assertEqual(command[command.index("-strict") + 1], "experimental")
+                    # a long chapter's duration overflows the mov muxer's
+                    # default audio-derived movie timescale and ffmpeg drops
+                    # the chapter silently; milliseconds hold ~24 days
+                    self.assertEqual(command[command.index("-movie_timescale") + 1], "1000")
+                    self.assertLess(command.index("-movie_timescale"), command.index("-f"))
 
     def test_remux_command_carries_track_titles_and_handbrakes_mp4_options(self):
         titles = [
@@ -2736,6 +2754,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -2780,6 +2799,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -2837,6 +2857,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(
                     src, out, subtitle_languages=["eng"]
@@ -2883,6 +2904,8 @@ class TestSubtitleFlags(unittest.TestCase):
                         side_effect=fake_remux,
                     ),
                     mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                    mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
+                    mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 ):
                     problem = engine_pipeline.restore_subtitle_flags(
                         src, out, subtitle_languages=language_filter
@@ -2945,6 +2968,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -2988,6 +3012,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 mock.patch("shrinkray.engine.pipeline.log") as logged,
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
@@ -2997,6 +3022,83 @@ class TestSubtitleFlags(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"encoded")
             self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
             self.assertFalse(any("Restored" in str(call) for call in logged.call_args_list))
+
+    def test_restore_subtitle_flags_rejects_a_remux_that_dropped_a_chapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mp4"
+            out = Path(tmp) / "out.mp4"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                if file == out:
+                    return [_track("subtitle", "eng", default=True, forced=True)]
+                return [_track("subtitle", "eng", default=True, forced=False)]
+
+            def fake_layout(file: Path):
+                if file == out:
+                    return _layout(chapters=6)
+                return _layout(chapters=0)
+
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
+                output_file.write_bytes(b"fixed!!")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", side_effect=fake_layout),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertEqual(problem, "the remuxed file has 0 chapter(s), expected 6")
+            self.assertEqual(out.read_bytes(), b"encoded")
+            self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
+
+    def test_restore_subtitle_flags_rejects_a_remux_that_dropped_a_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mp4"
+            out = Path(tmp) / "out.mp4"
+            src.write_bytes(b"source")
+            out.write_bytes(b"encoded")
+
+            def fake_tracks(file: Path):
+                if file == src:
+                    return [_track("subtitle", "eng", default=True, forced=False)]
+                if file == out:
+                    return [
+                        _track("audio", "eng", default=True, forced=False),
+                        _track("audio", "ger", default=False, forced=False),
+                        _track("subtitle", "eng", default=True, forced=True),
+                    ]
+                return [_track("subtitle", "eng", default=True, forced=False)]
+
+            def fake_layout(file: Path):
+                if file == out:
+                    return _layout({"video": 1, "audio": 2, "subtitle": 1})
+                return _layout({"video": 1, "audio": 1, "subtitle": 1})
+
+            def fake_remux(input_file, output_file, wanted, cancel=None, stream_titles=None):
+                output_file.write_bytes(b"fixed!!")
+
+            with (
+                mock.patch("shrinkray.engine.pipeline._stream_tracks", side_effect=fake_tracks),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", side_effect=fake_layout),
+                mock.patch(
+                    "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
+                ),
+                mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertEqual(
+                problem,
+                "the remuxed file changed the stream counts: audio: 1 (expected 2)",
+            )
+            self.assertEqual(out.read_bytes(), b"encoded")
+            self.assertEqual(list(Path(tmp).glob(".shrinkray-flags-*")), [])
 
     def test_restore_subtitle_flags_rejects_a_truncated_remux(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3024,6 +3126,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 mock.patch(
                     "shrinkray.engine.pipeline.probe_duration_seconds", side_effect=fake_duration
                 ),
@@ -3061,6 +3164,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 mock.patch("shrinkray.engine.pipeline.probe_duration_seconds", return_value=100.0),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
@@ -3123,6 +3227,8 @@ class TestSubtitleFlags(unittest.TestCase):
                         side_effect=fake_remux,
                     ),
                     mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                    mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
+                    mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                     mock.patch.object(Path, "unlink", failing_cleanup),
                     mock.patch("shrinkray.engine.pipeline.log_error") as logged,
                 ):
@@ -3269,6 +3375,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -3333,6 +3440,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 mock.patch("shrinkray.engine.pipeline.log") as logged,
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
@@ -3362,6 +3470,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     side_effect=RuntimeError("ffmpeg broke"),
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNotNone(problem)
@@ -3388,6 +3497,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     side_effect=tools_process.Cancelled("cancelled"),
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
                 self.assertRaises(tools_process.Cancelled),
             ):
                 engine_pipeline.restore_subtitle_flags(src, out)
@@ -3718,6 +3828,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -3754,6 +3865,7 @@ class TestSubtitleFlags(unittest.TestCase):
                     "shrinkray.engine.pipeline.remux_subtitle_dispositions", side_effect=fake_remux
                 ),
                 mock.patch("shrinkray.engine.pipeline.disk_free_bytes", return_value=10**12),
+                mock.patch("shrinkray.engine.pipeline._stream_layout", return_value=_layout()),
             ):
                 problem = engine_pipeline.restore_subtitle_flags(src, out)
             self.assertIsNone(problem)
@@ -3937,6 +4049,174 @@ class TestSubtitleFlagRemuxWithRealFfmpeg(unittest.TestCase):
             self.assertIsNone(problem)
             ok, detail = engine_pipeline.tracks_survived(src, out)
             self.assertTrue(ok, detail)
+
+    def test_mp4_container_default_is_logged_not_refused(self):
+        """The MP4 muxer enables the first subtitle track by itself; a source
+        with no default subtitle keeps that container default, logged instead
+        of refusing the film after a full encode."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srt = root / "sub.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:00,800\nHi\n", encoding="utf-8")
+            src = root / "source.mkv"
+            out = root / "encoded.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=160x120:d=1:r=5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-i",
+                    str(srt),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "2:s",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "10",
+                    "-c:a",
+                    "aac",
+                    "-c:s",
+                    "srt",
+                    "-disposition:s:0",
+                    "0",
+                    "-f",
+                    "matroska",
+                    str(src),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=300,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(src),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:a",
+                    "-map",
+                    "0:s",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "copy",
+                    "-c:s",
+                    "mov_text",
+                    "-disposition:s:0",
+                    "forced",
+                    "-f",
+                    "mp4",
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=300,
+            )
+            with (
+                mock.patch.object(engine_pipeline, "disk_free_bytes", return_value=10**12),
+                mock.patch.object(engine_pipeline, "log") as logged,
+            ):
+                problem = engine_pipeline.restore_subtitle_flags(src, out)
+            self.assertIsNone(problem)
+            messages = [str(call.args[0]) for call in logged.call_args_list]
+            self.assertTrue(
+                any("source had no default subtitle" in message for message in messages),
+                messages,
+            )
+            ok, detail = engine_pipeline.tracks_survived(src, out)
+            self.assertTrue(ok, detail)
+            after = tools_ffprobe.run_ffprobe(out)
+            sub = next(s for s in after["streams"] if s.get("codec_type") == "subtitle")
+            self.assertEqual(
+                (sub["disposition"]["default"], sub["disposition"]["forced"]),
+                (1, 0),
+            )
+
+    def test_remux_keeps_long_chapters_in_mp4(self):
+        """Without -movie_timescale 1000 the mov muxer derives a huge movie
+        timescale from the audio/video timebases; a long chapter's duration
+        overflows the 32-bit chapter sample and ffmpeg silently drops the
+        chapter while exiting 0 (issue #889 review)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = root / "chapters.txt"
+            meta.write_text(
+                ";FFMETADATA1\n"
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=600000\ntitle=First half\n"
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART=600000\nEND=1200000\ntitle=Second half\n",
+                encoding="utf-8",
+            )
+            src = root / "source.mp4"
+            out = root / "remuxed.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x64:r=1/10:d=1200",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=mono",
+                    "-i",
+                    str(meta),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map_metadata",
+                    "2",
+                    "-map_chapters",
+                    "2",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "10",
+                    "-t",
+                    "1200",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "16k",
+                    "-movie_timescale",
+                    "44100",
+                    "-f",
+                    "mp4",
+                    str(src),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=300,
+            )
+            before = tools_ffprobe.run_ffprobe(src)
+            self.assertEqual(len(before.get("chapters", [])), 2)
+            tools_vmaf.remux_subtitle_dispositions(src, out, [])
+            after = tools_ffprobe.run_ffprobe(out)
+            self.assertEqual(len(after.get("chapters", [])), 2)
+            titles = [(c.get("tags") or {}).get("title") for c in after["chapters"]]
+            self.assertEqual(titles, ["First half", "Second half"])
 
     def test_mov_av1_output_remuxes_through_mp4_and_keeps_flags_titles_and_brand(self):
         av1 = self._av1_args()

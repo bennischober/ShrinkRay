@@ -912,7 +912,8 @@ The behaviour, per file:
   over from the source — all of them by default, or only the languages set in
   `handbrake.audio_languages` / `handbrake.subtitle_languages` — and each subtitle track
   keeps its source's default and forced flags (restored from the source when HandBrake
-  changes them, [#889](https://github.com/bennischober/ShrinkRay/issues/889)); in an
+  changes them, with the remux's chapter and stream counts verified before it replaces
+  the output, [#889](https://github.com/bennischober/ShrinkRay/issues/889)); in an
   MP4/MOV-family container (HandBrake 1.6–1.10 write MP4 for every extension except
   `.mkv` and `.webm`, including `.mov`; HandBrake 1.11 selects its MOV muxer for `.mov`,
   which cannot carry AV1 — pre-existing,

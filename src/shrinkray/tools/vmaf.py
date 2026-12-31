@@ -598,7 +598,13 @@ def build_disposition_remux_command(
     pins the muxer to HandBrake's container for the extension (ffmpeg's
     suffix-derived muxer disagrees for .m4v, .3gp, .ts and .avi), and an MP4
     output gets HandBrake's muxer flags (``--optimize`` is always passed) so
-    its ``colr`` atom and single chapter list survive. ``-progress pipe:1``
+    its ``colr`` atom and single chapter list survive. An MP4 remux also pins
+    ``-movie_timescale 1000``: without it ffmpeg's mov muxer uses the lcm of
+    the stream timebases as the movie timescale (180633600 for 1/16384 video
+    and 1/44100 audio), a long chapter's duration overflows the 32-bit
+    chapter sample and ffmpeg silently drops the chapter while exiting 0
+    (issue #889 review); 1000 (milliseconds) holds chapters up to ~24 days.
+    ``-progress pipe:1``
     gives the copy loop a progress cadence so the stall watchdog protects it
     even under ``-v error``; the muxer trailer (a faststart moov relocation
     reads and rewrites the mdat) runs after the last progress line and is
@@ -659,6 +665,8 @@ def build_disposition_remux_command(
             "mp42",
             "-strict",
             "experimental",
+            "-movie_timescale",
+            "1000",
         ]
         # ffmpeg's stream specifiers use a letter (a/s/v/t), not the kind word
         stream_codes = {"audio": "a", "subtitle": "s", "video": "v", "attachment": "t"}

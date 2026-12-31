@@ -563,6 +563,43 @@ def _stream_tracks(file: Path) -> list[_TrackInfo]:
     return tracks
 
 
+@dataclass(frozen=True)
+class _StreamLayout:
+    """Content stream counts per kind and chapter count of one file."""
+
+    streams: dict[str, int]
+    chapters: int
+
+
+# the remux command maps exactly these content stream kinds (data streams
+# such as an MP4 chapter track are not mapped; -map_chapters 0 rewrites the
+# chapters), so these are the counts its verification compares
+_REMUX_STREAM_KINDS = ("video", "audio", "subtitle", "attachment")
+
+
+def _stream_layout(file: Path) -> _StreamLayout:
+    """Counts content streams per kind and chapters via one ffprobe call.
+
+    The disposition remux copies video, audio, subtitle and attachment
+    streams and rewrites the chapter list; comparing these counts between
+    the output and the remuxed temp file catches a remux that dropped a
+    chapter or track even when ffmpeg exits 0 (issue #889 review).
+
+    Args:
+        file (Path): The media file to probe.
+
+    Returns:
+        _StreamLayout: Content stream counts per kind and chapter count.
+    """
+    data = run_ffprobe(file)
+    counts: dict[str, int] = {}
+    for stream in data.get("streams", []):
+        kind = stream.get("codec_type")
+        if kind in _REMUX_STREAM_KINDS:
+            counts[kind] = counts.get(kind, 0) + 1
+    return _StreamLayout(counts, len(data.get("chapters") or []))
+
+
 def _is_isobff(path: Path) -> bool:
     """Whether HandBrake writes this output's container as ISO base media (MP4/MOV)."""
     return output_muxer(path) == "mp4"
@@ -620,9 +657,10 @@ def restore_subtitle_flags(
     remux writes the source flags into the deterministic sibling temporary
     file and atomically replaces the output after verifying the temp file's
     duration, size (a same-container stream copy is nearly identical, so a
-    big drop is a truncated file whose header still states the full duration)
-    and subtitle flags, and preserving the output's mode and the MP4 brand
-    and track names HandBrake wrote. In an MP4/MOV-family container whose
+    big drop is a truncated file whose header still states the full duration),
+    chapter count, content stream counts and subtitle flags, and preserving
+    the output's mode and the MP4 brand and track names HandBrake wrote. In
+    an MP4/MOV-family container whose
     muxer requires an enabled first subtitle track, a source with no default
     subtitle keeps that container-required default (logged). The 1:1 check
     that follows verifies the result; a restore that cannot run leaves the
@@ -703,6 +741,26 @@ def restore_subtitle_flags(
             raise RuntimeError(
                 f"the remuxed file is truncated or incomplete ({remux_size} bytes, "
                 f"expected about {size})"
+            )
+        try:
+            expected_layout = _stream_layout(output_file)
+            remuxed_layout = _stream_layout(temp_path)
+        except (RuntimeError, OSError, ValueError) as e:
+            raise RuntimeError(f"could not verify the remuxed file: {e}") from e
+        if remuxed_layout.chapters != expected_layout.chapters:
+            raise RuntimeError(
+                f"the remuxed file has {remuxed_layout.chapters} chapter(s), "
+                f"expected {expected_layout.chapters}"
+            )
+        changed_streams = [
+            f"{kind}: {remuxed_layout.streams.get(kind, 0)} "
+            f"(expected {expected_layout.streams.get(kind, 0)})"
+            for kind in _REMUX_STREAM_KINDS
+            if remuxed_layout.streams.get(kind, 0) != expected_layout.streams.get(kind, 0)
+        ]
+        if changed_streams:
+            raise RuntimeError(
+                "the remuxed file changed the stream counts: " + ", ".join(changed_streams)
             )
         try:
             remuxed = _stream_tracks(temp_path)
@@ -786,7 +844,11 @@ def tracks_survived(
     Subtitle default and forced flags are part of that promise (issue #889):
     HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a
     source forced flag on a non-default track, so a changed flag is reported
-    as a verification finding too.
+    as a verification finding too. An MP4/MOV-family output whose muxer
+    enables the first subtitle track when the source has no default subtitle
+    keeps that container-required default: _desired_subtitle_flags accepts
+    it (restore_subtitle_flags logs the difference) instead of refusing the
+    film after a full encode.
 
     The configured language filters (issue #240) set what the encode is
     ALLOWED to drop: a track whose language is outside an active filter is
