@@ -835,9 +835,7 @@ class TestDb(unittest.TestCase):
             self.assertIsNone(job["result"], "old plan-job predictions must not survive")
             kept_file = migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             self.assertEqual(kept_file, 1, "migration 29 must not delete file rows")
-            kept_job = migrated.execute(
-                "SELECT result FROM jobs WHERE kind = 'encode'"
-            ).fetchone()
+            kept_job = migrated.execute("SELECT result FROM jobs WHERE kind = 'encode'").fetchone()
             self.assertIsNotNone(kept_job["result"], "non-plan job results stay")
             # an older binary writing a pre-#778-shape plan row leaves the
             # new filter columns at their default, which must never match

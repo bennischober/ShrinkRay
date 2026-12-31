@@ -1308,11 +1308,7 @@ def search_quality(
                 output_size=identity.size,
                 # the bound probe (top CRF) measures no VMAF, so no size at a
                 # quality-passing CRF exists; a chosen-CRF growth does
-                tested_size=(
-                    predicted_size
-                    if achieved > 0 and achieved >= target_vmaf
-                    else None
-                ),
+                tested_size=(predicted_size if achieved > 0 and achieved >= target_vmaf else None),
                 error="skipped: re-encode would not shrink the file",
                 skipped_reason="no size gain",
                 input_mtime=identity.mtime,
