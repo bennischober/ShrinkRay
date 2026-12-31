@@ -4024,6 +4024,7 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
         probe=None,
         db_file=None,
         packets=None,
+        packet_effect=None,
         audio_languages=None,
         subtitle_languages=None,
     ):
@@ -4049,7 +4050,11 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
             stack.enter_context(
                 patch.object(tools_ffprobe, "run_ffprobe", return_value=probe or self._probe())
             )
-            if packets is not None:
+            if packet_effect is not None:
+                stack.enter_context(
+                    patch.object(tools_ffprobe, "run_ffprobe_packets", side_effect=packet_effect)
+                )
+            elif packets is not None:
                 stack.enter_context(
                     patch.object(tools_ffprobe, "run_ffprobe_packets", return_value=packets)
                 )
@@ -4097,6 +4102,37 @@ class TestCopiedStreamsInSizePrediction(unittest.TestCase):
         self.assertEqual(result.skipped_reason, "saving below minimum")
         self.assertIn("predicted saving 10.0%", result.error)
         self.assertIn("required 15%", result.error)
+
+    def test_a_quiet_opening_does_not_pass_gate_8_on_extrapolated_audio(self) -> None:
+        """Review finding 1: FLAC with a quiet opening measured from the first
+        30 s alone understated the copied audio and passed the 15 % gate;
+        sampling the later windows puts the prediction back."""
+        probe = {
+            "format": {"duration": "300.0", "size": "1000"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"NUMBER_OF_BYTES": "100"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:05:00.000"}},
+            ],
+        }
+
+        def packets_for(path, requested, **_kwargs):
+            start, read_length = requested[0]
+            duration = 1.0
+            count = round(read_length / duration)
+            size = 1 if start == 0.0 else 4
+            return [
+                {
+                    "stream_index": 1,
+                    "size": str(size),
+                    "duration_time": str(duration),
+                    "pts_time": str(start + i * duration),
+                }
+                for i in range(count + 1)
+            ]
+
+        result = self._plan(0.8, probe=probe, packet_effect=packets_for)
+        self.assertFalse(result.success)
+        self.assertEqual(result.skipped_reason, "saving below minimum")
 
     def test_an_unmeasurable_split_is_reported_as_unmeasured(self) -> None:
         """The audio stream reports neither bytes nor bitrate: the prediction
@@ -4504,10 +4540,52 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             return self._audio_packets()
 
         breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
-        self.assertEqual(calls, [[(0.0, 30.0)]])
+        self.assertEqual(
+            calls,
+            [
+                [(0.0, 30.0)],
+                [(30.0, 45.0)],
+                [(45.0, 45.0)],
+                [(60.0, 45.0)],
+                [(80.0, 45.0)],
+            ],
+            "audio is sampled across the film's windows too (review finding 1)",
+        )
         self.assertIsNotNone(breakdown)
         self.assertEqual(breakdown.copied_bytes, 100_000)
         self.assertEqual(breakdown.video_bytes, 900_000)
+
+    def test_audio_is_sampled_later_in_the_film_not_only_at_the_quiet_opening(self) -> None:
+        """Review finding 1: a quiet or silent opening must not be extrapolated
+        over the whole film. Matroska audio often reports no bitrate (FLAC,
+        TrueHD, AAC, Opus); the four later windows are read for audio too, so
+        the average covers later content."""
+        probe = {
+            "format": {"duration": "300.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "tags": {"NUMBER_OF_BYTES": "6000000"}},
+                {"index": 1, "codec_type": "audio", "tags": {"DURATION": "00:05:00.000"}},
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            start, read_length = requested[0]
+            # a quiet opening (20 B/s) and loud later content (1000 B/s)
+            return self._span_packets(1, start, read_length, size=10 if start == 0.0 else 500)
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=10_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(
+            [requested[0] for requested in calls],
+            [(0.0, 30.0), (60.0, 45.0), (120.0, 45.0), (180.0, 45.0), (240.0, 45.0)],
+        )
+        # 30 s quiet (600 B) + four 15 s loud windows (60 000 B) over 90
+        # sampled seconds = 673.3 B/s * 300 s = 202 000 B; the first window
+        # alone would extrapolate 20 B/s * 300 s = 6 000 B
+        self.assertEqual(breakdown.copied_bytes, 202_000)
+        self.assertEqual(breakdown.video_bytes, 6_000_000)
 
     def test_a_later_subtitle_stream_is_sampled_across_the_film(self) -> None:
         """A subtitle track with no packet in the first 30 s (an ASS track

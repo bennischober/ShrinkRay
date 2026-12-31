@@ -22,8 +22,9 @@ from shrinkray.tools.process import Cancelled, run_captured
 
 FFPROBE_TIMEOUT = 60  # seconds
 # one bounded packet window has its own budget: the split reads up to five
-# windows per pass (30 s at the start, then four 15 s windows when a copied
-# stream had no packet there; a stale-tag retry repeats the pass once, so at
+# windows per pass (30 s at the start, then four 15 s windows spread across
+# the film for any packet-sampled audio stream and for a copied stream with no
+# packet in the first window; a stale-tag retry repeats the pass once, so at
 # most ten reads), each in its own ffprobe call, so a slow mount cannot add
 # them up into one shared FFPROBE_TIMEOUT failure (issue #778)
 FFPROBE_PACKET_TIMEOUT = 120  # seconds per packet window
@@ -1039,15 +1040,17 @@ def _sampled_stream_bytes(
 ) -> int | None:
     """Extrapolates one stream's bytes from its bounded packet sample.
 
-    Audio is practically constant bitrate, so its measured bitrate (packet
-    bytes over the packet durations, or the observed pts span when packet
-    durations are absent) times its full duration is an estimate of the same
-    kind as the container's bit_rate x duration. A subtitle stream is bursty
-    and its packet durations are display times, not bandwidth, so its bytes
-    per covered media second times the duration are used instead. A stream
-    with no packet in any sampled window is unmeasured (None); the caller
-    decides whether that is unmeasured (audio) or an optimistic zero
-    (subtitle, issue #778).
+    Audio is measured as an average bitrate (packet bytes over the packet
+    durations, or the observed pts span when packet durations are absent)
+    times its full duration. The sample spans all windows read across the
+    film, not only the opening: Matroska audio carries no bitrate tag for
+    codecs such as FLAC, TrueHD, AAC and Opus, and a quiet or silent opening
+    must not extrapolate its low rate over the whole film (issue #778
+    review). A subtitle stream is bursty and its packet durations are display
+    times, not bandwidth, so its bytes per covered media second times the
+    duration are used instead. A stream with no packet in any sampled window
+    is unmeasured (None); the caller decides whether that is unmeasured
+    (audio) or an optimistic zero (subtitle, issue #778).
 
     Args:
         sample (_PacketSample): The accumulated sample of the stream.
@@ -1096,10 +1099,12 @@ def _measure_missing_streams(
     """Measures copied streams whose metadata reported no size (issue #778).
 
     One bounded packet read starts at the beginning of the file (30 s, or the
-    film when shorter). A copied stream with no packet there (for example a
-    subtitle track that starts later) gets up to four further bounded windows
-    spread across the film, each its own ffprobe read with its own timeout and
-    cancellation. The windows never overlap, so a media second is sampled
+    film when shorter). Up to four further bounded windows are spread across
+    the film, each its own ffprobe read with its own timeout and cancellation:
+    they are read for a packet-sampled audio stream too (so a quiet opening
+    is not extrapolated over the whole film) and for a copied stream with no
+    packet in the first window (for example a subtitle track that starts
+    later). The windows never overlap, so a media second is sampled
     once, and every interval is shifted by the container's `start_time` to the
     absolute timestamps ffprobe's `-read_intervals` seeks to. Because ffprobe
     seeks to the keyframe at or before a window start and reads its length
@@ -1188,10 +1193,13 @@ def _measure_missing_streams(
         for index, (_kind, _duration) in wanted.items()
         if samples.get(index, _PacketSample()).packets == 0
     ]
-    if still_missing and movie_duration > 0:
-        # windows spread over the film for streams that had no packet at the
-        # start, beginning after the first read so no media second is sampled
-        # twice (a short film's first fraction would overlap the 30 s window)
+    sampled_audio = any(kind == "audio" for kind, _duration in wanted.values())
+    if (still_missing or sampled_audio) and movie_duration > 0:
+        # windows spread over the film for packet-sampled audio (a quiet or
+        # silent opening must not set the rate for the whole film) and for
+        # streams that had no packet at the start, beginning after the first
+        # read so no media second is sampled twice (a short film's first
+        # fraction would overlap the 30 s window)
         window_length = min(15.0, 0.2 * movie_duration)
         cursor = first_length
         if window_length > 0:

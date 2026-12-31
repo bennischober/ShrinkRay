@@ -125,8 +125,10 @@ approximation.
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
   HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`, up
-  to five reads per pass — 30 s from the start, then four 15 s windows when
-  a copied stream has no packet there — and the stale-tag retry repeats the
+  to five reads per pass — 30 s from the start, then four 15 s windows spread
+  across the film, read for any packet-sampled audio stream too (so a quiet
+  opening is not extrapolated over the whole film) and for a copied stream
+  with no packet in the first — and the stale-tag retry repeats the
   pass once without stored tags, so a split makes at most ten reads. Each
   read is its own call with its own timeout (`FFPROBE_PACKET_TIMEOUT`),
   cancel event and 64 MiB captured-output ceiling
