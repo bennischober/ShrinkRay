@@ -1685,8 +1685,9 @@ def _swap(
         output (Path): The verified encoded file.
         encode_id (int | None): The encode row the watcher wrote for this
             encode (issue #232). A DECLINED swap clears the row's output_file:
-            the encode is discarded with its staging directory, so the row must
-            not point at a path that is about to vanish.
+            the encode is discarded and, while the source stands, removed from
+            the staging directory at once (issue #915), so the row must not
+            point at a path that is about to vanish.
         error (str | None): The encode's verification finding (issue #240: a
             lost track, an unverifiable probe). A finding declines the swap
             before any filesystem work: the source is never touched.
@@ -1717,6 +1718,7 @@ def _swap(
     if error is not None:
         log_error(f"Not replacing '{source.name}': {error} => the original is kept.")
         _discard_row(error)
+        replace.discard_refused_output(source, output)
         return False
     if input_size is not None and input_mtime is not None:
         # the swap is the most consequential write (issue #585): a source that
@@ -1736,6 +1738,7 @@ def _swap(
                 "encode => the original is kept, the encode is discarded."
             )
             _discard_row("the source changed during the encode")
+            replace.discard_refused_output(source, output)
             return False
     size_before = source.stat().st_size
     size_after = output.stat().st_size
@@ -1743,13 +1746,16 @@ def _swap(
         reason = f"the output is not smaller ({size_before} -> {size_after} bytes)"
         log_error(f"Not replacing '{source.name}': {reason}")
         _discard_row(reason)
+        replace.discard_refused_output(source, output)
         return False
+    staged: Path | None = None
     try:
         staged = replace.stage(output, source)
         retained = replace.swap(source, staged)
     except replace.SwapError as swap_error:
         log_error(f"Not replacing '{source.name}': {swap_error}")
         _discard_row(str(swap_error))
+        replace.discard_refused_output(source, output, staged)
         return False
     if db_file is not None:
         connection = db.connect(db_file)

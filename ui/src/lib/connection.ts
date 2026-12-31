@@ -1,5 +1,3 @@
-import { duration } from './format'
-
 export type ConnectionState = 'loading' | 'locked' | 'live' | 'stale'
 
 /** The shell's three poll cadences: fast while work runs, relaxed when idle,
@@ -30,17 +28,4 @@ export function deriveConnection(input: ConnectionInput): ConnectionState {
   // a frozen progress bar keeps looking current, so a dropped stream is stale
   if (!input.eventsUp) return 'stale'
   return 'live'
-}
-
-export function freshnessText(
-  state: ConnectionState,
-  lastOkAt: number | null,
-  now: number,
-): string {
-  if (state === 'live') return 'Live'
-  if (state === 'locked') return 'Locked'
-  if (state === 'loading') return 'Connecting…'
-  if (lastOkAt === null) return 'Reconnecting…'
-  const seconds = Math.max(0, (now - lastOkAt) / 1000)
-  return `Updated ${duration(seconds)} ago · reconnecting…`
 }

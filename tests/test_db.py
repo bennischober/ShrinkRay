@@ -1391,9 +1391,9 @@ class TestDb(unittest.TestCase):
 
     def test_the_library_entry_carries_the_stored_plan(self):
         """Issue #634: the library's entry carries the latest stored plan
-        (the Status column's "Planned — ~x GB saving at CRF y" reads it);
-        stale = the file's mtime moved since the plan was probed; a title
-        with no plan reads null."""
+        (the snapshot's library rows carry it too; the Films list and film
+        page read its skipped reason and staleness); stale = the file's mtime
+        moved since the plan was probed; a title with no plan reads null."""
         from fastapi.testclient import TestClient
 
         import shrinkray.server.app as app_module
@@ -2030,7 +2030,7 @@ class TestDb(unittest.TestCase):
                 app_module.state = None
 
     def test_recent_encodes_are_the_newest_five_by_recency(self):
-        """Issue #631: the queue outlook's pace is the last real encodes by
+        """Issue #631: `recent_encodes` is the last real encodes by
         `encoded_at`, not the last five titles alphabetically. A discarded
         attempt reclaimed nothing and is not a pace sample."""
         from shrinkray.server.app import _recent_encodes
@@ -2433,14 +2433,14 @@ class TestDb(unittest.TestCase):
             # self-monitoring: the app reports its own memory
             self.assertIn("rss_mib", body["status"])
             # issue #323: the snapshot IS the UI's one state channel
-            # (App.svelte reads snap.status alone), so its status must carry
-            # EVERY key /api/status does - the config-error strip (#247),
-            # the pause notice (#250) and the reveal button (#239) were
-            # unreachable when these three were missing
+            # (data.svelte.ts reads snap.status alone), so its status must
+            # carry EVERY key /api/status does - the config-error block
+            # (#247) and the state sentence's pause and space reasons
+            # (#250, #921) were unreachable when these were missing
             status_only = client.get("/api/status").json()
             for key in status_only:
                 self.assertIn(key, body["status"], f"snapshot.status lost /api/status key {key!r}")
-            # the queue outlook's recency source rides both status surfaces
+            # the recent-encodes list rides both status surfaces
             # (issue #631): the library list is category/name-ordered
             self.assertIn("recent_encodes", status_only)
             self.assertEqual(status_only["recent_encodes"], body["status"]["recent_encodes"])

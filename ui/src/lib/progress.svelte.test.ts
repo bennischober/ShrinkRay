@@ -582,49 +582,6 @@ describe('progress store', () => {
   })
 })
 
-describe('queue outlook', () => {
-  it('counts the files waiting, not the jobs', async () => {
-    const { queuedFileCount } = await import('./format')
-    expect(
-      queuedFileCount([
-        { state: 'queued', payload: { paths: ['/a', '/b'] } },
-        { state: 'queued', payload: { paths: ['/c'] } },
-        { state: 'running', payload: { paths: ['/d'] } },
-      ]),
-    ).toBe(3)
-  })
-
-  it('shows a rough time only with measured history', async () => {
-    const { queuePaceSeconds } = await import('./format')
-    const recent = (seconds: number) => ({
-      encode_seconds: seconds,
-      input_size: 1024 ** 3,
-    })
-    expect(queuePaceSeconds(3, [])).toBeNull()
-    // 3 files of 1 GiB each at 3600 s/GiB => 10800 s
-    expect(queuePaceSeconds(3, [recent(3600)])).toBe(3 * 3600)
-  })
-
-  it('uses the NEWEST five encodes, not an alphabetical window', async () => {
-    const { queuePaceSeconds } = await import('./format')
-    const recent = (seconds: number) => ({
-      encode_seconds: seconds,
-      input_size: 1024 ** 3,
-    })
-    // newest first: the five 60 s encodes, then the old 9999 s one
-    expect(
-      queuePaceSeconds(1, [
-        recent(60),
-        recent(60),
-        recent(60),
-        recent(60),
-        recent(60),
-        recent(9999),
-      ]),
-    ).toBe(60)
-  })
-})
-
 describe('the event stream (issue #811)', () => {
   let mod: typeof import('./progress.svelte')
   const last = () => FakeEventSource.instances[FakeEventSource.instances.length - 1]

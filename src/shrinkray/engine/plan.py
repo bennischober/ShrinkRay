@@ -49,11 +49,13 @@ from shrinkray.engine.search import (
     DEFAULT_TARGET_VMAF,
     VMAF_STATISTIC,
     SampleProbe,
+    best_probe,
     find_optimal_crf_and_skip,
     probe_measured_at,
     probe_source,
     sample_count_for,
     target_unreachable,
+    unreachable_skip_text,
 )
 from shrinkray.logger import log
 from shrinkray.tools.ffprobe import get_data, probe_duration_seconds
@@ -410,6 +412,10 @@ class QualityResult:
             (a result built outside the engine's capture).
         encode_fingerprint (str | None): What the finished encode was made
             from and with (`encode_fingerprint`), when its size is the reason of the skip.
+        best_probe_crf (int | None): On a `target unreachable` skip, the CRF
+            of the probe with the highest measured VMAF, built from the probes
+            list (issue #820).
+        best_probe_vmaf (float | None): The recorded VMAF of that best probe.
     """
 
     input: Path
@@ -465,6 +471,10 @@ class QualityResult:
     # set when the space check before the encode refused it (issue #923)
     disk_free_bytes: int | None = None
     disk_needed_bytes: int | None = None
+    # a 'target unreachable' skip's measured facts, built from the probes
+    # list (issue #820); None on every other outcome
+    best_probe_crf: int | None = None
+    best_probe_vmaf: float | None = None
 
     @property
     def saved_percent(self) -> float:
@@ -479,7 +489,7 @@ class Decision:
     """The eligibility gates' verdict for one file (issue #602).
 
     A decision is the first stage of the per-file pipeline and a job kind of
-    its own: nothing here measures or encodes, so the Jobs page can show whether
+    its own: nothing here measures or encodes, so the dashboard can show whether
     a file is a candidate before the expensive work starts.
 
     Attributes:
@@ -1002,6 +1012,20 @@ def search_quality(
             # #436): the same record-time recheck applies
             ensure_unchanged(input_file, identity, "plan")
             log(f"Plan for '{input_file.name}': skip (target unreachable)")
+            best_probe_crf: int | None = None
+            best_probe_vmaf: float | None = None
+            best = best_probe((probe.crf, probe.vmaf) for probe in probes)
+            if best is not None:
+                best_probe_crf, best_probe_vmaf = best
+                error = (
+                    f"skipped: "
+                    f"{unreachable_skip_text(target_vmaf, best_probe_crf, best_probe_vmaf)}"
+                )
+            else:
+                error = (
+                    f"skipped: target VMAF {target_vmaf} unreachable "
+                    f"(best {achieved} at CRF {crf_range[0]})"
+                )
             return QualityResult(
                 input=input_file,
                 output=input_file,
@@ -1013,11 +1037,10 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
-                error=(
-                    f"skipped: target VMAF {target_vmaf} unreachable "
-                    f"(best {achieved} at CRF {crf_range[0]})"
-                ),
+                error=error,
                 skipped_reason="target unreachable",
+                best_probe_crf=best_probe_crf,
+                best_probe_vmaf=best_probe_vmaf,
                 input_mtime=identity.mtime,
                 encoder_preset=encoder_preset,
                 probe_encoder_preset=probe_encoder_preset,

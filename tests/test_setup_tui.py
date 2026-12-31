@@ -77,6 +77,13 @@ class TestSetupApp(unittest.TestCase):
             # issue #651: the window length is the second sampling default the
             # screen shows, at the shipped 4 s
             self.assertEqual(app.query_one("#f-quality-sample_seconds", Input).value, "4.0")
+            # issue #785: the Required VMAF field says what the value means and
+            # carries the decided hint
+            notes = [str(note.render()) for note in app.query(".note")]
+            hint = next(note for note in notes if "Required VMAF" not in note and "VMAF" in note)
+            self.assertIn("Default 96. Values below 93 warn; values below 80 are refused.", hint)
+            self.assertIn("0-100", hint)
+            self.assertIn("how close the output looks to the source", hint)
 
         run(app, steps)
 
@@ -168,6 +175,100 @@ class TestSetupApp(unittest.TestCase):
         run(app, steps)
         self.assertEqual(self._saved()["handbrake"]["max_threads"], 4)
 
+    def test_a_target_below_80_is_never_written(self) -> None:
+        """Issue #785: the editor refuses below 80 with the same rule the
+        loader enforces, not wrapped as a not-a-float error."""
+        before = self.config.read_text(encoding="utf-8")
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            self._set(app, "f-quality-target_vmaf", "40")
+            await pilot.press("ctrl+s")
+            widget = app.query_one("#message", Static)
+            message = str(widget.render())
+            self.assertIn("Not saved", message)
+            self.assertIn("Required VMAF", message)
+            self.assertIn("below the minimum 80", message)
+            self.assertNotIn("is not a float", message)
+            self.assertNotIn("target_vmaf 40", message)
+            self.assertTrue(widget.has_class("error"))
+
+        run(app, steps)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+
+    def test_a_stored_value_below_80_is_flagged_when_the_screen_opens(self) -> None:
+        self.config.write_text('{"quality": {"target_vmaf": 40}}', encoding="utf-8")
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            widget = app.query_one("#message", Static)
+            message = str(widget.render())
+            self.assertIn("Stored value refused", message)
+            self.assertIn("Required VMAF", message)
+            self.assertIn("below the minimum 80", message)
+            self.assertTrue(widget.has_class("error"))
+
+        run(app, steps)
+
+    def test_the_save_message_is_pinned_outside_the_scrolling_form(self) -> None:
+        from textual.containers import VerticalScroll
+
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            scroll = app.query_one(VerticalScroll)
+            self.assertEqual(list(scroll.query("#message")), [])
+            self.assertEqual(list(scroll.query("#warning")), [])
+            self.assertEqual(list(scroll.query("#buttons")), [])
+
+        run(app, steps)
+
+    def test_a_narrow_terminal_stacks_each_note_under_its_field(self) -> None:
+        app = SetupApp(self.config, None)
+
+        async def steps() -> None:
+            async with app.run_test(size=(60, 20)) as pilot:
+                await pilot.pause()
+                self.assertTrue(app.screen.has_class("narrow"))
+                note = next(
+                    n for n in app.query(".note") if "how close the output looks" in str(n.render())
+                )
+                self.assertGreaterEqual(note.region.width, 40)
+
+        asyncio.run(steps())
+
+    def test_shrinking_while_jobs_is_open_keeps_the_form_stacked(self) -> None:
+        app = SetupApp(self.config, self.data, self.data / "metadata.db")
+
+        async def steps(pilot: Pilot[None]) -> None:
+            self.assertFalse(app.screen.has_class("narrow"))
+            app.action_open_jobs()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, JobsScreen)
+            await pilot.resize_terminal(60, 24)
+            await pilot.pause()
+            app.pop_screen()
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, JobsScreen)
+            self.assertTrue(app.screen.has_class("narrow"))
+
+        run(app, steps)
+
+    def test_a_target_in_the_warning_band_saves_without_confirmation(self) -> None:
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            self._set(app, "f-quality-target_vmaf", "85")
+            await pilot.press("ctrl+s")
+            message = str(app.query_one("#message", Static).render())
+            self.assertIn("Saved", message)
+            self.assertIn("target_vmaf 85 is below 93", message)
+            self.assertIn("lower targets trade visual quality", message)
+            self.assertFalse(app.query_one("#message", Static).has_class("error"))
+
+        run(app, steps)
+        self.assertEqual(self._saved()["quality"]["target_vmaf"], 85.0)
+
     def test_a_finer_target_names_the_rule_not_a_not_a_float(self) -> None:
         """Issue #596's review: the parse-only test cannot see the editor's
         wrapper - the rule's message must survive edited() and reach the
@@ -197,8 +298,13 @@ class TestSetupApp(unittest.TestCase):
             self.assertEqual(str(warning.render()), "", "a thread cap re-measures nothing")
             self._set(app, "f-quality-target_vmaf", "95")
             await pilot.pause()
-            self.assertIn("re-measures the whole library", str(warning.render()))
+            self.assertIn("invalidates every stored plan", str(warning.render()))
             self.assertIn("Required VMAF", str(warning.render()))
+            self.assertIn("“Work the backlog on start” on", str(warning.render()))
+            await pilot.press("ctrl+s")
+            message = str(app.query_one("#message", Static).render())
+            self.assertIn("“Work the backlog on start” on", message)
+            self.assertIn("looked at again", message)
 
         run(app, steps)
 
@@ -266,6 +372,31 @@ class TestTargetVmafParse(unittest.TestCase):
 
         field = Field("Quality", "quality.target_vmaf", "Required VMAF", "float", 96.0)
         self.assertEqual(parse(field, "95.5"), 95.5)
+
+    def test_parse_refuses_below_80_with_the_rule(self) -> None:
+        from shrinkray.tui import Field, parse
+
+        field = Field("Quality", "quality.target_vmaf", "Required VMAF", "float", 96.0)
+        with self.assertRaises(ValueError) as ctx:
+            parse(field, "40")
+        self.assertIn("below the minimum 80", str(ctx.exception))
+        self.assertIn("refused", str(ctx.exception))
+
+    def test_parse_accepts_the_bounds_and_warning_band(self) -> None:
+        from shrinkray.tui import Field, parse
+
+        field = Field("Quality", "quality.target_vmaf", "Required VMAF", "float", 96.0)
+        for value in ("80", "92.9", "100"):
+            with self.subTest(value=value):
+                self.assertEqual(parse(field, value), float(value))
+
+    def test_the_field_carries_the_plain_language_hint(self) -> None:
+        from shrinkray.config import Conf
+        from shrinkray.tui import fields_for
+
+        field = next(f for f in fields_for(Conf({})) if f.key == "quality.target_vmaf")
+        self.assertIn("Default 96. Values below 93 warn; values below 80 are refused.", field.note)
+        self.assertIn("0-100", field.note)
 
 
 class TestJobList(unittest.TestCase):

@@ -12,7 +12,7 @@
   "movie": ["file", "history", "plan"],
   "movie_file": ["category", "codec", "duration", "first_seen", "generation", "hdr", "missing", "missing_since", "name", "path", "resolution", "scanned_at", "size"],
   "movie_history": ["black_bars", "crf", "encode_seconds", "encoded_at", "encoder_preset", "file_name", "file_path", "generation", "id", "input_bitrate", "input_size", "outcome", "outcome_reason", "output_bitrate", "output_elsewhere", "output_file", "output_size", "output_state", "preset", "probe_count", "probe_encoder_preset", "probe_seconds", "saved_percent", "source_codec", "source_file", "source_resolution", "target_vmaf", "tool_versions", "vmaf"],
-  "movie_plan": ["achieved_vmaf", "created_at", "crf", "encoder", "encoder_preset", "estimate_note", "estimated_size", "min_saving_percent", "probe_encoder_preset", "probes", "skipped_reason", "stale", "target_vmaf", "tested_black_bars", "tested_size"],
+  "movie_plan": ["achieved_vmaf", "best_probe_crf", "best_probe_vmaf", "created_at", "crf", "encoder", "encoder_preset", "estimate_note", "estimated_size", "min_saving_percent", "probe_encoder_preset", "probes", "skipped_reason", "stale", "target_vmaf", "tested_black_bars", "tested_size"],
   "scan_result": ["cancelled", "categories", "errors", "movies"],
   "plan_result": ["cancelled", "plans"],
   "plan_entries": [

@@ -2,7 +2,7 @@ import emptyJson from '../../fixtures/empty.json' with { type: 'json' }
 import startingJson from '../../fixtures/starting.json' with { type: 'json' }
 import nastyNamesJson from '../../fixtures/nasty-names.json' with { type: 'json' }
 import failuresJson from '../../fixtures/failures.json' with { type: 'json' }
-import overlapProbeJson from '../../fixtures/overlap-probe.json' with { type: 'json' }
+import unreachableJson from '../../fixtures/unreachable.json' with { type: 'json' }
 import type { Config, FileFailures, Job, Movie, MoviePlan, RetainedFile, Status } from './api.js'
 
 /** A scenario a page can be rendered against with no resident process
@@ -62,7 +62,7 @@ emptyJson satisfies Fixture
 startingJson satisfies Fixture
 nastyNamesJson satisfies Fixture
 failuresJson satisfies Fixture
-overlapProbeJson satisfies Fixture
+unreachableJson satisfies Fixture
 
 /** The scenarios `?fixture=<name>` knows — the one list the dev mock
  * validates the query parameter against before it touches the filesystem
@@ -75,20 +75,15 @@ export const FIXTURES = [
   'nasty-names',
   'failures',
   'busy',
-  // the #661 discrimination scenario: the busy workload whose library
-  // payload changes on every poll, so the ETag path cannot mask the cost
-  'busy-changing',
-  'busy-history',
-  'busy-cached',
   'huge',
   'offline',
   'locked',
-  // the synthetic overlap probe (issue #628, review round 5 B3): its page is
-  // the ONLY one the dev mock defaces — see fixtureMock.ts's overlay script
-  'overlap-probe',
+  // target-unreachable skips with best-probe facts above and below the floor
+  // (issue #820)
+  'unreachable',
   // no answer at all, not even an error (the browser only)
   'lost',
-  // the states of the new dashboard's Overview (`fixtures/overview.ts`)
+  // the states of the Overview (`fixtures/overview.ts`)
   'overview',
   'overview-errors',
   'overview-testing',

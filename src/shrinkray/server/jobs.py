@@ -591,10 +591,10 @@ class JobQueue:
         """Records one per-file stage row a running folder job executes.
 
         The folder job stays the runner (issue #602): the decision, the CRF
-        search and the encode of one file are rows of their own so the Jobs
-        page can follow each stage, but the worker already holds the folder
-        job - the row is written RUNNING directly instead of being queued
-        and picked up a second time.
+        search and the encode of one file are rows of their own so the film
+        page's history can follow each stage, but the worker already holds
+        the folder job - the row is written RUNNING directly instead of being
+        queued and picked up a second time.
 
         Args:
             kind (JobKind): The stage's kind (decision, crf-search, encode).
@@ -1713,7 +1713,7 @@ def execute_plan(
         sample_every, sample_count, sample_seconds = config.probe_settings()
         # the per-file pipeline is its own job rows (issue #602): the
         # decision (the gates) and the CRF search are separate kinds, so the
-        # Jobs page can follow each file stage by stage. This folder job stays
+        # dashboard can follow each file stage by stage. This folder job stays
         # their runner; a direct executor call (the CLI, tests) has no queue
         # and keeps the single-call shape.
         if queue is not None:
@@ -2394,8 +2394,8 @@ def _encode_measured(
                     )
                     continue
         # the per-file stages exist for the RESIDENT pipeline (issue #602): the
-        # Jobs page shows a decision row, a CRF-search row and an encode row per
-        # file. A direct executor call (the one-shot CLI, tests) has no queue
+        # film page's history shows a decision row, a CRF-search row and an encode
+        # row per file. A direct executor call (the one-shot CLI, tests) has no queue
         # and keeps the single-call shape below.
         encode_row: Job | None = None
         # every stage row shows the same live progress as the folder job
@@ -2676,10 +2676,11 @@ def _encode_measured(
                     subtitle_languages=config.handbrake_subtitle_languages,
                 )
                 # the ledger write and the swap stay INSIDE the slot
-                # (issue #230): stage() copies into the deterministic
-                # '<source>.shrinkray-staging' and swap() renames it over
-                # the source - unguarded, a concurrent writer keyed on the
-                # same root could interleave both writers on one path
+                # (issue #230): stage() puts the output at the deterministic
+                # '<source>.shrinkray-staging' (a rename on the same
+                # filesystem, a copy across) and swap() renames it over the
+                # source - unguarded, a concurrent writer keyed on the same
+                # root could interleave both writers on one path
                 outcome = record_quality_results(
                     connection,
                     movie,
@@ -2688,7 +2689,7 @@ def _encode_measured(
                     # in place the artifact's real location is the source's own
                     # path once the swap succeeds (issue #232); the row records it
                     # up front and a DECLINED swap clears it, because the encode is
-                    # then discarded with its staging directory
+                    # then discarded
                     final_output=movie if in_place else None,
                     unmoved=partial_output is not None,
                 )
@@ -2737,6 +2738,7 @@ def _encode_measured(
                         input_size=result.input_size,
                         input_mtime=getattr(result, "input_mtime", None),
                         on_placed=at_work.place,
+                        in_place=True,
                     )
                     declined = not swap.replaced
                     if declined:

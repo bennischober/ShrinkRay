@@ -1771,10 +1771,12 @@ def set_encode_output(
 
     The row is written before the swap that decides where the artifact ends
     up (issue #232): a swap that succeeds leaves the row's path standing, one
-    that is declined discards the encode with its staging directory, and the
-    row must then record that the artifact no longer exists - otherwise
-    `doctor` reports a vanished file for every declined swap and the
-    generation chain links through a path that never held the artifact.
+    that is declined discards the encode (in place, removed from the working
+    folder at once while the source stands; a staging copy beside a vanished
+    source stays for recovery), and the row must then record that the artifact
+    no longer exists - otherwise `doctor` reports a vanished file for every
+    declined swap and the generation chain links through a path that never
+    held the artifact.
 
     Clearing the path IS the discard (issue #625): the outcome and its reason
     are written in the SAME statement, so a crash can never leave a row whose

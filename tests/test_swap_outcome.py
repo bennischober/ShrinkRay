@@ -167,13 +167,19 @@ class TestDeclinedSwapIsNotAnEncode(unittest.TestCase):
     def test_the_watchers_declines_record_the_outcome(self) -> None:
         """The watcher's own swap implementation (engine/watch.py::_swap) has
         the same four declines (issue #625 round 1): the resident path must
-        record the outcome too, not only the service's swap."""
+        record the outcome too, not only the service's swap. A declined swap
+        removes its output while the source stands (issue #915), so each case
+        writes the output again."""
         from shrinkray.engine.watch import _swap
+
+        def output() -> Path:
+            self.output.write_bytes(b"x" * 400)
+            return self.output
 
         outcome = _swap(
             Path(self.tmp.name) / "test.db",
             self.source,
-            self.output,
+            output(),
             encode_id=self.encode_id,
             error="output lost 2 subtitle track(s)",
         )
@@ -185,7 +191,7 @@ class TestDeclinedSwapIsNotAnEncode(unittest.TestCase):
         outcome = _swap(
             Path(self.tmp.name) / "test.db",
             self.source,
-            self.output,
+            output(),
             encode_id=self.encode_id,
             input_size=999,
             input_mtime=12345.0,
@@ -199,7 +205,7 @@ class TestDeclinedSwapIsNotAnEncode(unittest.TestCase):
             outcome = _swap(
                 Path(self.tmp.name) / "test.db",
                 self.source,
-                self.output,
+                output(),
                 encode_id=self.encode_id,
             )
         self.assertFalse(outcome)

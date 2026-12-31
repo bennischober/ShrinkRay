@@ -325,26 +325,27 @@ class TestTheFixturesShape(unittest.TestCase):
     def test_the_searches_are_the_ones_the_server_makes(self) -> None:
         searches = json.loads(SEARCHES_FILE.read_text(encoding="utf-8"))
         self.assertTrue(searches)
-        for chosen, probes in searches.items():
-            with self.subTest(crf=chosen):
-                scores = dict(probes)
-                probed: list[int] = []
+        for chosen, trails in searches.items():
+            for trail, probes in enumerate(trails):
+                with self.subTest(crf=chosen, trail=trail):
+                    scores = dict(probes)
+                    probed: list[int] = []
 
-                def score(
-                    crf: int,
-                    scores: dict[int, float] = scores,
-                    probed: list[int] = probed,
-                ) -> float:
-                    probed.append(crf)
-                    return scores[crf]
+                    def score(
+                        crf: int,
+                        scores: dict[int, float] = scores,
+                        probed: list[int] = probed,
+                    ) -> float:
+                        probed.append(crf)
+                        return scores[crf]
 
-                self.assertEqual(
-                    bisect_crf(score, *DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF), int(chosen)
-                )
-                self.assertEqual(probed, [crf for crf, _ in probes])
-                # a higher CRF never scores better
-                by_crf = [scores[crf] for crf in sorted(scores)]
-                self.assertEqual(by_crf, sorted(by_crf, reverse=True))
+                    self.assertEqual(
+                        bisect_crf(score, *DEFAULT_CRF_RANGE, DEFAULT_TARGET_VMAF), int(chosen)
+                    )
+                    self.assertEqual(probed, [crf for crf, _ in probes])
+                    # a higher CRF never scores better
+                    by_crf = [scores[crf] for crf in sorted(scores)]
+                    self.assertEqual(by_crf, sorted(by_crf, reverse=True))
 
 
 if __name__ == "__main__":
