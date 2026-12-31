@@ -306,7 +306,7 @@ removed it: an unmeasured encode can take a library file's path).
 
 | Option | Effect |
 |---|---|
-| `--target-vmaf N` | quality floor, at most one decimal (default: `96`) |
+| `--target-vmaf N` | quality floor, 80-100, at most one decimal (default: `96`; below 93 warns, below 80 is refused) |
 | `--probe-encoder-preset N` | the PROBES' encoder speed preset (default: the `handbrake.probe_encoder_preset` config value, shipped as `5`; SVT-AV1 speed -1 to 10, higher = faster (a lower preset is slower and compresses better); a measurement setting — changing it invalidates stored plans) |
 | `--encoder-preset N` | the FINAL encode's speed preset (default: the `handbrake.encoder_preset` config value, shipped as `5`; an output setting — the probes run `--probe-encoder-preset`) |
 | `--replace` | with an output directory: encode there, then swap the verified output into the path of the source, renaming the original aside (never deleted); no copy stays in the output directory, unless something else removed the source meanwhile: then the complete encode is kept there as `<name>.shrinkray-kept`. Implied when no output directory is given |
@@ -402,7 +402,10 @@ presets, thread cap and stall watchdog, the eligibility gates, the file extensio
 backlog-on-start switch; and, where the resident app keeps its data (the container's
 `/data`, or `--db`), a pause/resume switch. Values go through the same schema as a config
 file loaded from disk, so a value the app would refuse is shown and never written (the 1080p
-floor, for example, can be raised but not lowered). A change to a setting that is part of
+floor, for example, can be raised but not lowered). The required VMAF field says what the
+value means and the decided bounds (`Default 96. Values below 93 warn; values below 80 are
+refused.`), and refuses a value below 80 with the same rule the config loader enforces
+([#785](https://github.com/bennischober/ShrinkRay/issues/785)). A change to a setting that is part of
 every stored plan (the VMAF, the probe preset, the probe density, the probe window length) says that it re-measures
 the library before you save it. The resident app applies a save at its next file. The
 dashboard cannot do any of this: it only observes.
@@ -613,8 +616,9 @@ second parse of the file (issue #541): a broken `config.json` renders as a
 "Settings not applied" block naming the reason (the same sentence `docker logs`
 carries) above those values, and the open dashboard's poll notices a broken edit
 within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
-defaults on a broken file: the defaults can widen what gets encoded.
-
+defaults on a broken file: the defaults can widen what gets encoded. A file that
+fails validation on a fresh start or a one-shot command stops it with one line naming
+the file, the rule and the remedy (`shrinkray setup`).
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
 that names the key** at load time, never a silently-applied default (a typo'd
@@ -642,7 +646,7 @@ Example [config.json](config.json):
         "max_threads": 0                  // per-encode thread cap (0 = all cores)
     },
     "quality": {
-        "target_vmaf": 96,            // the required VMAF, at most one decimal (--target-vmaf overrides it)
+        "target_vmaf": 96,            // the required VMAF, 80-100 at most one decimal (below 93 warns; --target-vmaf overrides it)
         "min_saving_percent": 15      // skip when the predicted saving is below this (0 = any shrink)
     },
     "resources": {

@@ -103,11 +103,12 @@ the killed run's encode lock left to its heartbeat.
   encode job before each movie — so a running encode finishes with the settings it
   started with and no restart is needed. An edit that does not parse or validate is
   **not applied**: the previous settings stay in effect, the error is logged once, and
-  the dashboard shows it until the file is fixed. `resources.idle_priority`,
+  the dashboard shows it until the file is fixed. A file that fails validation on a fresh
+  start or a one-shot command stops it with one line naming the config file, the rule and
+  the remedy (`shrinkray setup`) instead of a traceback. `resources.idle_priority`,
   `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
   cannot be undone, and the backlog-on-start flag and watched extensions are read when
-  the server or watcher starts.
-- **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
+  the server or watcher starts.- **Healthcheck** on `GET /api/status`, which is the app's own summary; no new
   endpoint was needed. It lives in `tools/healthcheck.py` and checks only a server:
   a one-shot CLI container reports healthy rather than turning `unhealthy` for the
   hours an encode takes (issue #242). Since issue #773 it also reads the payload: a
