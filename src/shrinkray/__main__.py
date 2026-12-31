@@ -1896,7 +1896,11 @@ def retained(
                     if state.size
                     else "no smaller version is kept aside"
                 )
-                record = "kept original" if state.kept else "no kept-original record; decided again"
+                record = (
+                    "kept original"
+                    if state.kept
+                    else "no active kept-original record for these bytes; decided again"
+                )
                 note = f" (restored; {record}; {what})"
             else:
                 note = {
@@ -1945,7 +1949,7 @@ def retained(
         unkept = [state for state in restored if not state.kept]
         if unkept:
             console.print(
-                f"{len(unkept)} restored original(s) have no kept-original record and are "
+                f"{len(unkept)} restored original(s) have no active kept-original record and are "
                 "decided again by ShrinkRay."
             )
         console.print(

@@ -281,7 +281,7 @@ describe('the page of one film', () => {
     ]
     await open()
     expect(headings()).toContain('The original is back in the film’s place')
-    expect(main()).toContain('The original is back in place; no kept-original record exists for it')
+    expect(main()).toContain('The original is back in place; no active kept-original record matches it')
     expect(main()).toContain('No smaller version is kept aside.')
     expect(main()).not.toContain('You restored the original;')
     expect(main()).not.toContain('ShrinkRay leaves the film alone until its bytes change.')

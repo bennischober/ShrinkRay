@@ -265,7 +265,7 @@
             <span class="folder">In <Bidi text={folder} /></span>
             <span class="info"
               >{row.aside_path ? `Smaller version kept as ${row.aside_path}` : 'No smaller version is kept aside'}{#if row.kept !== true}
-                · No kept-original record; ShrinkRay decides it again.{/if}</span
+                · No active kept-original record; ShrinkRay decides it again.{/if}</span
             >
           </div>
           <span class="size">{row.aside_path ? fileSize(row.aside_size ?? row.size_after) : ''}</span>

@@ -1137,7 +1137,8 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
         `aside_path`/`aside_size` naming the smaller version kept aside when
         one was kept (None otherwise). `kept` says whether an active
         kept-original record matches the restored bytes (so only that case may
-        promise ShrinkRay leaves the film alone; a hand restore has none).
+        promise ShrinkRay leaves the film alone; a hand restore or a record
+        whose stat no longer matches the file has no active one).
     """
     s = get_state()
     # a file encoded, restored and encoded again has one row per swap, and the

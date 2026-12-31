@@ -439,11 +439,11 @@ instance database read-only for a kept original: for a cleanly closed database (
 sidecar) it writes nothing and creates no sidecar files, while a database with a `-wal`
 beside it (a live or crash-left writer) is read through its sidecar files and needs the
 folder to allow them; where that is refused it leaves the file alone as `kept-original check
-failed`. `shrinkray retained list` marks a restored row `restored`, says whether a
-kept-original record exists, and names the smaller version kept as
+failed`. `shrinkray retained list` marks a restored row `restored`, says whether an
+active kept-original record matches the restored bytes, and names the smaller version kept as
 `<name>.shrinkray-previous` (or says no smaller version is kept aside); the dashboard's
 Originals page lists originals still at their `.shrinkray-original` path and a section with
-restored films and their aside files (a hand restore with no kept-original record is worded
+restored films and their aside files (a restore with no active kept-original record is worded
 as decided again),
 while the older Retained page marks a restored row `already removed` and the older Title page
 says `no applied encode — the file on disk is the untouched original` and lists the retained

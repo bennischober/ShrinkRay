@@ -580,7 +580,8 @@ export interface RetainedFile {
   /** the original was put back at its source path (issue #776) */
   restored?: boolean
   /** an active kept-original record matches the restored bytes; false for a
-   * hand restore, so only `true` may promise ShrinkRay leaves the film alone */
+   * hand restore or a record that no longer matches the file, so only `true`
+   * may promise ShrinkRay leaves the film alone */
   kept?: boolean
   /** where the smaller version is kept aside as .shrinkray-previous, or null
    * when none is */

@@ -1662,7 +1662,7 @@ class TestRetainedListRestoredRow(unittest.TestCase):
         self.assertNotIn("have no file on disk", text)
         self.assertIn("1 restored original(s)", text)
         self.assertIn("400 B", text)
-        self.assertNotIn("no kept-original record", text)
+        self.assertNotIn("no active kept-original record", text)
 
     def test_a_restored_row_without_the_aside_says_no_aside_is_kept(self) -> None:
         from rich.console import Console
@@ -1679,7 +1679,7 @@ class TestRetainedListRestoredRow(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(result.exit_code, 0, text)
         self.assertIn("no smaller version is kept aside", text)
-        self.assertNotIn("no kept-original record", text)
+        self.assertNotIn("no active kept-original record", text)
         self.assertNotIn("already removed", text)
         self.assertNotIn("have no file on disk", text)
 
@@ -1701,9 +1701,38 @@ class TestRetainedListRestoredRow(unittest.TestCase):
             result = CliRunner().invoke(app, ["retained", "list", "--db", str(self.db_file)])
         text = out.getvalue()
         self.assertEqual(result.exit_code, 0, text)
-        self.assertIn("restored; no kept-original record; decided again;", text)
+        self.assertIn(
+            "restored; no active kept-original record for these bytes; decided again;", text
+        )
         self.assertNotIn("restored; kept original;", text)
-        self.assertIn("have no kept-original record and are decided again", text)
+        self.assertIn("have no active kept-original record and are decided again", text)
+
+    def test_a_stale_kept_record_reads_as_no_active_record(self) -> None:
+        from rich.console import Console
+        from typer.testing import CliRunner
+
+        from shrinkray.__main__ import app
+
+        old = time.time() - 7200
+        os.utime(self.movie, (old + 60, old + 60))
+        connection = db.connect(self.db_file)
+        try:
+            records = db.list_kept_originals(connection)
+        finally:
+            connection.close()
+        self.assertEqual([record["path"] for record in records], [str(self.movie)])
+        states = self._states()
+        self.assertEqual([(s.status, s.size, s.kept) for s in states], [("restored", 400, False)])
+        out = io.StringIO()
+        with patch("shrinkray.__main__.console", Console(file=out, width=200, color_system=None)):
+            result = CliRunner().invoke(app, ["retained", "list", "--db", str(self.db_file)])
+        text = out.getvalue()
+        self.assertEqual(result.exit_code, 0, text)
+        self.assertIn(
+            "restored; no active kept-original record for these bytes; decided again;", text
+        )
+        self.assertNotIn("restored; kept original;", text)
+        self.assertIn("have no active kept-original record and are decided again", text)
 
 
 class TestEscapedKeptOutput(unittest.TestCase):

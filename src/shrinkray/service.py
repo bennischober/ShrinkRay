@@ -2097,7 +2097,8 @@ class RetainedState:
         error (str | None): Why the path could not be read, or None.
         kept (bool): For a "restored" row, True when the database holds an
             active kept-original record matching the restored file's bytes
-            (issue #776 review); False otherwise.
+            (issue #776 review); False when no record exists or the record
+            no longer matches the restored bytes (an inactive record).
     """
 
     row: sqlite3.Row
@@ -2115,7 +2116,8 @@ def _restored_state(
     `shrinkray retained restore` puts the original back at the source path and
     keeps the displaced smaller version as `<name>.shrinkray-previous` (issue
     #776); a restore that found the source's place empty keeps no aside, and
-    a hand restore (`mv`) leaves the same disk pattern with no kept record.
+    a hand restore (`mv`) leaves the same disk pattern with no kept record; a
+    kept record whose stat no longer matches the source is just as inactive.
     The retained path is then empty while the source has the original's size;
     the row is reported as "restored" with the aside's size (0 when no aside
     is kept) rather than as already removed. `kept` says whether an active

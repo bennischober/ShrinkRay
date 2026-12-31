@@ -39,7 +39,7 @@
       ? `the smaller version is kept as ${original.aside_path} (${fileSize(original.aside_size ?? original.size_after)})`
       : 'no smaller version is kept aside'
     if (recorded) return `You restored the original; ${aside}. ${KEPT}`
-    return `The original is back in place; no kept-original record exists for it, so ShrinkRay decides the film again and may replace it. ${aside.charAt(0).toUpperCase()}${aside.slice(1)}.`
+    return `The original is back in place; no active kept-original record matches it, so ShrinkRay decides the film again and may replace it. ${aside.charAt(0).toUpperCase()}${aside.slice(1)}.`
   })
 
   const text = $derived.by(() => {

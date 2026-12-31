@@ -200,14 +200,14 @@ describe('the Originals page', () => {
     expect(text()).toContain('ShrinkRay put the original back at the film’s place and kept the smaller version as .shrinkray-previous.')
     expect(text()).toContain('Smaller version kept as /media/Restored.mkv.shrinkray-previous')
     expect(text()).toContain('15 GB')
-    expect(text()).not.toContain('No kept-original record')
+    expect(text()).not.toContain('No active kept-original record')
     expect(text()).not.toContain('No originals')
     expect(buttons(/^Copy path$/).map((b) => b.getAttribute('aria-label'))).toEqual([
       'Copy path of the smaller version of Restored.mkv',
     ])
   })
 
-  it('does not name an aside when none is kept, and says a hand restore has no record', async () => {
+  it('does not name an aside when none is kept, and says a restore without an active record is decided again', async () => {
     retained.mockResolvedValue([
       original('No Aside', {
         present: false,
@@ -221,7 +221,7 @@ describe('the Originals page', () => {
     expect(text()).toContain('ShrinkRay put the original back at the film’s place; no smaller version is kept beside it.')
     expect(text()).not.toContain('.shrinkray-previous')
     expect(text()).toContain('No smaller version is kept aside')
-    expect(text()).not.toContain('No kept-original record')
+    expect(text()).not.toContain('No active kept-original record')
     void unmount(app!)
     document.body.innerHTML = ''
     retained.mockResolvedValue([
@@ -233,7 +233,7 @@ describe('the Originals page', () => {
       }),
     ])
     await open()
-    expect(text()).toContain('No kept-original record; ShrinkRay decides it again.')
+    expect(text()).toContain('No active kept-original record; ShrinkRay decides it again.')
     expect(text()).not.toContain(KEPT)
     expect(text()).not.toContain('.shrinkray-previous')
   })
