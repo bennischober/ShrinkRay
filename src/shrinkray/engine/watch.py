@@ -265,7 +265,9 @@ def _set_failure(movie: Path, error: str | None, db_file: Path | None) -> None:
         log_error(f"Recording the state of '{movie.name}' failed: {e}")
 
 
-def _catalog_identities_from_db(db_file: Path) -> dict[str, str]:
+def _catalog_identities_from_db(
+    db_file: Path, connection: sqlite3.Connection | None = None
+) -> dict[str, str]:
     """Maps each catalogued path to the identity key its row states.
 
     Every row in the files table records the mtime and size its scan decided
@@ -277,18 +279,21 @@ def _catalog_identities_from_db(db_file: Path) -> dict[str, str]:
 
     Args:
         db_file (Path): The sqlite database file (caller checked not-None).
+        connection (sqlite3.Connection | None): An open connection the caller
+            keeps for related reads in the same pass.
 
     Returns:
         dict[str, str]: Resolved path string => "path:mtime:size" key, one per
             scanned file.
     """
-    from shrinkray import db
-
-    connection = db.connect(db_file)
+    close = connection is None
+    if connection is None:
+        connection = db.connect(db_file)
     try:
         rows = connection.execute("SELECT path, mtime, size FROM files").fetchall()
     finally:
-        connection.close()
+        if close:
+            connection.close()
     catalog: dict[str, str] = {}
     for row in rows:
         path = str(Path(row["path"]).resolve())
@@ -325,12 +330,24 @@ def _sync_known_from_db(known: set[str], db_file: Path, reconciled: dict[str, st
     file's row to its output, and a stale in-process identity for the same path
     would hide the original if it is restored before the watcher sees the
     output (issue #776). Only a row that CHANGED since the watcher last
-    reconciled that path is adopted: an unchanged row must not reset the
-    identity the watcher set for a changed file it skipped without a scan, or
-    for a completed direct swap, or the file would be re-decided every pass
-    (issue #776 review finding 1). Rows written by another process for a path
-    the watcher does not track yet are not absorbed: they remain a question
-    (issue #574).
+    reconciled that path is considered, and only a swap's output row is
+    adopted: a scan or plan also writes a row for changed bytes, and adopting
+    it as already decided would hide the changed film from the watcher
+    (invariant 9).
+    - A changed row that matches the file on disk and is a swap's output
+      (`db.is_swapped_in`) replaces the path's identity so the swapped-in file
+      is not reconsidered.
+    - A changed row that is stale relative to the file on disk (for example an
+      encode's output row while a restored original is back) forgets the old
+      identity so the bytes on disk are examined.
+    - Any other changed row (a scan or plan of changed bytes) is not adopted:
+      the old identity stays, the changed bytes are not in `known` and the
+      watcher queues the film from a fresh scan.
+    An unchanged row must not reset the identity the watcher set for a changed
+    file it skipped without a scan, or for a completed direct swap, or the
+    file would be re-decided every pass (issue #776 review finding 1). Rows
+    written by another process for a path the watcher does not track yet are
+    not absorbed: they remain a question (issue #574).
 
     Args:
         known (set[str]): The watcher's identity keys.
@@ -338,21 +355,50 @@ def _sync_known_from_db(known: set[str], db_file: Path, reconciled: dict[str, st
         reconciled (dict[str, str]): Path => catalog identity last seen.
     """
     try:
-        current = _catalog_identities_from_db(db_file)
+        connection = db.connect(db_file)
     except (OSError, sqlite3.Error) as e:
         log_error(f"Reading the known files from the database failed: {e} => retried next pass.")
         return
-    for path, fresh in current.items():
-        previous = reconciled.get(path)
-        reconciled[path] = fresh
-        if fresh == previous:
-            continue
-        matching = [key for key in known if key.rsplit(":", 2)[0] == path]
-        if matching:
-            known.difference_update(matching)
-            known.add(fresh)
-    for path in [tracked for tracked in reconciled if tracked not in current]:
-        del reconciled[path]
+    try:
+        try:
+            current = _catalog_identities_from_db(db_file, connection=connection)
+        except (OSError, sqlite3.Error) as e:
+            log_error(
+                f"Reading the known files from the database failed: {e} => retried next pass."
+            )
+            return
+        for path, fresh in current.items():
+            previous = reconciled.get(path)
+            reconciled[path] = fresh
+            if fresh == previous:
+                continue
+            matching = [key for key in known if key.rsplit(":", 2)[0] == path]
+            if not matching:
+                continue
+            try:
+                disk = _identity(Path(path))
+            except OSError:
+                continue
+            if disk != fresh:
+                # the row is stale relative to the file on disk (a restored
+                # original, or a file changed again since the scan): forget the
+                # path's old identity so those bytes are not filtered out
+                known.difference_update(matching)
+                continue
+            if fresh in matching:
+                # the watcher already remembers these exact bytes
+                continue
+            try:
+                swapped = db.is_swapped_in(connection, Path(path))
+            except (OSError, sqlite3.Error):
+                swapped = False
+            if swapped:
+                known.difference_update(matching)
+                known.add(fresh)
+        for path in [tracked for tracked in reconciled if tracked not in current]:
+            del reconciled[path]
+    finally:
+        connection.close()
 
 
 def _is_kept_original(movie: Path, db_file: Path) -> bool | None:

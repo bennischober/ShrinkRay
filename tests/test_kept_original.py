@@ -75,7 +75,7 @@ class TestKeptOriginalRecord(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_schema_has_the_version_keyed_record(self) -> None:
-        self.assertGreaterEqual(db.SCHEMA_VERSION, 28)
+        self.assertGreaterEqual(db.SCHEMA_VERSION, 30)
         columns = {
             row["name"]
             for row in self.connection.execute("PRAGMA table_info(kept_originals)").fetchall()
@@ -1045,7 +1045,76 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(probe.call_count, 1, "the too-short decision ran once, not every pass")
         self.assertEqual(submitted, [])
 
-    def test_sync_adopts_a_catalog_row_only_when_the_row_itself_changed(self) -> None:
+    def test_a_changed_film_scanned_by_another_process_is_queued(self) -> None:
+        """A catalog row written by a scan or plan is not a decision (#776 review).
+
+        Replacing a film and running `shrinkray plan --db` before the watcher's
+        next pass updates the film's catalog row. The watcher must still see
+        the changed bytes as a new question and queue the film (invariant 9).
+        """
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie, mtime=self.old, size=1000, name="movie", category="C"
+                ),
+            )
+        finally:
+            connection.close()
+        submitted: list[Path] = []
+        stop = threading.Event()
+        sleeps = 0
+
+        def fake_scan(movie, root, config, db_file=None):
+            return _watch_scan_data(movie, root), None
+
+        def replace_and_scan() -> None:
+            self.movie.write_bytes(b"N" * 500)
+            new = self.old - 100.0
+            os.utime(self.movie, (new, new))
+            connection = db.connect(self.db_file)
+            try:
+                db.upsert_file(
+                    connection,
+                    db.MovieRecord(
+                        path=self.movie, mtime=new, size=500, name="movie", category="C"
+                    ),
+                )
+            finally:
+                connection.close()
+
+        def fake_sleep(interval, stop_event=None, **kwargs):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 1:
+                # the operator replaces the film and a plan run scans it into
+                # the catalog before the watcher's next open pass
+                replace_and_scan()
+            elif sleeps >= 2 and stop_event is not None:
+                stop_event.set()
+
+        stack = ExitStack()
+        with (
+            mock.patch("shrinkray.engine.watch.process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=600.0),
+            mock.patch.object(watch_mod, "find_handbrake", return_value="hb"),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=fake_sleep),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            with stack:
+                watch_mod.watch(
+                    [self.root],
+                    None,
+                    once=False,
+                    poll_interval=0.01,
+                    stop_event=stop,
+                    db_file=self.db_file,
+                    submit=submitted.append,
+                )
+        self.assertEqual(submitted, [self.movie])
+
+    def test_sync_adopts_only_a_catalog_row_that_a_swap_wrote(self) -> None:
         connection = db.connect(self.db_file)
         try:
             db.upsert_file(
@@ -1064,9 +1133,21 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         watch_mod._sync_known_from_db(known, self.db_file, reconciled)
         self.assertEqual(known, {changed})
         self.assertEqual(reconciled, {path: old_catalog})
-        # another process rewrites the row: its identity is adopted
+
+        # a swap rewrites the row to the file it put in place: its output
+        # identity is adopted so the swapped-in file is not reconsidered
+        self.movie.write_bytes(b"S" * 400)
+        os.utime(self.movie, (3.0, 3.0))
         connection = db.connect(self.db_file)
         try:
+            db.add_retained(
+                connection,
+                self.movie,
+                retained_path_for(self.movie),
+                None,
+                1000,
+                400,
+            )
             db.upsert_file(
                 connection,
                 db.MovieRecord(path=self.movie, mtime=3.0, size=400, name="movie", category="C"),
@@ -1075,6 +1156,40 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
             connection.close()
         watch_mod._sync_known_from_db(known, self.db_file, reconciled)
         self.assertEqual(known, {f"{path}:3.0:400"})
+
+        # a scan or plan row for changed bytes (no swap wrote it) is not
+        # adopted: the old identity stays and the changed file is queued
+        self.movie.write_bytes(b"N" * 300)
+        os.utime(self.movie, (4.0, 4.0))
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=self.movie, mtime=4.0, size=300, name="movie", category="C"),
+            )
+        finally:
+            connection.close()
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, {f"{path}:3.0:400"})
+
+    def test_sync_forgets_a_stale_identity_so_a_restored_original_is_seen(self) -> None:
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(path=self.movie, mtime=3.0, size=400, name="movie", category="C"),
+            )
+        finally:
+            connection.close()
+        path = str(self.movie.resolve())
+        original = f"{path}:{self.old}:1000"
+        known = {original}
+        # the catalog row still names the encode's output row while the
+        # restored original is back on disk: the old identity must not filter
+        # the restored bytes out of the next pass
+        reconciled = {path: original}
+        watch_mod._sync_known_from_db(known, self.db_file, reconciled)
+        self.assertEqual(known, set())
 
     def _seed_stale_kept(self) -> None:
         """A restored original whose catalog row still holds the encode."""
