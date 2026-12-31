@@ -113,6 +113,98 @@ class TestPlanNoTable(unittest.TestCase):
         self.assertIn("wait young.mkv:", output)
         self.assertIn("not complete: last write only 5 s ago", output)
 
+    def test_plan_renders_the_target_unreachable_facts_in_both_modes(self) -> None:
+        """Issue #820: a target-unreachable skip carries the best probe's VMAF
+        and CRF and the lower-target suggestion (when above 80); no saving is
+        printed on that line."""
+
+        def unreachable(movie: Path, **kwargs: object) -> QualityResult:
+            return QualityResult(
+                input=movie,
+                output=movie,
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                error="skipped: target VMAF 96.0 unreachable (best 95.5 at CRF 14)",
+                input_size=movie.stat().st_size,
+                output_size=movie.stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        expected = (
+            "one.mkv: Skipped: target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded."
+        )
+        for argv in (("plan", str(self.movie)), ("plan", str(self.movie), "--no-table")):
+            with self.subTest(argv=argv):
+                with (
+                    _toolchain_present(),
+                    patch("shrinkray.engine.plan.plan_quality", side_effect=unreachable),
+                ):
+                    output = self._run(*argv)
+                self.assertIn(expected, output)
+                line = next(line for line in output.splitlines() if "Skipped:" in line)
+                for fabricated in ("%", "saved", "factor"):
+                    self.assertNotIn(fabricated, line.lower())
+
+    def test_a_cancelled_plan_still_prints_the_decided_skip_notes(self) -> None:
+        """Round 2: a note for a skip already decided must not be lost when a
+        later file stops the plan."""
+        import signal
+
+        from typer.testing import CliRunner
+
+        second = self.root / "two.mkv"
+        second.write_bytes(b"x" * 8)
+        os.utime(second, (0, 0))
+
+        def unreachable(movie: Path, **kwargs: object) -> QualityResult:
+            if movie == self.movie:
+                os.kill(os.getpid(), signal.SIGINT)
+            return QualityResult(
+                input=movie,
+                output=movie,
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                error="skipped: target VMAF 96.0 unreachable.",
+                input_size=movie.stat().st_size,
+                output_size=movie.stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            sigs.append(signal.SIGHUP)
+        saved_signals = {s: signal.getsignal(s) for s in sigs}
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with (
+                _toolchain_present(),
+                patch(
+                    "shrinkray.__main__.scan_movies",
+                    return_value=(None, [self.movie, second], None),
+                ),
+                patch("shrinkray.engine.plan.plan_quality", side_effect=unreachable),
+                patch("shrinkray.__main__.log_error"),
+            ):
+                result = CliRunner().invoke(app, ["plan", str(self.movie), "--no-table"])
+        finally:
+            os.chdir(previous)
+            for sig, handler in saved_signals.items():
+                signal.signal(sig, handler)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("one.mkv: Skipped: target VMAF 96.0 unreachable.", result.output)
+
     def test_plan_resolves_the_probe_windows(self) -> None:
         """The plan CLI resolves the probe windows with the one precedence
         (issue #526): density by default, and an explicit --sample-every wins

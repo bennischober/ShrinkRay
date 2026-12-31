@@ -3726,6 +3726,82 @@ class TestEncodeTwoFolderMirrorsTheLibrary(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertNotIn("not encoded", "\n".join(self.messages))
 
+    def test_a_target_unreachable_skip_prints_the_measured_facts(self) -> None:
+        """Issue #820: the CLI encode run prints the best probe's VMAF and CRF
+        and the lower-target suggestion; no saving percentage or size factor."""
+        from shrinkray.engine.plan import QualityResult
+
+        def unreachable(movie, output, **kwargs):
+            return QualityResult(
+                input=Path(movie),
+                output=Path(output),
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                input_size=Path(movie).stat().st_size,
+                output_size=Path(movie).stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        result, _calls = self._encode(
+            "encode", str(self.library), str(self.out), "--quality", fake=unreachable
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(
+            "x.mkv: Skipped: target VMAF 96.0 unreachable. Best probe VMAF 95.87 at CRF 22. "
+            "No size was measured at CRF 22. Set Required VMAF in shrinkray setup "
+            "(or pass --target-vmaf) below 95.87 (for example 95.8), then run shrinkray "
+            "plan or encode again to let ShrinkRay measure whether the file can be encoded.",
+            result.output,
+        )
+        for line in result.output.splitlines():
+            if "Skipped:" in line:
+                for fabricated in ("%", "saved", "factor"):
+                    self.assertNotIn(fabricated, line.lower())
+
+    def test_a_cancelled_encode_still_prints_the_decided_skip_notes(self) -> None:
+        """Round 2: a note for a skip already decided must not be lost when a
+        later file stops the run."""
+        import signal
+
+        from shrinkray.engine.plan import QualityResult
+
+        def fake(movie, output, **kwargs):
+            source = Path(movie)
+            if source.parent.name == "B":
+                os.kill(os.getpid(), signal.SIGINT)
+                return self._default_fake(movie, output, **kwargs)
+            return QualityResult(
+                input=source,
+                output=Path(output),
+                success=False,
+                target_vmaf=96.0,
+                chosen_crf=14,
+                achieved_vmaf=95.5,
+                skipped_reason="target unreachable",
+                input_size=source.stat().st_size,
+                output_size=source.stat().st_size,
+                best_probe_crf=22,
+                best_probe_vmaf=95.87,
+            )
+
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            sigs.append(signal.SIGHUP)
+        saved = {s: signal.getsignal(s) for s in sigs}
+        try:
+            result, _calls = self._encode(
+                "encode", str(self.library), str(self.out), "--quality", fake=fake
+            )
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("x.mkv: Skipped: target VMAF 96.0 unreachable.", result.output)
+
     def test_two_folder_leaves_no_empty_folders(self) -> None:
         """A file that is not encoded, or swapped into the library, leaves
         nothing below the output folder. A folder that was there stays."""
