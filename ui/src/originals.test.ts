@@ -395,4 +395,44 @@ describe('the Originals page', () => {
     expect(commands()).toContain('/media/A.mkv.shrinkray-original')
     expect(getSelection()!.toString()).toBe('/media/A.mkv.shrinkray-original')
   })
+
+  it('reloads when the page is looked at again, keeping the rows shown and scroll position', async () => {
+    const all = Array.from({ length: 65 }, (_, i) => original(`Film ${i}`, { size_before: 65e9 - i }))
+    retained.mockResolvedValue(all)
+    await open()
+    await press(/^Show 30 more$/)
+    expect(rows()).toHaveLength(60)
+    const calls = retained.mock.calls.length
+    const scrollTo = vi.fn()
+    vi.stubGlobal('scrollTo', scrollTo)
+    vi.stubGlobal('scrollY', 500)
+    const hidden = vi.spyOn(document, 'hidden', 'get')
+
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(retained).toHaveBeenCalledTimes(calls)
+
+    retained.mockResolvedValue(all.slice(1))
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(heading()).toMatch(/^64 originals take up /)
+    expect(rows()).toHaveLength(60)
+    expect(scrollTo).not.toHaveBeenCalled()
+  })
+
+  it('reloads on a slow timer while open, without losing scroll position', async () => {
+    retained.mockResolvedValue([original('A'), original('B')])
+    await open()
+    expect(heading()).toBe('2 originals take up 84 GB')
+    const scrollTo = vi.fn()
+    vi.stubGlobal('scrollTo', scrollTo)
+
+    retained.mockResolvedValue([original('A')])
+    await settle(300_000)
+    expect(heading()).toBe('1 original takes up 42 GB')
+    expect(names()).toEqual(['A.mkv'])
+    expect(scrollTo).not.toHaveBeenCalled()
+  })
 })

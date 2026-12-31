@@ -564,7 +564,7 @@ Order: "Biggest first" (selected), "Oldest first". Each row: name, size, second 
 | Path to copy | `retained_path` | sent |
 | Restored original | `restored`, `kept`, `aside_path`, `aside_size` | sent; listed in the "Restored originals" section |
 
-A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded when the page is opened, again after a reconnect and after a new conversion, and after a failed load every few seconds.
+A list that could not be loaded says "The list of originals could not be loaded." and never "No originals". It is loaded when the page is opened, again when the page is looked at again, every five minutes while it is open, after a reconnect and after a new conversion, and after a failed load every few seconds; a reload keeps the rows shown and the scroll position.
 
 ### Settings
 

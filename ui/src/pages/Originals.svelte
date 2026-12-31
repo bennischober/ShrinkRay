@@ -28,6 +28,9 @@
     { order: 'oldest', label: 'Oldest first' },
   ]
 
+  /** how often the originals are asked for again while the page is open */
+  const ORIGINALS_MS = 300_000
+
   const current = $derived(data.stateLine === '')
 
   // on opening, on contact, after a reconnect and after a new conversion
@@ -37,6 +40,15 @@
     void data.conversions
     untrack(() => void originals.load())
   })
+  // the operator deletes originals outside the page, which nothing reports
+  $effect(() => {
+    if (!current) return
+    const timer = setInterval(() => originals.retry(), ORIGINALS_MS)
+    return () => clearInterval(timer)
+  })
+  function lookedAtAgain() {
+    if (current && !document.hidden) void originals.load()
+  }
 
   $effect(() => {
     if (!current || !originals.failed) return
@@ -142,6 +154,8 @@
     if (shown >= rows.length) items?.querySelectorAll('li')[first]?.querySelector('button')?.focus()
   }
 </script>
+
+<svelte:document onvisibilitychange={lookedAtAgain} />
 
 <h1 tabindex="-1">{heading}</h1>
 
