@@ -124,7 +124,8 @@ export const OVERVIEW: Record<string, () => Fixture> = {
   }),
   'overview-disk-full': () => still(settled(base()), { space_wait_free_bytes: 600_000_000 }),
   'overview-scanning': () => {
-    const fixture = still(settled(base()), { first_scan_done: false })
+    // the watcher has not finished a walk yet: no clean-walk stamp is sent
+    const fixture = still(settled(base()), { first_scan_done: false, unreadable_folders_at: null })
     const scan: Fixture['jobs'][number] = {
       id: Math.max(...fixture.jobs.map((job) => job.id!)) + 1,
       kind: 'scan',

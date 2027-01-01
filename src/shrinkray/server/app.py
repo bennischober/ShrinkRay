@@ -1382,16 +1382,27 @@ def _copying_field() -> dict:
 def _unreadable_folders_field() -> dict:
     """The library folders the watcher could not list in its last walk.
 
-    One read for both /api/status and /api/snapshot (issue #935). The watcher
-    updates the list on every full pass, and on held-back passes on the idle
-    backoff (every 4 minutes by default), so a folder that becomes unreadable
-    after the first scan is named too; a continuous watch clears it when it
-    stops. Odd bytes are escaped like every other response string.
+    One read of the watcher's published state for both /api/status and
+    /api/snapshot (issues #935, #1040). The watcher updates the list on every
+    full pass, and on held-back passes on the idle backoff (every 4 minutes by
+    default), so a folder that becomes unreadable after the first scan is
+    named too; a continuous watch clears the list when it stops, keeping the
+    stamp only when the last walk found every folder readable (so a finished
+    scan's folder message it settled stays settled). The paths are escaped
+    with `db.escaped_text`, the same way `engine/scan.py` writes a scan job's
+    unreadable-folder message, so the dashboard compares the two spellings.
 
     Returns:
-        dict: `unreadable_folders`: the sorted paths, empty when all can be read.
+        dict: `unreadable_folders`: the sorted paths in `db.escaped_text`'s
+            escaped form, empty when all can be read; `unreadable_folders_at`:
+            when the walk that published the list ran (UTC), None until a walk
+            has run.
     """
-    return {"unreadable_folders": servable(list(watch_mod.UNREADABLE_FOLDERS))}
+    unreadable = watch_mod.UNREADABLE_FOLDERS
+    return {
+        "unreadable_folders": [db.escaped_text(folder) for folder in unreadable.folders],
+        "unreadable_folders_at": unreadable.at,
+    }
 
 
 def _setup_fields(s: "AppState") -> dict:

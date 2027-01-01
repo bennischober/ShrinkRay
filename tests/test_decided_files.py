@@ -508,6 +508,61 @@ class TestTheWatcherAfterASwap(unittest.TestCase):
         self._watch(3, between=between)
         self.assertEqual(self.submitted, [self.movie, self.movie])
 
+    def test_a_same_size_file_that_replaces_the_output_is_queued(self) -> None:
+        """Issue #1037: a scan row of the same size as the swap output is not
+        the swap's output, so the changed bytes are queued from a fresh scan."""
+        rescanned = [False]
+
+        def between() -> None:
+            if not self._swapped():
+                self._swap()
+            elif not rescanned[0]:
+                rescanned[0] = True
+                self.movie.write_bytes(b"OLD" * 10)
+                os.utime(self.movie, (3_000_000, 3_000_000))
+                db.upsert_file(
+                    self.connection,
+                    db.MovieRecord(
+                        path=self.movie,
+                        mtime=3_000_000,
+                        size=30,
+                        name="movie",
+                        category="C",
+                    ),
+                )
+
+        self._watch(3, between=between)
+        self.assertEqual(self.submitted, [self.movie, self.movie])
+
+    def test_a_cached_scan_of_the_unchanged_output_does_not_requeue_it(self) -> None:
+        """Issue #1037: a scan/plan that rewrites the unchanged swap output
+        takes it from the cache and keeps the mark, so the watcher adopts the
+        row and does not queue its own output."""
+        from shrinkray.config import load_config
+        from shrinkray.engine import scan as scan_mod
+
+        def between() -> None:
+            if not self._swapped():
+                self._swap()
+                with mock.patch(
+                    "shrinkray.engine.scan.process_movie",
+                    side_effect=AssertionError("a cached scan must not probe"),
+                ):
+                    scan_mod.scan_movies(
+                        self.root,
+                        load_config(),
+                        workers=1,
+                        connection=self.connection,
+                        rescan=False,
+                        db_file=None,
+                    )
+                row = db.get_file_by_path(self.connection, self.movie)
+                self.assertEqual(row["from_swap"], 1)
+                self.assertTrue(db.is_swapped_in(self.connection, self.movie))
+
+        self._watch(3, between=between)
+        self.assertEqual(self.submitted, [self.movie], "the original only")
+
     def test_a_file_that_was_only_scanned_is_queued(self) -> None:
         """A row says that a file was scanned, not that anything decided it."""
 
