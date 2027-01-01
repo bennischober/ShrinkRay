@@ -631,6 +631,7 @@ export function workload({ titles, finished, nasty = () => false }: Scale): Fixt
       run: { job_id: folderId, done: 0, total: files.filter((f) => f.category === 'Filme').length },
       first_scan_done: true,
       unreadable_folders: [],
+      unreadable_folders_at: minutesAgo(1),
       watcher_looked_at: null,
       watcher: 'running',
       watcher_error: null,
