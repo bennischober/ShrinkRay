@@ -56,6 +56,7 @@ from shrinkray.replace import (
     RecoveryReport,
     place_is_empty,
     restore_aside_path_for,
+    retained_recover_command,
 )
 from shrinkray.server.jobs import (
     Job,
@@ -74,7 +75,6 @@ from shrinkray.service import (
     RetainedState,
     file_state,
     library_root_of,
-    retained_recover_command,
     retained_states,
 )
 from shrinkray.tools.process import apply_config, apply_reloaded_config

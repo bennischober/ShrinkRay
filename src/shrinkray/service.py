@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import stat
@@ -45,6 +44,8 @@ from shrinkray.replace import (
     restore_aside_path_for,
     restore_interrupted,
     retained_path_for,
+    retained_recover_command,
+    retained_restore_command,
     staging_only_reason,
     staging_path_for,
 )
@@ -2055,69 +2056,6 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     findings.extend(_stale_catalog_findings(connection, rows))
     findings.extend(stale_scratch_findings())
     return findings
-
-
-def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
-    """Spells the `retained recover` command for one folder, ready to paste.
-
-    A library path carries anything a file name may (`$`, a backtick, quotes,
-    spaces), and a command wrapped in plain double quotes expands `$` and
-    backticks in a POSIX shell and in PowerShell, so the operator would run
-    it against another folder (issue #774 round 10).
-
-    Args:
-        folder (Path): The folder to recover.
-        windows (bool): Quote for PowerShell (single quotes, every embedded
-            single-quote character doubled) instead of a POSIX shell
-            (`shlex.quote`); the host's shell by default.
-
-    Returns:
-        str: The full command line.
-    """
-    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
-
-
-def retained_restore_command(path: Path, *, windows: bool = os.name == "nt") -> str:
-    """Spells the `retained restore` command for one film, ready to paste.
-
-    Like `retained_recover_command`, the path is quoted for the host's shell:
-    a film name can carry quotes, spaces, `;`, `#` or a dollar sign, and an
-    unquoted suggestion would break or run something else when pasted (issue
-    #776 review).
-
-    Args:
-        path (Path): The film's path.
-        windows (bool): Quote for PowerShell instead of a POSIX shell; the
-            host's shell by default.
-
-    Returns:
-        str: The full command line.
-    """
-    return f"shrinkray retained restore {_shell_quoted(path, windows=windows)}"
-
-
-_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
-
-
-def _shell_quoted(path: Path, *, windows: bool) -> str:
-    """Quotes one path as a single literal shell argument.
-
-    Args:
-        path (Path): The path.
-        windows (bool): PowerShell single quotes instead of `shlex.quote`.
-
-    Returns:
-        str: The quoted argument.
-    """
-    text = str(path)
-    if not windows:
-        return shlex.quote(text)
-    # PowerShell ends a single-quoted string at any of these five quote
-    # characters, not only `'`, and reads each one doubled as itself; a name
-    # with a typographic apostrophe otherwise broke the command (#774 round 17)
-    for quote in _POWERSHELL_SINGLE_QUOTES:
-        text = text.replace(quote, quote * 2)
-    return f"'{text}'"
 
 
 def _stale_catalog_findings(

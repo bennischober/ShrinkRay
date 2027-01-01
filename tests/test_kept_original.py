@@ -709,6 +709,49 @@ class TestRestoreCommand(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_the_refusal_quotes_the_retry_command_for_the_film_path(self) -> None:
+        import shlex
+
+        from shrinkray import service
+        from shrinkray.engine.lock import try_encode_slot
+
+        movie = self.root / "Night's Train (2009) - 1080p.mkv"
+        movie.write_bytes(b"S" * 400)
+        retained = retained_path_for(movie)
+        retained.write_bytes(b"O" * 1000)
+        old = time.time() - 7200
+        os.utime(movie, (old, old))
+        os.utime(retained, (old - 10, old - 10))
+        real_record = db.record_kept_original
+
+        def record_then_replace(connection, path, mtime, size, **kwargs):
+            real_record(connection, path, mtime, size, **kwargs)
+            retained.write_bytes(b"X" * 1100)
+            replacement = time.time() - 3600
+            os.utime(retained, (replacement, replacement))
+
+        connection = db.connect(self.db_file)
+        try:
+            with (
+                patch("shrinkray.service.db.record_kept_original", side_effect=record_then_replace),
+                self.assertRaises(RestoreError) as raised,
+            ):
+                service.restore_retained(
+                    connection,
+                    movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+        finally:
+            connection.close()
+        message = str(raised.exception)
+        self.assertIn(
+            f"then run shrinkray retained restore {shlex.quote(str(movie))} again to restore",
+            message,
+        )
+        command = message.split("then run ", 1)[1].split(" again to restore", 1)[0]
+        self.assertEqual(shlex.split(command), ["shrinkray", "retained", "restore", str(movie)])
+        self.assertNotIn(str(retained), command)
+
     def test_an_overlapping_restore_refused_by_the_slot_keeps_the_record(self) -> None:
         from shrinkray import replace, service
         from shrinkray.engine.lock import try_encode_slot

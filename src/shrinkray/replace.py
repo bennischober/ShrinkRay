@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import shlex
 import shutil
 import stat
 from collections.abc import Callable, Sequence
@@ -750,6 +751,69 @@ def _regular_or_missing(path: Path, *, what: str) -> os.stat_result | None:
     return info
 
 
+def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained recover` command for one folder, ready to paste.
+
+    A library path carries anything a file name may (`$`, a backtick, quotes,
+    spaces), and a command wrapped in plain double quotes expands `$` and
+    backticks in a POSIX shell and in PowerShell, so the operator would run
+    it against another folder (issue #774 round 10).
+
+    Args:
+        folder (Path): The folder to recover.
+        windows (bool): Quote for PowerShell (single quotes, every embedded
+            single-quote character doubled) instead of a POSIX shell
+            (`shlex.quote`); the host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
+
+
+def retained_restore_command(path: Path, *, windows: bool = os.name == "nt") -> str:
+    """Spells the `retained restore` command for one film, ready to paste.
+
+    Like `retained_recover_command`, the path is quoted for the host's shell:
+    a film name can carry quotes, spaces, `;`, `#` or a dollar sign, and an
+    unquoted suggestion would break or run something else when pasted (issue
+    #776 review).
+
+    Args:
+        path (Path): The film's path.
+        windows (bool): Quote for PowerShell instead of a POSIX shell; the
+            host's shell by default.
+
+    Returns:
+        str: The full command line.
+    """
+    return f"shrinkray retained restore {_shell_quoted(path, windows=windows)}"
+
+
+_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _shell_quoted(path: Path, *, windows: bool) -> str:
+    """Quotes one path as a single literal shell argument.
+
+    Args:
+        path (Path): The path.
+        windows (bool): PowerShell single quotes instead of `shlex.quote`.
+
+    Returns:
+        str: The quoted argument.
+    """
+    text = str(path)
+    if not windows:
+        return shlex.quote(text)
+    # PowerShell ends a single-quoted string at any of these five quote
+    # characters, not only `'`, and reads each one doubled as itself; a name
+    # with a typographic apostrophe otherwise broke the command (#774 round 17)
+    for quote in _POWERSHELL_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return f"'{text}'"
+
+
 def check_restore(source: Path, *, expected: os.stat_result | None = None) -> os.stat_result:
     """Checks that a restore may run and returns the retained original's stat.
 
@@ -783,7 +847,7 @@ def check_restore(source: Path, *, expected: os.stat_result | None = None) -> os
         raise RestoreError(
             f"the retained original '{retained}' changed while the restore was starting; "
             "nothing was changed. Check that nothing else is writing it, then run "
-            f"'shrinkray retained restore {retained}' again to restore its current contents."
+            f"{retained_restore_command(source)} again to restore its current contents."
         )
     if _regular_or_missing(source, what="the file at the source path") is not None:
         aside = restore_aside_path_for(source)
