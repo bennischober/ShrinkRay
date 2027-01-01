@@ -15,7 +15,7 @@ ui/
 ├── src/data.svelte.ts           # the poll loop, config, connection state
 ├── src/originals.svelte.ts      # the originals list across visits of its page
 ├── src/state.ts status.ts films.ts film.ts errors.ts library.ts names.ts bidi.ts words.ts
-├── src/pages/                   # Overview, Films, Film, Originals, Settings, AccessKey, Unknown
+├── src/pages/                   # Overview, Films, Film, Originals, Settings, AccessKey, InvalidLink, Unknown
 ├── src/parts/                   # Bar, Bidi, Command, CopyPath, ErrorBlock, Errors,
 │                                # FilmRow, Original, RunningFilm, SpaceStory
 ├── src/lib/api.ts               # the ONLY network client + hand-mirrored API types, holds collection ETags

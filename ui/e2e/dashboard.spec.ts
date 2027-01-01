@@ -17,6 +17,7 @@ const PAGES = [
   { hash: '#/originals', heading: /^(No originals|[\d,]+ originals? takes? up \d[\d,.]*\s[GT]B)$/ },
   { hash: '#/settings', heading: 'Settings' },
   { hash: '#/nowhere', heading: 'Page not found' },
+  { hash: '#/film/%E0%A4%A', heading: 'Invalid link' },
   { hash: filmHash('/media/not there.mkv'), heading: 'Film not found' },
 ]
 
@@ -491,6 +492,7 @@ test('saved addresses of the old dashboard lead to the page that took their plac
     ['#/config', '#/settings', 'Settings'],
     ['#/title', '#/films', 'Films'],
     [`#/title/${encodeURIComponent(path)}`, `#/film/${encodeURIComponent(path)}`, 'Titel 0 (2000).mkv'],
+    ['#/title/%E0%A4%A', '#/film/%E0%A4%A', 'Invalid link'],
   ]
   for (const [old, settled, heading] of cases) {
     await page.goto(`/?fixture=busy${old}`)

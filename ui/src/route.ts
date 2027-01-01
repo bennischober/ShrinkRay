@@ -6,6 +6,7 @@ export type PageName = 'overview' | 'films' | 'originals' | 'settings'
 export type Route =
   | { page: PageName }
   | { page: 'film'; path: string }
+  | { page: 'invalid-link' }
   | { page: 'unknown' }
 
 export const PAGES: { page: PageName; label: string; href: string }[] = [
@@ -15,6 +16,18 @@ export const PAGES: { page: PageName; label: string; href: string }[] = [
   { page: 'settings', label: 'Settings', href: '#/settings' },
 ]
 
+/** A film path from a hash segment: percent-escapes are decoded, a `%` that
+ * does not start one is literal (as in a hand-typed `/media/100%.mkv`), and a
+ * broken escape or UTF-8 sequence returns null. Both the old-title redirect
+ * and `parseRoute` judge a segment by this one rule (issue #1032). */
+function decodeFilmPath(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment.replace(/%(?![0-9a-fA-F]{2})/g, '%25'))
+  } catch {
+    return null
+  }
+}
+
 /** The address a saved link from the old dashboard stands for now, or null when
  * the hash is not one. `#/next` and other preview addresses are not redirected. */
 export function redirectHash(hash: string): string | null {
@@ -22,11 +35,8 @@ export function redirectHash(hash: string): string | null {
   if (raw === '#/title' || raw === '#/title/') return '#/films'
   if (raw.startsWith('#/title/')) {
     const tail = raw.slice('#/title/'.length)
-    try {
-      return `#/film/${encodeURIComponent(decodeURIComponent(tail))}`
-    } catch {
-      return `#/film/${tail}`
-    }
+    const path = decodeFilmPath(tail)
+    return path === null ? `#/film/${tail}` : filmHref(path)
   }
   const path = raw.split('?')[0]
   if (path === '#/overview' || path === '#/overview/') return '#/'
@@ -52,16 +62,14 @@ export function parseRoute(hash: string): Route {
     .replace(/^\//, '')
     .replace(/\/$/, '')
   if (rest === '') return { page: 'overview' }
-  const film = /^film\/([^/]+)$/.exec(rest)
+  const film = /^film\/(.+)$/.exec(rest)
   if (film) {
-    try {
-      const path = decodeURIComponent(film[1]).replace(/\0([0-9a-f]{4})/g, (_, code) =>
-        String.fromCharCode(parseInt(code, 16)),
-      )
-      return { page: 'film', path }
-    } catch {
-      return { page: 'unknown' } // a broken escape names no film
-    }
+    const decoded = decodeFilmPath(film[1])
+    if (decoded === null) return { page: 'invalid-link' }
+    const path = decoded.replace(/\0([0-9a-f]{4})/g, (_, code) =>
+      String.fromCharCode(parseInt(code, 16)),
+    )
+    return { page: 'film', path }
   }
   const known = PAGES.find((p) => p.page === rest)
   return known ? { page: known.page } : { page: 'unknown' }
