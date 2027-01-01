@@ -2027,6 +2027,86 @@ class TestDb(unittest.TestCase):
             app_module.state.shutdown()
             app_module.state = None
 
+    def test_retagging_or_deleting_a_plan_busts_the_library_etag(self):
+        """Issue #1047: a skip reason retagged in place and a deleted plan row
+        are library state too — both must move the library fingerprint."""
+        from fastapi.testclient import TestClient
+
+        import shrinkray.server.app as app_module
+        from shrinkray.server.app import AppState
+        from shrinkray.server.app import app as fast_app
+
+        def save(file_id: int, reason: str | None) -> int:
+            return db.save_plan(
+                self.connection,
+                file_id=file_id,
+                chosen_crf=None,
+                achieved_vmaf=None,
+                crop=None,
+                probes=[],
+                skipped_reason=reason,
+                estimated_size=None,
+                input_mtime=100.0,
+                input_size=16,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=32,
+                sample_count=7,
+                sample_seconds=5.0,
+            )
+
+        app_module.state = AppState(Path(self.tmp.name) / "test.db")
+        try:
+            client = TestClient(fast_app)
+            first_id = db.upsert_file(
+                self.connection,
+                db.MovieRecord(
+                    path=Path("D:/x/first.mkv"),
+                    mtime=100.0,
+                    size=16,
+                    name="first",
+                    category="Cat",
+                ),
+            )
+            second_id = db.upsert_file(
+                self.connection,
+                db.MovieRecord(
+                    path=Path("D:/x/second.mkv"),
+                    mtime=100.0,
+                    size=16,
+                    name="second",
+                    category="Cat",
+                ),
+            )
+            first_plan = save(first_id, "kept-original check failed")
+            save(second_id, None)
+            self.connection.commit()
+            etag = client.get("/api/library").headers["ETag"]
+            snap = client.get("/api/snapshot").json()["library_etag"]
+            self.assertTrue(db.retag_plan_skip(self.connection, first_plan, "too short"))
+            self.connection.commit()
+            retagged = client.get("/api/library", headers={"If-None-Match": etag})
+            self.assertEqual(retagged.status_code, 200, "an in-place retag did not bust the etag")
+            self.assertNotEqual(retagged.headers["ETag"], etag)
+            retagged_snap = client.get("/api/snapshot", headers={"If-None-Match": snap}).json()
+            self.assertNotEqual(retagged_snap["library_etag"], snap)
+            self.assertIsNotNone(retagged_snap["library"])
+            snap = retagged_snap["library_etag"]
+            etag = retagged.headers["ETag"]
+            db.delete_plan(self.connection, first_plan)
+            self.connection.commit()
+            deleted = client.get("/api/library", headers={"If-None-Match": etag})
+            self.assertEqual(deleted.status_code, 200, "a deleted plan did not bust the etag")
+            self.assertNotEqual(deleted.headers["ETag"], etag)
+            deleted_snap = client.get("/api/snapshot", headers={"If-None-Match": snap}).json()
+            self.assertNotEqual(deleted_snap["library_etag"], snap)
+            self.assertIsNotNone(deleted_snap["library"])
+        finally:
+            app_module.state.shutdown()
+            app_module.state = None
+
     def test_movie_detail_av1_stored_skip_keeps_its_own_reason(self):
         """A stored SKIP verdict for an AV1 file keeps its own reason on the
         movie-detail route (issue #650, round 4): an AV1 file can have been

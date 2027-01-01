@@ -191,12 +191,17 @@ _PLAN_COLUMNS = f"""
 """
 
 # what moves a library ETag for the plans, beside the files' own facts: a new
-# row (ids are never reused), and a plan that became or stopped being stale
-# (S608: the one value interpolated is the constant above)
+# row (ids are never reused), a plan that became or stopped being stale, a
+# deleted plan row (the count) and a skip reason retagged in place (its row in
+# the concatenated id:reason list) (S608: the one value interpolated is the
+# constant above)
 _PLAN_FINGERPRINT_QUERY = f"""
     SELECT COALESCE((SELECT MAX(id) FROM plans), 0),
            COALESCE((SELECT GROUP_CONCAT(p.id) FROM plans p JOIN files f ON f.id = p.file_id
-                     WHERE {_PLAN_STALE}), '')
+                     WHERE {_PLAN_STALE}), ''),
+           COALESCE((SELECT COUNT(*) FROM plans), 0),
+           COALESCE((SELECT GROUP_CONCAT(p.id || ':' || p.skipped_reason) FROM plans p
+                     WHERE p.skipped_reason IS NOT NULL), '')
 """  # noqa: S608
 
 # the output format is never a source (issue #650)
@@ -3276,9 +3281,11 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
         """Returns the paths films with a queued or running job name.
 
         The watcher's retry of a recorded kept-original failure reads this so
-        a film whose job is still waiting or running is not queued twice, and
-        is offered again once its job ended without replacing the plan
-        (issue #1047).
+        a film whose job is still waiting or running (a file or a folder
+        covering it) is not queued twice. A retry job that ends without
+        replacing the plan does not get the film offered again in this watcher
+        run: its plan id stays suppressed in the watcher's retried set (only
+        changed bytes or a watcher restart offers it again; issue #1047).
         """
         found: set[Path] = set()
         for job in state.queue.queued_jobs():

@@ -830,12 +830,41 @@ def _job_active(path: Path, active: set[Path]) -> bool:
     )
 
 
+def _resolved_watched_paths(roots: list[Path], extensions: list[str]) -> set[str]:
+    """Resolves the movie files the watched folders reach.
+
+    The catalog stores a film's resolved path, so a symbolic link under a
+    watched folder whose target lies elsewhere is catalogued under that
+    target. Walking the folders finds the link and resolves it the same way,
+    so a stored plan for the target still counts as a film under the watched
+    folders (issue #1047).
+
+    Args:
+        roots (list[Path]): The watched folders.
+        extensions (list[str]): The extensions of the library's files.
+
+    Returns:
+        set[str]: Resolved path strings of the movie files below `roots`.
+    """
+    reached: set[str] = set()
+    for root in roots:
+        try:
+            movies = find_movies(root, extensions, report=False)
+        except (OSError, RuntimeError):
+            continue
+        for movie in movies:
+            with suppress(OSError, RuntimeError):
+                reached.add(str(movie.resolve()))
+    return reached
+
+
 def _retry_kept_check_failures(
     known: set[str],
     db_file: Path,
     roots: list[Path],
     retried: set[int],
     active_jobs: Callable[[], set[Path]] | None = None,
+    extensions: list[str] | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Offers films left alone by a failed kept-original lookup for a new decision.
 
@@ -846,12 +875,14 @@ def _retry_kept_check_failures(
     stored plan still holds that skip for the film's bytes, the identity is
     forgotten so the candidate walk offers the film again; an active
     kept-original record is left to `_refresh_kept_originals`. Only films under
-    `roots` are considered, and a swapped-in output of ShrinkRay's own swap
-    (which the watcher never re-decides) has its stale failure plan cleared
-    once instead of being offered.
+    `roots` are considered, including a symbolic link under a watched folder
+    whose catalogued target lies elsewhere, and a swapped-in output of
+    ShrinkRay's own swap (which the watcher never re-decides) has its stale
+    failure plan cleared once instead of being offered.
 
-    A plan id in `retried` has already been queued by the watcher for this
-    plan row and stays suppressed until the row is replaced or cleared, so an
+    A plan id in `retried` has already been offered by the watcher for this
+    plan row (queued, or suppressed after a cheap skip that recorded no
+    verdict) and stays suppressed until the row is replaced or cleared, so an
     operator-cancelled job leaves the film alone like an ordinary watcher
     film. `active_jobs` separately suppresses a row whose film a queued or
     running job (file or folder payload) already covers. An open failure or a
@@ -861,12 +892,15 @@ def _retry_kept_check_failures(
         known (set[str]): The watcher's identity keys.
         db_file (Path): The sqlite database file.
         roots (list[Path]): The watched folders; plans outside them are not
-            offered.
-        retried (set[int]): Plan row ids already queued by the watcher; pruned
-            when a plan row is replaced or cleared.
+            offered unless a folder holds a symbolic link to the film.
+        retried (set[int]): Plan row ids the watcher has already consumed for
+            this run (queued, or suppressed after a cheap skip); pruned when a
+            plan row is replaced or cleared.
         active_jobs (Callable[[], set[Path]] | None): Returns the payload
             targets of films with a queued or running job; None skips the
             active-job check.
+        extensions (list[str] | None): The extensions of the library's files
+            used to walk the roots for a link's target; None uses the defaults.
 
     Returns:
         dict[str, tuple[int, str]]: Resolved path string => (plan row id,
@@ -887,15 +921,32 @@ def _retry_kept_check_failures(
             )
             return {}
         resolved_roots = [root.resolve() for root in roots]
-        current = {
-            int(row["plan_id"]): (
-                Path(str(row["path"])),
-                float(row["input_mtime"]),
-                int(row["input_size"]),
-            )
-            for row in rows
-            if any(Path(str(row["path"])).is_relative_to(root) for root in resolved_roots)
-        }
+        current: dict[int, tuple[Path, float, int]] = {}
+        outside: list[sqlite3.Row] = []
+        for row in rows:
+            path = Path(str(row["path"]))
+            if any(path.is_relative_to(root) for root in resolved_roots):
+                current[int(row["plan_id"])] = (
+                    path,
+                    float(row["input_mtime"]),
+                    int(row["input_size"]),
+                )
+            else:
+                outside.append(row)
+        if outside:
+            reached = _resolved_watched_paths(roots, extensions or list(DEFAULT_EXTENSIONS))
+            for row in outside:
+                path = Path(str(row["path"]))
+                try:
+                    reached_path = str(path.resolve())
+                except (OSError, RuntimeError):
+                    continue
+                if reached_path in reached:
+                    current[int(row["plan_id"])] = (
+                        path,
+                        float(row["input_mtime"]),
+                        int(row["input_size"]),
+                    )
         retried.intersection_update(current)
         active: set[Path] | None = None
         if active_jobs is not None:
@@ -2192,7 +2243,7 @@ def watch(
                 if db_file is not None:
                     _sync_known_from_db(known, db_file, reconciled)
                     offered_retries = _retry_kept_check_failures(
-                        known, db_file, roots, retried_plans, active_jobs
+                        known, db_file, roots, retried_plans, active_jobs, extensions
                     )
                 unreadable_now: list[Path] = []
                 other_errors_now: list[str] = []

@@ -2324,8 +2324,8 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_a_missing_handbrake_leaves_the_retry_for_a_later_pass(self) -> None:
-        """Issue #1047: a missing tool records nothing and does not re-decide every pass."""
+    def test_a_missing_handbrake_leaves_the_retry_for_a_later_watcher_run(self) -> None:
+        """Issue #1047: a missing tool records nothing and waits for a restart or changed bytes."""
         from loguru import logger
 
         self._seed_kept_check_failure(encode_row=False)
@@ -2438,6 +2438,26 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
         finally:
             connection.close()
+
+    def test_a_symlink_under_a_watched_root_is_retried_when_its_target_is_outside(self) -> None:
+        """Issue #1047: the walk reaches a link's target outside the watched roots."""
+        outside = Path(self.tmp.name).resolve() / "outside"
+        outside.mkdir()
+        target = outside / "target.mkv"
+        target.write_bytes(b"T" * 1000)
+        os.utime(target, (self.old, self.old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        self.movie.unlink()
+        self._seed_kept_check_failure(encode_row=False, movie=target)
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        self._run_watch_passes(submitted=submitted, scanned=scanned)
+        self.assertEqual(scanned, [link])
+        self.assertEqual(submitted, [link])
 
     def test_a_failure_plan_outside_the_watched_roots_is_not_retried(self) -> None:
         """Issue #1047: a film outside the roots is never offered or logged."""
