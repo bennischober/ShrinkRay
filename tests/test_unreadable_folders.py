@@ -7,6 +7,7 @@ could not list; the watcher publishes them in `status.unreadable_folders` (also
 after the first scan and while held back) and every listing run reports them.
 """
 
+import io
 import os
 import shutil
 import tempfile
@@ -19,6 +20,7 @@ from typing import Any
 from unittest import mock
 
 from fastapi.testclient import TestClient
+from rich.console import Console
 from typer.testing import CliRunner
 
 import shrinkray.server.app as app_module
@@ -526,15 +528,27 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         recovery_warned.assert_not_called()
 
     def test_encode_glob_does_not_repeat_the_recovery_warning_for_a_reported_folder(self) -> None:
+        messages: list[str] = []
         with (
             _scandir_refusing(self.blocked),
             mock.patch("shrinkray.service.all_problems", return_value=[]),
             mock.patch.object(scan_mod, "log_error") as listing_logged,
+            mock.patch(
+                "shrinkray.__main__.log_error", side_effect=lambda m: messages.append(str(m))
+            ),
             mock.patch("shrinkray.__main__.log_warning") as recovery_warned,
         ):
             result = CliRunner().invoke(app, ["encode", str(self.root / "**" / "*.mkv")])
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn(str(self.blocked), listing_logged.call_args.args[0])
+        self.assertTrue(
+            any(
+                "matched no movie file (extensions: .mkv); 1 folder(s) could not be listed, "
+                "so films in them were not searched" in message
+                for message in messages
+            ),
+            messages,
+        )
         recovery_warned.assert_not_called()
 
     def test_the_cli_encode_glob_counts_a_reported_folder_beside_a_matched_film(self) -> None:
@@ -613,7 +627,12 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
             )
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertTrue(any(str(self.blocked) in message for message in logged), logged)
-        self.assertTrue(any("matched no movie file" in message for message in logged), logged)
+        no_match = [message for message in logged if "matched no movie file" in message]
+        self.assertEqual(len(no_match), 1, logged)
+        self.assertIn(
+            "1 folder(s) could not be listed, so films in them were not searched",
+            no_match[0],
+        )
 
     def test_a_shallow_glob_does_not_list_a_blocked_subfolder(self) -> None:
         good = self._settled_movie()
@@ -911,6 +930,61 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
     @unittest.skipIf(
         os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
     )
+    def test_the_cli_plan_reports_a_recursive_glob_folder_beside_the_film_it_found(self) -> None:
+        library = self.root / "library"
+        listable = library / "Listable"
+        listable.mkdir(parents=True)
+        film = listable / "film.mkv"
+        film.write_bytes(b"x" * 16)
+        old = time.time() - 7200
+        os.utime(film, (old, old))
+        listable.chmod(0o311)
+        skipped = SimpleNamespace(
+            skipped_reason="too short",
+            chosen_crf=None,
+            achieved_vmaf=None,
+            input_size=16,
+            output_size=16,
+            saved_percent=0.0,
+            crop=None,
+            hdr=False,
+        )
+        planned: list[Path] = []
+        out = io.StringIO()
+
+        def fake_scan(root: Path, config: object, **kwargs: Any) -> tuple[dict, list, bool]:
+            return {}, [film.resolve()], True
+
+        def fake_plan(movie: Path, **kwargs: object) -> SimpleNamespace:
+            planned.append(movie)
+            return skipped
+
+        try:
+            with (
+                mock.patch("shrinkray.service.all_problems", return_value=[]),
+                mock.patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
+                mock.patch("shrinkray.engine.plan.plan_quality", side_effect=fake_plan),
+                mock.patch(
+                    "shrinkray.__main__.console",
+                    Console(file=out, width=200, color_system=None),
+                ),
+                mock.patch.object(scan_mod, "log_error") as logged,
+            ):
+                result = CliRunner().invoke(app, ["plan", str(library / "**" / "film.mkv")])
+        finally:
+            listable.chmod(0o755)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(planned, [film.resolve()])
+        table = out.getvalue()
+        self.assertIn("film.mkv", table)
+        self.assertIn("Listable", table)
+        self.assertEqual(table.count("Cannot list the folder"), 1, table)
+        self.assertIn("1 folder(s) could not be listed (films in them may be missing)", table)
+        logged.assert_not_called()
+
+    @unittest.skipIf(
+        os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
+    )
     def test_a_real_unreadable_folder_is_reported_for_recursive_and_traversing_globs(
         self,
     ) -> None:
@@ -976,6 +1050,10 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         finally:
             listable.chmod(0o755)
         self.assertIn("matched no movie file", str(raised.exception))
+        self.assertIn(
+            "1 folder(s) could not be listed, so films in them were not searched",
+            str(raised.exception),
+        )
         self.assertEqual(unreadable, [listable])
         self.assertIn(str(listable), logged.call_args.args[0])
 

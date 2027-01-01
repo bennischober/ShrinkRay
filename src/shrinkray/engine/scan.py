@@ -137,7 +137,7 @@ def _report_unreadable_folders(
     get the unique folders collected in `unreadable` without a log line.
 
     Args:
-        folders (list[Path]): The folders the walk or glob could not list.
+        folders (list[Path]): The folders the walk or glob could not list or enter.
         unreadable (list[Path] | None): Extended with the unique folders when given.
         report (bool): Log each folder with `log_error`, default True.
     """
@@ -177,10 +177,10 @@ def resolve_input_paths(
     `report` is false) and, when `unreadable` is given, collected there
     (issues #935, #1039). A glob probes only the folders its pattern lists or
     enters: a folder that can be entered but not listed is not unreadable when
-    the pattern only traverses it to a known filename, while a `**` subtree is
-    always listed (the probe's recursive walk does not follow directory symbolic
-    links, unlike `glob`; issue #1061). `plan` passes `report=False` and prints
-    the folders itself.
+    the pattern only traverses it to a known literal name, while a `**` subtree
+    is always listed (the probe's recursive walk does not follow directory
+    symbolic links, unlike `glob`; issue #1061). `plan` passes `report=False` and
+    prints the folders itself.
 
     Args:
         argument (str): The path, directory or glob pattern from the CLI.
@@ -271,9 +271,13 @@ def resolve_input_paths(
     ]
     if not matches:
         suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
-        raise FileNotFoundError(
-            f"'{argument}' matched no movie file (extensions: {', '.join(sorted(suffixes))})"
-        )
+        message = f"'{argument}' matched no movie file (extensions: {', '.join(sorted(suffixes))})"
+        unlisted = len(set(folders))
+        if unlisted:
+            message += (
+                f"; {unlisted} folder(s) could not be listed, so films in them were not searched"
+            )
+        raise FileNotFoundError(message)
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
     return Path(os.path.realpath(literal_folder(argument))), sorted(dict.fromkeys(matches)), False
@@ -368,17 +372,15 @@ def _unreadable_in_pattern(
 
     `glob.glob` swallows the `PermissionError` of a folder it cannot list, so a
     pattern through such a folder matched nothing and said nothing (issue
-    #935). Only the directories the pattern itself traverses are probed
-    (issue #1039): a folder the pattern lists for names (its leading literal
-    folder, wildcard directory segments, literal directory segments after a
-    wildcard, a wildcard basename's folder, and every folder in a recursive
-    `**` subtree) must be listable and enterable, while a folder the pattern
-    only traverses to a known literal name needs only the right to enter it -
-    a folder that can be entered but not listed is not unreadable when the
-    glob finds a filename through it that way. A `**` subtree is always
-    listed to find films at any depth, so an enterable-not-listable folder
-    under `**` is reported even when the glob resolves a film through it.
-    The recursive subtree is walked by `discover_movie_files` (`os.walk`),
+    #935). Only the folders the pattern reaches from its leading literal folder
+    down are probed (issue #1039): a folder is listed (and entered) when the
+    next part of the pattern is a wildcard (including `**`), or when it lies in
+    a `**` subtree; when the next part is a known literal name the folder is
+    only checked for entry, so an enterable-not-listable (`0311`) folder is
+    reported for `*/sub/*.mkv` but not for `*/film.mkv` or `*/sub/film.mkv`.
+    A `**` subtree is always listed to find films at any depth, so such a
+    folder under `**` is reported even when the glob resolves a film through
+    it. The recursive subtree is walked by `discover_movie_files` (`os.walk`),
     which does not follow directory symbolic links, while `glob`'s `**` does;
     a folder inside a symlinked subtree is therefore not probed (issue #1061).
     A folder that fails with a non-permission read error is logged as a
@@ -397,8 +399,6 @@ def _unreadable_in_pattern(
             enter; only folders, never the files inside one.
     """
     literal, remaining = _pattern_literal(pattern)
-    if not remaining:
-        return []
     unreadable_folders: list[Path] = []
     other_errors: list[str] = []
     excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
@@ -412,19 +412,7 @@ def _unreadable_in_pattern(
         other_errors.append(_other_read_error_message(folder, error))
 
     def probe(folder: Path, *, list_entries: bool) -> list[os.DirEntry[str]] | None:
-        """Checks one folder the pattern traverses, recording why it cannot be used.
-
-        Args:
-            folder (Path): The folder to inspect.
-            list_entries (bool): True when the glob lists the folder for its
-                names; False when it only enters it for a known child name.
-
-        Returns:
-            list[os.DirEntry[str]] | None: The folder's entries when listing
-                succeeds (an empty list for a traversal-only check), or None
-                when the folder is missing, not a directory, excluded or
-                cannot be used (recorded).
-        """
+        """Checks one folder; records why it cannot be used, and returns its entries if listed."""
         if in_excluded(folder):
             return None
         try:
@@ -468,9 +456,7 @@ def _unreadable_in_pattern(
                 # glob never lists it to join a known child name
                 if probe(folder, list_entries=False) is None:
                     continue
-                child = folder / segment
-                if not in_excluded(child):
-                    next_level.append(child)
+                next_level.append(folder / segment)
                 continue
             entries = probe(folder, list_entries=True)
             if entries is None:
@@ -486,9 +472,7 @@ def _unreadable_in_pattern(
                         continue
                 except OSError:
                     continue
-                child = folder / name
-                if not in_excluded(child):
-                    next_level.append(child)
+                next_level.append(folder / name)
         level = next_level
     if recursive_at is not None:
         for folder in level:
@@ -787,7 +771,7 @@ def _is_within(path: Path, directory: Path) -> bool:
 
 
 def unreadable_folder_message(folder: Path) -> str:
-    """The one wording for a library folder a walk could not list (issue #935).
+    """The one wording for a library folder a walk or glob could not list or enter (issue #935).
 
     The folder name is escaped with `db.escaped_text`: a name with a newline or
     a terminal escape must not forge a log line or reach the terminal raw.

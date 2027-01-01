@@ -337,17 +337,18 @@ lack of permission was found (a folder argument, or a folder a glob's pattern
 reaches), or the run was cancelled or aborted. A run that completes ends with
 one summary line (encoded, skipped, failed, the folders the listing could not
 read and the byte totals); a `--dry-run`, a cancelled or an aborted run prints
-none (a dry run reports such a folder but exits 0). A glob argument reports only
-the folders its pattern's own directories could not list or enter: the leading
-literal folder, wildcard directory segments, literal directory segments after a
-wildcard, and the final folder when the pattern lists it, plus every folder in
-a recursive `**` subtree, which always needs list permission to find films at
-any depth (the `**` subtree is walked by the shared library walk, which does not
-follow directory symbolic links). A folder the pattern only traverses to reach
-a known literal name needs enter permission only: when the glob finds the film
-through an enterable-not-listable folder that way, the listing does not report
-it and the run does not fail because of it (an `encode` swap-recovery walk may
-still warn that it could not read the folder). A failed file
+none (a dry run reports such a folder but exits 0). A glob argument reports a
+folder when it cannot list it (to expand a wildcard or search a recursive `**`
+subtree) or cannot enter it; a folder the pattern only enters to reach a known
+literal name is reported only if it cannot be entered. A `**` subtree is always
+listed to find films at any depth, so an enterable-not-listable folder there is
+reported even when the glob resolves a film through it, and the recursive
+search does not follow folder symbolic links. When the glob finds the film
+through an enterable-not-listable folder that it only traverses to a known
+literal name, the listing does not report it and the run does not fail because
+of it (an `encode` swap-recovery walk may still warn that it could not read the
+folder). When a glob matches no movie file and a folder could not be listed for
+lack of permission, its error says how many folders could not be listed. A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
