@@ -7,6 +7,7 @@ import tempfile
 import threading
 from datetime import datetime, time
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import Any, cast
 
 from pydantic import (
@@ -286,6 +287,15 @@ def _config_advice(error: ValidationError) -> str:
     return "Fix the value in the file."
 
 
+_DIRECTORY_PROBLEM = (
+    "the config path is a directory, not a file. Point the config path at "
+    "the config.json file itself."
+)
+_NOT_REGULAR_PROBLEM = (
+    "the config path is not a regular file. Point the config path at the config.json file itself."
+)
+
+
 def _read_problem(error: OSError | UnicodeDecodeError) -> str:
     """One actionable sentence for a config file that cannot be read as text."""
     if isinstance(error, UnicodeDecodeError):
@@ -294,15 +304,14 @@ def _read_problem(error: OSError | UnicodeDecodeError) -> str:
             f"{error.start}). Save the file as UTF-8 or rewrite it."
         )
     if isinstance(error, IsADirectoryError):
-        return (
-            "the config path is a directory, not a file. Point the config path at "
-            "the config.json file itself."
-        )
+        return _DIRECTORY_PROBLEM
     reason = error.strerror or str(error)
-    return (
-        f"the file could not be read ({reason}). Check the permissions of the file "
-        "and its folder, then fix the file."
-    )
+    if isinstance(error, PermissionError):
+        return (
+            f"the file could not be read ({reason}). Check the permissions of the "
+            "file and its folder."
+        )
+    return f"the file could not be read ({reason})."
 
 
 def _json_problem(error: json.JSONDecodeError) -> str:
@@ -311,6 +320,23 @@ def _json_problem(error: json.JSONDecodeError) -> str:
         f"its JSON syntax is invalid ({error.msg} at line {error.lineno} column "
         f"{error.colno}). Fix the JSON syntax in the file (shrinkray setup can "
         "rewrite it only when the file it reads is valid)."
+    )
+
+
+def _empty_problem() -> str:
+    """One actionable sentence for an empty or whitespace-only config file."""
+    return (
+        "the file is empty (no JSON content). Fix the file so it holds a config "
+        "JSON object (shrinkray setup can rewrite it only when the file it reads "
+        "is valid)."
+    )
+
+
+def _parse_problem(error: ValueError | RecursionError) -> str:
+    """One actionable sentence for JSON the decoder refuses without a position."""
+    return (
+        f"its JSON could not be parsed ({error}). Fix the JSON in the file "
+        "(shrinkray setup can rewrite it only when the file it reads is valid)."
     )
 
 
@@ -336,16 +362,31 @@ def _shape_problem(value: object) -> str:
 
 def _read_config_data(path: Path) -> dict[str, Any]:
     """Reads and parses one config file, raising ConfigError with the problem
-    and remedy (without the path; callers add it). A UTF-8 byte-order mark is
-    accepted; a valid JSON value whose top level is not an object is refused."""
+    and remedy (without the path; callers add it). The path must name a regular
+    file (checked from its mode before any read, so directories and special
+    files are refused without opening them on every platform), a UTF-8
+    byte-order mark is accepted, an empty file is named as empty and a valid
+    JSON value whose top level is not an object is refused."""
+    try:
+        mode = path.stat().st_mode
+    except OSError as error:
+        raise ConfigError(_read_problem(error)) from None
+    if S_ISDIR(mode):
+        raise ConfigError(_DIRECTORY_PROBLEM)
+    if not S_ISREG(mode):
+        raise ConfigError(_NOT_REGULAR_PROBLEM)
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise ConfigError(_read_problem(error)) from None
+    if not text.strip():
+        raise ConfigError(_empty_problem())
     try:
         parsed: object = json.loads(text)
     except json.JSONDecodeError as error:
         raise ConfigError(_json_problem(error)) from None
+    except (ValueError, RecursionError) as error:
+        raise ConfigError(_parse_problem(error)) from None
     if not isinstance(parsed, dict):
         raise ConfigError(_shape_problem(parsed))
     return cast(dict[str, Any], parsed)
@@ -366,9 +407,9 @@ def read_config_data(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
         dict[str, Any]: The parsed config object.
 
     Raises:
-        ConfigError: The file cannot be read, is not valid JSON or is not a
-            JSON object; the one-line message names the file, the problem and
-            the remedy.
+        ConfigError: The file cannot be read, is not a regular file, is empty,
+            is not valid JSON or is not a JSON object; the one-line message
+            names the file, the problem and the remedy.
     """
     if missing_ok:
         try:
@@ -1066,9 +1107,10 @@ def load_config(
         Conf: The config settings.
 
     Raises:
-        ConfigError: The file cannot be read, is not valid JSON, is not a JSON
-            object or fails validation; the one-line message names the file,
-            the problem and the remedy (issues #596, #785, #1031).
+        ConfigError: The file cannot be read, is not a regular file, is empty,
+            is not valid JSON, is not a JSON object or fails validation; the
+            one-line message names the file, the problem and the remedy
+            (issues #596, #785, #1031).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:

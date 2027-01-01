@@ -104,7 +104,7 @@ the killed run's encode lock left to its heartbeat.
   started with and no restart is needed. An edit that does not parse or validate, or whose
   top level is not a JSON object, is **not applied**: the previous settings stay in effect,
   the error is logged once, and the dashboard shows it until the file is fixed. A file that
-  cannot be read, is not valid JSON, is not a JSON object or fails validation on a fresh
+  cannot be read, is not a regular file, is empty, is not valid JSON, is not a JSON object or fails validation on a fresh
   start or a one-shot command stops it with one line naming the config file, the problem and
   the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a valid
   JSON object) instead of a traceback. `resources.idle_priority`,

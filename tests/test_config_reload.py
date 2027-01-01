@@ -285,6 +285,8 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn(str(self.path), message)
         self.assertIn("could not be read", message)
         self.assertIn("permissions", message)
+        self.assertIn("folder", message)
+        self.assertNotIn("then fix the file", message)
         self.assertNotIn("Traceback", message)
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
@@ -374,6 +376,78 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn(str(directory), message)
         self.assertIn("directory", message)
         self.assertNotIn("permissions", message)
+
+    def test_a_directory_config_path_is_named_before_it_is_read(self) -> None:
+        """On Windows opening a directory raises PermissionError, so the
+        directory is recognised from its mode before any read is attempted."""
+        directory = Path(self.tmp.name) / "not-a-file"
+        directory.mkdir()
+        denied = PermissionError(13, "Permission denied", str(directory))
+        with (
+            mock.patch.object(Path, "read_text", side_effect=denied),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            config_module.read_config_data(directory)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(directory), message)
+        self.assertIn("directory", message)
+        self.assertNotIn("permissions", message)
+
+    def test_a_json_integer_past_the_digit_limit_is_refused_in_one_line(self) -> None:
+        self._write('{"a": ' + "9" * 5000 + "}")
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be parsed", message)
+        self.assertIn("Fix the JSON", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_a_json_integer_past_the_digit_limit_on_reload_keeps_last_good(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"a": ' + "9" * 5000 + "}", bump=True)
+        self.assertIs(refresh_config(), kept)
+        self.assertEqual(kept.target_vmaf, 94)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be parsed", error)
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_an_empty_config_file_is_refused_as_empty_not_decoder_wording(self) -> None:
+        for text in ("", "   \n\t\n"):
+            with self.subTest(text=repr(text)):
+                reset_config()
+                self._write(text, bump=True)
+                with self.assertRaises(config_module.ConfigError) as ctx:
+                    load_config(config_file=self.path)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.path), message)
+                self.assertIn("empty", message)
+                self.assertNotIn("Expecting value", message)
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_a_non_regular_config_path_is_refused_without_reading_it(self) -> None:
+        fifo = Path(self.tmp.name) / "config.fifo"
+        os.mkfifo(fifo)
+        with (
+            mock.patch.object(
+                Path, "read_text", side_effect=AssertionError("must not open a FIFO")
+            ),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            config_module.read_config_data(fifo, missing_ok=True)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(fifo), message)
+        self.assertIn("not a regular file", message)
 
 
 class TestWatcherAppliesSettingsPerFile(unittest.TestCase):

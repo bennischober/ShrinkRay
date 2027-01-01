@@ -411,6 +411,29 @@ class TestInvalidConfigJsonCli(unittest.TestCase):
         self.assertIn("Fix the JSON syntax in the file", line)
         self.assertNotIn("Traceback", result.output)
 
+    def test_plan_refuses_a_json_number_past_the_digit_limit_with_one_line(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"a": ' + "9" * 5000 + "}", encoding="utf-8")
+            captured: list[str] = []
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app, ["plan", str(Path(tmp) / "missing.mkv"), "--config", str(cfg)]
+                )
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be parsed", line)
+        self.assertNotIn("Traceback", result.output)
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_plan_and_encode_refuse_an_unreadable_config_option_with_one_line(self) -> None:
         from loguru import logger

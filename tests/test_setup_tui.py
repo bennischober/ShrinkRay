@@ -587,20 +587,70 @@ class TestSetupCommand(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_the_config_option_lets_the_loader_report_an_unreadable_path(self) -> None:
+        from loguru import logger
         from typer.testing import CliRunner
 
         from shrinkray.__main__ import app
 
+        captured: list[str] = []
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"
             cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
             cfg.chmod(0o000)
+            # CliRunner's isolated stdin is not a tty; a stand-in sys whose
+            # stdio is a tty lets setup reach the loader instead of its
+            # interactive-terminal guard.
+            fake_sys = mock.Mock()
+            fake_sys.stdin.isatty.return_value = True
+            fake_sys.stdout.isatty.return_value = True
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
             try:
-                result = CliRunner().invoke(app, ["setup", "--config", str(cfg)])
+                with mock.patch("shrinkray.__main__.sys", fake_sys):
+                    result = CliRunner().invoke(app, ["setup", "--config", str(cfg)])
             finally:
+                logger.remove(sink_id)
                 cfg.chmod(0o644)
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertNotIn("Invalid value for '--config'", result.output)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be read", line)
+        self.assertIn("permissions", line)
+        self.assertNotIn("setup is interactive", line)
+        self.assertNotIn("Traceback", result.output)
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_it_refuses_a_non_regular_config_path_without_opening_it(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "config.fifo"
+            os.mkfifo(fifo)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    mock.patch.object(
+                        Path, "read_text", side_effect=AssertionError("must not open a FIFO")
+                    ),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=fifo, db_file=None)
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(fifo), line)
+        self.assertIn("not a regular file", line)
 
     def test_it_refuses_a_config_path_that_is_a_directory_naming_the_directory(self) -> None:
         import typer

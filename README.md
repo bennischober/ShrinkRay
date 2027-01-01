@@ -654,7 +654,7 @@ second parse of the file (issue #541): a broken `config.json` renders as a
 carries) above those values, and the open dashboard's poll notices a broken edit
 within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
 defaults on a broken file: the defaults can widen what gets encoded. A file that
-cannot be read, is not valid JSON, is not a JSON object or fails validation on a fresh start or a one-shot command stops it with one line naming
+cannot be read, is not a regular file, is empty, is not valid JSON, is not a JSON object or fails validation on a fresh start or a one-shot command stops it with one line naming
 the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a valid JSON object).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
