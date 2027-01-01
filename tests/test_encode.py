@@ -794,7 +794,9 @@ class TestEncodeLock(unittest.TestCase):
         self.assertIn(
             "the folder's encode lock can be taken over after 5 min without a heartbeat", message
         )
-        self.assertIn("if its holder has stopped, run the command again in up to 5 min", message)
+        self.assertIn(
+            "if its holder has stopped, run the command again after at most 5 min", message
+        )
 
         # a live holder that keeps beating its lock stays refused; the wait is
         # only for a holder that has stopped, never a deadline while it lives
@@ -803,7 +805,7 @@ class TestEncodeLock(unittest.TestCase):
             with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
                 lock_mod.acquire_encode_slot(self.out, holder="test")
             self.assertIn(
-                "if its holder has stopped, run the command again in up to 5 min",
+                "if its holder has stopped, run the command again after at most 5 min",
                 str(ctx.exception),
             )
 
@@ -814,7 +816,7 @@ class TestEncodeLock(unittest.TestCase):
             lock_mod.acquire_encode_slot(self.out, holder="test")
         message = str(ctx.exception)
         self.assertIn("last heartbeat 1 min ago", message)
-        self.assertIn("run the command again in up to 4 min", message)
+        self.assertIn("run the command again after at most 4 min", message)
 
         # an mtime in the future (clock skew) cannot give a countdown, but the
         # rule that frees the lock is still stated
@@ -826,14 +828,14 @@ class TestEncodeLock(unittest.TestCase):
         self.assertIn(
             "the folder's encode lock can be taken over after 5 min without a heartbeat", message
         )
-        self.assertNotIn("up to", message)
+        self.assertNotIn("at most", message)
         self.assertNotIn("last heartbeat", message)
         lock.unlink()
 
     def test_the_busy_message_never_counts_down_zero_or_negative_minutes(self):
         """Issue #1035: a steal race can hand the message a lock at or past
-        the stale threshold; it states the rule alone, never `up to 0 min` or
-        a negative countdown."""
+        the stale threshold; it states the rule alone, never `after at most
+        0 min` or a negative countdown."""
         from shrinkray.engine import lock as lock_mod
 
         self.out.mkdir(parents=True, exist_ok=True)
@@ -845,7 +847,8 @@ class TestEncodeLock(unittest.TestCase):
                 "the folder's encode lock can be taken over after 5 min without a heartbeat",
                 message,
             )
-            self.assertNotIn("up to", message)
+            self.assertNotIn("at most", message)
+            self.assertNotIn("last heartbeat", message)
         lock.unlink()
 
     def test_a_silent_lock_is_stolen(self):

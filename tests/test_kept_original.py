@@ -550,7 +550,7 @@ class TestRestoreCommand(unittest.TestCase):
                 refused,
             )
             self.assertIn(
-                "if its holder has stopped, run the command again in up to 5 min", refused
+                "if its holder has stopped, run the command again after at most 5 min", refused
             )
             self.assertFalse(self.movie.exists())
 
@@ -562,7 +562,7 @@ class TestRestoreCommand(unittest.TestCase):
             held = "".join(captured)
             self.assertIn(f"left '{self.root}' alone", held)
             self.assertIn("retained-restore", held)
-            self.assertIn("run the command again in up to 5 min", held)
+            self.assertIn("run the command again after at most 5 min", held)
             self.assertFalse(self.movie.exists())
         finally:
             logger.remove(sink_id)
