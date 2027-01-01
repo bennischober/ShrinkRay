@@ -426,9 +426,17 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertEqual(refresh_config().target_vmaf, 93)
         self.assertIsNone(config_module.config_error)
 
-    def test_a_deeply_nested_json_is_refused_with_operator_wording(self) -> None:
-        self._write("[" * 100000 + "]" * 100000)
-        with self.assertRaises(config_module.ConfigError) as ctx:
+    def test_a_decoder_recursion_error_on_load_is_refused_with_operator_wording(self) -> None:
+        """The operator wording is pinned without depending on how deep the
+        interpreter's JSON decoder can recurse before raising."""
+        self._write('{"quality": {"target_vmaf": 96}}')
+        failure = RecursionError(
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        )
+        with (
+            mock.patch.object(config_module.json, "loads", side_effect=failure),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
             load_config(config_file=self.path)
         message = str(ctx.exception)
         self.assertNotIn("\n", message)
@@ -441,6 +449,57 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertNotIn("decoding a JSON", message)
         self.assertNotIn("Traceback", message)
 
+    def test_a_decoder_recursion_error_on_reload_keeps_last_good_and_clears_after_fix(
+        self,
+    ) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 95}}', bump=True)
+        failure = RecursionError(
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        )
+        with mock.patch.object(config_module.json, "loads", side_effect=failure):
+            self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be parsed", error)
+        self.assertIn("its nesting is too deep", error)
+        self.assertIn("Fix the JSON", error)
+        self.assertNotIn("Stack overflow", error)
+        self.assertNotIn("recursion", error.lower())
+        self.assertNotIn("decoding a JSON", error)
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_a_deeply_nested_json_is_refused_with_operator_wording(self) -> None:
+        self._write("[" * 100000 + "]" * 100000)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        # CPython 3.15.3's decoder returns this array as a list instead of
+        # raising RecursionError (3.10 and 3.15.0b3 raise), so either refusal is
+        # valid: nesting too deep or a top-level value that is not an object.
+        parse_refusal = (
+            "could not be parsed" in message
+            and "its nesting is too deep" in message
+            and "Fix the JSON" in message
+        )
+        shape_refusal = (
+            "top level must be a JSON object" in message
+            and "not a list" in message
+            and "Fix the file" in message
+        )
+        self.assertTrue(parse_refusal or shape_refusal, message)
+        self.assertNotIn("Stack overflow", message)
+        self.assertNotIn("recursion", message.lower())
+        self.assertNotIn("decoding a JSON", message)
+        self.assertNotIn("Traceback", message)
+
     def test_a_deeply_nested_json_on_reload_keeps_last_good(self) -> None:
         self._write('{"quality": {"target_vmaf": 94}}')
         kept = load_config(config_file=self.path)
@@ -448,8 +507,22 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIs(refresh_config(), kept)
         error = config_module.config_error or ""
         self.assertIn("not applied", error)
-        self.assertIn("its nesting is too deep", error)
+        # CPython 3.15.3's decoder returns this array as a list instead of
+        # raising RecursionError (3.10 and 3.15.0b3 raise), so either refusal is
+        # valid: nesting too deep or a top-level value that is not an object.
+        parse_refusal = (
+            "could not be parsed" in error
+            and "its nesting is too deep" in error
+            and "Fix the JSON" in error
+        )
+        shape_refusal = (
+            "top level must be a JSON object" in error
+            and "not a list" in error
+            and "Fix the file" in error
+        )
+        self.assertTrue(parse_refusal or shape_refusal, error)
         self.assertNotIn("Stack overflow", error)
+        self.assertNotIn("recursion", error.lower())
         self.assertNotIn("\n", error)
         self._write('{"quality": {"target_vmaf": 93}}', bump=True)
         self.assertEqual(refresh_config().target_vmaf, 93)
