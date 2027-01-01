@@ -7,13 +7,15 @@ watcher re-scans it within one poll, and neither plan nor encode touches it
 until its bytes change.
 """
 
+import errno
 import io
 import os
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
@@ -26,6 +28,7 @@ from shrinkray.replace import (
     RestoreError,
     is_staging_path,
     restore_aside_path_for,
+    restore_marker_path_for,
     retained_path_for,
 )
 
@@ -57,6 +60,29 @@ def _isolated_lock(stack: ExitStack, tmp: str) -> None:
     )
     stack.enter_context(mock.patch.object(watch_mod, "disk_free_bytes", return_value=1 << 40))
     stack.enter_context(mock.patch.object(watch_mod, "STABLE_CHECK_INTERVAL", 0.0))
+
+
+class _RestoreCrash(BaseException):
+    """Stands for the process dying between a restore's two renames."""
+
+
+@contextmanager
+def _crash_on_second_rename() -> Iterator[None]:
+    """Lets `restore_original` do its first rename, then stops it like a kill."""
+    from shrinkray import replace
+
+    real_rename = os.rename
+    renames = 0
+
+    def rename(source: object, destination: object) -> None:
+        nonlocal renames
+        renames += 1
+        if renames == 2:
+            raise _RestoreCrash
+        real_rename(source, destination)
+
+    with patch.object(replace.os, "rename", side_effect=rename):
+        yield
 
 
 class TestKeptOriginalRecord(unittest.TestCase):
@@ -378,6 +404,46 @@ class TestRestoreCommand(unittest.TestCase):
             connection.close()
         self.assertFalse((self.root / "no-such-dir").exists())
 
+    def test_a_restore_that_cannot_write_its_marker_leaves_the_source_alone(self) -> None:
+        from shrinkray import replace
+
+        restore_marker_path_for(self.movie).mkdir()
+        with self.assertRaisesRegex(RestoreError, "is in the way .*move it away"):
+            replace.restore_original(self.movie)
+        self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+
+    def test_a_restore_marker_on_a_full_disk_names_the_cause_and_the_step(self) -> None:
+        from shrinkray import replace
+
+        with (
+            patch.object(
+                replace.os,
+                "open",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            self.assertRaisesRegex(RestoreError, "free some space"),
+        ):
+            replace.restore_original(self.movie)
+        self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+
+    def test_a_restore_reports_a_marker_it_could_not_remove(self) -> None:
+        from shrinkray import replace
+
+        aside = restore_aside_path_for(self.movie)
+        marker = restore_marker_path_for(self.movie)
+        with (
+            patch.object(replace, "_discard_restore_marker", return_value=False),
+            self.assertRaisesRegex(
+                RestoreError, "the original was restored, but the restore marker"
+            ),
+        ):
+            replace.restore_original(self.movie)
+        self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
+        self.assertTrue(marker.exists())
+
     def test_a_stale_scan_between_record_and_rename_does_not_drop_the_record(self) -> None:
         from shrinkray import replace, service
         from shrinkray.engine.lock import try_encode_slot
@@ -436,12 +502,16 @@ class TestRestoreCommand(unittest.TestCase):
         from shrinkray import replace
 
         aside = restore_aside_path_for(self.movie)
-        self.movie.rename(aside)  # crash after moving the smaller version aside
+        with self.assertRaises(_RestoreCrash), _crash_on_second_rename():
+            replace.restore_original(self.movie)
+        self.assertFalse(self.movie.exists())
+        self.assertTrue(restore_marker_path_for(self.movie).exists())
         report = replace.recover_folder(self.root)
         self.assertEqual(report.resolved.get(str(self.movie)), "restored the original")
         self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
         self.assertEqual(aside.read_bytes(), b"S" * 400)
         self.assertFalse(self.retained.exists())
+        self.assertFalse(restore_marker_path_for(self.movie).exists())
 
     def test_restore_leaves_the_file_alone_while_an_encoder_holds_the_folder(self) -> None:
         from shrinkray import service
@@ -609,30 +679,23 @@ class TestRestoreCommand(unittest.TestCase):
         from shrinkray import replace, service
         from shrinkray.engine.lock import try_encode_slot
 
-        aside = restore_aside_path_for(self.movie)
-
-        def fail_after_first_rename(source: Path, **kwargs: object) -> Path | None:
-            os.rename(source, aside)
-            raise RestoreError("could not put the original back")
-
         connection = db.connect(self.db_file)
         try:
-            with (
-                patch("shrinkray.service.restore_in_place", side_effect=fail_after_first_rename),
-                self.assertRaises(RestoreError),
-            ):
+            with self.assertRaises(_RestoreCrash), _crash_on_second_rename():
                 service.restore_retained(
                     connection,
                     self.movie,
                     claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
                 )
             self.assertFalse(self.movie.exists())
+            self.assertTrue(restore_marker_path_for(self.movie).exists())
             row = db.kept_original_for(connection, self.movie)
             assert row is not None
             self.assertEqual(int(row["size"]), 1000)
             report = replace.recover_folder(self.root)
             self.assertEqual(report.resolved.get(str(self.movie)), "restored the original")
             self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+            self.assertFalse(restore_marker_path_for(self.movie).exists())
             self.assertIsNotNone(db.kept_original_active(connection, self.movie))
         finally:
             connection.close()
@@ -768,6 +831,145 @@ class TestRestoreCommand(unittest.TestCase):
             self.assertIsNone(db.kept_original_for(connection, self.movie))
         finally:
             connection.close()
+
+
+class TestStaleRestoreAsideDoesNotResurrect(unittest.TestCase):
+    """Issue #1034: an old `.shrinkray-previous` beside a later re-encode's
+    `.shrinkray-original` is not an interrupted restore."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_file = self.root / "meta.db"
+        self.movie = self.root / "movie.mkv"
+        self.retained = retained_path_for(self.movie)
+        # production chronology: the original film exists before any encode's
+        # output (the smaller version later put aside) is created
+        self.retained.write_bytes(b"O" * 1000)
+        self.movie.write_bytes(b"S" * 400)
+        small = self.movie.stat()
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection,
+                self.movie,
+                self.retained,
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie,
+                    mtime=small.st_mtime,
+                    size=small.st_size,
+                    name="movie",
+                    category="C",
+                ),
+            )
+        finally:
+            connection.close()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _restore_then_reencode_then_delete(self) -> Path:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        connection = db.connect(self.db_file)
+        try:
+            service.restore_retained(
+                connection,
+                self.movie,
+                claim_folder=lambda folder: try_encode_slot(folder, "test-restore"),
+            )
+        finally:
+            connection.close()
+        marker = restore_marker_path_for(self.movie)
+        self.assertFalse(marker.exists())
+        aside = restore_aside_path_for(self.movie)
+        staged = self.root / "encoded.mkv"
+        staged.write_bytes(b"N" * 300)
+        replace.swap(self.movie, staged)
+        self.assertFalse(marker.exists())
+        self.movie.unlink()
+        return aside
+
+    def test_an_old_aside_and_a_later_retained_original_do_not_resurrect_a_deleted_film(
+        self,
+    ) -> None:
+        from shrinkray import replace, service
+        from shrinkray.engine.lock import try_encode_slot
+
+        aside = self._restore_then_reencode_then_delete()
+        self.assertFalse(replace.restore_interrupted(self.movie))
+        self.assertEqual(replace.recover(self.movie), "source missing with its original retained")
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
+        self.assertEqual(replace.recover_folder(self.root).resolved, {})
+        report = replace.recover_directory(
+            self.root, claim_folder=lambda folder: try_encode_slot(folder, "swap-recovery")
+        )
+        self.assertEqual(report.resolved, {})
+        self.assertFalse(self.movie.exists())
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+        connection = db.connect(self.db_file)
+        try:
+            with patch("shrinkray.service.stale_scratch_findings", return_value=[]):
+                findings = service.doctor(connection)
+        finally:
+            connection.close()
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.issue, "source missing, original retained")
+        self.assertIsNone(finding.command)
+        detail = finding.detail or ""
+        self.assertNotIn("restore stopped between its two renames", detail)
+        self.assertNotIn("finish an interrupted restore", detail)
+        self.assertFalse(self.movie.exists())
+
+    def test_a_genuine_interrupted_restore_with_its_aside_still_recovers(self) -> None:
+        from shrinkray import replace
+
+        aside = restore_aside_path_for(self.movie)
+        with self.assertRaises(_RestoreCrash), _crash_on_second_rename():
+            replace.restore_original(self.movie)
+        marker = restore_marker_path_for(self.movie)
+        self.assertTrue(replace.is_staging_path(marker, self.root))
+        self.assertTrue(replace.restore_interrupted(self.movie))
+        self.assertEqual(
+            replace.recover_folder(self.root).resolved.get(str(self.movie)),
+            "restored the original",
+        )
+        self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
+        self.assertFalse(self.retained.exists())
+        self.assertFalse(marker.exists())
+
+    def test_a_marker_left_by_a_finished_restore_does_not_mark_a_later_swap(self) -> None:
+        from shrinkray import replace
+
+        aside = restore_aside_path_for(self.movie)
+        with (
+            patch.object(replace, "_discard_restore_marker", side_effect=_RestoreCrash),
+            self.assertRaises(_RestoreCrash),
+        ):
+            replace.restore_original(self.movie)  # crash before clearing the marker
+        marker = restore_marker_path_for(self.movie)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        staged = self.root / "encoded.mkv"
+        staged.write_bytes(b"N" * 300)
+        replace.swap(self.movie, staged)
+        self.assertFalse(marker.exists())
+        self.movie.unlink()
+        self.assertFalse(replace.restore_interrupted(self.movie))
+        self.assertEqual(replace.recover(self.movie), "source missing with its original retained")
+        self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+        self.assertEqual(aside.read_bytes(), b"S" * 400)
 
 
 class TestEngineRespectsKeptOriginal(unittest.TestCase):
@@ -1784,6 +1986,7 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
             aside = replace.restore_aside_path_for(movie)
             original.write_bytes(b"O" * 1000)
             aside.write_bytes(b"S" * 400)
+            replace.restore_marker_path_for(movie).write_bytes(b"")
             connection = db.connect(db_file)
             try:
                 db.upsert_file(
@@ -1818,6 +2021,7 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
             aside = replace.restore_aside_path_for(movie)
             original.write_bytes(b"O" * 1000)
             aside.write_bytes(b"S" * 400)
+            replace.restore_marker_path_for(movie).write_bytes(b"")
             connection = db.connect(db_file)
             try:
                 db.upsert_file(
@@ -1841,6 +2045,87 @@ class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
                 self.assertIn("kept-original record stands", findings[0].detail or "")
             finally:
                 connection.close()
+
+    def test_doctor_reports_an_uninspectable_restore_marker_without_a_command(self) -> None:
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db_file = root / "meta.db"
+            movie = root / "film.mkv"
+            replace.retained_path_for(movie).write_bytes(b"O" * 1000)
+            replace.restore_aside_path_for(movie).write_bytes(b"S" * 400)
+            marker = replace.restore_marker_path_for(movie)
+            marker.write_bytes(b"")
+            connection = db.connect(db_file)
+            try:
+                db.upsert_file(
+                    connection,
+                    db.MovieRecord(path=movie, mtime=1.0, size=400, name="film", category="C"),
+                )
+                real_stat = Path.stat
+                real_lstat = os.lstat
+
+                def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+                    if path == marker:
+                        raise OSError(errno.EIO, "Input/output error")
+                    return real_stat(path, *args, **kwargs)
+
+                def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                    if Path(str(path)) == marker:
+                        raise OSError(errno.EIO, "Input/output error")
+                    return real_lstat(path, *args, **kwargs)
+
+                with (
+                    patch.object(Path, "stat", stat),
+                    patch("os.lstat", lstat),
+                    patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+                ):
+                    findings = service.doctor(connection)
+            finally:
+                connection.close()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].issue, "source missing, original retained")
+        self.assertIsNone(findings[0].command)
+        detail = findings[0].detail or ""
+        self.assertIn("could not be checked", detail)
+        self.assertIn("Input/output error", detail)
+        self.assertNotIn(str(marker), detail)
+        self.assertNotIn("restore stopped between its two renames", detail)
+
+    def test_doctor_names_restore_for_an_interrupted_restore_without_a_marker(self) -> None:
+        import shlex
+
+        from shrinkray import replace, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db_file = root / "meta.db"
+            movie = root / "film.mkv"
+            replace.retained_path_for(movie).write_bytes(b"O" * 1000)
+            replace.restore_aside_path_for(movie).write_bytes(b"S" * 400)
+            connection = db.connect(db_file)
+            try:
+                db.upsert_file(
+                    connection,
+                    db.MovieRecord(path=movie, mtime=1.0, size=400, name="film", category="C"),
+                )
+                with patch("shrinkray.service.stale_scratch_findings", return_value=[]):
+                    findings = service.doctor(connection)
+            finally:
+                connection.close()
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.issue, "source missing, original retained")
+        self.assertIsNone(finding.command)
+        detail = finding.detail or ""
+        self.assertIn(
+            f"shrinkray retained restore {shlex.quote(str(movie))}",
+            detail,
+        )
+        self.assertIn("which also finishes a restore", detail)
+        self.assertNotIn("restore stopped between its two renames", detail)
+        self.assertNotIn("finish an interrupted restore", detail)
 
 
 class TestRetainedListRestoredRow(unittest.TestCase):
