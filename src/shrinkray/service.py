@@ -2425,8 +2425,9 @@ def restore_retained(
         RestoreOutcome: The restored path and the file kept aside, if any.
 
     Raises:
-        RestoreError: The original is missing or not a regular file, the slot
-            is busy, a rename was refused, or the aside name is occupied.
+        RestoreError: The original is missing or not a regular file, the
+            retained original changed after its keep record was written, the
+            slot is busy, a rename was refused, or the aside name is occupied.
         ValueError: The path is not valid UTF-8 and cannot be recorded.
         sqlite3.Error: The kept-original record could not be written.
     """

@@ -781,8 +781,9 @@ def check_restore(source: Path, *, expected: os.stat_result | None = None) -> os
         original.st_size != expected.st_size or original.st_mtime != expected.st_mtime
     ):
         raise RestoreError(
-            f"the retained original '{retained}' changed after the keep record was "
-            "written; refusing to restore it"
+            f"the retained original '{retained}' changed while the restore was starting; "
+            "nothing was changed. Check that nothing else is writing it, then run "
+            f"'shrinkray retained restore {retained}' again to restore its current contents."
         )
     if _regular_or_missing(source, what="the file at the source path") is not None:
         aside = restore_aside_path_for(source)

@@ -662,7 +662,7 @@ class TestRestoreCommand(unittest.TestCase):
             assert before is not None
             with (
                 patch("shrinkray.service.db.record_kept_original", side_effect=record_then_replace),
-                self.assertRaisesRegex(RestoreError, "changed after the keep record was written"),
+                self.assertRaisesRegex(RestoreError, "changed while the restore was starting"),
             ):
                 service.restore_retained(
                     connection,
@@ -696,7 +696,7 @@ class TestRestoreCommand(unittest.TestCase):
         try:
             with (
                 patch("shrinkray.service.db.record_kept_original", side_effect=record_then_touch),
-                self.assertRaisesRegex(RestoreError, "changed after the keep record was written"),
+                self.assertRaisesRegex(RestoreError, "changed while the restore was starting"),
             ):
                 service.restore_retained(
                     connection,
