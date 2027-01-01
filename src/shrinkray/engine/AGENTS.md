@@ -31,7 +31,8 @@ than absence) or read as `kept-original check failed` (fail-closed); a missing p
 (`ENOENT`/`ENOTDIR`) or a non-regular entry at the database name is no record. A
 recorded `kept-original check failed` skip whose stored plan still names it for
 the film's bytes (and has no open failure) is retried by the watcher once the
-database can be read again (`_retry_kept_check_failures`, #1047).
+database can be read again for a film under its watched folders; a swapped-in
+output's stale plan is cleared instead (`_retry_kept_check_failures`, #1047).
 `plan_quality` and `encode_with_quality` then run the same gates in the same order —
 duration (`plan.py`), resolution class, size, codec whitelist —
 then bar detection, then sample extraction, then the CRF search. The only

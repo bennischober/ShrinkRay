@@ -706,32 +706,78 @@ def _record_too_short(
     db_file: Path,
     plan_id: int,
 ) -> bool:
-    """Records the watcher's too-short verdict and drops the stale failure plan.
+    """Records the watcher's too-short verdict and replaces the failure plan.
+
+    The skip row is written through `record` at most once for these bytes, so
+    a failed plan write does not duplicate the film's history; the stale
+    failure plan row is then retagged as a `too short` plan by row id, so the
+    durable-skip readers recognise the verdict and a concurrent job's newer
+    plan is untouched. A caller without a `record` seam writes nothing and
+    leaves the plan row alone.
 
     Args:
         movie (Path): The movie file.
         target_vmaf (float): The VMAF target the file was decided under.
         record (Callable | None): The persistence callback watch() received.
         db_file (Path): The sqlite database file.
-        plan_id (int): The recorded failure plan row to drop.
+        plan_id (int): The recorded failure plan row to replace.
 
     Returns:
-        bool: True when the verdict was recorded and the plan row cleared;
-            False when either write failed, so the caller retries next pass.
+        bool: True when the verdict is stored (or a concurrent decision
+            already replaced the plan row); False when nothing could be
+            written or a write failed, so the caller retries next pass.
     """
-    if record is not None:
+    if record is None:
+        return False
+    try:
+        found = movie.stat()
+        result = QualityResult(
+            input=movie,
+            output=movie,
+            success=False,
+            target_vmaf=target_vmaf,
+            skipped_reason=TOO_SHORT,
+            error=f"duration is below the {MIN_ENCODE_SECONDS:.0f}s minimum",
+            input_size=found.st_size,
+            input_mtime=found.st_mtime,
+        )
+    except OSError as e:
+        log_error(
+            f"Reading '{db.escaped_text(movie.name)}' for the too-short skip failed: {e}"
+            " => retried next pass."
+        )
+        return False
+    try:
+        connection = db.connect(db_file)
         try:
-            found = movie.stat()
-            result = QualityResult(
-                input=movie,
-                output=movie,
-                success=False,
-                target_vmaf=target_vmaf,
-                skipped_reason=TOO_SHORT,
-                error=f"duration is below the {MIN_ENCODE_SECONDS:.0f}s minimum",
-                input_size=found.st_size,
-                input_mtime=found.st_mtime,
+            row = connection.execute(
+                "SELECT file_id, skipped_reason, created_at FROM plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None or row["skipped_reason"] != KEPT_ORIGINAL_UNREADABLE_REASON:
+                # a concurrent decision replaced or cleared the failure plan
+                return True
+            latest = connection.execute(
+                "SELECT outcome, outcome_reason, encoded_at FROM encodes "
+                "WHERE file_id = ? ORDER BY id DESC LIMIT 1",
+                (int(row["file_id"]),),
+            ).fetchone()
+            recorded = (
+                latest is not None
+                and latest["outcome"] == "skipped"
+                and latest["outcome_reason"] == TOO_SHORT
+                and str(latest["encoded_at"]) >= str(row["created_at"])
             )
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as e:
+        log_error(
+            f"Reading the recorded kept-original failure for '{db.escaped_text(movie.name)}' "
+            f"failed: {e} => retried next pass."
+        )
+        return False
+    if not recorded:
+        try:
             record(movie, result, None)
         except (OSError, RuntimeError, sqlite3.Error) as e:
             log_error(
@@ -742,12 +788,12 @@ def _record_too_short(
     try:
         connection = db.connect(db_file)
         try:
-            db.delete_plan(connection, plan_id)
+            db.retag_plan_skip(connection, plan_id, TOO_SHORT)
         finally:
             connection.close()
     except (OSError, sqlite3.Error) as e:
         log_error(
-            f"Clearing the recorded kept-original failure for '{db.escaped_text(movie.name)}' "
+            f"Replacing the recorded kept-original failure for '{db.escaped_text(movie.name)}' "
             f"failed: {e} => retried next pass."
         )
         return False
@@ -755,26 +801,39 @@ def _record_too_short(
 
 
 def _job_active(path: Path, active: set[Path]) -> bool:
-    """Whether a queued or running job names this path.
+    """Whether a queued or running job covers this path.
+
+    A job's payload names a file or a folder, and a folder job covers every
+    film below it (the queue resolves folder payloads the same way), so a
+    match is the film's path, raw or resolved, equal to a target or below it.
 
     Args:
         path (Path): The catalogued file path.
-        active (set[Path]): Paths of films with a queued or running job.
+        active (set[Path]): Payload targets of films with a queued or running
+            job.
 
     Returns:
-        bool: True when the path, raw or resolved, is in `active`.
+        bool: True when the path, raw or resolved, is covered by `active`.
     """
-    if path in active:
-        return True
-    try:
-        return path.resolve() in active
-    except (OSError, RuntimeError):
-        return False
+    candidates = [path]
+    with suppress(OSError, RuntimeError):
+        candidates.append(path.resolve())
+    targets: set[Path] = set()
+    for target in active:
+        targets.add(target)
+        with suppress(OSError, RuntimeError):
+            targets.add(target.resolve())
+    return any(
+        candidate == target or candidate.is_relative_to(target)
+        for candidate in candidates
+        for target in targets
+    )
 
 
 def _retry_kept_check_failures(
     known: set[str],
     db_file: Path,
+    roots: list[Path],
     retried: set[int],
     active_jobs: Callable[[], set[Path]] | None = None,
 ) -> dict[str, tuple[int, str]]:
@@ -786,21 +845,28 @@ def _retry_kept_check_failures(
     database could be read again (issue #1047). On a readable database whose
     stored plan still holds that skip for the film's bytes, the identity is
     forgotten so the candidate walk offers the film again; an active
-    kept-original record is left to `_refresh_kept_originals`.
+    kept-original record is left to `_refresh_kept_originals`. Only films under
+    `roots` are considered, and a swapped-in output of ShrinkRay's own swap
+    (which the watcher never re-decides) has its stale failure plan cleared
+    once instead of being offered.
 
-    Each plan row is offered once while a queued or running job names its
-    film; with `active_jobs` a plan whose job ended without replacing the plan
-    (a cancelled job, for example) is offered again. An open failure or a
+    A plan id in `retried` has already been queued by the watcher for this
+    plan row and stays suppressed until the row is replaced or cleared, so an
+    operator-cancelled job leaves the film alone like an ordinary watcher
+    film. `active_jobs` separately suppresses a row whose film a queued or
+    running job (file or folder payload) already covers. An open failure or a
     changed file stat excludes the row.
 
     Args:
         known (set[str]): The watcher's identity keys.
         db_file (Path): The sqlite database file.
-        retried (set[int]): Plan row ids already offered; pruned when a plan
-            is replaced or its job ended without a new verdict.
-        active_jobs (Callable[[], set[Path]] | None): Returns the paths of
-            films with a queued or running job; None suppresses a plan id for
-            the watcher's lifetime.
+        roots (list[Path]): The watched folders; plans outside them are not
+            offered.
+        retried (set[int]): Plan row ids already queued by the watcher; pruned
+            when a plan row is replaced or cleared.
+        active_jobs (Callable[[], set[Path]] | None): Returns the payload
+            targets of films with a queued or running job; None skips the
+            active-job check.
 
     Returns:
         dict[str, tuple[int, str]]: Resolved path string => (plan row id,
@@ -820,6 +886,7 @@ def _retry_kept_check_failures(
                 f"Reading the recorded kept-original failures failed: {e} => retried next pass."
             )
             return {}
+        resolved_roots = [root.resolve() for root in roots]
         current = {
             int(row["plan_id"]): (
                 Path(str(row["path"])),
@@ -827,6 +894,7 @@ def _retry_kept_check_failures(
                 int(row["input_size"]),
             )
             for row in rows
+            if any(Path(str(row["path"])).is_relative_to(root) for root in resolved_roots)
         }
         retried.intersection_update(current)
         active: set[Path] | None = None
@@ -836,16 +904,38 @@ def _retry_kept_check_failures(
             except (OSError, sqlite3.Error) as e:
                 log_error(f"Reading the active jobs failed: {e} => retried next pass.")
                 return {}
-            for plan_id in list(retried):
-                if not _job_active(current[plan_id][0], active):
-                    retried.discard(plan_id)
         offered: dict[str, tuple[int, str]] = {}
         for plan_id, (path, input_mtime, input_size) in current.items():
             if plan_id in retried:
                 continue
             if active is not None and _job_active(path, active):
                 continue
-            if not db.plan_skip_matches(connection, path, input_mtime, input_size):
+            try:
+                matches = db.plan_skip_matches(connection, path, input_mtime, input_size)
+            except (OSError, sqlite3.Error) as e:
+                log_error(
+                    f"Checking the recorded kept-original failure for "
+                    f"'{db.escaped_text(path.name)}' failed: {e} => retried next pass."
+                )
+                continue
+            if not matches:
+                continue
+            try:
+                own = db.is_swapped_in(connection, path)
+            except (OSError, sqlite3.Error) as e:
+                log_error(
+                    f"Checking whether '{db.escaped_text(path.name)}' is a swapped-in "
+                    f"output failed: {e} => retried next pass."
+                )
+                continue
+            if own:
+                try:
+                    db.delete_plan(connection, plan_id)
+                except (OSError, sqlite3.Error) as e:
+                    log_error(
+                        f"Clearing the stale kept-original failure of swapped-in "
+                        f"'{db.escaped_text(path.name)}' failed: {e} => retried next pass."
+                    )
                 continue
             try:
                 kept = db.kept_original_active(connection, path)
@@ -1872,11 +1962,15 @@ def watch(
             import-linter contract), so the caller above passes this in - the
             resident app passes one closure, a stateless run passes None and
             records nothing, exactly as db_file=None does.
-        active_jobs (Callable[[], set[Path]] | None): Returns the paths of
-            films with a queued or running job, so the retry of a recorded
-            kept-original failure is not queued twice and is offered again
-            when its job ended without replacing the plan (issue #1047).
-            None keeps each offered plan id suppressed for this watcher run.
+        active_jobs (Callable[[], set[Path]] | None): Returns the payload
+            targets (files or folders) of queued or running jobs, so the retry
+            of a recorded kept-original failure is not queued twice while its
+            job waits or runs (a folder job covers the films below it) and a
+            watcher restart does not queue it beside its active job (issue
+            #1047). A plan id the watcher itself queued stays suppressed in
+            this watcher run even if that job is cancelled, so an operator
+            cancel leaves the film alone like an ordinary watcher film. None
+            skips the active-job check.
     """
 
     # no provider: no language filter, the strict 1:1 behaviour the docstring
@@ -2098,7 +2192,7 @@ def watch(
                 if db_file is not None:
                     _sync_known_from_db(known, db_file, reconciled)
                     offered_retries = _retry_kept_check_failures(
-                        known, db_file, retried_plans, active_jobs
+                        known, db_file, roots, retried_plans, active_jobs
                     )
                 unreadable_now: list[Path] = []
                 other_errors_now: list[str] = []
@@ -2174,6 +2268,8 @@ def watch(
                         )
                         with suppress(OSError):
                             _remember_identity(known, movie)
+                        if retry_offer is not None:
+                            retried_plans.add(retry_offer[0])
                         continue
                     # a manual encode, a pause, or the encode window can begin
                     # mid-pass: hold this file and the rest back; the next pass
@@ -2219,20 +2315,25 @@ def watch(
                         log(f"Skipping '{movie.name}': {decision}.")
                         if decision == TOO_SHORT:
                             _set_failure(movie, None, db_file)
-                            if (
-                                retry_offer is not None
-                                and db_file is not None
-                                and not _record_too_short(
+                            if retry_offer is not None and db_file is not None:
+                                if record is None:
+                                    # no record seam: nothing can be written;
+                                    # leave the plan row and the film alone for
+                                    # this watcher run
+                                    retried_plans.add(retry_offer[0])
+                                elif not _record_too_short(
                                     movie, current.target_vmaf, record, db_file, retry_offer[0]
-                                )
-                            ):
-                                with suppress(OSError):
-                                    known.discard(_identity(movie))
+                                ):
+                                    with suppress(OSError):
+                                        known.discard(_identity(movie))
                         elif retry_offer is not None:
-                            # the cheap skip recorded no verdict; keep the film
-                            # a candidate for when the tool is available
-                            with suppress(OSError):
-                                known.discard(_identity(movie))
+                            # the cheap skip recorded no verdict: leave the
+                            # plan row and the film's identity in place, and
+                            # suppress the retry for this watcher run so a
+                            # missing tool backs off instead of re-deciding
+                            # every pass (a restart or changed bytes offers it
+                            # again)
+                            retried_plans.add(retry_offer[0])
                         continue
                     if submit is not None:
                         # the queue owns the work (issue #231): the watcher is a
@@ -2252,10 +2353,12 @@ def watch(
                                 # the enqueue's database write failed (a read-only
                                 # or full db, issue #427): a per-file failure -
                                 # the file stays eligible, retried when the file changes
-                                log_error(
-                                    f"Queuing '{movie.name}' failed: {e}"
-                                    " => retried when the file changes."
+                                suffix = (
+                                    " => retried next pass."
+                                    if retry_offer is not None
+                                    else " => retried when the file changes."
                                 )
+                                log_error(f"Queuing '{movie.name}' failed: {e}{suffix}")
                                 if retry_offer is not None:
                                     with suppress(OSError):
                                         known.discard(_identity(movie))

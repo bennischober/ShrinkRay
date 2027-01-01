@@ -2185,9 +2185,9 @@ def plan_skip_matches(
 def delete_plan(connection: sqlite3.Connection, plan_id: int) -> None:
     """Deletes one stored plan row by its id (issue #1047).
 
-    The watcher uses this to drop a recorded kept-original failure plan once it
-    recorded the gate verdict that replaces it. Matching the row id keeps a
-    newer plan from a concurrent job.
+    The watcher uses this to drop the stale kept-original failure plan of its
+    own swapped-in output, which it never re-decides. Matching the row id
+    keeps a newer plan from a concurrent job.
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -2195,6 +2195,31 @@ def delete_plan(connection: sqlite3.Connection, plan_id: int) -> None:
     """
     with shared_write(connection):
         connection.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
+
+
+def retag_plan_skip(connection: sqlite3.Connection, plan_id: int, reason: str) -> bool:
+    """Changes one stored plan's skip reason by row id (issue #1047).
+
+    The watcher uses this to turn the stale kept-original failure plan into
+    the `too short` verdict it just recorded, without touching a newer plan a
+    concurrent job may have stored. The byte pin and the rest of the plan row
+    stay as recorded.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        plan_id (int): The plan row id.
+        reason (str): The new skip reason.
+
+    Returns:
+        bool: True when the row was updated; False when the row no longer
+            exists (a concurrent decision replaced or cleared it).
+    """
+    with shared_write(connection):
+        cursor = connection.execute(
+            "UPDATE plans SET skipped_reason = ? WHERE id = ?", (reason, plan_id)
+        )
+        updated = cursor.rowcount > 0
+    return updated
 
 
 def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:

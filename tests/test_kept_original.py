@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
@@ -2025,15 +2025,16 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(probe.call_count, 1)
         self.assertEqual(submitted, [])
 
-    def _seed_kept_check_failure(self, *, encode_row: bool) -> None:
+    def _seed_kept_check_failure(self, *, encode_row: bool, movie: Path | None = None) -> None:
         """Stores the fail-closed skip a resident job records when the db is unreadable."""
         from shrinkray import service
         from shrinkray.config import load_config
 
-        found = self.movie.stat()
+        movie = movie or self.movie
+        found = movie.stat()
         result = engine_plan.QualityResult(
-            input=self.movie,
-            output=self.movie,
+            input=movie,
+            output=movie,
             success=False,
             error=engine_plan.kept_original_error(engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON),
             skipped_reason=engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
@@ -2045,16 +2046,16 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
             db.upsert_file(
                 connection,
                 db.MovieRecord(
-                    path=self.movie.resolve(),
+                    path=movie.resolve(),
                     mtime=found.st_mtime,
                     size=found.st_size,
-                    name="movie",
+                    name=movie.stem,
                     category="C",
                 ),
             )
             if encode_row:
-                service.record_quality_results(connection, self.movie, result, load_config())
-            service.record_plan(connection, self.movie, result, load_config())
+                service.record_quality_results(connection, movie, result, load_config())
+            service.record_plan(connection, movie, result, load_config())
         finally:
             connection.close()
 
@@ -2068,6 +2069,8 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         on_sleep=None,
         duration: float = 600.0,
         submit=None,
+        handbrake: str | None = "hb",
+        fail_scans: int = 0,
     ) -> None:
         stop = threading.Event()
         sleeps = 0
@@ -2082,6 +2085,8 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
 
         def fake_scan(movie, root, config, db_file=None):
             scanned.append(Path(movie))
+            if len(scanned) <= fail_scans:
+                return None, "cannot read"
             return _watch_scan_data(movie, root), None
 
         def queue_movie(movie: Path) -> bool:
@@ -2092,7 +2097,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         with (
             mock.patch("shrinkray.engine.watch.process_movie", side_effect=fake_scan),
             mock.patch.object(watch_mod, "probe_duration_seconds", return_value=duration),
-            mock.patch.object(watch_mod, "find_handbrake", return_value="hb"),
+            mock.patch.object(watch_mod, "find_handbrake", return_value=handbrake),
             mock.patch.object(watch_mod, "_wait_or_stop", side_effect=fake_sleep),
         ):
             _isolated_lock(stack, self.tmp.name)
@@ -2135,7 +2140,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         with mock.patch.object(
             watch_mod.db, "connect", side_effect=OSError("database folder unsearchable")
         ):
-            watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+            watch_mod._retry_kept_check_failures(known, self.db_file, [self.root], retried)
         self.assertEqual(known, {identity})
         self.assertEqual(retried, set())
 
@@ -2152,7 +2157,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         identity = watch_mod._identity(self.movie)
         known = {identity}
         retried: set[int] = set()
-        watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+        watch_mod._retry_kept_check_failures(known, self.db_file, [self.root], retried)
         self.assertEqual(known, {identity})
         self.assertEqual(retried, set())
 
@@ -2179,7 +2184,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         identity = watch_mod._identity(self.movie)
         known = {identity}
         retried: set[int] = set()
-        offered = watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+        offered = watch_mod._retry_kept_check_failures(known, self.db_file, [self.root], retried)
         self.assertEqual(offered, {})
         self.assertEqual(known, {identity})
         self.assertEqual(retried, set())
@@ -2217,7 +2222,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         identity = watch_mod._identity(self.movie)
         known = {identity}
         retried: set[int] = set()
-        offered = watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+        offered = watch_mod._retry_kept_check_failures(known, self.db_file, [self.root], retried)
         self.assertEqual(offered, {})
         self.assertEqual(known, {identity})
         self.assertEqual(retried, set())
@@ -2228,7 +2233,7 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(submitted, [])
 
     def test_a_failed_enqueue_offers_the_retry_again(self) -> None:
-        """A queue refusal or error must not consume the retry (finding 1)."""
+        """Issue #1047: a queue refusal or error must not consume the retry."""
         import sqlite3
 
         self._seed_kept_check_failure(encode_row=False)
@@ -2249,31 +2254,223 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(scanned, [self.movie, self.movie])
         self.assertEqual(submitted, [self.movie])
 
-    def test_a_cancelled_retry_is_offered_again(self) -> None:
-        """A job that ends without replacing the plan does not consume the retry."""
+    def test_a_failed_scan_offers_the_retry_again(self) -> None:
+        """Issue #1047: a failed scan forgets the identity so the retry returns."""
         self._seed_kept_check_failure(encode_row=False)
         submitted: list[Path] = []
         scanned: list[Path] = []
-        active: set[Path] = set()
+        self._run_watch_passes(submitted=submitted, scanned=scanned, fail_scans=1)
+        self.assertEqual(scanned, [self.movie, self.movie])
+        self.assertEqual(submitted, [self.movie])
 
-        def submit(movie: Path) -> bool:
-            submitted.append(Path(movie))
-            active.add(Path(movie))
-            return True
+    def test_a_cancelled_retry_is_not_offered_again(self) -> None:
+        """Issue #1047: an operator cancel leaves the film alone until it changes."""
+        from shrinkray.server import jobs as server_jobs
 
-        def on_sleep(count: int) -> None:
-            if count == 2:
-                active.clear()
+        self._seed_kept_check_failure(encode_row=False)
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        job_ids: list[int] = []
+        connection = db.connect(self.db_file)
+        try:
+            queue = server_jobs.JobQueue(connection)
 
-        self._run_watch_passes(
-            submitted=submitted,
-            scanned=scanned,
-            submit=submit,
-            active_jobs=lambda: set(active),
-            on_sleep=on_sleep,
-        )
+            def submit(movie: Path) -> bool:
+                job = queue.enqueue(
+                    server_jobs.Job(
+                        kind=server_jobs.JobKind.ENCODE,
+                        payload={"paths": [str(movie)], "quality": True, "watcher": True},
+                    )
+                )
+                job_ids.append(int(job.id or 0))
+                submitted.append(Path(movie))
+                return True
+
+            def active_jobs() -> set[Path]:
+                found: set[Path] = set()
+                for job in queue.queued_jobs():
+                    for path in server_jobs.payload_paths(job.payload):
+                        found.add(path)
+                        with suppress(OSError):
+                            found.add(path.resolve())
+                return found
+
+            def on_sleep(count: int) -> None:
+                if count == 1:
+                    self.assertTrue(queue.cancel(job_ids[0]))
+                elif count == 2:
+                    self.movie.write_bytes(b"N" * 2000)
+                    os.utime(self.movie, (self.old + 10, self.old + 10))
+
+            self._run_watch_passes(
+                submitted=submitted,
+                scanned=scanned,
+                submit=submit,
+                active_jobs=active_jobs,
+                on_sleep=on_sleep,
+            )
+            cancelled = queue.get(job_ids[0])
+            self.assertIsNotNone(cancelled)
+            assert cancelled is not None
+            self.assertEqual(cancelled.state, server_jobs.JobState.CANCELLED)
+        finally:
+            connection.close()
         self.assertEqual(scanned, [self.movie, self.movie])
         self.assertEqual(submitted, [self.movie, self.movie])
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+
+    def test_a_missing_handbrake_leaves_the_retry_for_a_later_pass(self) -> None:
+        """Issue #1047: a missing tool records nothing and does not re-decide every pass."""
+        from loguru import logger
+
+        self._seed_kept_check_failure(encode_row=False)
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        try:
+            self._run_watch_passes(submitted=submitted, scanned=scanned, handbrake=None)
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        text = "".join(captured)
+        self.assertEqual(text.count("Skipping 'movie.mkv': 'HandBrakeCLI' not found."), 1)
+        self.assertEqual(text.count("Trying 'movie.mkv' again"), 1)
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+
+    def test_a_failing_failure_query_retries_next_pass(self) -> None:
+        """Issue #1047: a SQLite error from the failure check does not crash watch."""
+        import sqlite3
+
+        self._seed_kept_check_failure(encode_row=False)
+        identity = watch_mod._identity(self.movie)
+        known = {identity}
+        retried: set[int] = set()
+        with mock.patch.object(
+            db, "_has_open_failure", side_effect=sqlite3.OperationalError("database is locked")
+        ):
+            offered = watch_mod._retry_kept_check_failures(
+                known, self.db_file, [self.root], retried
+            )
+            self.assertEqual(offered, {})
+            self.assertEqual(known, {identity})
+            self.assertEqual(retried, set())
+            submitted: list[Path] = []
+            scanned: list[Path] = []
+            self._run_watch_passes(submitted=submitted, scanned=scanned)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+
+    def test_a_folder_job_covering_the_film_suppresses_the_retry(self) -> None:
+        """Issue #1047: a folder payload covers the films below it."""
+        self._seed_kept_check_failure(encode_row=False)
+        self.assertTrue(watch_mod._job_active(self.movie, {self.root}))
+        self.assertFalse(watch_mod._job_active(self.movie, {self.root.parent / "elsewhere"}))
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        self._run_watch_passes(
+            submitted=submitted, scanned=scanned, active_jobs=lambda: {self.root}
+        )
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+
+    def test_a_swapped_in_outputs_stale_failure_plan_is_cleared_once(self) -> None:
+        """Issue #1047: own outputs are never retried; their stale plan goes once."""
+        from loguru import logger
+
+        self._seed_kept_check_failure(encode_row=True)
+        found = self.movie.stat()
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection, self.movie, retained_path_for(self.movie), None, 2000, found.st_size
+            )
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie.resolve(),
+                    mtime=found.st_mtime,
+                    size=found.st_size,
+                    name="movie",
+                    category="C",
+                ),
+                from_swap=True,
+            )
+            self.assertTrue(db.is_swapped_in(connection, self.movie))
+        finally:
+            connection.close()
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        try:
+            self._run_watch_passes(submitted=submitted, scanned=scanned)
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        self.assertNotIn("Trying 'movie.mkv' again", "".join(captured))
+        connection = db.connect(self.db_file)
+        try:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
+        finally:
+            connection.close()
+
+    def test_a_failure_plan_outside_the_watched_roots_is_not_retried(self) -> None:
+        """Issue #1047: a film outside the roots is never offered or logged."""
+        from loguru import logger
+
+        outside_dir = Path(self.tmp.name).resolve() / "outside"
+        outside_dir.mkdir()
+        outside = outside_dir / "outside.mkv"
+        outside.write_bytes(b"O" * 1000)
+        os.utime(outside, (self.old, self.old))
+        self._seed_kept_check_failure(encode_row=False, movie=outside)
+        self.movie.unlink()
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        try:
+            self._run_watch_passes(submitted=submitted, scanned=scanned)
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        self.assertNotIn("outside.mkv", "".join(captured))
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute(
+                "SELECT skipped_reason FROM plans p JOIN files f ON f.id = p.file_id "
+                "WHERE f.path = ?",
+                (str(outside.resolve()),),
+            ).fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
 
     def test_a_too_short_retry_records_the_verdict_and_clears_the_failure_plan(self) -> None:
         """The watcher's cheap too-short skip replaces the stale failure plan."""
@@ -2302,10 +2499,110 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual([r.skipped_reason for r in records], ["too short"])
         connection = db.connect(self.db_file)
         try:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
+            plan = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan["skipped_reason"], "too short")
+            skip = db.recorded_skip(connection, self.movie)
+            self.assertIsNotNone(skip)
+            self.assertEqual(skip["outcome_reason"], "too short")
             file_id = int(connection.execute("SELECT id FROM files").fetchone()[0])
             latest = db.get_latest_encode(connection, file_id)
             self.assertEqual(latest["outcome_reason"], "too short")
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM encodes WHERE outcome_reason = 'too short'"
+                ).fetchone()[0],
+                1,
+            )
+            from shrinkray.server import jobs as server_jobs
+
+            decision = engine_plan.Decision(
+                input=self.movie, eligible=False, skipped_reason="too short"
+            )
+            with mock.patch.object(server_jobs, "_decide", return_value=decision):
+                decided = server_jobs._decided_skip(
+                    connection, self.movie, load_config(), {"watcher": True}
+                )
+            self.assertEqual(decided, "too short")
+        finally:
+            connection.close()
+
+    def test_a_failed_plan_replace_does_not_duplicate_the_too_short_history(self) -> None:
+        """Issue #1047: retrying after the plan write failed keeps one skip row."""
+        import sqlite3
+
+        from shrinkray import service
+        from shrinkray.config import load_config
+
+        self._seed_kept_check_failure(encode_row=False)
+        connection = db.connect(self.db_file)
+        try:
+            plan_id = int(connection.execute("SELECT id FROM plans").fetchone()[0])
+        finally:
+            connection.close()
+        records: list[object] = []
+
+        def record(movie, result, final_output):
+            records.append(result)
+            connection = db.connect(self.db_file)
+            try:
+                service.record_quality_results(
+                    connection, movie, result, load_config(), final_output=final_output
+                )
+            finally:
+                connection.close()
+            return None
+
+        with mock.patch.object(
+            db, "retag_plan_skip", side_effect=sqlite3.OperationalError("database is locked")
+        ):
+            self.assertFalse(
+                watch_mod._record_too_short(self.movie, 96.0, record, self.db_file, plan_id)
+            )
+        self.assertTrue(
+            watch_mod._record_too_short(self.movie, 96.0, record, self.db_file, plan_id)
+        )
+        self.assertEqual(len(records), 1)
+        connection = db.connect(self.db_file)
+        try:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM encodes").fetchone()[0], 1)
+            row = connection.execute(
+                "SELECT skipped_reason FROM plans WHERE id = ?", (plan_id,)
+            ).fetchone()
+            self.assertEqual(row["skipped_reason"], "too short")
+        finally:
+            connection.close()
+
+    def test_a_retry_without_a_record_callback_leaves_the_failure_plan_alone(self) -> None:
+        """Issue #1047: record-less watch writes no verdict and keeps the plan."""
+        self._seed_kept_check_failure(encode_row=False)
+        connection = db.connect(self.db_file)
+        try:
+            plan_id = int(connection.execute("SELECT id FROM plans").fetchone()[0])
+        finally:
+            connection.close()
+        self.assertFalse(watch_mod._record_too_short(self.movie, 96.0, None, self.db_file, plan_id))
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute(
+                "SELECT skipped_reason FROM plans WHERE id = ?", (plan_id,)
+            ).fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM encodes").fetchone()[0], 0)
+        finally:
+            connection.close()
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        self._run_watch_passes(submitted=submitted, scanned=scanned, record=None, duration=30.0)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute(
+                "SELECT skipped_reason FROM plans WHERE id = ?", (plan_id,)
+            ).fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM encodes").fetchone()[0], 0)
         finally:
             connection.close()
 
