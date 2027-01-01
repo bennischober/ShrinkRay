@@ -103,11 +103,14 @@ the killed run's encode lock left to its heartbeat.
   encode job before each movie — so a running encode finishes with the settings it
   started with and no restart is needed. An edit that does not parse or validate, or whose
   top level is not a JSON object, is **not applied**: the previous settings stay in effect,
-  the error is logged once, and the dashboard shows it until the file is fixed. A file that
-  cannot be read, is not a regular file, is empty, is not valid JSON, is not a JSON object or fails validation on a fresh
-  start or a one-shot command stops it with one line naming the config file, the problem and
-  the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a valid
-  JSON object) instead of a traceback. `resources.idle_priority`,
+  the error is logged once, and the dashboard shows it until the file is fixed. A broken
+  config file (unreadable, empty, invalid or unparseable JSON, not a JSON object, or failing
+  validation) stops a fresh start or a one-shot command with one line naming the config file,
+  the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it
+  reads is a valid JSON object) instead of a traceback; a config path that is a directory or
+  another non-regular file is refused by `shrinkray setup` and the reload, while a fresh
+  `plan`/`encode`/`serve` still reports it as missing and uses the defaults
+  ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)). `resources.idle_priority`,
   `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
   cannot be undone, and the backlog-on-start flag and watched extensions are read when
   the server or watcher starts.

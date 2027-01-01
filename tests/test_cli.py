@@ -432,6 +432,9 @@ class TestInvalidConfigJsonCli(unittest.TestCase):
         self.assertEqual(line.count("\n"), 0, "the error must be one line")
         self.assertIn(str(cfg), line)
         self.assertIn("could not be parsed", line)
+        self.assertIn("a number in it is too long to parse", line)
+        self.assertNotIn("sys.set_int_max_str_digits", line)
+        self.assertNotIn("Exceeds the limit", line)
         self.assertNotIn("Traceback", result.output)
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")

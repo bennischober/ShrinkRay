@@ -303,15 +303,16 @@ def _read_problem(error: OSError | UnicodeDecodeError) -> str:
             f"the file is not valid UTF-8 text ({error.reason} at byte position "
             f"{error.start}). Save the file as UTF-8 or rewrite it."
         )
-    if isinstance(error, IsADirectoryError):
-        return _DIRECTORY_PROBLEM
     reason = error.strerror or str(error)
     if isinstance(error, PermissionError):
         return (
             f"the file could not be read ({reason}). Check the permissions of the "
             "file and its folder."
         )
-    return f"the file could not be read ({reason})."
+    return (
+        f"the file could not be read ({reason}). Check the config path and the "
+        "file, then try again."
+    )
 
 
 def _json_problem(error: json.JSONDecodeError) -> str:
@@ -333,9 +334,20 @@ def _empty_problem() -> str:
 
 
 def _parse_problem(error: ValueError | RecursionError) -> str:
-    """One actionable sentence for JSON the decoder refuses without a position."""
+    """One actionable sentence for JSON the decoder refuses without a position.
+
+    The decoder's own text is a CPython internal (a hint to call
+    ``sys.set_int_max_str_digits`` for an over-long integer, or a stack-overflow
+    report for deep nesting) that names nothing the operator can fix in the
+    file, so the problem is stated in operator wording.
+    """
+    problem = (
+        "its nesting is too deep"
+        if isinstance(error, RecursionError)
+        else "a number in it is too long to parse"
+    )
     return (
-        f"its JSON could not be parsed ({error}). Fix the JSON in the file "
+        f"its JSON could not be parsed ({problem}). Fix the JSON in the file "
         "(shrinkray setup can rewrite it only when the file it reads is valid)."
     )
 
@@ -353,7 +365,7 @@ def _shape_problem(value: object) -> str:
     elif isinstance(value, list):
         kind = "a list"
     else:
-        kind = type(value).__name__
+        kind = "a non-object value"
     return (
         f"its top level must be a JSON object ({{...}} of settings), not {kind}. "
         "Fix the file so it holds a JSON object."
@@ -1107,10 +1119,11 @@ def load_config(
         Conf: The config settings.
 
     Raises:
-        ConfigError: The file cannot be read, is not a regular file, is empty,
-            is not valid JSON, is not a JSON object or fails validation; the
-            one-line message names the file, the problem and the remedy
-            (issues #596, #785, #1031).
+        ConfigError: The file cannot be read, is empty, is not valid JSON, is
+            not a JSON object or fails validation; the one-line message names
+            the file, the problem and the remedy (issues #596, #785, #1031).
+            A config path that exists but is not a regular file is still
+            reported as missing and uses the defaults (issue #1053).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:

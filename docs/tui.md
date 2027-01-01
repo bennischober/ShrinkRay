@@ -49,7 +49,8 @@ window.
   refused.`, and a value below 80 is refused before saving with the same rule the
   config loader enforces; saving a value below 93 appends the trade-off warning to
   the Saved message, and a stored refused value is flagged when the screen opens
-  (issue #785). It opens only a regular `config.json` it can read and parse as a JSON object: a
+  (issue #785). It opens an existing `config.json` only when it is a regular file it can read
+  and parse as a JSON object (a missing file opens the empty form and is created on save): a
   file that cannot be read, is not a regular file, is empty, is not valid JSON or is not a
   JSON object is refused with one line naming the file, the problem and the fix instead of a
   traceback (issue #1031). On a native install it edits that install's config.

@@ -6,6 +6,7 @@ it. A long-running process applies a saved change at its next file, and an edit
 that does not parse or validate never replaces a working config.
 """
 
+import errno
 import json
 import os
 import tempfile
@@ -402,7 +403,10 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertNotIn("\n", message)
         self.assertIn(str(self.path), message)
         self.assertIn("could not be parsed", message)
+        self.assertIn("a number in it is too long to parse", message)
         self.assertIn("Fix the JSON", message)
+        self.assertNotIn("sys.set_int_max_str_digits", message)
+        self.assertNotIn("Exceeds the limit", message)
         self.assertNotIn("Traceback", message)
 
     def test_a_json_integer_past_the_digit_limit_on_reload_keeps_last_good(self) -> None:
@@ -415,10 +419,57 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn("not applied", error)
         self.assertIn(str(self.path), error)
         self.assertIn("could not be parsed", error)
+        self.assertIn("a number in it is too long to parse", error)
+        self.assertNotIn("sys.set_int_max_str_digits", error)
         self.assertNotIn("\n", error)
         self._write('{"quality": {"target_vmaf": 93}}', bump=True)
         self.assertEqual(refresh_config().target_vmaf, 93)
         self.assertIsNone(config_module.config_error)
+
+    def test_a_deeply_nested_json_is_refused_with_operator_wording(self) -> None:
+        self._write("[" * 100000 + "]" * 100000)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be parsed", message)
+        self.assertIn("its nesting is too deep", message)
+        self.assertIn("Fix the JSON", message)
+        self.assertNotIn("Stack overflow", message)
+        self.assertNotIn("recursion", message.lower())
+        self.assertNotIn("decoding a JSON", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_a_deeply_nested_json_on_reload_keeps_last_good(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write("[" * 100000 + "]" * 100000, bump=True)
+        self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn("its nesting is too deep", error)
+        self.assertNotIn("Stack overflow", error)
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_an_other_oserror_states_a_remedy_too(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96}}')
+        failure = OSError(errno.EIO, "Input/output error")
+        with (
+            mock.patch.object(Path, "read_text", side_effect=failure),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("Input/output error", message)
+        self.assertIn("Check the config path", message)
+        self.assertNotIn("then fix the file", message)
 
     def test_an_empty_config_file_is_refused_as_empty_not_decoder_wording(self) -> None:
         for text in ("", "   \n\t\n"):
