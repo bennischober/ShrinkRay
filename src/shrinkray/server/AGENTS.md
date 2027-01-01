@@ -173,7 +173,10 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   and keeps the stamp when the last walk found every folder readable, so a
   finished scan job's unreadable-folder message is settled once a walk after
   the job's `finished_at` published the list without the folder and stays
-  settled while the watcher is stopped.
+  settled while the watcher is stopped (within the same process). The value
+  lives in memory: a process restart starts with an empty list and `None`, so
+  a clean walk's stamp does not survive the restart and the scan message
+  shows again until the restarted watcher's first walk publishes the list.
   `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
