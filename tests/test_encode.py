@@ -777,6 +777,80 @@ class TestEncodeLock(unittest.TestCase):
         self.assertIn("pid", str(ctx.exception))
         self.assertIn("heartbeat", str(ctx.exception))
 
+    def test_the_busy_message_names_the_wait_until_the_slot_goes_stale(self):
+        """Issue #1035: a dead holder's lock names the wait left before the
+        folder's encode lock can be taken over, conditioned on the holder
+        having stopped, and that wait shrinks as the last heartbeat ages."""
+        from shrinkray.engine import lock as lock_mod
+
+        self.out.mkdir(parents=True, exist_ok=True)
+        lock = lock_mod._lock_path(self.out)
+        lock.write_text("999999999 retained-restore 0123456789ab", encoding="ascii")
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn("retained-restore", message)
+        self.assertIn("last heartbeat 0 min ago", message)
+        self.assertIn(
+            "the folder's encode lock can be taken over after 5 min without a heartbeat", message
+        )
+        self.assertIn(
+            "if its holder has stopped, run the command again after at most 5 min", message
+        )
+
+        # a live holder that keeps beating its lock stays refused; the wait is
+        # only for a holder that has stopped, never a deadline while it lives
+        for _ in range(2):
+            os.utime(lock, None)
+            with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+                lock_mod.acquire_encode_slot(self.out, holder="test")
+            self.assertIn(
+                "if its holder has stopped, run the command again after at most 5 min",
+                str(ctx.exception),
+            )
+
+        # 90 s of silence: 3.5 min of the 5 min window remain
+        old = time.time() - 90
+        os.utime(lock, (old, old))
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn("last heartbeat 1 min ago", message)
+        self.assertIn("run the command again after at most 4 min", message)
+
+        # an mtime in the future (clock skew) cannot give a countdown, but the
+        # rule that frees the lock is still stated
+        future = time.time() + 30
+        os.utime(lock, (future, future))
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn(
+            "the folder's encode lock can be taken over after 5 min without a heartbeat", message
+        )
+        self.assertNotIn("at most", message)
+        self.assertNotIn("last heartbeat", message)
+        lock.unlink()
+
+    def test_the_busy_message_never_counts_down_zero_or_negative_minutes(self):
+        """Issue #1035: a steal race can hand the message a lock at or past
+        the stale threshold; it states the rule alone, never `after at most
+        0 min` or a negative countdown."""
+        from shrinkray.engine import lock as lock_mod
+
+        self.out.mkdir(parents=True, exist_ok=True)
+        lock = lock_mod._lock_path(self.out)
+        lock.write_text("999999999 retained-restore 0123456789ab", encoding="ascii")
+        for silence in (lock_mod._LOCK_STALE_SECONDS, lock_mod._LOCK_STALE_SECONDS + 5):
+            message = lock_mod._busy_message(self.out, lock, silence)
+            self.assertIn(
+                "the folder's encode lock can be taken over after 5 min without a heartbeat",
+                message,
+            )
+            self.assertNotIn("at most", message)
+            self.assertNotIn("last heartbeat", message)
+        lock.unlink()
+
     def test_a_silent_lock_is_stolen(self):
         """A lock whose holder stopped beating is reclaimed (issue #383):
         the window measures silence, never the pid or the run's age."""
