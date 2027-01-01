@@ -21,7 +21,7 @@ The long children go through the runner: VMAF always via
 | Binary | Module | Notes |
 |---|---|---|
 | the runner, priority, cgroups | `process.py` | `_run`, `run_captured`, `spawn_kwargs`, `session_kwargs`, `terminate_tree`, `cpu_count`, `rss_mib`, `Cancelled`, `apply_config`, `DEFAULT_STALL_MINUTES` |
-| `ffprobe` | `ffprobe.py` | `FFPROBE_TIMEOUT = 60`, `FFPROBE_PACKET_TIMEOUT = 120` per window, `FFPROBE_PACKET_KEYFRAME_MARGIN = 30` s over-request, `FFPROBE_PACKET_MAX_BYTES = 64 MiB` output ceiling, `run_ffprobe`, `run_ffprobe_packets` (bounded, cancel-aware packet read), `stream_size_breakdown`, `probe_duration_seconds`, `get_data`, pure parse helpers |
+| `ffprobe` | `ffprobe.py` | `FFPROBE_TIMEOUT = 60`, `FFPROBE_PACKET_TIMEOUT = 120` per window, `FFPROBE_PACKET_KEYFRAME_MARGIN = 30` s over-request, `FFPROBE_PACKET_MAX_BYTES = 64 MiB` packet output ceiling, `FFPROBE_METADATA_MAX_BYTES = 2 MiB` metadata/chapter output ceiling, `run_ffprobe` (bounded metadata read), `run_ffprobe_packets` (bounded, cancel-aware packet read), `stream_size_breakdown`, `probe_duration_seconds`, `get_data`, pure parse helpers |
 | `HandBrakeCLI` | `handbrake.py` | `find_handbrake`, `build_encode_command`, `parse_progress_line` (percent/fps/avg/ETA, one parser), `supports_svt_av1`, `MIN_HANDBRAKE_VERSION = "1.6"`, `canonical_language`, `lookup_language`, `resolved_language_filter`, `tag_lookup_language`, `output_muxer` |
 | `ffmpeg` + libvmaf | `vmaf.py` | `measure_vmaf`, `build_vmaf_command`, `detect_vmaf_style`, `VMAF_MODEL`/`VMAF_4K_MODEL` (the two `models/` JSONs), `VMAF_RECIPE_VERSION = 2`, `build_disposition_remux_command`, `remux_subtitle_dispositions` |
 
@@ -48,11 +48,19 @@ means no protection, and a fixed timeout would kill healthy minutes-long probes.
 spawn failure (the binary missing from PATH, EMFILE/ENOMEM) raises `OSError` through
 to the caller: the return codes mean the child RAN, so the runner adds no sentinel —
 the call site converts the failure into its step's documented shape (issue #401).
-`run_captured(command, cancel, timeout, max_stdout_bytes)` is the bounded-output
-sibling for a short read whose stdout is parsed (ffprobe's packet json, issue #778):
-it drains both pipes the same way, kills the tree on cancel/timeout/overflow, and
-returns `(returncode, stdout, stderr)` with `-1` cancelled, `-2` timed out and `-3`
-over the stdout ceiling (`OSError` on spawn, as `_run`).
+`run_captured(command, cancel, timeout, max_stdout_bytes, own_session=True)` is
+the bounded-output sibling for a short read whose stdout is parsed (ffprobe's
+packet json, issue #778, and metadata json, issue #1041): it drains both pipes
+the same way, waits on the child's exit, stops the child tree when it has its
+own session (otherwise the direct child) on cancel/timeout/overflow or on an
+unwind (Ctrl-C), joins the drainers before closing their pipes, and
+returns `(returncode, stdout, stderr)` with `CAPTURED_CANCELLED` (cancelled),
+`CAPTURED_TIMED_OUT` (timed out) and `CAPTURED_OVERFLOW` (over the stdout
+ceiling) — codes below the POSIX signal range, so a signal-killed child cannot
+read as one (`OSError` on spawn, as `_run`). `own_session=False`
+keeps a short child in the caller's process group so a terminal Ctrl-C reaches
+it directly (the metadata probe); `terminate_tree` still stops the child itself
+on timeout or overflow.
 
 ## CONVENTIONS
 
@@ -60,7 +68,8 @@ over the stdout ceiling (`OSError` on spawn, as `_run`).
   `pyproject.toml` because the binaries are user-installed and resolved from PATH.
 - Every long child is spawned through `spawn_kwargs()` (below-normal priority / nice)
   and in its own session via `session_kwargs()` so a cancellation can terminate the
-  tree; short ffprobes stay at normal priority.
+  tree; short ffprobes that call `subprocess.run` directly stay at normal priority
+  (`run_captured`'s bounded reads use the same spawn kwargs).
 - A zero exit code is not success: callers verify the artifact (output exists,
   non-empty, duration matches) instead of trusting the code.
 - Politeness is module state, set once by `apply_config(conf)` (`process.py`):
