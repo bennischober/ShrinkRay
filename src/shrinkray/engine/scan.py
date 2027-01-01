@@ -8,6 +8,7 @@ printing tables and writing output files belongs to the CLI layer.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 import sqlite3
@@ -136,7 +137,7 @@ def _report_unreadable_folders(
     get the unique folders collected in `unreadable` without a log line.
 
     Args:
-        folders (list[Path]): The folders the walk could not list.
+        folders (list[Path]): The folders the walk or glob could not list.
         unreadable (list[Path] | None): Extended with the unique folders when given.
         report (bool): Log each folder with `log_error`, default True.
     """
@@ -172,16 +173,19 @@ def resolve_input_paths(
     the matching itself. A pattern that matches nothing is an error, not an empty
     run - silently doing nothing is the failure mode this refuses.
 
-    A folder the directory walk could not list is logged (unless `report` is
-    false) and, when `unreadable` is given, collected there (issue #935).
-    `plan` passes `report=False` and prints the folders itself.
+    A folder the directory walk or glob could not list is logged (unless
+    `report` is false) and, when `unreadable` is given, collected there
+    (issues #935, #1039). A glob probes only the folders its pattern lists or
+    enters, so a folder that can be entered but not listed is not unreadable
+    when the pattern resolves a known filename through it. `plan` passes
+    `report=False` and prints the folders itself.
 
     Args:
         argument (str): The path, directory or glob pattern from the CLI.
         extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
         exclude (Path | None): Directory to exclude (e.g. the output dir).
-        unreadable (list[Path] | None): Extended with the folders the walk
-            could not list or enter.
+        unreadable (list[Path] | None): Extended with the folders the walk or
+            glob could not list or enter.
         warned (list[Path] | None): Extended with the folders that warned with
             a read error that is not a permission refusal.
         report (bool): Log each unreadable folder, default True.
@@ -221,6 +225,10 @@ def resolve_input_paths(
                         f"{db.escaped_text(str(error))}"
                     )
                 raise FileNotFoundError(f"'{argument}' does not exist")
+            folders = _unreadable_in_pattern(
+                argument, extensions, exclude, warned=warned, report=report
+            )
+            _report_unreadable_folders(folders, unreadable, report=report)
             skipped: list[OSError] = []
             bracketed = [
                 Path(os.path.realpath(file))
@@ -252,7 +260,10 @@ def resolve_input_paths(
             True,
         )
 
-    # a glob: expand it here, because a quoted pattern arrives unexpanded
+    # a glob: expand it here, because a quoted pattern arrives unexpanded;
+    # probe the folders its pattern traverses for the ones glob cannot list
+    folders = _unreadable_in_pattern(argument, extensions, exclude, warned=warned, report=report)
+    _report_unreadable_folders(folders, unreadable, report=report)
     matches = [
         Path(os.path.realpath(file)) for file in _pattern_files(argument, extensions, exclude)
     ]
@@ -290,6 +301,45 @@ def is_glob_argument(argument: str) -> bool:
     return not os.path.isfile(argument) and not os.path.isdir(argument)
 
 
+def _is_magic(segment: str) -> bool:
+    """Whether one path segment holds a glob wildcard.
+
+    Args:
+        segment (str): One component of a path or pattern.
+
+    Returns:
+        bool: True when the segment contains `*`, `?` or `[`.
+    """
+    return any(char in segment for char in "*?[")
+
+
+def _pattern_literal(pattern: str) -> tuple[Path, list[str]]:
+    """The pattern's leading literal folder and its remaining segments.
+
+    The leading folder is read from the pattern's path segments, not from a
+    wildcard test on the joined path, so a wildcard character in one segment
+    cannot climb past it. The last remaining segment is the basename.
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+
+    Returns:
+        tuple[Path, list[str]]: The folder before the first wildcard segment
+            (`.` or the filesystem root when the pattern starts with one) and
+            the segments from the first wildcard on; empty when the pattern
+            has no wildcard, in which case the folder is the pattern's parent.
+    """
+    path = Path(pattern)
+    anchor = Path(path.anchor) if path.anchor else Path(".")
+    parts = list(path.parts)
+    if path.anchor:
+        parts = parts[len(anchor.parts) :]
+    for index, segment in enumerate(parts):
+        if _is_magic(segment):
+            return anchor.joinpath(*parts[:index]), parts[index:]
+    return anchor.joinpath(*parts[:-1]), []
+
+
 def literal_folder(pattern: str) -> Path:
     """The leading folder of a glob pattern that holds no wildcard, as written.
 
@@ -300,10 +350,153 @@ def literal_folder(pattern: str) -> Path:
         Path: The pattern's leading folder with no wildcard character in it;
             a bare pattern such as ``*.mkv`` returns ``.``.
     """
-    folder = Path(pattern).parent
-    while any(char in str(folder) for char in "*?["):
-        folder = folder.parent
+    folder, _ = _pattern_literal(pattern)
     return folder
+
+
+def _unreadable_in_pattern(
+    pattern: str,
+    extensions: list[str],
+    exclude: Path | None,
+    *,
+    warned: list[Path] | None = None,
+    report: bool = True,
+) -> list[Path]:
+    """The folders a glob pattern's own directories could not list or enter.
+
+    `glob.glob` swallows the `PermissionError` of a folder it cannot list, so a
+    pattern through such a folder matched nothing and said nothing (issue
+    #935). Only the directories the pattern itself traverses are probed
+    (issue #1039): a folder the pattern lists (a wildcard directory segment,
+    a wildcard basename, or any folder in a recursive `**` subtree) must be
+    listable and enterable, while a folder the pattern only traverses to a
+    known literal name needs only the right to enter it - a folder that can
+    be entered but not listed is not unreadable when the glob resolves a
+    filename through it. A folder that fails with a non-permission read error
+    is logged as a warning and collected in `warned` when given.
+
+    Args:
+        pattern (str): The glob pattern from the CLI.
+        extensions (list[str]): Movie extensions, e.g. ['.mkv', '.mp4'].
+        exclude (Path | None): Directory to exclude (e.g. the output dir).
+        warned (list[Path] | None): When given, extended with the folders that
+            warned with a read error that is not a permission refusal.
+        report (bool): Log each non-permission read error, default True.
+
+    Returns:
+        list[Path]: The folders the pattern's directories could not list or
+            enter; only folders, never the files inside one.
+    """
+    literal, remaining = _pattern_literal(pattern)
+    if not remaining:
+        return []
+    unreadable_folders: list[Path] = []
+    other_errors: list[str] = []
+    excluded = Path(os.path.realpath(exclude)) if exclude is not None else None
+
+    def in_excluded(folder: Path) -> bool:
+        return excluded is not None and _is_within(Path(os.path.realpath(folder)), excluded)
+
+    def record_other(folder: Path, error: OSError) -> None:
+        if warned is not None:
+            warned.append(folder)
+        other_errors.append(_other_read_error_message(folder, error))
+
+    def probe(folder: Path, *, list_entries: bool) -> list[os.DirEntry[str]] | None:
+        """Checks one folder the pattern traverses, recording why it cannot be used.
+
+        Args:
+            folder (Path): The folder to inspect.
+            list_entries (bool): True when the glob lists the folder for its
+                names; False when it only enters it for a known child name.
+
+        Returns:
+            list[os.DirEntry[str]] | None: The folder's entries when listing
+                succeeds (an empty list for a traversal-only check), or None
+                when the folder is missing, not a directory, excluded or
+                cannot be used (recorded).
+        """
+        if in_excluded(folder):
+            return None
+        try:
+            info = os.stat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except PermissionError:
+            unreadable_folders.append(folder)
+            return None
+        except OSError as error:
+            record_other(folder, error)
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        if not os.access(folder, os.X_OK):
+            unreadable_folders.append(folder)
+            return None
+        if not list_entries:
+            return []
+        try:
+            with os.scandir(folder) as entries:
+                return list(entries)
+        except PermissionError:
+            unreadable_folders.append(folder)
+            return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            record_other(folder, error)
+            return None
+
+    recursive_at = next((index for index, part in enumerate(remaining) if part == "**"), None)
+    directory_segments = remaining[:recursive_at] if recursive_at is not None else remaining[:-1]
+    level: list[Path] = [literal]
+    for segment in directory_segments:
+        magic = _is_magic(segment)
+        next_level: list[Path] = []
+        for folder in level:
+            if not magic:
+                # a literal directory segment only traverses this folder -
+                # glob never lists it to join a known child name
+                if probe(folder, list_entries=False) is None:
+                    continue
+                child = folder / segment
+                if not in_excluded(child):
+                    next_level.append(child)
+                continue
+            entries = probe(folder, list_entries=True)
+            if entries is None:
+                continue
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") and not segment.startswith("."):
+                    continue
+                if not fnmatch.fnmatch(name, segment):
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                child = folder / name
+                if not in_excluded(child):
+                    next_level.append(child)
+        level = next_level
+    if recursive_at is not None:
+        for folder in level:
+            if probe(folder, list_entries=True) is None:
+                continue
+            _, folders = discover_movie_files(
+                folder, extensions, exclude, errors=other_errors, warned=warned
+            )
+            unreadable_folders.extend(folders)
+    else:
+        list_final = bool(remaining) and _is_magic(remaining[-1])
+        for folder in level:
+            probe(folder, list_entries=list_final)
+    if report:
+        for message in sorted(set(other_errors)):
+            log_warning(message)
+    return unreadable_folders
 
 
 def interrupted_sources(
