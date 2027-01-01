@@ -154,8 +154,9 @@ def spawn_kwargs() -> dict:
     On Windows this lowers the child's scheduling priority below normal so
     it yields to everything else on the machine. On POSIX children inherit
     the process niceness (set once via apply()/nice_self), so nothing is
-    needed here. Use for the LONG children only (encodes, probes,
-    measurements) — short ffprobes stay normal priority. Honors the
+    needed here. Use for long children and for `run_captured`'s bounded
+    short reads (packet and metadata json); short ffprobes that call
+    `subprocess.run` directly stay at normal priority. Honors the
     idle_priority config (off => empty kwargs).
 
     Returns:
@@ -516,21 +517,33 @@ def _run(
             popen.stderr.close()
 
 
+# run_captured's own outcomes, placed below the POSIX signal range so a
+# child killed by a signal (Popen.returncode = -signum) cannot be mistaken
+# for one: SIGINT's -2 would otherwise read as timed out (issue #1041 review)
+CAPTURED_CANCELLED = -101
+CAPTURED_TIMED_OUT = -102
+CAPTURED_OVERFLOW = -103
+
+
 def run_captured(
     command: list[str],
     *,
     cancel: threading.Event | None = None,
     timeout: float | None = None,
     max_stdout_bytes: int | None = None,
+    own_session: bool = True,
 ) -> tuple[int, bytes, bytes]:
     """Runs a short child with a hard ceiling on its captured stdout.
 
     The bounded-output sibling of `_run` for a read whose stdout is parsed
-    (ffprobe's packet json, issue #778): a crafted input can make the output
-    grow without bound, so stdout is drained by a daemon thread with an
-    optional byte ceiling, and the child tree is terminated when the ceiling
-    is exceeded, the timeout expires or the caller cancels. stderr is drained
-    the same way (and left uncapped: `-v quiet` keeps a healthy child silent).
+    (ffprobe's packet json, issue #778, and metadata json, issue #1041): a
+    crafted input can make the output grow without bound, so stdout is
+    drained by a daemon thread with an optional byte ceiling, and the child
+    is stopped when the ceiling is exceeded, the timeout expires, the caller
+    cancels or the wait unwinds — the whole tree when it has its own session,
+    otherwise the direct child (the metadata probe keeps the caller's group).
+    stderr is drained the same way (and left uncapped: `-v quiet` keeps a
+    healthy child silent).
 
     Args:
         command (list[str]): The command to run.
@@ -538,18 +551,26 @@ def run_captured(
         timeout (float | None): Wall-clock ceiling in seconds, or None.
         max_stdout_bytes (int | None): Hard ceiling on captured stdout bytes,
             or None for no ceiling.
+        own_session (bool): Spawn the child in its own session
+            (`session_kwargs`, so `terminate_tree` can kill its whole process
+            group). False keeps it in the caller's process group so a terminal
+            Ctrl-C reaches it directly, as `subprocess.run` did (the short
+            metadata probe, issue #1041); `terminate_tree` still stops the
+            child itself on timeout or overflow.
 
     Returns:
         tuple[int, bytes, bytes]: (returncode, stdout, stderr). The returncode
-        is -1 when cancelled, -2 when timed out, -3 when stdout exceeded
-        `max_stdout_bytes`, and the child's own exit code otherwise. Spawn
-        failures raise OSError, as `_run` does.
+        is CAPTURED_CANCELLED when cancelled, CAPTURED_TIMED_OUT when timed
+        out, CAPTURED_OVERFLOW when stdout exceeded `max_stdout_bytes`, and
+        the child's own exit code otherwise. Spawn failures raise OSError, as
+        `_run` does.
     """
+    session = session_kwargs() if own_session else {}
     popen = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        **session_kwargs(),
+        **session,
         **spawn_kwargs(),
     )
     assert popen.stdout is not None and popen.stderr is not None
@@ -587,34 +608,57 @@ def run_captured(
     stderr_reader.start()
     cancelled = False
     timed_out = False
+    terminating = False
     deadline = time.monotonic() + timeout if timeout is not None else None
     try:
-        while popen.poll() is None:
+        while True:
             if cancel is not None and cancel.is_set():
-                terminate_tree(popen)
                 cancelled = True
                 break
             if overflow.is_set():
-                terminate_tree(popen)
                 break
-            if deadline is not None and time.monotonic() > deadline:
-                terminate_tree(popen)
-                timed_out = True
+            interval = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                interval = min(interval, remaining)
+            try:
+                popen.wait(timeout=interval)
                 break
-            time.sleep(0.05)
-        stdout_reader.join(timeout=5)
-        stderr_reader.join(timeout=5)
+            except subprocess.TimeoutExpired:
+                continue
+        if cancelled or timed_out or overflow.is_set():
+            terminating = True
+            terminate_tree(popen)
         with contextlib.suppress(subprocess.TimeoutExpired):
             popen.wait(timeout=5)
+    except BaseException:
+        # Any unwind out of the wait loop (Ctrl-C raises KeyboardInterrupt in
+        # the main thread) must stop the child tree before the drainers and
+        # the pipe close below: closing a pipe whose drainer is still blocked
+        # in read() on a live child waits for that child's EOF (issue #1041
+        # integration review).
+        if not terminating:
+            terminate_tree(popen)
+        raise
     finally:
-        stdout_pipe.close()
-        stderr_pipe.close()
+        # Join the drainers before closing: a close() on a pipe a drainer is
+        # still reading from a live child blocks in CPython's BufferedReader
+        # lock, so a pipe whose drainer did not finish stays with its daemon.
+        stdout_reader.join(timeout=5)
+        stderr_reader.join(timeout=5)
+        if not stdout_reader.is_alive():
+            stdout_pipe.close()
+        if not stderr_reader.is_alive():
+            stderr_pipe.close()
     if cancelled:
-        return -1, b"", b"cancelled by user"
+        return CAPTURED_CANCELLED, b"", b"cancelled by user"
     if timed_out:
-        return -2, b"", b""
+        return CAPTURED_TIMED_OUT, b"", b""
     if overflow.is_set():
-        return -3, b"", b""
+        return CAPTURED_OVERFLOW, b"", b""
     code = popen.returncode if popen.returncode is not None else -9
     return code, b"".join(stdout_chunks), b"".join(stderr_chunks)
 
