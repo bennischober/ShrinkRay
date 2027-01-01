@@ -519,8 +519,8 @@ class TestRestoreCommand(unittest.TestCase):
         """Issue #1035: a restore killed while holding the folder's encode
         lock leaves the fresh lock behind. An immediate retry or
         `retained recover` is refused as busy until the lock has been silent
-        for the stale window, and the refusal names the wait honestly (up to
-        five minutes) instead of only the recent heartbeat."""
+        for the stale window, and the refusal names the holder, the wait and
+        that the command can be run again once the holder has stopped."""
         from loguru import logger
 
         from shrinkray import replace
@@ -545,8 +545,13 @@ class TestRestoreCommand(unittest.TestCase):
             refused = "".join(captured)
             self.assertIn("retained-restore", refused)
             self.assertIn("last heartbeat 0 min ago", refused)
-            self.assertIn("reclaimed after 5 min of silence", refused)
-            self.assertIn("up to 5 min to go", refused)
+            self.assertIn(
+                "the folder's encode lock can be taken over after 5 min without a heartbeat",
+                refused,
+            )
+            self.assertIn(
+                "if its holder has stopped, run the command again in up to 5 min", refused
+            )
             self.assertFalse(self.movie.exists())
 
             captured.clear()
@@ -557,7 +562,7 @@ class TestRestoreCommand(unittest.TestCase):
             held = "".join(captured)
             self.assertIn(f"left '{self.root}' alone", held)
             self.assertIn("retained-restore", held)
-            self.assertIn("up to 5 min to go", held)
+            self.assertIn("run the command again in up to 5 min", held)
             self.assertFalse(self.movie.exists())
         finally:
             logger.remove(sink_id)

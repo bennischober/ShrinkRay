@@ -446,11 +446,19 @@ within one poll and leaves it alone until its bytes change, and `shrinkray docto
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
 again. A restore killed while it holds the folder's encode lock (a power cut, `docker kill`)
-leaves that lock in place: an immediate `restore` or `retained recover --dir` for the folder
-is refused as busy until the lock has been silent for five minutes, and the busy message
-names the holder and how many minutes of silence remain before the slot can be reclaimed.
-After that window `restore` or `retained recover --dir` takes the lock and finishes the
-restore. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
+leaves that lock in place: until the lock has been silent for five minutes, `restore` is
+refused as busy, and so is `retained recover --dir` on a folder where it has recovery to do.
+The busy message names the holder and, when the lock's age can be measured, the last
+heartbeat and an upper bound on the wait before the folder's encode lock can be taken over,
+and says to run the command again once its holder has stopped. After that window, `restore`
+finishes a restore killed before its second rename, and `retained recover --dir` finishes one
+killed between its two renames (the restore marker `<name>.shrinkray-restore` and
+`<name>.shrinkray-previous` beside the still-retained original). A restore killed before its
+first rename is resumed only by `restore`: `retained recover --dir` does not put it back -
+with `<name>.shrinkray-restore` beside the present film it only removes that orphaned marker
+and leaves the film as it is, and with only the lock left behind it reports no interrupted
+swap and exits 0. Recovery takes a
+`<name>.shrinkray-previous` aside for that interrupted restore
 only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
 restore writes the marker before its two renames and removes it when they finish), so an
 old aside left from an earlier restore beside a later re-encode's

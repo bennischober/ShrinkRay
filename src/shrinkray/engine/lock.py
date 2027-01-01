@@ -190,13 +190,15 @@ def _silence_seconds(lock: Path) -> float | None:
 
 
 def _busy_message(output_dir: Path, lock: Path, silence: float) -> str:
-    """Builds the EncodeBusyError text naming the holder, its silence and the wait.
+    """Builds the EncodeBusyError text naming the holder, its lock and the wait.
 
-    The wait is the remaining silence before the lock can be reclaimed (issue
-    #1035): a killed restore or recovery leaves a fresh lock whose holder will
-    never beat again, and the operator needs to know how long the refusal
-    lasts. A lock that is still being beaten stays busy past that time, so the
-    rule is stated as silence, not as a promise that the holder stops.
+    The wait is the time without a heartbeat left before the folder's encode
+    lock can be taken over (issue #1035): a killed restore or recovery leaves
+    a fresh lock whose holder will never beat again, and the operator needs to
+    know how long the refusal lasts. A lock that is still being beaten stays
+    busy past that time, so the wait is conditioned on the holder having
+    stopped and names the command to run again; a non-positive or already
+    stale age cannot give a countdown and states the rule alone.
 
     Args:
         output_dir (Path): The guarded directory.
@@ -213,19 +215,19 @@ def _busy_message(output_dir: Path, lock: Path, silence: float) -> str:
     if label:
         who = f"{label}, {who}"
     stale_minutes = _LOCK_STALE_SECONDS / 60
-    if silence <= 0:
-        # the age could not be measured; saying "0 min ago" would be a number
-        # the code does not have, and a future mtime gives no countdown
-        return (
-            f"another encoder is already using '{output_dir}' ({who}; "
-            f"the slot is reclaimed after {stale_minutes:.0f} min without a heartbeat)"
-        )
-    wait_minutes = math.ceil((_LOCK_STALE_SECONDS - silence) / 60)
+    rule = (
+        f"the folder's encode lock can be taken over after {stale_minutes:.0f} min "
+        "without a heartbeat - if its holder has stopped, run the command again"
+    )
+    if silence <= 0 or silence >= _LOCK_STALE_SECONDS:
+        # the age could not be measured (clock skew, future mtime), or a steal
+        # race left the lock at the threshold: no countdown, never "up to 0 min"
+        return f"another encoder is already using '{output_dir}' ({who}; {rule} then)"
+    wait_minutes = max(1, math.ceil((_LOCK_STALE_SECONDS - silence) / 60))
     return (
         f"another encoder is already using '{output_dir}' "
         f"({who}; last heartbeat {int(silence // 60)} min ago; "
-        f"the slot is reclaimed after {stale_minutes:.0f} min of silence, "
-        f"up to {wait_minutes} min to go)"
+        f"{rule} in up to {wait_minutes} min)"
     )
 
 
@@ -510,7 +512,8 @@ def try_encode_slot(directory: Path, holder: str) -> Iterator[ClaimRefused | Non
     caller leaves the folder alone. No heartbeat: the body is a few renames
     and unlinks, far inside the stale window. A process killed inside the body
     leaves its fresh lock behind until the stale window passes, and the
-    refusal names the remaining wait (issue #1035).
+    refusal names the wait and says to run the command again once the holder
+    has stopped (issue #1035).
 
     One refusal is not one (issue #774 round 24): when the lock file cannot
     be created or written (a full disk) and no lock file exists in the
