@@ -861,14 +861,17 @@ _config: Conf | None = None
 # and the dashboard's "which file is in effect" display)
 config_file_used: Path | None = None
 
-# what refresh_config() last judged (issue #247): the file's (mtime_ns, size),
-# or None when it did not exist. A changed signature means "read it again".
-_config_signature: tuple[int, int] | None = None
+# what refresh_config() last judged (issue #247): the file's stat identity
+# (mtime_ns, size, ctime_ns, mode), or None when it did not exist. A changed
+# signature means "read it again"; ctime_ns and mode catch a permission change
+# (chmod) that leaves mtime and size untouched (issue #1052), so restoring
+# read permission re-judges a file whose reload failed.
+_config_signature: tuple[int, int, int, int] | None = None
 # the judged-state marker for a path that cannot even be statted (never a
-# real (mtime_ns, size) pair, and never None - None is a DELETED file's
-# signature, and reusing it would keep a stale "Permission denied" reason
-# after the operator fixes the permission and then deletes the file)
-_UNSTATABLE: tuple[int, int] = (-1, -1)
+# real signature, and never None - None is a DELETED file's signature, and
+# reusing it would keep a stale "Permission denied" reason after the operator
+# fixes the permission and then deletes the file)
+_UNSTATABLE: tuple[int, int, int, int] = (-1, -1, -1, -1)
 
 # why the file on disk is NOT the config in effect (an edit that failed to
 # parse or validate), or None when it is. The dashboard's status shows it.
@@ -943,13 +946,16 @@ def reset_config() -> None:
     config_error = None
 
 
-def _file_signature(path: Path) -> tuple[int, int] | None:
-    """Returns a file's (mtime_ns, size), or None when it does not exist."""
+def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
+    """Returns a file's (mtime_ns, size, ctime_ns, mode), or None when it does
+    not exist. ctime_ns and mode change on chmod without touching mtime or
+    size, so a permission fix re-judges a reload that failed to read (issue
+    #1052)."""
     try:
         stat = path.stat()
     except FileNotFoundError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_mode)
 
 
 def refresh_config() -> Conf:
