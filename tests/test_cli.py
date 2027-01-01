@@ -16,6 +16,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 from unittest.mock import patch
 
@@ -436,6 +437,43 @@ class TestInvalidConfigJsonCli(unittest.TestCase):
         self.assertNotIn("sys.set_int_max_str_digits", line)
         self.assertNotIn("Exceeds the limit", line)
         self.assertNotIn("Traceback", result.output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_plan_and_encode_refuse_a_config_in_an_unreadable_folder_with_one_line(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            cfg = data / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            data.chmod(0)
+            try:
+                for command in ("encode", "plan"):
+                    with self.subTest(command=command):
+                        config_helper.reset_config()
+                        captured: list[str] = []
+                        sink_id = logger.add(
+                            lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                        )
+                        try:
+                            result = CliRunner().invoke(
+                                app,
+                                [command, str(Path(tmp) / "missing.mkv"), "--config", str(cfg)],
+                            )
+                        finally:
+                            logger.remove(sink_id)
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                        self.assertEqual(len(captured), 1, captured)
+                        line = captured[0].rstrip("\n")
+                        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                        self.assertIn(str(cfg), line)
+                        self.assertIn("could not be read", line)
+                        self.assertIn("permissions", line)
+                        self.assertNotIn("Traceback", result.output)
+            finally:
+                data.chmod(0o755)
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_plan_and_encode_refuse_an_unreadable_config_option_with_one_line(self) -> None:
@@ -6226,6 +6264,136 @@ class TestUnsearchableDatabasePath(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, message)
         self.assertIn("not found", message)
         self.assertNotIn("cannot be inspected or read", message)
+
+
+class TestUnopenableExplicitDatabasePath(unittest.TestCase):
+    """Issue #1046: an explicit --db that cannot be opened is a clean CLI
+    error naming the path and the remedy, not an uncaught sqlite3 error."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.config = self.root / "config.json"
+        self.config.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+        self.movie = self.root / "missing.mkv"
+        self.db_file = self.data / "metadata.db"
+        connection = db.connect(self.db_file)
+        connection.close()
+        self.addCleanup(config_helper.reset_config)
+        config_helper.reset_config()
+
+    def tearDown(self) -> None:
+        self.data.chmod(0o755)
+        self.tmp.cleanup()
+
+    @contextmanager
+    def _unopenable_database_folder(self):
+        """Makes the database's folder unsearchable; on platforms or as root
+        where permission bits do not refuse it, makes opening the database fail."""
+        can_chmod = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0
+        if can_chmod:
+            self.data.chmod(0)
+            try:
+                yield
+            finally:
+                self.data.chmod(0o755)
+            return
+        with patch(
+            "shrinkray.db.connect",
+            side_effect=sqlite3.OperationalError("unable to open database file"),
+        ):
+            yield
+
+    def _invoke(self, argv: list[str], *, unopenable: bool = True) -> tuple[Any, list[str]]:
+        from loguru import logger
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+        folder = self._unopenable_database_folder() if unopenable else contextlib.nullcontext()
+        try:
+            with patch("shrinkray.service.all_problems", return_value=[]), folder:
+                result = CliRunner().invoke(app, argv)
+        finally:
+            logger.remove(sink_id)
+        return result, captured
+
+    def _assert_clean_open_error(self, result: Any, captured: list[str], done: str) -> None:
+        self.assertEqual(result.exit_code, 1, captured)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(self.db_file), line)
+        self.assertIn("could not be opened", line)
+        self.assertIn("Check the path", line)
+        self.assertIn("permissions", line)
+        self.assertIn(f"nothing was {done}", line)
+        self.assertNotIn("Traceback", result.output)
+
+    def test_plan_reports_an_unopenable_explicit_database(self) -> None:
+        result, captured = self._invoke(
+            [
+                "plan",
+                str(self.movie),
+                "--config",
+                str(self.config),
+                "--db",
+                str(self.db_file),
+                "--no-table",
+            ]
+        )
+        self._assert_clean_open_error(result, captured, "planned")
+
+    def test_encode_reports_an_unopenable_explicit_database(self) -> None:
+        result, captured = self._invoke(
+            [
+                "encode",
+                str(self.movie),
+                "--config",
+                str(self.config),
+                "--db",
+                str(self.db_file),
+                "--dry-run",
+            ]
+        )
+        self._assert_clean_open_error(result, captured, "encoded")
+
+    def test_an_explicit_database_under_a_missing_folder_is_reported_cleanly(self) -> None:
+        """Cross-platform real open failure: SQLite cannot create the file
+        because its folder does not exist."""
+        self.db_file = self.root / "missing" / "metadata.db"
+        for argv, done in (
+            (
+                [
+                    "plan",
+                    str(self.movie),
+                    "--config",
+                    str(self.config),
+                    "--db",
+                    str(self.db_file),
+                    "--no-table",
+                ],
+                "planned",
+            ),
+            (
+                [
+                    "encode",
+                    str(self.movie),
+                    "--config",
+                    str(self.config),
+                    "--db",
+                    str(self.db_file),
+                    "--dry-run",
+                ],
+                "encoded",
+            ),
+        ):
+            with self.subTest(command=argv[0]):
+                config_helper.reset_config()
+                result, captured = self._invoke(argv, unopenable=False)
+                self._assert_clean_open_error(result, captured, done)
 
 
 class TestInstanceDatabaseResolution(unittest.TestCase):

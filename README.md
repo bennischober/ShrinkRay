@@ -329,7 +329,10 @@ HEVC) or that would not shrink are remembered — future runs do not re-probe th
 A stateless run (no `--db`) creates and records nothing and decides every file afresh, except a
 restored original that an existing instance database (beside `$SHRINKRAY_CONFIG`, else
 `./metadata.db`) records as kept; with an output directory it skips the files whose output is
-already there.
+already there. An explicit `--db` that cannot be opened (its folder cannot be entered, the path
+is a directory, or the mount is stale) stops `plan` and `encode` with one line naming the path
+and the remedy (`Check the path, the folder's permissions and its mount; nothing was planned.`
+or `... nothing was encoded.`) instead of a traceback, before the per-file loop.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
 when at least one file failed, a folder the listing could not list or enter for
@@ -685,8 +688,11 @@ within seconds rather than waiting for the watcher's next file boundary. There i
 defaults on a broken file: the defaults can widen what gets encoded. A broken `config.json` (unreadable, empty, invalid
 or unparseable JSON, not a JSON object, or failing validation) stops a fresh start or a one-shot command with one line
 naming the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a
-valid JSON object); a config path that is a directory or another non-regular file is refused by `shrinkray setup` and a
-running server's reload, while a fresh `plan`/`encode`/`serve` still reports it as missing and uses the defaults
+valid JSON object); the loader decides whether the path is a regular file from the same `stat()` that checks it, so a
+stat error (a folder that cannot be entered, a stale mount, a link loop, an unrepresentable path) is refused the same
+way instead of falling back to the defaults; a config path that is a directory or another non-regular file is refused
+by `shrinkray setup` and the reload of a running server, while a fresh
+`plan`/`encode`/`serve` still reports it as missing and uses the defaults
 ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
