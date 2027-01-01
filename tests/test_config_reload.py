@@ -306,6 +306,22 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn("permissions", message)
         self.assertIn("folder", message)
 
+    def test_an_unrepresentable_config_path_keeps_last_good_on_refresh(self) -> None:
+        """Issue #1046: a ValueError from stat (an embedded NUL path) is
+        judged like any other stat failure on refresh, keeping the last-good
+        config and reporting the reason instead of raising."""
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        with mock.patch.object(
+            config_module, "_file_signature", side_effect=ValueError("embedded null byte")
+        ):
+            self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertNotIn("\n", error)
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn("embedded null byte", error)
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_an_unreadable_file_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
         self._write('{"quality": {"target_vmaf": 94}}')
@@ -591,6 +607,56 @@ class TestConfigFileReadErrors(unittest.TestCase):
                 self.assertIn(str(self.path), message)
                 self.assertIn("empty", message)
                 self.assertNotIn("Expecting value", message)
+
+    def test_non_absence_stat_errors_on_the_config_path_are_one_config_error(self) -> None:
+        """Issue #1046: PermissionError, NotADirectoryError, ELOOP and other
+        stat errors on the config path are reported in one config error line,
+        never a traceback or a silent switch to the defaults."""
+        self._write('{"quality": {"target_vmaf": 93}}')
+        for error in (
+            PermissionError(errno.EACCES, "Permission denied", str(self.path)),
+            NotADirectoryError(errno.ENOTDIR, "Not a directory", str(self.path)),
+            OSError(errno.ELOOP, "Too many levels of symbolic links", str(self.path)),
+        ):
+            with self.subTest(error=error):
+                reset_config()
+                with (
+                    mock.patch.object(Path, "stat", side_effect=error),
+                    self.assertRaises(config_module.ConfigError) as ctx,
+                ):
+                    load_config(config_file=self.path)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.path), message)
+                self.assertIn("could not be read", message)
+                self.assertIn("Check the", message)
+
+    def test_load_config_decides_from_the_signature_stat_not_is_file(self) -> None:
+        """Issue #1046: load_config decided whether the config is a regular
+        file through a second, unguarded Path.is_file() stat. On Python 3.13
+        and older a failing is_file raised a traceback; on 3.14+ it reads as
+        "missing" and silently switches to the code defaults."""
+        self._write('{"quality": {"target_vmaf": 93}}')
+        for refusal in (
+            {"side_effect": PermissionError(errno.EACCES, "Permission denied", str(self.path))},
+            {"return_value": False},
+        ):
+            with self.subTest(**refusal):
+                reset_config()
+                with mock.patch.object(Path, "is_file", **refusal):
+                    conf = load_config(config_file=self.path)
+                self.assertEqual(conf.target_vmaf, 93)
+
+    def test_a_config_path_that_cannot_be_statted_is_one_config_error(self) -> None:
+        """Issue #1046: an unrepresentable path (embedded NUL) cannot be
+        stat'ed; it is refused as a config error, never a ValueError traceback."""
+        nul_path = Path(str(self.path) + "\0")
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=nul_path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn("embedded null", message)
+        self.assertIn("could not be read", message)
 
     @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
     def test_a_non_regular_config_path_is_refused_without_reading_it(self) -> None:

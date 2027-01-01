@@ -110,7 +110,9 @@ the killed run's encode lock left to its heartbeat.
   config file (unreadable, empty, invalid or unparseable JSON, not a JSON object, or failing
   validation) stops a fresh start or a one-shot command with one line naming the config file,
   the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it
-  reads is a valid JSON object) instead of a traceback; a config path that is a directory or
+  reads is a valid JSON object) instead of a traceback; a config path that cannot be inspected
+  (a folder that cannot be entered, a stale mount, a link loop) is refused the same way instead
+  of falling back to the defaults; a config path that is a directory or
   another non-regular file is refused by `shrinkray setup` and the reload, while a fresh
   `plan`/`encode`/`serve` still reports it as missing and uses the defaults
   ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)). `resources.idle_priority`,
@@ -420,7 +422,9 @@ Every command in that shell works on the instance's own database without flags: 
 and `retained` resolve `/data/metadata.db` through `SHRINKRAY_CONFIG`, the same resolution
 `setup` uses (issue #789). A console `encode` is the exception: without `--db` it is the
 stateless CLI and records nothing - its result and any retained original appear neither on
-the dashboard nor in `retained list`.
+the dashboard nor in `retained list`. An explicit `--db` that cannot be opened (an unsearchable
+folder, a stale mount, a missing folder) stops `plan` and `encode` with one line naming the
+path and the remedy instead of a traceback.
 
 ## Adding files to the library
 
