@@ -961,21 +961,44 @@ class TestDb(unittest.TestCase):
                 "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
             }
         self.assertEqual(version["version"], 30)
-        self.assertEqual(db.SCHEMA_VERSION, 31)
+        self.assertEqual(db.SCHEMA_VERSION, 32)
         self.assertIn("kept_originals", tables)
         self.assertEqual(columns, {"path", "mtime", "size", "created_at"})
         self.assertEqual(counts, {"files": 1, "plans": 1, "retained": 1, "jobs": 1})
 
-    def test_migration_v30_to_v31_drops_stored_plans(self) -> None:
-        """Issue #1033: a plan stored before the stale-tag measurement fix
-        could carry an inflated estimated_size and a gate-8 pass decided on
-        it, so migration 31 drops every stored plan, clears old plan-job
-        results (whole result for done rows; the per-file plans list of
-        unfinished rows — cancelled, interrupted, running and queued —
-        keeping their resume ledger) and adds the measurement_version
-        fingerprint column whose default 0 makes a row an older binary writes
-        after a downgrade miss the lookup; file, retained and non-plan job
-        rows stay."""
+    def test_migration_v30_to_v31_adds_the_swap_marker_defaulting_off(self) -> None:
+        """Issue #1037: a v30 database gains files.from_swap, off for old rows."""
+        path = Path(self.tmp.name) / "test.db"
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+        )
+        self.connection.execute("ALTER TABLE files DROP COLUMN from_swap")
+        self.connection.execute("UPDATE schema_version SET version = 30")
+        self.connection.commit()
+        with (
+            patch.object(db, "SCHEMA_VERSION", 31),
+            contextlib.closing(db.connect(path)) as migrated,
+        ):
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(files)").fetchall()
+            }
+            row = migrated.execute("SELECT path, from_swap FROM files").fetchone()
+        self.assertEqual(version["version"], 31)
+        self.assertEqual(db.SCHEMA_VERSION, 32)
+        self.assertIn("from_swap", columns)
+        self.assertEqual((row["path"], row["from_swap"]), ("/m/a.mkv", 0))
+
+    def test_migration_v30_to_v31_to_v32_drops_stored_plans(self) -> None:
+        """Issues #1037 and #1033: a v30 database migrates through 31 (the
+        swap marker) to 32. Running the copied-stream measurement migration
+        drops every stored plan, clears old plan-job results (whole result for
+        done rows; the per-file plans list of unfinished rows — cancelled,
+        interrupted, running and queued — keeping their resume ledger) and
+        adds the measurement_version fingerprint column whose default 0 makes
+        a row an older binary writes after a downgrade miss the lookup; file,
+        retained, kept-original and non-plan job rows stay, and files.from_swap
+        defaults to 0 for old rows."""
         path = Path(self.tmp.name) / "test.db"
         movie = Path(self.tmp.name) / "a.mkv"
         movie.write_bytes(b"x")
@@ -1008,6 +1031,10 @@ class TestDb(unittest.TestCase):
             "INSERT INTO retained (file_id, source_path, retained_path, size_before, size_after) "
             "VALUES (?, ?, ?, 1, 1)",
             (file_id, str(movie), f"{movie}.shrinkray-original"),
+        )
+        self.connection.execute(
+            "INSERT INTO kept_originals (path, mtime, size) VALUES (?, 1.0, 1000)",
+            (str(movie),),
         )
         self.connection.execute(
             "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'done', ?)",
@@ -1068,17 +1095,25 @@ class TestDb(unittest.TestCase):
             "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'done', ?)",
             (json.dumps({"outcomes": [{"movie": "a.mkv", "state": "encoded"}]}),),
         )
+        self.connection.execute("ALTER TABLE files DROP COLUMN from_swap")
         self.connection.execute("ALTER TABLE plans DROP COLUMN measurement_version")
         self.connection.execute("UPDATE schema_version SET version = 30")
         self.connection.commit()
         with contextlib.closing(db.connect(path)) as migrated:
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
             columns = {row["name"] for row in migrated.execute("PRAGMA table_info(plans)")}
+            file_columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(files)").fetchall()
+            }
+            file_row = migrated.execute("SELECT path, from_swap FROM files").fetchone()
             counts = {
                 "files": migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0],
                 "plans": migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0],
                 "retained": migrated.execute("SELECT COUNT(*) FROM retained").fetchone()[0],
                 "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
+                "kept_originals": migrated.execute(
+                    "SELECT COUNT(*) FROM kept_originals"
+                ).fetchone()[0],
             }
             plan_jobs = {
                 row["state"]: row["result"]
@@ -1127,10 +1162,15 @@ class TestDb(unittest.TestCase):
             migrated.execute("UPDATE plans SET measurement_version = 0")
             migrated.commit()
             old_binary_plan = db.get_valid_plan(migrated, movie, **lookup)
-        self.assertEqual(version["version"], 31)
-        self.assertEqual(db.SCHEMA_VERSION, 31)
+        self.assertEqual(version["version"], 32)
+        self.assertEqual(db.SCHEMA_VERSION, 32)
         self.assertIn("measurement_version", columns)
-        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 6})
+        self.assertIn("from_swap", file_columns)
+        self.assertEqual((file_row["path"], file_row["from_swap"]), (str(movie), 0))
+        self.assertEqual(
+            counts,
+            {"files": 1, "plans": 0, "retained": 1, "jobs": 6, "kept_originals": 1},
+        )
         self.assertIsNone(plan_jobs["done"], "old plan-job predictions must not survive")
         cancelled_result = json.loads(plan_jobs["cancelled"])
         self.assertNotIn("plans", cancelled_result)
@@ -1151,6 +1191,62 @@ class TestDb(unittest.TestCase):
             old_binary_plan,
             "a row written by an older binary at the column default must miss the lookup",
         )
+
+    def test_migration_from_v0_8_0_schema_23_keeps_files_and_retained(self) -> None:
+        """Upgrading a real v0.8.0 database (schema 23) to schema 32 keeps the
+        file and retained rows, adds the from_swap and measurement_version
+        columns and creates the kept_originals table."""
+        schema = (Path(__file__).parent / "fixtures" / "v0_8_0_schema.sql").read_text(
+            encoding="utf-8"
+        )
+        path = Path(self.tmp.name) / "v080.db"
+        old = sqlite3.connect(path)
+        try:
+            old.executescript(schema)
+            old.execute("INSERT INTO schema_version (version) VALUES (23)")
+            old.execute(
+                "INSERT INTO files (path, mtime, size, name, category) "
+                "VALUES ('/m/a.mkv', 1, 1, 'a', 'C')"
+            )
+            file_id = int(old.execute("SELECT id FROM files").fetchone()[0])
+            old.execute(
+                "INSERT INTO retained (file_id, source_path, retained_path, size_before, size_after) "
+                "VALUES (?, '/m/a.mkv', '/m/a.mkv.shrinkray-original', 1000, 800)",
+                (file_id,),
+            )
+            old.commit()
+        finally:
+            old.close()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            tables = {
+                row["name"]
+                for row in migrated.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            file_columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(files)").fetchall()
+            }
+            plan_columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(plans)").fetchall()
+            }
+            files = migrated.execute("SELECT path FROM files").fetchall()
+            retained = migrated.execute(
+                "SELECT source_path, retained_path FROM retained"
+            ).fetchall()
+            kept = migrated.execute("SELECT COUNT(*) FROM kept_originals").fetchone()[0]
+        self.assertEqual(version["version"], db.SCHEMA_VERSION)
+        self.assertEqual(db.SCHEMA_VERSION, 32)
+        self.assertIn("from_swap", file_columns)
+        self.assertIn("measurement_version", plan_columns)
+        self.assertIn("kept_originals", tables)
+        self.assertEqual([row["path"] for row in files], ["/m/a.mkv"])
+        self.assertEqual(
+            [(row["source_path"], row["retained_path"]) for row in retained],
+            [("/m/a.mkv", "/m/a.mkv.shrinkray-original")],
+        )
+        self.assertEqual(kept, 0)
 
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'
@@ -3276,6 +3372,32 @@ class TestDb(unittest.TestCase):
         self.assertEqual(file_id, file_id2)
         row = db.get_file_by_path(self.connection, Path("D:/Movies/test.mkv"))
         self.assertEqual(row["name"], "updated")
+
+    def test_upsert_keeps_the_swap_mark_only_for_the_same_identity(self) -> None:
+        """Issue #1037: a write describing the same mtime and size as the swap
+        row keeps its mark (a scan of the unchanged output); other bytes clear
+        it even at the same size, so the changed film is not adopted."""
+        record = self._record("swap-out.mkv")
+        record.size = 400
+        db.upsert_file(self.connection, record, from_swap=True)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
+
+        # an unchanged write (a scan cache hit) keeps the mark
+        db.upsert_file(self.connection, record)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
+
+        # the same size with a new mtime describes other bytes: cleared
+        record.mtime = 200.0
+        db.upsert_file(self.connection, record)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 0)
+
+        # a swap rewrite marks the row again
+        db.upsert_file(self.connection, record, from_swap=True)
+        row = db.get_file_by_path(self.connection, Path("swap-out.mkv"))
+        self.assertEqual(row["from_swap"], 1)
 
     def test_upsert_returns_own_id_after_another_tables_insert(self):
         """Issue #883: on a known path the upsert updates without inserting, so

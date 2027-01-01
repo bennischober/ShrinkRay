@@ -271,7 +271,9 @@ def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> Non
     """Rewrites the files row for the output a swap has just placed (issue #780).
 
     Until then the row describes the original, so the watcher would take the
-    output for a new arrival. It is probed as a scan would probe it. The name
+    output for a new arrival. It is probed as a scan would probe it and marked
+    `from_swap` so `db.is_swapped_in` can recognise this row as the swap's
+    output rather than a later scan of changed bytes (issue #1037). The name
     and the category stay: the swap does not know the scan root.
 
     Args:
@@ -287,7 +289,7 @@ def _record_swapped_in_file(connection: sqlite3.Connection, source: Path) -> Non
         row = db.get_file_by_path(connection, movie)
         if row is not None:
             data["name"], data["category"] = row["name"], row["category"]
-        db.upsert_file(connection, movie_record_from_data(movie, data))
+        db.upsert_file(connection, movie_record_from_data(movie, data), from_swap=True)
 
 
 def _encode_discarded(
@@ -1925,7 +1927,12 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
             recover_command = retained_recover_command(path.parent)
             retained = retained_path_for(path)
             if retained.exists():
-                mid_restore = restore_interrupted(path)
+                inspect_failure: OSError | None = None
+                try:
+                    mid_restore = restore_interrupted(path)
+                except OSError as error:
+                    mid_restore = False
+                    inspect_failure = error
                 restorable = staging_path_for(path).exists() or mid_restore
                 if mid_restore:
                     aside = restore_aside_path_for(path)
@@ -1945,6 +1952,19 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                         f"the original is retained at '{retained}' (if the command "
                         f"fails, rename it back to '{path}' by hand); restore it "
                         f"with: {recover_command}"
+                    )
+                elif inspect_failure is not None:
+                    why = inspect_failure.strerror or str(inspect_failure)
+                    detail = (
+                        f"the original is retained at '{retained}'; the restore state beside it "
+                        f"could not be checked ({why}) - restore it by hand if wanted"
+                    )
+                elif restore_aside_path_for(path).exists():
+                    detail = (
+                        f"the original is retained at '{retained}'; the source path is empty "
+                        "- restore it by hand if wanted, or with "
+                        f"{retained_restore_command(path)} (which also finishes a restore "
+                        "a crash stopped under an earlier version)"
                     )
                 else:
                     detail = (

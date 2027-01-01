@@ -43,7 +43,7 @@ approximation.
    input mtime+size, encoder, encoder_preset, target_vmaf, crf_range,
    sample_count, sample_seconds, crop_sample_count, vmaf_statistic,
    vmaf_recipe, min_saving_percent, audio_languages, subtitle_languages,
-   measurement_version (v31, issue #1033: the copied-stream size
+   measurement_version (v32, issue #1033: the copied-stream size
    measurement's version; the column default 0 never matches the current
    version, so a row an older binary writes after a downgrade misses).
    HDR: `encode_with_quality()` overrides target_vmaf/crf_range
@@ -62,7 +62,7 @@ approximation.
    size prediction's model or measurement (v29, issue #778: the predicted
    whole-file size is the video stream's bytes × the video-only factor plus
    the kept copied streams' bytes, not the whole file × factor any more, so
-   every pre-#778 plan was dropped by migration; v31, issue #1033: stored
+   every pre-#778 plan was dropped by migration; v32, issue #1033: stored
    size tags with no stream bitrate × duration cross-check are measured from
    packets instead of trusted, so every pre-#1033 plan was dropped, and the
    new `measurement_version` fingerprint column's default 0 makes a plan an
@@ -97,7 +97,7 @@ approximation.
   target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
   crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent,
   audio_languages, subtitle_languages (canonical comma-separated filter
-  keys, '' = no filter), measurement_version (v31, issue #1033: the
+  keys, '' = no filter), measurement_version (v32, issue #1033: the
   copied-stream size measurement's version; default 0 never matches the
   current version), created_at.
 - `encodes` gains `crf_source` (nullable TEXT: 'plan' | 'probe') and
@@ -133,7 +133,7 @@ approximation.
   without them misses the lookup. The next plan run re-plans and rewrites
   them; old gate skips with an empty recipe could never be hit anyway
   (`get_valid_plan` requires one).
-- Migration 31 (issue #1033) added the `measurement_version` fingerprint
+- Migration 32 (issue #1033) added the `measurement_version` fingerprint
   column (default 0, never matching the current version, so a plan row an
   older binary writes after a downgrade misses the lookup) and dropped every
   stored plan: a plan stored before it could carry an inflated copied-stream
