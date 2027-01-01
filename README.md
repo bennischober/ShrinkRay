@@ -688,12 +688,12 @@ within seconds rather than waiting for the watcher's next file boundary. There i
 defaults on a broken file: the defaults can widen what gets encoded. A broken `config.json` (unreadable, empty, invalid
 or unparseable JSON, not a JSON object, or failing validation) stops a fresh start or a one-shot command with one line
 naming the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a
-valid JSON object); the loader decides whether the path is a regular file from the same `stat()` that checks it, so a
-stat error (a folder that cannot be entered, a stale mount, a link loop, an unrepresentable path) is refused the same
-way instead of falling back to the defaults; a config path that is a directory or another non-regular file is refused
-the same way (naming the directory or saying it is not a regular file and pointing at the `config.json` file) by every
-command, `serve` boot, `shrinkray setup` and the reload of a running server, while only a genuinely absent file uses the
-defaults ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
+valid JSON object); the loader stats the path before opening it, so a stat error (a folder that cannot be entered, a
+stale mount, a link loop, an unrepresentable path) is refused the same way instead of falling back to the defaults; a
+config path that is a directory or another non-regular file is refused the same way (naming the directory or saying it
+is not a regular file and pointing at the `config.json` file) by `plan`/`encode`, `serve` boot, `shrinkray setup` and
+the reload of a running server, while only a genuinely absent file uses the defaults
+([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
