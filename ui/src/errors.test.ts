@@ -431,9 +431,13 @@ describe('errors', () => {
     expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
   })
 
-  it('shows a scan job folder error when status does not list the folder', () => {
+  const folderAction =
+    "Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay's next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again. If Settings says “After a restart: every unfinished film”, a restart scans your folder again; if it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, save, then restart ShrinkRay: it scans your folder again."
+  const folderMessage = (folder: string) =>
+    `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+
+  it('shows a scan job folder error when status does not list the folder, and says how it clears', () => {
     const folder = '/media/Movies'
-    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
     const status = { roots: ['/media'], unreadable_folders: [] as string[] } as Status
     const result = errorList({
       status,
@@ -444,7 +448,7 @@ describe('errors', () => {
           id: 4,
           kind: 'scan',
           payload: { paths: ['/media'] },
-          result: { errors: [folderMessage] },
+          result: { errors: [folderMessage(folder)] },
         }),
       ],
       failures: { ids: [], newest: [] },
@@ -452,10 +456,68 @@ describe('errors', () => {
     expect(result.count).toBe(1)
     expect(result.entries).toHaveLength(1)
     expect(said(result.entries[0])).toBe(
-      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
+      `Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | ${folderAction}`,
     )
-    expect(result.entries[0]).toMatchObject({ path: null, details: null })
+    expect(result.entries[0]).toMatchObject({ path: null, details: null, extras: [] })
     expect(said(result.entries[0])).not.toContain('damaged')
     expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
+    const inside = errorList({
+      status: { ...status, in_container: true } as Status,
+      library: [],
+      originals: null,
+      jobs: [
+        job({
+          id: 4,
+          kind: 'scan',
+          payload: { paths: ['/media'] },
+          result: { errors: [folderMessage(folder)] },
+        }),
+      ],
+      failures: { ids: [], newest: [] },
+    })
+    expect(inside.entries[0].extras).toEqual([{ type: 'command', text: 'docker restart shrinkray' }])
+  })
+
+  it('clears a scan job folder error after a later watcher walk published the status list', () => {
+    const folder = '/media/Movies'
+    const scan = job({
+      id: 4,
+      kind: 'scan',
+      payload: { paths: ['/media'] },
+      finished_at: '2026-12-27 09:00:00',
+      result: { errors: [folderMessage(folder)] },
+    })
+    const check = (
+      unreadable_folders: string[],
+      unreadable_folders_at: string | null,
+      more: Partial<Status> = {},
+    ) => {
+      const status = {
+        roots: ['/media'],
+        unreadable_folders,
+        unreadable_folders_at,
+        ...more,
+      } as Status
+      return errorList({
+        status,
+        library: [],
+        originals: null,
+        jobs: [scan],
+        failures: { ids: [], newest: [] },
+      })
+    }
+    // the status list names the folder, then a walk after the scan clears it
+    expect(check([folder], '2026-12-27 08:59:00').count).toBe(1)
+    expect(check([], '2026-12-27 09:00:01')).toMatchObject({ count: 0, entries: [] })
+    // the walk stamp settles it without a full pass: a held-back read-only walk
+    // sets it while watcher_looked_at stays null
+    expect(
+      check([], '2026-12-27 09:00:01', { watcher: 'running', watcher_looked_at: null }),
+    ).toMatchObject({ count: 0, entries: [] })
+    // the watcher is stopped (no current walk), or its walk predates the scan
+    const stopped = check([], null)
+    expect(stopped.count).toBe(1)
+    expect(stopped.entries[0].answers[2].text).toBe(folderAction)
+    expect(check([], '2026-12-27 08:59:59').count).toBe(1)
   })
 })

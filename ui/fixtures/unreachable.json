@@ -4,6 +4,7 @@
     "run": null,
     "first_scan_done": true,
     "unreadable_folders": [],
+    "unreadable_folders_at": null,
     "watcher_looked_at": null,
     "watcher": "running",
     "watcher_error": null,

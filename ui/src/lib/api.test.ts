@@ -123,6 +123,7 @@ describe('failedJobFiles (issue #966)', () => {
       failures?: { path: string }[]
       library?: { path: string }[]
       unreadableFolders?: string[]
+      unreadableFoldersAt?: string | null
     } = {},
   ) =>
     failedJobFiles(
@@ -132,6 +133,7 @@ describe('failedJobFiles (issue #966)', () => {
         failures: options.failures ?? [],
         library: options.library ?? [],
         unreadableFolders: options.unreadableFolders ?? [],
+        unreadableFoldersAt: options.unreadableFoldersAt ?? null,
       },
     )
   const odd = '/media/caf\\udce9.mkv'
@@ -375,6 +377,28 @@ describe('failedJobFiles (issue #966)', () => {
     const scan = (errors: string[]) => ({ kind: 'scan' as const, result: { errors } })
     expect(find([scan([message]), scan([message])])).toHaveLength(1)
     expect(find([scan([]), scan([message])])).toEqual([])
+  })
+
+  it('settles a scan folder error once a later watcher walk published the status list', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const scan = {
+      kind: 'scan' as const,
+      finished_at: '2026-12-27 09:00:00',
+      result: { errors: [folderMessage] },
+    }
+    const walk = (unreadableFolders: string[], unreadableFoldersAt: string | null) =>
+      find([scan], { unreadableFolders, unreadableFoldersAt })
+    // the watcher is stopped (no current walk) or its last walk predates the
+    // scan: the scan's message stands while the list lacks the folder
+    expect(walk([], null)).toHaveLength(1)
+    expect(walk([], '2026-12-27 08:59:59')).toHaveLength(1)
+    // a walk after the scan that did not list the folder settles the message,
+    // also after the list named the folder and later cleared it (a held-back
+    // read-only walk sets the same stamp without updating watcher_looked_at)
+    expect(walk([], '2026-12-27 09:00:01')).toEqual([])
+    expect(walk([folder], '2026-12-27 09:00:01')).toEqual([])
+    expect(walk([], '2026-12-27 09:05:00')).toEqual([])
   })
 })
 

@@ -163,7 +163,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   after the first scan) and, while paused, outside the encode window or low on
   disk, by a read-only walk every 4 minutes (the idle backoff), not on every
   poll or fs event, while a newly unreadable folder is logged once per change,
-  and cleared when a continuous watch stops.
+  and cleared when a continuous watch stops. `unreadable_folders_at`
+  (`engine.watch.UNREADABLE_FOLDERS_AT`, #1040) is when the walk that published
+  the list ran (UTC), None until a walk has run and cleared together with the
+  list when a continuous watch stops, so a finished scan job's unreadable-folder
+  message is settled once a walk after the job's `finished_at` published the
+  list without the folder.
   `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the

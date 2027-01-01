@@ -303,9 +303,13 @@ describe('the Overview', () => {
         state: 'done' as const,
         result: { errors: [folderMessage] },
         error: null,
+        finished_at: '2026-12-27 09:00:00',
       }
       await open('overview', (snapshot) => {
         snapshot.status.unreadable_folders = statusFolders
+        snapshot.status.unreadable_folders_at = statusFolders.length
+          ? '2026-12-27 08:59:00'
+          : null
         snapshot.jobs = [...(snapshot.jobs ?? []), scan]
       })
       expect(heading()).toBe('Converting, 1 error')
@@ -314,6 +318,28 @@ describe('the Overview', () => {
       expect(unfolded()).not.toContain('damaged')
     },
   )
+
+  it('clears a finished scan folder error when a later watcher walk published the empty list (issue #1040)', async () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const scan = {
+      id: 99,
+      kind: 'scan' as const,
+      payload: { paths: ['/media'] },
+      state: 'done' as const,
+      result: { errors: [folderMessage] },
+      error: null,
+      finished_at: '2026-12-27 09:00:00',
+    }
+    await open('overview', (snapshot) => {
+      snapshot.status.unreadable_folders = []
+      snapshot.status.unreadable_folders_at = '2026-12-27 09:05:00'
+      snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+    })
+    expect(heading()).toBe('Converting')
+    expect(sections()).not.toContain('Errors (1)')
+    expect(unfolded()).not.toContain('Folder cannot be read')
+  })
 
   it('counts the errors in the sentence and shows each with three answers', async () => {
     await open('overview-errors')

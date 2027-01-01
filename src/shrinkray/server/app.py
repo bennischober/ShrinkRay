@@ -1389,9 +1389,14 @@ def _unreadable_folders_field() -> dict:
     stops. Odd bytes are escaped like every other response string.
 
     Returns:
-        dict: `unreadable_folders`: the sorted paths, empty when all can be read.
+        dict: `unreadable_folders`: the sorted paths, empty when all can be read;
+            `unreadable_folders_at`: when the walk that published the list ran
+            (UTC), None until a walk has run and while the watcher is stopped.
     """
-    return {"unreadable_folders": servable(list(watch_mod.UNREADABLE_FOLDERS))}
+    return {
+        "unreadable_folders": servable(list(watch_mod.UNREADABLE_FOLDERS)),
+        "unreadable_folders_at": watch_mod.UNREADABLE_FOLDERS_AT,
+    }
 
 
 def _setup_fields(s: "AppState") -> dict:

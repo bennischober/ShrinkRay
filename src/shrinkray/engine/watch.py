@@ -903,8 +903,9 @@ def _publish_unreadable(
     Returns:
         set[str]: The folder paths and warning messages reported on this pass.
     """
-    global UNREADABLE_FOLDERS
+    global UNREADABLE_FOLDERS, UNREADABLE_FOLDERS_AT
     UNREADABLE_FOLDERS = sorted({str(folder) for folder in folders})
+    UNREADABLE_FOLDERS_AT = _utc_stamp()
     for folder in UNREADABLE_FOLDERS:
         if folder not in reported:
             log_error(unreadable_folder_message(Path(folder)))
@@ -1496,6 +1497,11 @@ WATCHER_LOOKED_AT: str | None = None
 # the first scan; published by the status routes.
 UNREADABLE_FOLDERS: list[str] = []
 
+# when the watcher last published UNREADABLE_FOLDERS (issue #1040): UTC, or
+# None until a walk has run and while no current walk exists (cleared together
+# with the list when a continuous watcher stops).
+UNREADABLE_FOLDERS_AT: str | None = None
+
 
 def _drop_copying(path: str) -> None:
     """Removes one path from the published copying list.
@@ -1719,11 +1725,12 @@ def watch(
             )
 
     global WATCHER_ERROR, SPACE_WAIT_FREE_BYTES, FIRST_SCAN_DONE, COPYING, WATCHER_LOOKED_AT
-    global UNREADABLE_FOLDERS
+    global UNREADABLE_FOLDERS, UNREADABLE_FOLDERS_AT
     FIRST_SCAN_DONE = False
     COPYING = {}
     WATCHER_LOOKED_AT = None
     UNREADABLE_FOLDERS = []
+    UNREADABLE_FOLDERS_AT = None
     reported_unreadable: set[str] = set()
     try:
         acquired = acquire_lock(lock_file)
@@ -2191,6 +2198,7 @@ def watch(
             # (a folder error must not outlive the running watcher); one pass
             # (`once`) keeps its result for its caller and the status routes
             UNREADABLE_FOLDERS = []
+            UNREADABLE_FOLDERS_AT = None
         release_lock(lock_file)
 
 

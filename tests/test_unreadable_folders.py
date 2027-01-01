@@ -96,17 +96,21 @@ class TestTheWatcherReportsUnreadableFolders(unittest.TestCase):
         with (
             _scandir_refusing(blocked),
             mock.patch.object(watch_mod, "log_error") as logged,
+            mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:04:00"),
         ):
             self.watch_once()
         self.assertEqual(logged.call_args.args[0].count(str(blocked)), 1)
         for status in self.statuses():
             self.assertEqual(status["unreadable_folders"], [str(blocked)])
+            self.assertEqual(status["unreadable_folders_at"], "2026-12-27 10:04:00")
             self.assertFalse(status["first_scan_done"])
 
     def test_a_readable_library_sends_an_empty_list(self) -> None:
-        self.watch_once()
+        with mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:04:00"):
+            self.watch_once()
         for status in self.statuses():
             self.assertEqual(status["unreadable_folders"], [])
+            self.assertEqual(status["unreadable_folders_at"], "2026-12-27 10:04:00")
 
     def test_a_hidden_folder_that_cannot_be_read_is_not_part_of_the_library(self) -> None:
         hidden = self.media / ".trash"
@@ -154,6 +158,33 @@ class TestTheWatcherReportsUnreadableFolders(unittest.TestCase):
         self.assertTrue(seen[1]["first_scan_done"])
         logged_text = "".join(str(call.args[0]) for call in logged.call_args_list)
         self.assertEqual(logged_text.count(str(blocked)), 1)
+
+    def test_a_held_back_walk_publishes_the_unreadable_folders_without_a_full_look(self) -> None:
+        blocked = self.media / "Movies"
+        blocked.mkdir()
+        stop = threading.Event()
+        pause.set_operator_paused(self.root, True)
+        seen: list[dict] = []
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses()[0])
+            stop.set()
+
+        with (
+            _scandir_refusing(blocked),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:04:00"),
+            mock.patch.object(watch_mod, "log_error"),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.root / "out",
+                stop_event=stop,
+                db_file=self.root / "metadata.db",
+            )
+        self.assertEqual(seen[0]["unreadable_folders"], [str(blocked)])
+        self.assertEqual(seen[0]["unreadable_folders_at"], "2026-12-27 10:04:00")
+        self.assertIsNone(seen[0]["watcher_looked_at"])
 
     def test_a_paused_pass_refreshes_the_unreadable_folders(self) -> None:
         blocked = self.media / "Movies"
@@ -395,6 +426,7 @@ class TestTheWatcherReportsUnreadableFolders(unittest.TestCase):
             )
         for status in self.statuses():
             self.assertEqual(status["unreadable_folders"], [])
+            self.assertIsNone(status["unreadable_folders_at"])
 
 
 class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
