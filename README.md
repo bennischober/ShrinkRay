@@ -338,10 +338,16 @@ reaches), or the run was cancelled or aborted. A run that completes ends with
 one summary line (encoded, skipped, failed, the folders the listing could not
 read and the byte totals); a `--dry-run`, a cancelled or an aborted run prints
 none (a dry run reports such a folder but exits 0). A glob argument reports only
-the folders its pattern's own directories could not list or enter - its literal
-folder and wildcard directory segments, recursing into their subtrees only for
-`**` - and a folder it can enter but not list is not reported when the pattern
-resolves a known filename through it. A failed file
+the folders its pattern's own directories could not list or enter: the leading
+literal folder, wildcard directory segments, literal directory segments after a
+wildcard, and the final folder when the pattern lists it, plus every folder in
+a recursive `**` subtree, which always needs list permission to find films at
+any depth (the `**` subtree is walked by the shared library walk, which does not
+follow directory symbolic links). A folder the pattern only traverses to reach
+a known literal name needs enter permission only: when the glob finds the film
+through an enterable-not-listable folder that way, the listing does not report
+it and the run does not fail because of it (an `encode` swap-recovery walk may
+still warn that it could not read the folder). A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.

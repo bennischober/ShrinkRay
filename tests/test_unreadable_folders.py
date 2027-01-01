@@ -537,6 +537,28 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         self.assertIn(str(self.blocked), listing_logged.call_args.args[0])
         recovery_warned.assert_not_called()
 
+    def test_the_cli_encode_glob_counts_a_reported_folder_beside_a_matched_film(self) -> None:
+        good = self._settled_movie()
+        scanned: list[list[Path]] = []
+
+        def fake_scan(root: Path, config: object, **kwargs: Any) -> tuple[dict, list, bool]:
+            scanned.append(list(kwargs.get("files") or []))
+            return {}, [], True
+
+        with (
+            _scandir_refusing(self.blocked),
+            mock.patch("shrinkray.service.all_problems", return_value=[]),
+            mock.patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
+            mock.patch.object(scan_mod, "log_error") as logged,
+        ):
+            result = CliRunner().invoke(app, ["encode", str(self.root / "**" / "*.mkv")])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(scanned, [[good.resolve()]])
+        self.assertIn("failed 0", result.output)
+        self.assertIn("1 folder(s) could not be listed", result.output)
+        self.assertEqual(logged.call_count, 1)
+        self.assertIn(str(self.blocked), logged.call_args.args[0])
+
     def test_resolve_input_paths_reports_a_folder_a_glob_could_not_list(self) -> None:
         good = self._settled_movie()
         unreadable: list[Path] = []
@@ -774,30 +796,48 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         film = listable / "film.mkv"
         film.write_bytes(b"x" * 16)
         listable.chmod(0o311)
+        pattern = str(library / "*" / "film.mkv")
         scanned: list[list[Path]] = []
-        logged: list[str] = []
+        messages: list[str] = []
 
         def fake_scan(root: Path, config: object, **kwargs: Any) -> tuple[dict, list, bool]:
             scanned.append(list(kwargs.get("files") or []))
             return {}, [], True
 
+        def record(message: object) -> None:
+            messages.append(str(message))
+
         try:
-            with (
-                mock.patch("shrinkray.service.all_problems", return_value=[]),
-                mock.patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
-                mock.patch("shrinkray.__main__.log_error", side_effect=lambda m: logged.append(m)),
-                mock.patch(
-                    "shrinkray.__main__.log_warning", side_effect=lambda m: logged.append(m)
-                ),
+            for argv, exit_code in (
+                (("encode", "--dry-run", pattern), 0),
+                (("encode", pattern), 0),
             ):
-                result = CliRunner().invoke(app, ["encode", str(library / "*" / "film.mkv")])
+                with self.subTest(argv=argv):
+                    scanned.clear()
+                    messages.clear()
+                    with (
+                        mock.patch("shrinkray.service.all_problems", return_value=[]),
+                        mock.patch("shrinkray.__main__.scan_movies", side_effect=fake_scan),
+                        mock.patch("shrinkray.__main__.log_error", side_effect=record),
+                        mock.patch("shrinkray.__main__.log_warning", side_effect=record),
+                    ):
+                        result = CliRunner().invoke(app, list(argv))
+                    self.assertEqual(result.exit_code, exit_code, result.output)
+                    self.assertEqual(scanned, [[film.resolve()]])
+                    self.assertNotIn("Cannot list the folder", result.output)
+                    self.assertNotIn("folder(s) could not be listed", result.output)
+                    self.assertFalse(
+                        any("Cannot list the folder" in message for message in messages), messages
+                    )
+                    # the glob listing stays silent, but encode's swap-recovery
+                    # walk still warns once that it could not read the folder
+                    skipped = [
+                        message for message in messages if f"skipped '{listable}'" in message
+                    ]
+                    self.assertEqual(len(skipped), 1, messages)
+                    self.assertIn("Permission denied", skipped[0])
         finally:
             listable.chmod(0o755)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(scanned, [[film.resolve()]])
-        self.assertNotIn("Cannot list the folder", result.output)
-        self.assertNotIn("folder(s) could not be listed", result.output)
-        self.assertFalse(any("Cannot list the folder" in message for message in logged), logged)
 
     @unittest.skipIf(
         os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
@@ -822,6 +862,98 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         self.assertEqual(found, [good.resolve()])
         self.assertEqual(unreadable, [listable])
         self.assertIn(str(listable), logged.call_args.args[0])
+
+    @unittest.skipIf(
+        os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
+    )
+    def test_a_recursive_glob_reports_an_enterable_not_listable_folder_it_finds_a_film_through(
+        self,
+    ) -> None:
+        direct_library = self.root / "direct"
+        direct = direct_library / "Listable"
+        direct.mkdir(parents=True)
+        direct_film = direct / "film.mkv"
+        direct_film.write_bytes(b"x" * 16)
+        nested_library = self.root / "nested"
+        nested = nested_library / "Listable"
+        sub = nested / "sub"
+        sub.mkdir(parents=True)
+        nested_film = sub / "film.mkv"
+        nested_film.write_bytes(b"x" * 16)
+        direct.chmod(0o311)
+        nested.chmod(0o311)
+        try:
+            for pattern, film, blocked in (
+                (direct_library / "**" / "film.mkv", direct_film, direct),
+                (nested_library / "**" / "sub" / "*.mkv", nested_film, nested),
+            ):
+                with self.subTest(pattern=pattern):
+                    unreadable: list[Path] = []
+                    warned: list[Path] = []
+                    with (
+                        mock.patch.object(scan_mod, "log_error") as logged,
+                        mock.patch.object(scan_mod, "log_warning") as warned_logged,
+                    ):
+                        _root, found, walked = scan_mod.resolve_input_paths(
+                            str(pattern), [".mkv"], unreadable=unreadable, warned=warned
+                        )
+                    self.assertEqual(found, [film.resolve()])
+                    self.assertFalse(walked)
+                    self.assertEqual(unreadable, [blocked])
+                    self.assertEqual(warned, [])
+                    self.assertEqual(logged.call_count, 1)
+                    self.assertIn(str(blocked), logged.call_args.args[0])
+                    warned_logged.assert_not_called()
+        finally:
+            direct.chmod(0o755)
+            nested.chmod(0o755)
+
+    @unittest.skipIf(
+        os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
+    )
+    def test_a_real_unreadable_folder_is_reported_for_recursive_and_traversing_globs(
+        self,
+    ) -> None:
+        library = self.root / "library"
+        library.mkdir()
+        good = library / "good.mkv"
+        good.write_bytes(b"x" * 16)
+        locked = library / "Locked"
+        locked.mkdir()
+        (locked / "hidden.mkv").write_bytes(b"x" * 16)
+        locked.chmod(0o000)
+        traverse = self.root / "traverse"
+        blocked = traverse / "A" / "sub"
+        blocked.mkdir(parents=True)
+        (blocked / "film.mkv").write_bytes(b"x" * 16)
+        blocked.chmod(0o000)
+        try:
+            unreadable: list[Path] = []
+            with mock.patch.object(scan_mod, "log_error") as logged:
+                _root, found, walked = scan_mod.resolve_input_paths(
+                    str(library / "**" / "*.mkv"), [".mkv"], unreadable=unreadable
+                )
+            self.assertEqual(found, [good.resolve()])
+            self.assertFalse(walked)
+            self.assertEqual(unreadable, [locked])
+            self.assertIn(str(locked), logged.call_args.args[0])
+
+            unreadable = []
+            with (
+                mock.patch.object(scan_mod, "log_error") as logged,
+                self.assertRaises(FileNotFoundError) as raised,
+            ):
+                scan_mod.resolve_input_paths(
+                    str(traverse / "*" / "sub" / "film.mkv"),
+                    [".mkv"],
+                    unreadable=unreadable,
+                )
+            self.assertIn("matched no movie file", str(raised.exception))
+            self.assertEqual(unreadable, [blocked])
+            self.assertIn(str(blocked), logged.call_args.args[0])
+        finally:
+            locked.chmod(0o755)
+            blocked.chmod(0o755)
 
     @unittest.skipIf(
         os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"

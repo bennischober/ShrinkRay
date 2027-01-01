@@ -176,9 +176,11 @@ def resolve_input_paths(
     A folder the directory walk or glob could not list is logged (unless
     `report` is false) and, when `unreadable` is given, collected there
     (issues #935, #1039). A glob probes only the folders its pattern lists or
-    enters, so a folder that can be entered but not listed is not unreadable
-    when the pattern resolves a known filename through it. `plan` passes
-    `report=False` and prints the folders itself.
+    enters: a folder that can be entered but not listed is not unreadable when
+    the pattern only traverses it to a known filename, while a `**` subtree is
+    always listed (the probe's recursive walk does not follow directory symbolic
+    links, unlike `glob`; issue #1061). `plan` passes `report=False` and prints
+    the folders itself.
 
     Args:
         argument (str): The path, directory or glob pattern from the CLI.
@@ -367,13 +369,20 @@ def _unreadable_in_pattern(
     `glob.glob` swallows the `PermissionError` of a folder it cannot list, so a
     pattern through such a folder matched nothing and said nothing (issue
     #935). Only the directories the pattern itself traverses are probed
-    (issue #1039): a folder the pattern lists (a wildcard directory segment,
-    a wildcard basename, or any folder in a recursive `**` subtree) must be
-    listable and enterable, while a folder the pattern only traverses to a
-    known literal name needs only the right to enter it - a folder that can
-    be entered but not listed is not unreadable when the glob resolves a
-    filename through it. A folder that fails with a non-permission read error
-    is logged as a warning and collected in `warned` when given.
+    (issue #1039): a folder the pattern lists for names (its leading literal
+    folder, wildcard directory segments, literal directory segments after a
+    wildcard, a wildcard basename's folder, and every folder in a recursive
+    `**` subtree) must be listable and enterable, while a folder the pattern
+    only traverses to a known literal name needs only the right to enter it -
+    a folder that can be entered but not listed is not unreadable when the
+    glob finds a filename through it that way. A `**` subtree is always
+    listed to find films at any depth, so an enterable-not-listable folder
+    under `**` is reported even when the glob resolves a film through it.
+    The recursive subtree is walked by `discover_movie_files` (`os.walk`),
+    which does not follow directory symbolic links, while `glob`'s `**` does;
+    a folder inside a symlinked subtree is therefore not probed (issue #1061).
+    A folder that fails with a non-permission read error is logged as a
+    warning and collected in `warned` when given.
 
     Args:
         pattern (str): The glob pattern from the CLI.
