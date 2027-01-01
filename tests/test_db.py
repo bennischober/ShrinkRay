@@ -969,8 +969,12 @@ class TestDb(unittest.TestCase):
     def test_migration_v30_to_v31_drops_stored_plans(self) -> None:
         """Issue #1033: a plan stored before the stale-tag measurement fix
         could carry an inflated estimated_size and a gate-8 pass decided on
-        it, so migration 31 drops every stored plan and clears finished
-        plan-job results; file, retained and non-plan job rows stay."""
+        it, so migration 31 drops every stored plan, clears finished plan-job
+        results (whole result for done rows; the per-file plans list of
+        cancelled and interrupted rows, keeping their resume ledger) and adds
+        the measurement_version fingerprint column whose default 0 makes a row
+        an older binary writes after a downgrade miss the lookup; file,
+        retained and non-plan job rows stay."""
         path = Path(self.tmp.name) / "test.db"
         movie = Path(self.tmp.name) / "a.mkv"
         movie.write_bytes(b"x")
@@ -1013,31 +1017,110 @@ class TestDb(unittest.TestCase):
             ),
         )
         self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'cancelled', ?)",
+            (
+                json.dumps(
+                    {
+                        "plans": [{"movie": "a.mkv", "state": "cancelled", "estimated_size": 600}],
+                        "cancelled": True,
+                    }
+                ),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'interrupted', ?)",
+            (
+                json.dumps(
+                    {
+                        "plans": [{"movie": "a.mkv", "state": "cancelled", "estimated_size": 600}],
+                        "resumed_at": "2027-01-01T00:00:00Z",
+                        "resume_count": 2,
+                    }
+                ),
+            ),
+        )
+        self.connection.execute(
             "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'done', ?)",
             (json.dumps({"outcomes": [{"movie": "a.mkv", "state": "encoded"}]}),),
         )
+        self.connection.execute("ALTER TABLE plans DROP COLUMN measurement_version")
         self.connection.execute("UPDATE schema_version SET version = 30")
         self.connection.commit()
         with contextlib.closing(db.connect(path)) as migrated:
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            columns = {row["name"] for row in migrated.execute("PRAGMA table_info(plans)")}
             counts = {
                 "files": migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0],
                 "plans": migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0],
                 "retained": migrated.execute("SELECT COUNT(*) FROM retained").fetchone()[0],
                 "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
             }
-            plan_job = migrated.execute(
-                "SELECT state, result FROM jobs WHERE kind = 'plan'"
-            ).fetchone()
+            plan_jobs = {
+                row["state"]: row["result"]
+                for row in migrated.execute(
+                    "SELECT state, result FROM jobs WHERE kind = 'plan'"
+                ).fetchall()
+            }
             encode_job = migrated.execute(
                 "SELECT result FROM jobs WHERE kind = 'encode'"
             ).fetchone()
+            # a new plan carries the current measurement version and is valid
+            db.save_plan(
+                migrated,
+                file_id=file_id,
+                chosen_crf=24,
+                achieved_vmaf=96.4,
+                crop=None,
+                probes=[],
+                skipped_reason=None,
+                estimated_size=600,
+                input_mtime=1.0,
+                input_size=1,
+                encoder="svt_av1",
+                encoder_preset="5",
+                target_vmaf=96.0,
+                crf_low=14,
+                crf_high=70,
+                sample_count=3,
+                sample_seconds=4.0,
+                vmaf_recipe="vmaf=2;fmt=yuv420p;hdr=no",
+            )
+            lookup = {
+                "encoder": "svt_av1",
+                "encoder_preset": "5",
+                "target_vmaf": 96.0,
+                "crf_range": (14, 70),
+                "sample_count": 3,
+                "sample_seconds": 4.0,
+                "vmaf_recipe": "vmaf=2;fmt=yuv420p;hdr=no",
+            }
+            new_plan = db.get_valid_plan(migrated, movie, **lookup)
+            stored_version = migrated.execute("SELECT measurement_version FROM plans").fetchone()[
+                "measurement_version"
+            ]
+            # an older binary writes the column at its default 0: it must miss
+            migrated.execute("UPDATE plans SET measurement_version = 0")
+            migrated.commit()
+            old_binary_plan = db.get_valid_plan(migrated, movie, **lookup)
         self.assertEqual(version["version"], 31)
         self.assertEqual(db.SCHEMA_VERSION, 31)
-        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 2})
-        self.assertEqual(plan_job["state"], "done")
-        self.assertIsNone(plan_job["result"], "old plan-job predictions must not survive")
+        self.assertIn("measurement_version", columns)
+        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 4})
+        self.assertIsNone(plan_jobs["done"], "old plan-job predictions must not survive")
+        cancelled_result = json.loads(plan_jobs["cancelled"])
+        self.assertNotIn("plans", cancelled_result)
+        self.assertTrue(cancelled_result.get("cancelled"))
+        interrupted_result = json.loads(plan_jobs["interrupted"])
+        self.assertNotIn("plans", interrupted_result)
+        self.assertEqual(interrupted_result["resumed_at"], "2027-01-01T00:00:00Z")
+        self.assertEqual(interrupted_result["resume_count"], 2)
         self.assertIsNotNone(encode_job["result"], "non-plan job results stay")
+        self.assertEqual(stored_version, db.PLAN_MEASUREMENT_VERSION)
+        self.assertIsNotNone(new_plan, "a plan written by this code is valid")
+        self.assertIsNone(
+            old_binary_plan,
+            "a row written by an older binary at the column default must miss the lookup",
+        )
 
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'

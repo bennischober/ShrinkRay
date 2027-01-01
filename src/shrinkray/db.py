@@ -16,6 +16,11 @@ from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
 SCHEMA_VERSION = 31
+# the copied-stream size measurement's version, part of the plan fingerprint
+# (issue #1033): migration 31 adds the column with default 0, which no row
+# written by this code matches, so a plan an older binary writes after a
+# downgrade misses the lookup instead of being reused with its old split.
+PLAN_MEASUREMENT_VERSION = 1
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -164,6 +169,7 @@ CREATE TABLE IF NOT EXISTS plans (
     min_saving_percent INTEGER NOT NULL DEFAULT 0,
     audio_languages TEXT NOT NULL DEFAULT '*',
     subtitle_languages TEXT NOT NULL DEFAULT '*',
+    measurement_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -649,14 +655,23 @@ MIGRATIONS = {
         """,
     ],
     31: [
-        # the copied-stream size measurement no longer trusts a stored size
-        # tag with no stream bitrate x duration cross-check (issue #1033): a
-        # plan stored before this change could carry an inflated
-        # estimated_size and a gate-8 verdict decided on it, so drop the
-        # stored plans and clear finished plan-job results as v29 did for
-        # #778; the next plan run rewrites them.
+        # the copied-stream size measurement changed (issue #1033): a plan
+        # stored before this change could carry an inflated estimated_size
+        # and a gate-8 verdict decided on it, so drop the stored plans and
+        # clear finished plan-job results as v29 did for #778; the next plan
+        # run rewrites them. The measurement-version column's default 0 never
+        # matches the current version (as v29's filter default '*' never
+        # matches a filter key), so a row an older binary writes after a
+        # downgrade misses the lookup too.
+        "ALTER TABLE plans ADD COLUMN measurement_version INTEGER NOT NULL DEFAULT 0",
         "DELETE FROM plans",
+        # a done plan job's whole result is old per-file predictions; a
+        # cancelled or interrupted plan job keeps its resume ledger but loses
+        # the per-file plans list computed with the old measurement.
         "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
+        "UPDATE jobs SET result = json_remove(result, '$.plans') "
+        "WHERE kind = 'plan' AND state IN ('cancelled', 'interrupted') "
+        "AND result IS NOT NULL AND json_valid(result) = 1",
     ],
 }
 
@@ -1149,8 +1164,9 @@ def save_plan(
             estimated_size, tested_size, input_mtime, input_size, encoder,
             encoder_preset, target_vmaf, crf_low, crf_high, sample_count,
             sample_seconds, crop_sample_count, vmaf_statistic, vmaf_recipe,
-            min_saving_percent, audio_languages, subtitle_languages
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            min_saving_percent, audio_languages, subtitle_languages,
+            measurement_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             file_id,
@@ -1176,6 +1192,7 @@ def save_plan(
             min_saving_percent,
             _language_filter_key(audio_languages),
             _language_filter_key(subtitle_languages),
+            PLAN_MEASUREMENT_VERSION,
         ),
     )
     connection.commit()
@@ -1305,6 +1322,9 @@ def get_valid_plan(
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
     """
+    # measurement_version is part of the fingerprint (issue #1033): a plan
+    # stored under another size measurement (or an older-binary row at the
+    # column default 0) is a different answer and misses below.
     if not path.is_file():
         return None
     stored = _storable(str(path.resolve()))
@@ -1341,6 +1361,7 @@ def get_valid_plan(
         or int(row["min_saving_percent"]) != min_saving_percent
         or str(row["audio_languages"]) != _language_filter_key(audio_languages)
         or str(row["subtitle_languages"]) != _language_filter_key(subtitle_languages)
+        or int(row["measurement_version"]) != PLAN_MEASUREMENT_VERSION
     ):
         return None
     return cast("sqlite3.Row", row)

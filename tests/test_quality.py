@@ -5722,6 +5722,272 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertEqual(breakdown.copied_bytes, 46_000)
         self.assertEqual(breakdown.video_bytes, 950_000)
 
+    def test_stored_tags_stand_when_no_duration_is_reported(self) -> None:
+        """Correctness 5 / data and compatibility 3, 4: with no duration
+        anywhere neither a bitrate cross-check nor a packet sample can run, so
+        the stored tags stay (as before #1033) instead of making the split
+        unmeasured or counting a subtitle as 0."""
+        probe = {
+            "format": {},
+            "streams": [
+                {"index": 0, "codec_type": "video"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {"NUMBER_OF_BYTES": "1000"},
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "tags": {"NUMBER_OF_BYTES": "5000"},
+                },
+            ],
+        }
+        with (
+            patch.object(tools_ffprobe, "run_ffprobe", return_value=probe),
+            patch.object(tools_ffprobe, "run_ffprobe_packets") as packets,
+        ):
+            breakdown = tools_ffprobe.stream_size_breakdown(self.movie, total_size=1_000_000)
+        packets.assert_not_called()
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.copied_bytes, 6_000)
+        self.assertEqual(breakdown.video_bytes, 994_000)
+
+    def test_a_stored_zero_with_no_duration_counts_as_zero(self) -> None:
+        """Correctness 5: a stored zero tag with no duration anywhere stays a
+        measured zero, not an unmeasured split."""
+        probe = {
+            "format": {},
+            "streams": [
+                {"index": 0, "codec_type": "video"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {"NUMBER_OF_BYTES": "0"},
+                },
+            ],
+        }
+        breakdown = self._breakdown(probe, total_size=1_000_000)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.copied_bytes, 0)
+        self.assertEqual(breakdown.video_bytes, 1_000_000)
+
+    def test_an_over_file_bps_estimate_keeps_a_stored_subtitle_tag(self) -> None:
+        """Integration 4 / data and compatibility 3: a stream whose own BPS x
+        duration exceeds the whole file (an inflated BPS on a sparse subtitle
+        track) keeps the stored byte count beside it and makes no packet
+        read; an audio stream's over-file BPS also keeps its stored tag."""
+        probe = {
+            "format": {"format_name": "matroska,webm", "duration": "100.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "72000",
+                        "NUMBER_OF_BYTES": "900000",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "80",
+                        "NUMBER_OF_BYTES": "1000",
+                    },
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "1000000",
+                        "NUMBER_OF_BYTES": "50000",
+                    },
+                },
+            ],
+        }
+        with (
+            patch.object(tools_ffprobe, "run_ffprobe", return_value=probe),
+            patch.object(tools_ffprobe, "run_ffprobe_packets") as packets,
+        ):
+            breakdown = tools_ffprobe.stream_size_breakdown(self.movie, total_size=1_000_000)
+        packets.assert_not_called()
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.video_bytes, 900_000)
+        self.assertEqual(breakdown.copied_bytes, 51_000)
+        self.assertEqual(
+            tools_ffprobe._stream_bytes(
+                {
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "1000000",
+                        "NUMBER_OF_BYTES": "50000",
+                    },
+                },
+                100.0,
+                kind="audio",
+                matroska=True,
+                total_size=1_000_000,
+            ),
+            50_000,
+            "an over-file bitrate estimate does not reject the stored tag beside it",
+        )
+
+    def test_a_zero_bitrate_estimate_does_not_accept_a_positive_stored_tag(self) -> None:
+        """Data and compatibility 5 / integration 3: a stream reporting
+        bit_rate/BPS 0 beside a positive stored tag cannot cross-check it, so
+        the tag is rejected and the packets are sampled instead of being
+        trusted as on origin/main."""
+        probe = {
+            "format": {"format_name": "matroska,webm", "duration": "100.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "64000",
+                        "NUMBER_OF_BYTES": "800000",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "0",
+                        "NUMBER_OF_BYTES": "40000",
+                    },
+                },
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            return self._audio_packets() if requested[0][0] == 0.0 else []
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=1_000_000)
+        self.assertEqual(len(calls), 5)
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.copied_bytes, 100_000)
+        self.assertEqual(breakdown.video_bytes, 800_000)
+        self.assertEqual(
+            tools_ffprobe._stream_bytes(
+                {
+                    "codec_type": "subtitle",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "0",
+                        "NUMBER_OF_BYTES": "50000",
+                    },
+                },
+                100.0,
+                kind="subtitle",
+                matroska=True,
+                total_size=1_000_000,
+            ),
+            50_000,
+            "a subtitle stream beside a BPS tag keeps its stored byte count",
+        )
+
+    def test_a_sparse_subtitle_with_a_stored_tag_keeps_it_when_unsampled(self) -> None:
+        """User 5: a kept subtitle stream whose stored tag was rejected only
+        for lack of a cross-check keeps its stored bytes when the packet
+        sample finds no packet instead of dropping to the optimistic 0."""
+        probe = {
+            "format": {"format_name": "matroska,webm", "duration": "200.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "tags": {
+                        "DURATION": "00:03:20.000",
+                        "BPS": "200000",
+                        "NUMBER_OF_BYTES": "5000000",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:03:20.000",
+                        "NUMBER_OF_BYTES": "2400000",
+                    },
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "tags": {
+                        "DURATION": "00:03:20.000",
+                        "NUMBER_OF_BYTES": "25000",
+                    },
+                },
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def packets_for(path, requested, **_kwargs):
+            calls.append(list(requested))
+            return self._audio_packets()
+
+        breakdown = self._breakdown(probe, packet_effect=packets_for, total_size=10_000_000)
+        self.assertEqual(len(calls), 5)
+        self.assertIsNotNone(breakdown)
+        # audio: 1000 B/s over 200 s = 200 000; subtitle: no packet, its
+        # stored 25 000 bytes instead of 0
+        self.assertEqual(breakdown.copied_bytes, 225_000)
+        self.assertEqual(breakdown.video_bytes, 5_000_000)
+
+    def test_the_retry_without_stored_tags_ignores_a_stored_zero_too(self) -> None:
+        """Simplicity and docs 5: the one retry with use_stored False ignores
+        stored tags entirely, including a stored zero; the empty track's zero
+        no longer decides its size on the retry."""
+        probe = {
+            "format": {"format_name": "matroska,webm", "duration": "100.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "bit_rate": "36",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "NUMBER_OF_BYTES": "900",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "NUMBER_OF_BYTES": "0",
+                    },
+                },
+                {
+                    "index": 2,
+                    "codec_type": "audio",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "8",
+                        "NUMBER_OF_BYTES": "200",
+                    },
+                },
+            ],
+        }
+        calls: list[list[tuple[float, float]]] = []
+
+        def empty(path, requested, **_kwargs):
+            calls.append(list(requested))
+            return []
+
+        breakdown = self._breakdown(probe, packet_effect=empty, total_size=1000)
+        self.assertEqual(len(calls), 10, "the retry repeats the five-window sample")
+        self.assertIsNone(breakdown, "without stored tags the empty track is unmeasured")
+
     def test_tags_that_add_up_past_the_file_trigger_one_retry_without_them(self) -> None:
         probe = {
             "format": {"duration": "10.0"},
