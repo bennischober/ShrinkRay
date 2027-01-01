@@ -1128,10 +1128,10 @@ def load_config(
 
     Raises:
         ConfigError: The file cannot be read, is empty, is not valid JSON, is
-            not a JSON object or fails validation; the one-line message names
-            the file, the problem and the remedy (issues #596, #785, #1031).
-            A config path that exists but is not a regular file is still
-            reported as missing and uses the defaults (issue #1053).
+            not a JSON object, fails validation, or the path exists but is not
+            a regular file (a directory or special file); the one-line message
+            names the file, the problem and the remedy (issues #596, #785,
+            #1031, #1053). Only a genuinely absent file uses the defaults.
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:
@@ -1150,10 +1150,15 @@ def load_config(
         signature = _file_signature(path)
     except (OSError, ValueError) as error:
         raise ConfigError(f"cannot load config file '{path}': {_read_problem(error)}") from None
-    # the signature's own stat decides whether a regular file stands there:
-    # a second Path.is_file() call swallowed a stat error on Python 3.14+
-    # (silently using the code defaults) and raised on 3.13 and older (#1046)
-    if signature is not None and S_ISREG(signature[3]):
+    # the signature's own stat decides whether anything stands at the path: a
+    # second Path.is_file() call swallowed a stat error on Python 3.14+
+    # (silently using the code defaults) and raised on 3.13 and older (#1046).
+    # An existing path that is not a regular file (a directory, a special
+    # file) is a broken config path, never a missing one: read_config_data
+    # refuses it by its stat mode before opening it, with the same one-line
+    # message setup uses, and only a genuinely absent path uses the defaults
+    # (issue #1053).
+    if signature is not None:
         data = read_config_data(path)
         log(f"Using config {path}")
     else:

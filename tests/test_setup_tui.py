@@ -380,6 +380,19 @@ class TestSetupApp(unittest.TestCase):
         run(app, steps)
         self.assertEqual(self._saved(), {"handbrake": {"max_threads": 2}})
 
+    def test_a_missing_config_opens_the_empty_form_with_the_defaults(self) -> None:
+        """Issue #1053: a genuinely absent config still opens the empty setup
+        form (only a directory or other non-regular path is refused)."""
+        self.config.unlink()
+        app = SetupApp(self.config, None)
+
+        async def steps(pilot: Pilot[None]) -> None:
+            self.assertEqual(app.data, {})
+            self.assertEqual(app.query_one("#f-handbrake-max_threads", Input).value, "0")
+            self.assertEqual(app.query_one("#f-quality-target_vmaf", Input).value, "96.0")
+
+        run(app, steps)
+
 
 class TestTargetVmafParse(unittest.TestCase):
     """Issue #596: the terminal UI refuses a finer target with the rule

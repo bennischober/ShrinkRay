@@ -429,6 +429,57 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn("directory", message)
         self.assertNotIn("permissions", message)
 
+    def test_a_directory_config_path_on_load_is_refused_with_one_line(self) -> None:
+        """Issue #1053: a directory at the config path is a broken path, not a
+        missing file; load_config refuses it with the setup wording instead of
+        logging "not found" and using the code defaults."""
+        directory = Path(self.tmp.name) / "config-dir"
+        directory.mkdir()
+        with (
+            mock.patch.object(
+                Path, "read_text", side_effect=AssertionError("must not open a directory")
+            ),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            load_config(config_file=directory)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(directory), message)
+        self.assertIn("directory", message)
+        self.assertIn("not a file", message)
+        self.assertIn("Point the config path at the config.json file itself.", message)
+        self.assertNotIn("not found", message)
+        self.assertNotIn("permissions", message)
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_a_fifo_config_path_on_load_is_refused_without_reading_it(self) -> None:
+        fifo = Path(self.tmp.name) / "config.fifo"
+        os.mkfifo(fifo)
+        with (
+            mock.patch.object(
+                Path, "read_text", side_effect=AssertionError("must not open a FIFO")
+            ),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            load_config(config_file=fifo)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(fifo), message)
+        self.assertIn("not a regular file", message)
+        self.assertIn("Point the config path at the config.json file itself.", message)
+
+    def test_a_missing_config_path_still_uses_the_defaults(self) -> None:
+        """Only a genuinely absent config path uses the code defaults."""
+        missing = Path(self.tmp.name) / "absent" / "config.json"
+        with mock.patch.object(config_module, "log_warning") as log_warning:
+            conf = load_config(config_file=missing)
+        self.assertEqual(conf.target_vmaf, config_module.DEFAULT_TARGET_VMAF)
+        self.assertEqual(conf.extensions, config_module.DEFAULT_EXTENSIONS)
+        self.assertTrue(
+            any("not found" in call.args[0] for call in log_warning.call_args_list),
+            log_warning.call_args_list,
+        )
+
     def test_a_directory_config_path_is_named_before_it_is_read(self) -> None:
         """On Windows opening a directory raises PermissionError, so the
         directory is recognised from its mode before any read is attempted."""

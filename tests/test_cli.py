@@ -438,6 +438,97 @@ class TestInvalidConfigJsonCli(unittest.TestCase):
         self.assertNotIn("Exceeds the limit", line)
         self.assertNotIn("Traceback", result.output)
 
+    def test_plan_and_encode_refuse_a_directory_config_with_one_line(self) -> None:
+        """Issue #1053: a directory passed as --config is refused on fresh load
+        instead of treated as a missing file and run on the code defaults."""
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config-dir"
+            cfg.mkdir()
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                with self.subTest(command=command):
+                    config_helper.reset_config()
+                    captured: list[str] = []
+                    sink_id = logger.add(
+                        lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                    )
+                    try:
+                        result = runner.invoke(
+                            app, [command, str(Path(tmp) / "missing.mkv"), "--config", str(cfg)]
+                        )
+                    finally:
+                        logger.remove(sink_id)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                    self.assertEqual(len(captured), 1, captured)
+                    line = captured[0].rstrip("\n")
+                    self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                    self.assertIn(str(cfg), line)
+                    self.assertIn("directory", line)
+                    self.assertIn("Point the config path at the config.json file itself.", line)
+                    self.assertNotIn("not found", line)
+                    self.assertNotIn("default values", line)
+                    self.assertNotIn("Traceback", result.output)
+
+    def test_serve_refuses_a_directory_config_with_one_line_and_no_database(self) -> None:
+        """Issue #1053: serve boot refuses a directory --config with one line
+        before opening the database."""
+        from loguru import logger
+
+        captured: list[str] = []
+        served: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+            patch(
+                "shrinkray.server.app._serve_forever",
+                side_effect=lambda *args, **kwargs: served.append("called"),
+            ),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            config_helper.reset_config()
+            cfg = Path(tmp) / "config-dir"
+            cfg.mkdir()
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "serve",
+                        "--db",
+                        str(Path(tmp) / "x.db"),
+                        "--root",
+                        tmp,
+                        "--config",
+                        str(cfg),
+                    ],
+                )
+            finally:
+                logger.remove(sink_id)
+                config_helper.reset_config()
+            self.assertFalse((Path(tmp) / "x.db").exists(), "the refused start opened the database")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(served, [], "the refused start reached the server loop")
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the refusal is one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("directory", line)
+        self.assertIn("Point the config path at the config.json file itself.", line)
+        self.assertNotIn("not found", line)
+        self.assertNotIn("default values", line)
+        self.assertNotIn("Traceback", result.output)
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_plan_and_encode_refuse_a_config_in_an_unreadable_folder_with_one_line(self) -> None:
         from loguru import logger

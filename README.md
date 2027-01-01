@@ -691,9 +691,9 @@ naming the file, the problem and the remedy (`shrinkray setup` can rewrite the f
 valid JSON object); the loader decides whether the path is a regular file from the same `stat()` that checks it, so a
 stat error (a folder that cannot be entered, a stale mount, a link loop, an unrepresentable path) is refused the same
 way instead of falling back to the defaults; a config path that is a directory or another non-regular file is refused
-by `shrinkray setup` and the reload of a running server, while a fresh
-`plan`/`encode`/`serve` still reports it as missing and uses the defaults
-([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
+the same way (naming the directory or saying it is not a regular file and pointing at the `config.json` file) by every
+command, `serve` boot, `shrinkray setup` and the reload of a running server, while only a genuinely absent file uses the
+defaults ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
