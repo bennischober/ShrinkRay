@@ -336,13 +336,13 @@ describe('the Overview', () => {
   it('loads the originals again from time to time', async () => {
     await open('overview')
     const calls = vi.mocked(api.retained).mock.calls.length
-    // Advance the fake clock synchronously: Vitest's async tick returns to the
-    // real event loop after every timer callback, and this span fires hundreds
-    // of the app's 1 s clock ticks and snapshot polls, each re-rendering the
-    // Overview; under load that can outrun the test timeout (issue #1042).
-    // The 300 s originals interval still fires at 300 s and calls api.retained
-    // before any async work; settle() then flushes the clock-jump reconnect,
-    // which would reload originals for a reason of its own.
+    // Advance the fake clock synchronously: with Vitest's async tick, this span
+    // made the 1 s clock ticks and snapshot polls run hundreds of times, each
+    // re-rendering the Overview; under load that could outrun the test timeout
+    // (issue #1042). The 300 s originals interval still fires at 300 s and
+    // calls api.retained() synchronously before its first await; settle() then
+    // flushes the clock-jump reconnect, which would reload originals for a
+    // reason of its own.
     vi.advanceTimersByTime(300_000)
     const afterTimer = vi.mocked(api.retained).mock.calls.length
     await settle()
