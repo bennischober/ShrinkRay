@@ -39,13 +39,6 @@ FFPROBE_PACKET_MAX_BYTES = 64 * 1024 * 1024
 # [start, start + length) is over-requested by a GOP margin and the returned
 # packets are clipped to the window (issue #778 integration review)
 FFPROBE_PACKET_KEYFRAME_MARGIN = 30.0
-# stored stream sizes must account for at least this share of the file:
-# container overhead and small attachments stay well below the 5 % allowance,
-# while a set of tags that leaves more unaccounted (for example a
-# NUMBER_OF_BYTES tag copied from a shorter earlier version of the file, with
-# no stream bit_rate/BPS to cross-check it) is stale and triggers the
-# tag-free retry (issue #1033)
-STREAM_SUM_MIN_FILE_PERCENT = 95
 
 
 def probe_duration_seconds(path: Path) -> float | None:
@@ -878,24 +871,30 @@ def _stream_bytes(
     start_time: float = 0.0,
     total_size: int | None = None,
     use_stored: bool = True,
-    trust_uncrosschecked_stored: bool = True,
 ) -> int | None:
     """Returns one stream's byte size from stored size or bitrate x duration.
 
-    A stored size of zero and a zero bitrate over a known duration are a
-    measured zero, not an unknown (an empty track must not make the whole
-    split unmeasured); missing, non-finite and negative values are unknown.
-    A stored statistics tag inconsistent with the file (larger than the
-    whole file, or far from the stream's own `bit_rate` field or `BPS` tag
-    times its duration) is stale metadata and is ignored in favour of the
-    bitrate estimate; `use_stored` False ignores the stored tags entirely on
-    the one retry a file-level inconsistency triggers. A `BPS` statistics tag
-    is an average written beside `NUMBER_OF_BYTES` and can disagree with the
-    stored byte count on a sparse subtitle track (inflated BPS tags), so on a
-    subtitle stream an estimate built from a `BPS` tag does not reject a
-    stored size; audio and video stored sizes are still cross-checked against
-    the stream's own `bit_rate` field, where the container reports one, or
-    its `BPS` tag.
+    A stored size of zero (with no positive bitrate estimate to contradict
+    it) and a zero bitrate over a known duration are measured zeros, not
+    unknowns (an empty track must not make the whole split unmeasured); a
+    stored zero with no estimate is verified by the packet sample instead
+    (issue #1033); missing, non-finite and negative values are unknown.
+    A stored statistics tag is accepted only when the stream's own
+    `bit_rate` field or `BPS` tag times its duration cross-checks it (within
+    a factor of two): a stored tag with no such estimate cannot be told
+    apart from a stale-small tag copied from a shorter earlier version of the
+    file, so it is ignored and the stream falls back to the bounded packet
+    sample (issue #1033). A stored statistics tag inconsistent with the file
+    (larger than the whole file, or far from the stream's own `bit_rate`
+    field or `BPS` tag times its duration) is stale metadata and is ignored
+    in favour of the bitrate estimate; `use_stored` False ignores the stored
+    tags entirely on the one retry a file-level inconsistency triggers. A
+    `BPS` statistics tag is an average written beside `NUMBER_OF_BYTES` and
+    can disagree with the stored byte count on a sparse subtitle track
+    (inflated BPS tags), so on a subtitle stream an estimate built from a
+    `BPS` tag does not reject a stored size; audio and video stored sizes are
+    still cross-checked against the stream's own `bit_rate` field, where the
+    container reports one, or its `BPS` tag.
 
     Args:
         stream (dict): The ffprobe stream object.
@@ -906,11 +905,6 @@ def _stream_bytes(
         start_time (float): The container's start timestamp.
         total_size (int | None): The file's total size in bytes, when known.
         use_stored (bool): Whether stored size tags may be trusted.
-        trust_uncrosschecked_stored (bool): Whether a stored tag with no
-            stream bit_rate/BPS estimate to cross-check it may be trusted;
-            False rejects it for the packet sample, used when the video
-            stream has no metadata of its own so the file-level sum cannot
-            verify it (issue #1033).
 
     Returns:
         int | None: The stream's bytes, or None when neither a stored size nor
@@ -950,15 +944,15 @@ def _stream_bytes(
     if (
         stored is not None
         and estimate is not None
-        and stored > 0
         and estimate > 0
         and not (bit_rate_from_tag and kind == "subtitle")
         and (stored > 2 * estimate or stored * 2 < estimate)
     ):
         stored = None
-    if stored is not None and estimate is None and not trust_uncrosschecked_stored:
-        # a stored tag with nothing to cross-check it cannot be verified
-        # against the container's total when the video bytes are a remainder
+    if stored is not None and estimate is None:
+        # a stored tag with no bitrate x duration estimate to cross-check it
+        # cannot be told apart from a stale-small tag copied from a shorter
+        # earlier version of the file: measure it from its packets (issue #1033)
         stored = None
     if stored is not None:
         return int(stored)
@@ -1243,6 +1237,27 @@ def _measure_missing_streams(
     return measured
 
 
+def _stored_zero_size(stream: dict) -> bool:
+    """Returns whether a stream's stored size tag claims an empty track (0).
+
+    A stored zero is not trusted blindly: a stale tag copied from a shorter
+    earlier version of the file can read 0 too. The caller uses this to count
+    an empty track as 0 bytes when the packet sample finds no packet either
+    (issue #1033).
+
+    Args:
+        stream (dict): The ffprobe stream object.
+
+    Returns:
+        bool: True when the stream's `NUMBER_OF_BYTES` tag or `size` field is
+            a measured zero.
+    """
+    stored = _non_negative_float(_tag_value(stream, "NUMBER_OF_BYTES"))
+    if stored is None:
+        stored = _non_negative_float(stream.get("size"))
+    return stored == 0
+
+
 def stream_size_breakdown(
     path: Path,
     *,
@@ -1273,15 +1288,15 @@ def stream_size_breakdown(
     re-encoded only when the video-sized saving clears the threshold), so a
     sparse or empty subtitle track no longer blocks an eligible film. A
     stored statistics tag inconsistent with the file (larger than the file,
-    or far from its own bitrate x duration) is stale metadata: it is ignored
-    in favour of bitrate x duration or the packet sample, except that on a
-    subtitle stream an inflated `BPS` tag does not reject the stored byte
-    count beside it. A file-level sum exceeding the total, or stream sizes
-    from metadata covering less than 95 % of the file (a stale-small tag that
-    fits inside the file), triggers one retry without stored tags, and when
-    the video stream has no size of its own (its bytes are the file's
-    remainder, so the sum cannot verify a copied tag) a stored tag with no
-    stream bit_rate/BPS cross-check is measured from its packets instead.
+    or far from its own bitrate x duration) or with no own bitrate x duration
+    to cross-check it cannot be trusted: it is ignored in favour of bitrate x
+    duration or the packet sample, except that on a subtitle stream an
+    inflated `BPS` tag does not reject the stored byte count beside it; a
+    file-level sum exceeding the total triggers one retry without stored
+    tags. A stored size tag of zero with no estimate to cross-check it is
+    verified by the same packet sample: a kept audio stream with no packet in
+    any sampled window counts as 0 bytes (an empty track) rather than making
+    the split unmeasured (issue #1033).
 
     A probe error (ffprobe missing, timing out, failing, exceeding the packet
     output ceiling or returning invalid json, or an unreadable file) raises
@@ -1346,23 +1361,6 @@ def stream_size_breakdown(
         retryable[0] = False
         copied_bytes = 0
         missing: list[tuple[dict, str, float]] = []
-        metadata_complete = True
-        video_bytes = _stream_bytes(
-            video,
-            format_duration,
-            kind="video",
-            matroska=matroska,
-            start_time=start_time,
-            total_size=total_size,
-            use_stored=use_stored,
-        )
-        if video_bytes is None:
-            metadata_complete = False
-        # when the video stream has no size of its own its bytes are the
-        # file's remainder, so the stream sum cannot verify a copied
-        # stream's stored tag: accept one only with a stream bit_rate/BPS
-        # cross-check, else measure it from its packets (issue #1033)
-        trust_stored = video_bytes is not None
         for stream, kind in kept_streams:
             measured = _stream_bytes(
                 stream,
@@ -1372,12 +1370,10 @@ def stream_size_breakdown(
                 start_time=start_time,
                 total_size=total_size,
                 use_stored=use_stored,
-                trust_uncrosschecked_stored=trust_stored,
             )
             if measured is not None:
                 copied_bytes += measured
                 continue
-            metadata_complete = False
             duration = _stream_duration(
                 stream, format_duration, matroska=matroska, start_time=start_time
             )
@@ -1398,27 +1394,29 @@ def stream_size_breakdown(
                 )
                 return None
             missing.append((stream, kind, duration))
+        video_bytes = _stream_bytes(
+            video,
+            format_duration,
+            kind="video",
+            matroska=matroska,
+            start_time=start_time,
+            total_size=total_size,
+            use_stored=use_stored,
+        )
         dropped_bytes = 0
-        dropped_measurements: list[tuple[dict, str, int | None]] = []
-        for stream, kind in dropped_streams:
-            measured = _stream_bytes(
-                stream,
-                format_duration,
-                kind=kind,
-                matroska=matroska,
-                start_time=start_time,
-                total_size=total_size,
-                use_stored=use_stored,
-                trust_uncrosschecked_stored=trust_stored,
-            )
-            dropped_measurements.append((stream, kind, measured))
-            if measured is not None:
-                dropped_bytes += measured
-            else:
-                metadata_complete = False
         if video_bytes is None:
-            for stream, kind, measured in dropped_measurements:
+            for stream, kind in dropped_streams:
+                measured = _stream_bytes(
+                    stream,
+                    format_duration,
+                    kind=kind,
+                    matroska=matroska,
+                    start_time=start_time,
+                    total_size=total_size,
+                    use_stored=use_stored,
+                )
                 if measured is not None:
+                    dropped_bytes += measured
                     continue
                 duration = _stream_duration(
                     stream, format_duration, matroska=matroska, start_time=start_time
@@ -1427,20 +1425,6 @@ def stream_size_breakdown(
                     # an unmeasurable dropped track stays in the fallback
                     continue
                 missing.append((stream, kind, duration))
-        if (
-            use_stored
-            and metadata_complete
-            and video_bytes is not None
-            and (video_bytes + copied_bytes + dropped_bytes) * 100
-            < total_size * STREAM_SUM_MIN_FILE_PERCENT
-        ):
-            # stream sizes that leave a large part of the file unaccounted
-            # are stale too (a tag copied from a shorter earlier version of
-            # the file, with no stream bitrate/BPS to cross-check it): retry
-            # once without trusting the stored tags, so an uncrosschecked
-            # stream falls back to the bounded packet sample
-            retryable[0] = True
-            return None
         sampled: dict[int, int] = {}
         if missing:
             sampled = _measure_missing_streams(
@@ -1461,6 +1445,11 @@ def stream_size_breakdown(
                             f"{stream.get('index', '?')} carried no packet in the "
                             "sampled windows; counted as 0 (optimistic bound)"
                         )
+                        continue
+                    if _stored_zero_size(stream):
+                        # an empty track's stored zero, rejected as an
+                        # uncrosschecked tag, with no packet either: a
+                        # measured zero, not an unmeasured split (issue #1033)
                         continue
                     log(
                         f"Stream sizes unmeasured for '{path}': "
@@ -1490,9 +1479,8 @@ def stream_size_breakdown(
     result = measure(use_stored=True)
     if result is None and retryable[0]:
         # stale statistics tags can make the streams add up to more than the
-        # file or account for too little of it (individually or together):
-        # measure once more without trusting the stored tags, from bitrate x
-        # duration or the packet sample
+        # file (individually or together): measure once more without trusting
+        # the stored tags, from bitrate x duration or the packet sample
         result = measure(use_stored=False)
     if result is None:
         if retryable[0]:

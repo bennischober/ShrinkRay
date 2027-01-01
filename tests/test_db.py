@@ -939,7 +939,10 @@ class TestDb(unittest.TestCase):
         self.connection.execute("DROP TABLE kept_originals")
         self.connection.execute("UPDATE schema_version SET version = 29")
         self.connection.commit()
-        with contextlib.closing(db.connect(path)) as migrated:
+        with (
+            patch.object(db, "SCHEMA_VERSION", 30),
+            contextlib.closing(db.connect(path)) as migrated,
+        ):
             version = migrated.execute("SELECT version FROM schema_version").fetchone()
             tables = {
                 row["name"]
@@ -957,11 +960,84 @@ class TestDb(unittest.TestCase):
                 "retained": migrated.execute("SELECT COUNT(*) FROM retained").fetchone()[0],
                 "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
             }
-        self.assertEqual(version["version"], db.SCHEMA_VERSION)
-        self.assertEqual(db.SCHEMA_VERSION, 30)
+        self.assertEqual(version["version"], 30)
+        self.assertEqual(db.SCHEMA_VERSION, 31)
         self.assertIn("kept_originals", tables)
         self.assertEqual(columns, {"path", "mtime", "size", "created_at"})
         self.assertEqual(counts, {"files": 1, "plans": 1, "retained": 1, "jobs": 1})
+
+    def test_migration_v30_to_v31_drops_stored_plans(self) -> None:
+        """Issue #1033: a plan stored before the stale-tag measurement fix
+        could carry an inflated estimated_size and a gate-8 pass decided on
+        it, so migration 31 drops every stored plan and clears finished
+        plan-job results; file, retained and non-plan job rows stay."""
+        path = Path(self.tmp.name) / "test.db"
+        movie = Path(self.tmp.name) / "a.mkv"
+        movie.write_bytes(b"x")
+        os.utime(movie, (1.0, 1.0))
+        self.connection.execute(
+            "INSERT INTO files (path, mtime, size, name, category) VALUES (?, 1, 1, 'a', 'C')",
+            (str(movie),),
+        )
+        file_id = int(self.connection.execute("SELECT id FROM files").fetchone()[0])
+        db.save_plan(
+            self.connection,
+            file_id=file_id,
+            chosen_crf=24,
+            achieved_vmaf=96.4,
+            crop=None,
+            probes=[],
+            skipped_reason=None,
+            estimated_size=600,
+            input_mtime=1.0,
+            input_size=1,
+            encoder="svt_av1",
+            encoder_preset="5",
+            target_vmaf=96.0,
+            crf_low=14,
+            crf_high=70,
+            sample_count=3,
+            sample_seconds=4.0,
+        )
+        self.connection.execute(
+            "INSERT INTO retained (file_id, source_path, retained_path, size_before, size_after) "
+            "VALUES (?, ?, ?, 1, 1)",
+            (file_id, str(movie), f"{movie}.shrinkray-original"),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'done', ?)",
+            (
+                json.dumps(
+                    {"plans": [{"movie": "a.mkv", "state": "encode", "estimated_size": 600}]}
+                ),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('encode', '{}', 'done', ?)",
+            (json.dumps({"outcomes": [{"movie": "a.mkv", "state": "encoded"}]}),),
+        )
+        self.connection.execute("UPDATE schema_version SET version = 30")
+        self.connection.commit()
+        with contextlib.closing(db.connect(path)) as migrated:
+            version = migrated.execute("SELECT version FROM schema_version").fetchone()
+            counts = {
+                "files": migrated.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+                "plans": migrated.execute("SELECT COUNT(*) FROM plans").fetchone()[0],
+                "retained": migrated.execute("SELECT COUNT(*) FROM retained").fetchone()[0],
+                "jobs": migrated.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
+            }
+            plan_job = migrated.execute(
+                "SELECT state, result FROM jobs WHERE kind = 'plan'"
+            ).fetchone()
+            encode_job = migrated.execute(
+                "SELECT result FROM jobs WHERE kind = 'encode'"
+            ).fetchone()
+        self.assertEqual(version["version"], 31)
+        self.assertEqual(db.SCHEMA_VERSION, 31)
+        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 2})
+        self.assertEqual(plan_job["state"], "done")
+        self.assertIsNone(plan_job["result"], "old plan-job predictions must not survive")
+        self.assertIsNotNone(encode_job["result"], "non-plan job results stay")
 
     def test_language_filter_key_never_produces_the_default_sentinel(self) -> None:
         """Security 4: keys are prefixed `lang:` so the column default '*'

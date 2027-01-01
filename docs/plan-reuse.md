@@ -59,7 +59,9 @@ approximation.
    size prediction's model or measurement (v29, issue #778: the predicted
    whole-file size is the video stream's bytes × the video-only factor plus
    the kept copied streams' bytes, not the whole file × factor any more, so
-   every pre-#778 plan was dropped by migration).
+   every pre-#778 plan was dropped by migration; v31, issue #1033: stored
+   size tags with no stream bitrate × duration cross-check are measured from
+   packets instead of trusted, so every pre-#1033 plan was dropped too).
    A recipe bump therefore re-probes every file; the probe cache carries the
    full recipe (`VmafRecipe.identifier`), so its rows miss too.
    `min_saving_percent` (issue #316) and the configured language filters
@@ -124,17 +126,21 @@ approximation.
   without them misses the lookup. The next plan run re-plans and rewrites
   them; old gate skips with an empty recipe could never be hit anyway
   (`get_valid_plan` requires one).
+- Migration 31 (issue #1033) dropped every stored plan and cleared the
+  stored results of finished plan jobs: a plan stored before it could carry
+  an inflated copied-stream size and a gate-8 pass decided on it when a
+  stale-small stored size tag had no stream bitrate × duration cross-check.
+  Plans and job results from before it are re-planned by the next plan run.
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
-  HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`, up
-  to five reads per pass — 30 s from the start, then four 15 s windows spread
-  across the film, read for any packet-sampled audio stream too (so a quiet
-  opening is not extrapolated over the whole film) and for a copied stream
-  with no packet in the first; a stale-tag retry (sums exceeding the file
-  or stream sizes from metadata covering less than 95% of it) repeats the
-  pass once without stored tags, and a copied-stream stored tag with no own
-  bitrate/`BPS` is measured in the first pass when the video stream carries
-  no size of its own, so a split makes at most ten reads. Each
+  HandBrake-muxed Matroska), and for stored size tags with no stream
+  bitrate × duration cross-check (including a stored zero, issue #1033):
+  `run_ffprobe_packets` in `tools/ffprobe.py`, up to five reads per pass —
+  30 s from the start, then four 15 s windows spread across the film, read
+  for any packet-sampled audio stream too (so a quiet opening is not
+  extrapolated over the whole film) and for a copied stream with no packet
+  in the first; a stale-tag retry for sums exceeding the file repeats the
+  pass once without stored tags, so a split makes at most ten reads. Each
   read is its own call with its own timeout (`FFPROBE_PACKET_TIMEOUT`),
   cancel event and 64 MiB captured-output ceiling
   (`FFPROBE_PACKET_MAX_BYTES`). Intervals are shifted by the container's
@@ -143,11 +149,12 @@ approximation.
   before the start and reads its length from there), packets outside the
   window are ignored, and the subtitle rate divides by the media seconds
   actually covered. A kept audio stream with no packet in any sampled window
-  is unmeasured (never counted as zero); a kept subtitle stream with none
-  counts as 0 bytes — an optimistic bound of at most that track's size
-  (subtitles are a small share and the film is re-encoded only when the
-  video-sized saving clears the threshold). A failed read raises and is
-  reported as a failure, never stored as a `size unmeasured` skip; only a
+  is unmeasured (never counted as zero), except a stream whose stored size
+  tag is zero (an empty track), which counts as 0 bytes; a kept subtitle
+  stream with none counts as 0 bytes — an optimistic bound of at most that
+  track's size (subtitles are a small share and the film is re-encoded only
+  when the video-sized saving clears the threshold). A failed read raises and
+  is reported as a failure, never stored as a `size unmeasured` skip; only a
   genuinely unmeasurable split is a skip.
 - Plans for soft-missing files are ignored (mtime+size guard covers a
   rescanned file; no lookup when the file no longer exists).

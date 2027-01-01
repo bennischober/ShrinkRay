@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -647,6 +647,16 @@ MIGRATIONS = {
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         )
         """,
+    ],
+    31: [
+        # the copied-stream size measurement no longer trusts a stored size
+        # tag with no stream bitrate x duration cross-check (issue #1033): a
+        # plan stored before this change could carry an inflated
+        # estimated_size and a gate-8 verdict decided on it, so drop the
+        # stored plans and clear finished plan-job results as v29 did for
+        # #778; the next plan run rewrites them.
+        "DELETE FROM plans",
+        "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
     ],
 }
 
