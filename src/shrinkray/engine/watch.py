@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -830,31 +830,27 @@ def _job_active(path: Path, active: set[Path]) -> bool:
     )
 
 
-def _resolved_watched_paths(roots: list[Path], extensions: list[str]) -> set[str]:
-    """Resolves the movie files the watched folders reach.
+def _resolved_watched_paths(movies: Iterable[Path]) -> set[str]:
+    """Resolves the movie files one walk of the watched folders found.
 
     The catalog stores a film's resolved path, so a symbolic link under a
     watched folder whose target lies elsewhere is catalogued under that
-    target. Walking the folders finds the link and resolves it the same way,
-    so a stored plan for the target still counts as a film under the watched
-    folders (issue #1047).
+    target. Resolving the movie files the pass already walked finds the link's
+    target the same way, so a stored plan for the target still counts as a
+    film under the watched folders (issue #1047) without walking the roots a
+    second time.
 
     Args:
-        roots (list[Path]): The watched folders.
-        extensions (list[str]): The extensions of the library's files.
+        movies (Iterable[Path]): The movie files the pass discovered below
+            the watched folders.
 
     Returns:
-        set[str]: Resolved path strings of the movie files below `roots`.
+        set[str]: Resolved path strings of those movie files.
     """
     reached: set[str] = set()
-    for root in roots:
-        try:
-            movies = find_movies(root, extensions, report=False)
-        except (OSError, RuntimeError):
-            continue
-        for movie in movies:
-            with suppress(OSError, RuntimeError):
-                reached.add(str(movie.resolve()))
+    for movie in movies:
+        with suppress(OSError, RuntimeError):
+            reached.add(str(movie.resolve()))
     return reached
 
 
@@ -864,7 +860,7 @@ def _retry_kept_check_failures(
     roots: list[Path],
     retried: set[int],
     active_jobs: Callable[[], set[Path]] | None = None,
-    extensions: list[str] | None = None,
+    walked: Iterable[Path] | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Offers films left alone by a failed kept-original lookup for a new decision.
 
@@ -876,17 +872,19 @@ def _retry_kept_check_failures(
     forgotten so the candidate walk offers the film again; an active
     kept-original record is left to `_refresh_kept_originals`. Only films under
     `roots` are considered, including a symbolic link under a watched folder
-    whose catalogued target lies elsewhere, and a swapped-in output of
-    ShrinkRay's own swap (which the watcher never re-decides) has its stale
-    failure plan cleared once instead of being offered.
+    whose catalogued target lies elsewhere (matched through `walked`), and a
+    swapped-in output of ShrinkRay's own swap (which the watcher never
+    re-decides) has its stale failure plan cleared once instead of being
+    offered.
 
     A plan id in `retried` has already been offered by the watcher for this
     plan row (queued, or suppressed after a cheap skip that recorded no
-    verdict) and stays suppressed until the row is replaced or cleared, so an
-    operator-cancelled job leaves the film alone like an ordinary watcher
-    film. `active_jobs` separately suppresses a row whose film a queued or
-    running job (file or folder payload) already covers. An open failure or a
-    changed file stat excludes the row.
+    verdict) and stays suppressed while the row still names the failure skip,
+    so an operator-cancelled job or a pass that cannot reach the row's path
+    leaves the film alone like an ordinary watcher film; a replaced, retagged
+    or deleted row frees the id. `active_jobs` separately suppresses a row
+    whose film a queued or running job (file or folder payload) already
+    covers. An open failure or a changed file stat excludes the row.
 
     Args:
         known (set[str]): The watcher's identity keys.
@@ -895,12 +893,14 @@ def _retry_kept_check_failures(
             offered unless a folder holds a symbolic link to the film.
         retried (set[int]): Plan row ids the watcher has already consumed for
             this run (queued, or suppressed after a cheap skip); pruned when a
-            plan row is replaced or cleared.
+            plan row no longer names the failure skip.
         active_jobs (Callable[[], set[Path]] | None): Returns the payload
             targets of films with a queued or running job; None skips the
             active-job check.
-        extensions (list[str] | None): The extensions of the library's files
-            used to walk the roots for a link's target; None uses the defaults.
+        walked (Iterable[Path] | None): The movie files the pass's walk of
+            `roots` found, used only when a stored plan path lies outside them
+            to match a symbolic link's target; None treats such plans as
+            outside and does not offer them.
 
     Returns:
         dict[str, tuple[int, str]]: Resolved path string => (plan row id,
@@ -920,6 +920,7 @@ def _retry_kept_check_failures(
                 f"Reading the recorded kept-original failures failed: {e} => retried next pass."
             )
             return {}
+        retried.intersection_update(int(row["plan_id"]) for row in rows)
         resolved_roots = [root.resolve() for root in roots]
         current: dict[int, tuple[Path, float, int]] = {}
         outside: list[sqlite3.Row] = []
@@ -934,7 +935,7 @@ def _retry_kept_check_failures(
             else:
                 outside.append(row)
         if outside:
-            reached = _resolved_watched_paths(roots, extensions or list(DEFAULT_EXTENSIONS))
+            reached = _resolved_watched_paths(walked or ())
             for row in outside:
                 path = Path(str(row["path"]))
                 try:
@@ -947,7 +948,6 @@ def _retry_kept_check_failures(
                         float(row["input_mtime"]),
                         int(row["input_size"]),
                     )
-        retried.intersection_update(current)
         active: set[Path] | None = None
         if active_jobs is not None:
             try:
@@ -1165,6 +1165,7 @@ def find_new_movies(
     *,
     unreadable: list[Path] | None = None,
     errors: list[str] | None = None,
+    movies: list[Path] | None = None,
 ) -> list[Path]:
     """Finds movie files under the roots that are not in the known set.
 
@@ -1188,13 +1189,18 @@ def find_new_movies(
             could not list or enter.
         errors (list[str] | None): When given, extended with the warning
             messages for read errors that are not a permission refusal.
+        movies (list[Path] | None): The movie files a walk of `inbox` already
+            found this pass; None walks `inbox` here. The watcher passes the
+            pass's walk so one pass walks its roots once.
 
     Returns:
         list[Path]: The new or changed movie files.
     """
-    movies, folders = discover_movie_files(inbox, extensions, errors=errors)
-    if unreadable is not None:
-        unreadable.extend(folders)
+    if movies is None:
+        found, folders = discover_movie_files(inbox, extensions, errors=errors)
+        if unreadable is not None:
+            unreadable.extend(folders)
+        movies = found
     kept = []
     for m in movies:
         try:
@@ -2239,24 +2245,28 @@ def watch(
                     if held_back(sleep_interval):
                         return
                     continue
+                unreadable_now: list[Path] = []
+                other_errors_now: list[str] = []
+                walked: list[tuple[Path, list[Path]]] = []
+                for root in roots:
+                    found, blocked = discover_movie_files(root, extensions, errors=other_errors_now)
+                    walked.append((root, found))
+                    unreadable_now.extend(blocked)
                 offered_retries: dict[str, tuple[int, str]] = {}
                 if db_file is not None:
                     _sync_known_from_db(known, db_file, reconciled)
                     offered_retries = _retry_kept_check_failures(
-                        known, db_file, roots, retried_plans, active_jobs, extensions
+                        known,
+                        db_file,
+                        roots,
+                        retried_plans,
+                        active_jobs,
+                        walked=[movie for _, found in walked for movie in found],
                     )
-                unreadable_now: list[Path] = []
-                other_errors_now: list[str] = []
                 candidates = [
                     (root, movie)
-                    for root in roots
-                    for movie in find_new_movies(
-                        root,
-                        extensions,
-                        known,
-                        unreadable=unreadable_now,
-                        errors=other_errors_now,
-                    )
+                    for root, found in walked
+                    for movie in find_new_movies(root, extensions, known, movies=found)
                 ]
                 reported_unreadable = _publish_unreadable(
                     unreadable_now, reported_unreadable, other_errors_now

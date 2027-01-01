@@ -2459,6 +2459,106 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(scanned, [link])
         self.assertEqual(submitted, [link])
 
+    def test_a_symlinked_retry_stays_suppressed_after_a_transient_root_walk_failure(self) -> None:
+        """Issue #1047: an unreachable link target keeps a consumed retry suppressed."""
+        from loguru import logger
+
+        outside = Path(self.tmp.name).resolve() / "outside"
+        outside.mkdir()
+        target = outside / "target.mkv"
+        target.write_bytes(b"T" * 1000)
+        os.utime(target, (self.old, self.old))
+        link = self.root / "link.mkv"
+        try:
+            link.symlink_to(target)
+        except OSError as error:  # Windows without the symlink privilege
+            self.skipTest(f"no symlinks here: {error}")
+        self.movie.unlink()
+        self._seed_kept_check_failure(encode_row=False, movie=target)
+        state = {"offline": False}
+        real_discover = watch_mod.discover_movie_files
+        real_find_movies = watch_mod.find_movies
+
+        def discover(*args: object, **kwargs: object) -> object:
+            if state["offline"]:
+                return [], [self.root]
+            return real_discover(*args, **kwargs)
+
+        def find_movies(*args: object, **kwargs: object) -> object:
+            if state["offline"]:
+                raise OSError("the share is offline")
+            return real_find_movies(*args, **kwargs)
+
+        def on_sleep(count: int) -> None:
+            if count == 1:
+                state["offline"] = True
+            elif count == 2:
+                state["offline"] = False
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="INFO")
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        try:
+            with (
+                mock.patch.object(watch_mod, "discover_movie_files", side_effect=discover),
+                mock.patch.object(watch_mod, "find_movies", side_effect=find_movies),
+            ):
+                self._run_watch_passes(
+                    submitted=submitted,
+                    scanned=scanned,
+                    handbrake=None,
+                    on_sleep=on_sleep,
+                )
+        finally:
+            logger.remove(sink_id)
+        self.assertEqual(scanned, [])
+        self.assertEqual(submitted, [])
+        self.assertEqual("".join(captured).count("Trying 'target.mkv' again"), 1)
+        connection = db.connect(self.db_file)
+        try:
+            row = connection.execute(
+                "SELECT skipped_reason FROM plans p JOIN files f ON f.id = p.file_id "
+                "WHERE f.path = ?",
+                (str(target.resolve()),),
+            ).fetchone()
+            self.assertEqual(row["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+
+    def test_an_outside_failure_plan_does_not_walk_the_roots_a_second_time(self) -> None:
+        """Issue #1047: an open pass walks the watched roots once, outside plan or not."""
+        from shrinkray.engine import scan as scan_mod
+
+        outside_dir = Path(self.tmp.name).resolve() / "outside"
+        outside_dir.mkdir()
+        outside = outside_dir / "outside.mkv"
+        outside.write_bytes(b"O" * 1000)
+        os.utime(outside, (self.old, self.old))
+        self._seed_kept_check_failure(encode_row=False, movie=outside)
+        self.movie.unlink()
+        walks = {"n": 0}
+        real_watch_discover = watch_mod.discover_movie_files
+        real_scan_discover = scan_mod.discover_movie_files
+
+        def counted_watch(*args: object, **kwargs: object) -> object:
+            walks["n"] += 1
+            return real_watch_discover(*args, **kwargs)
+
+        def counted_scan(*args: object, **kwargs: object) -> object:
+            walks["n"] += 1
+            return real_scan_discover(*args, **kwargs)
+
+        stack = ExitStack()
+        with (
+            mock.patch.object(watch_mod, "discover_movie_files", side_effect=counted_watch),
+            mock.patch.object(scan_mod, "discover_movie_files", side_effect=counted_scan),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            with stack:
+                watch_mod.watch([self.root], None, once=True, db_file=self.db_file)
+        self.assertEqual(walks["n"], 1)
+
     def test_a_failure_plan_outside_the_watched_roots_is_not_retried(self) -> None:
         """Issue #1047: a film outside the roots is never offered or logged."""
         from loguru import logger
