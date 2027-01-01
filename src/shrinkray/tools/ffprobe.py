@@ -39,6 +39,13 @@ FFPROBE_PACKET_MAX_BYTES = 64 * 1024 * 1024
 # [start, start + length) is over-requested by a GOP margin and the returned
 # packets are clipped to the window (issue #778 integration review)
 FFPROBE_PACKET_KEYFRAME_MARGIN = 30.0
+# stored stream sizes must account for at least this share of the file:
+# container overhead and small attachments stay well below the 5 % allowance,
+# while a set of tags that leaves more unaccounted (for example a
+# NUMBER_OF_BYTES tag copied from a shorter earlier version of the file, with
+# no stream bit_rate/BPS to cross-check it) is stale and triggers the
+# tag-free retry (issue #1033)
+STREAM_SUM_MIN_FILE_PERCENT = 95
 
 
 def probe_duration_seconds(path: Path) -> float | None:
@@ -871,6 +878,7 @@ def _stream_bytes(
     start_time: float = 0.0,
     total_size: int | None = None,
     use_stored: bool = True,
+    trust_uncrosschecked_stored: bool = True,
 ) -> int | None:
     """Returns one stream's byte size from stored size or bitrate x duration.
 
@@ -898,6 +906,11 @@ def _stream_bytes(
         start_time (float): The container's start timestamp.
         total_size (int | None): The file's total size in bytes, when known.
         use_stored (bool): Whether stored size tags may be trusted.
+        trust_uncrosschecked_stored (bool): Whether a stored tag with no
+            stream bit_rate/BPS estimate to cross-check it may be trusted;
+            False rejects it for the packet sample, used when the video
+            stream has no metadata of its own so the file-level sum cannot
+            verify it (issue #1033).
 
     Returns:
         int | None: The stream's bytes, or None when neither a stored size nor
@@ -942,6 +955,10 @@ def _stream_bytes(
         and not (bit_rate_from_tag and kind == "subtitle")
         and (stored > 2 * estimate or stored * 2 < estimate)
     ):
+        stored = None
+    if stored is not None and estimate is None and not trust_uncrosschecked_stored:
+        # a stored tag with nothing to cross-check it cannot be verified
+        # against the container's total when the video bytes are a remainder
         stored = None
     if stored is not None:
         return int(stored)
@@ -1259,8 +1276,12 @@ def stream_size_breakdown(
     or far from its own bitrate x duration) is stale metadata: it is ignored
     in favour of bitrate x duration or the packet sample, except that on a
     subtitle stream an inflated `BPS` tag does not reject the stored byte
-    count beside it; a file-level sum exceeding the total triggers one retry
-    without stored tags.
+    count beside it. A file-level sum exceeding the total, or stream sizes
+    from metadata covering less than 95 % of the file (a stale-small tag that
+    fits inside the file), triggers one retry without stored tags, and when
+    the video stream has no size of its own (its bytes are the file's
+    remainder, so the sum cannot verify a copied tag) a stored tag with no
+    stream bit_rate/BPS cross-check is measured from its packets instead.
 
     A probe error (ffprobe missing, timing out, failing, exceeding the packet
     output ceiling or returning invalid json, or an unreadable file) raises
@@ -1325,6 +1346,23 @@ def stream_size_breakdown(
         retryable[0] = False
         copied_bytes = 0
         missing: list[tuple[dict, str, float]] = []
+        metadata_complete = True
+        video_bytes = _stream_bytes(
+            video,
+            format_duration,
+            kind="video",
+            matroska=matroska,
+            start_time=start_time,
+            total_size=total_size,
+            use_stored=use_stored,
+        )
+        if video_bytes is None:
+            metadata_complete = False
+        # when the video stream has no size of its own its bytes are the
+        # file's remainder, so the stream sum cannot verify a copied
+        # stream's stored tag: accept one only with a stream bit_rate/BPS
+        # cross-check, else measure it from its packets (issue #1033)
+        trust_stored = video_bytes is not None
         for stream, kind in kept_streams:
             measured = _stream_bytes(
                 stream,
@@ -1334,10 +1372,12 @@ def stream_size_breakdown(
                 start_time=start_time,
                 total_size=total_size,
                 use_stored=use_stored,
+                trust_uncrosschecked_stored=trust_stored,
             )
             if measured is not None:
                 copied_bytes += measured
                 continue
+            metadata_complete = False
             duration = _stream_duration(
                 stream, format_duration, matroska=matroska, start_time=start_time
             )
@@ -1358,29 +1398,27 @@ def stream_size_breakdown(
                 )
                 return None
             missing.append((stream, kind, duration))
-        video_bytes = _stream_bytes(
-            video,
-            format_duration,
-            kind="video",
-            matroska=matroska,
-            start_time=start_time,
-            total_size=total_size,
-            use_stored=use_stored,
-        )
         dropped_bytes = 0
+        dropped_measurements: list[tuple[dict, str, int | None]] = []
+        for stream, kind in dropped_streams:
+            measured = _stream_bytes(
+                stream,
+                format_duration,
+                kind=kind,
+                matroska=matroska,
+                start_time=start_time,
+                total_size=total_size,
+                use_stored=use_stored,
+                trust_uncrosschecked_stored=trust_stored,
+            )
+            dropped_measurements.append((stream, kind, measured))
+            if measured is not None:
+                dropped_bytes += measured
+            else:
+                metadata_complete = False
         if video_bytes is None:
-            for stream, kind in dropped_streams:
-                measured = _stream_bytes(
-                    stream,
-                    format_duration,
-                    kind=kind,
-                    matroska=matroska,
-                    start_time=start_time,
-                    total_size=total_size,
-                    use_stored=use_stored,
-                )
+            for stream, kind, measured in dropped_measurements:
                 if measured is not None:
-                    dropped_bytes += measured
                     continue
                 duration = _stream_duration(
                     stream, format_duration, matroska=matroska, start_time=start_time
@@ -1389,6 +1427,20 @@ def stream_size_breakdown(
                     # an unmeasurable dropped track stays in the fallback
                     continue
                 missing.append((stream, kind, duration))
+        if (
+            use_stored
+            and metadata_complete
+            and video_bytes is not None
+            and (video_bytes + copied_bytes + dropped_bytes) * 100
+            < total_size * STREAM_SUM_MIN_FILE_PERCENT
+        ):
+            # stream sizes that leave a large part of the file unaccounted
+            # are stale too (a tag copied from a shorter earlier version of
+            # the file, with no stream bitrate/BPS to cross-check it): retry
+            # once without trusting the stored tags, so an uncrosschecked
+            # stream falls back to the bounded packet sample
+            retryable[0] = True
+            return None
         sampled: dict[int, int] = {}
         if missing:
             sampled = _measure_missing_streams(
@@ -1438,8 +1490,9 @@ def stream_size_breakdown(
     result = measure(use_stored=True)
     if result is None and retryable[0]:
         # stale statistics tags can make the streams add up to more than the
-        # file (individually or together): measure once more without trusting
-        # the stored tags, from bitrate x duration or the packet sample
+        # file or account for too little of it (individually or together):
+        # measure once more without trusting the stored tags, from bitrate x
+        # duration or the packet sample
         result = measure(use_stored=False)
     if result is None:
         if retryable[0]:

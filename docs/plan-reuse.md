@@ -130,8 +130,11 @@ approximation.
   to five reads per pass — 30 s from the start, then four 15 s windows spread
   across the film, read for any packet-sampled audio stream too (so a quiet
   opening is not extrapolated over the whole film) and for a copied stream
-  with no packet in the first — and the stale-tag retry repeats the
-  pass once without stored tags, so a split makes at most ten reads. Each
+  with no packet in the first; a stale-tag retry (sums exceeding the file
+  or stream sizes from metadata covering less than 95% of it) repeats the
+  pass once without stored tags, and a copied-stream stored tag with no own
+  bitrate/`BPS` is measured in the first pass when the video stream carries
+  no size of its own, so a split makes at most ten reads. Each
   read is its own call with its own timeout (`FFPROBE_PACKET_TIMEOUT`),
   cancel event and 64 MiB captured-output ceiling
   (`FFPROBE_PACKET_MAX_BYTES`). Intervals are shifted by the container's

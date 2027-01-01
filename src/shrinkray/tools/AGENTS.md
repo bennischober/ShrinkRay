@@ -21,7 +21,7 @@ The long children go through the runner: VMAF always via
 | Binary | Module | Notes |
 |---|---|---|
 | the runner, priority, cgroups | `process.py` | `_run`, `run_captured`, `spawn_kwargs`, `session_kwargs`, `terminate_tree`, `cpu_count`, `rss_mib`, `Cancelled`, `apply_config`, `DEFAULT_STALL_MINUTES` |
-| `ffprobe` | `ffprobe.py` | `FFPROBE_TIMEOUT = 60`, `FFPROBE_PACKET_TIMEOUT = 120` per window, `FFPROBE_PACKET_KEYFRAME_MARGIN = 30` s over-request, `FFPROBE_PACKET_MAX_BYTES = 64 MiB` output ceiling, `run_ffprobe`, `run_ffprobe_packets` (bounded, cancel-aware packet read), `stream_size_breakdown`, `probe_duration_seconds`, `get_data`, pure parse helpers |
+| `ffprobe` | `ffprobe.py` | `FFPROBE_TIMEOUT = 60`, `FFPROBE_PACKET_TIMEOUT = 120` per window, `FFPROBE_PACKET_KEYFRAME_MARGIN = 30` s over-request, `FFPROBE_PACKET_MAX_BYTES = 64 MiB` output ceiling, `STREAM_SUM_MIN_FILE_PERCENT = 95` lower bound for stored stream-size tags, `run_ffprobe`, `run_ffprobe_packets` (bounded, cancel-aware packet read), `stream_size_breakdown`, `probe_duration_seconds`, `get_data`, pure parse helpers |
 | `HandBrakeCLI` | `handbrake.py` | `find_handbrake`, `build_encode_command`, `parse_progress_line` (percent/fps/avg/ETA, one parser), `supports_svt_av1`, `MIN_HANDBRAKE_VERSION = "1.6"`, `canonical_language`, `lookup_language`, `resolved_language_filter`, `tag_lookup_language`, `output_muxer` |
 | `ffmpeg` + libvmaf | `vmaf.py` | `measure_vmaf`, `build_vmaf_command`, `detect_vmaf_style`, `VMAF_MODEL`/`VMAF_4K_MODEL` (the two `models/` JSONs), `VMAF_RECIPE_VERSION = 2`, `build_disposition_remux_command`, `remux_subtitle_dispositions` |
 
