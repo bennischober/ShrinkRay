@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ class _FakeProc:
 
     def wait(self, timeout: float | None = None) -> int:
         if self.returncode is None:
-            self.returncode = -9
+            raise subprocess.TimeoutExpired("ffprobe", timeout)
         return self.returncode
 
     def terminate(self) -> None:
@@ -143,8 +144,19 @@ class TestFfprobeMetadataBound(unittest.TestCase):
         self.assertIn("exceeded 100 bytes", str(ctx.exception))
         self.assertIn("movie.mkv", str(ctx.exception))
 
+    def test_run_ffprobe_reports_the_default_ceiling_in_mib_and_bytes(self) -> None:
+        proc = _FakeProc(b"x" * (read_media.FFPROBE_METADATA_MAX_BYTES + 1))
+        with (
+            patch.object(tools_process, "terminate_tree"),
+            patch.object(tools_process.subprocess, "Popen", return_value=proc),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            read_media.run_ffprobe(self.movie)
+        self.assertIn("exceeded 2 MiB (2097152 bytes)", str(ctx.exception))
+        self.assertIn("movie.mkv", str(ctx.exception))
+
     def test_run_ffprobe_keeps_normal_chapters_within_the_ceiling(self) -> None:
-        self.assertEqual(read_media.FFPROBE_METADATA_MAX_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(read_media.FFPROBE_METADATA_MAX_BYTES, 2 * 1024 * 1024)
         payload = json.dumps(
             {
                 "streams": [{"codec_type": "video", "codec_name": "h264"}],
@@ -177,12 +189,92 @@ class TestFfprobeMetadataBound(unittest.TestCase):
             patch.object(tools_process, "terminate_tree"),
             patch.object(tools_process.subprocess, "Popen", return_value=_FakeProc(b"")),
             patch.object(tools_process.time, "monotonic", side_effect=[0.0, 0.0, 61.0]),
-            patch.object(tools_process.time, "sleep"),
             self.assertRaises(RuntimeError) as ctx,
         ):
             read_media.run_ffprobe(self.movie)
         self.assertIn("timed out after 60s", str(ctx.exception))
         self.assertIn("movie.mkv", str(ctx.exception))
+
+    def test_run_ffprobe_child_shares_the_callers_process_group(self) -> None:
+        """The short metadata probe keeps the caller's process group, so a
+        terminal Ctrl-C reaches ffprobe directly as it did under
+        subprocess.run (issue #1041 integration review)."""
+        seen: list[dict] = []
+
+        def fake_popen(command: list[str], **kwargs: object) -> _FakeProc:
+            seen.append(kwargs)
+            return _FakeProc(b'{"streams": []}', returncode=0)
+
+        with (
+            patch.object(tools_process, "session_kwargs", return_value={"start_new_session": True}),
+            patch.object(tools_process.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            read_media.run_ffprobe(self.movie)
+        self.assertNotIn("start_new_session", seen[0])
+
+    def test_run_ffprobe_does_not_mistake_a_signal_killed_child_for_a_timeout(self) -> None:
+        """SIGINT kills ffprobe with Popen returncode -2; that must stay a
+        probe failure, not the runner's timed-out sentinel (issue #1041
+        review)."""
+        with (
+            patch.object(tools_process, "terminate_tree"),
+            patch.object(
+                tools_process.subprocess, "Popen", return_value=_FakeProc(b"", returncode=-2)
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            read_media.run_ffprobe(self.movie)
+        self.assertIn("ffprobe error for", str(ctx.exception))
+        self.assertNotIn("timed out", str(ctx.exception))
+
+    def test_run_ffprobe_returns_without_a_fixed_poll_sleep(self) -> None:
+        """A probe whose child exits during the wait returns at once: the
+        runner waits on the child's exit instead of sleeping a fixed poll
+        interval (issue #1041 integration review)."""
+
+        class FastExitProc(_FakeProc):
+            def __init__(self, stdout: bytes) -> None:
+                super().__init__(stdout)
+                self.polls = 0
+
+            def poll(self) -> int | None:
+                self.polls += 1
+                return None if self.polls == 1 else 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+        payload = b'{"streams": [], "format": {}}'
+        with (
+            patch.object(tools_process.subprocess, "Popen", return_value=FastExitProc(payload)),
+            patch.object(tools_process.time, "sleep") as slept,
+        ):
+            probe = read_media.run_ffprobe(self.movie)
+        self.assertEqual(probe["streams"], [])
+        slept.assert_not_called()
+
+    def test_run_ffprobe_terminates_the_child_when_interrupted(self) -> None:
+        """An unwind out of the wait (Ctrl-C raises KeyboardInterrupt in the
+        main thread) stops the child tree before the pipes are closed, so the
+        probe neither leaves ffprobe running nor blocks in the close (issue
+        #1041 integration review)."""
+
+        class InterruptedProc(_FakeProc):
+            def wait(self, timeout: float | None = None) -> int:
+                raise KeyboardInterrupt
+
+        proc = InterruptedProc(b"{}")
+        with (
+            patch.object(tools_process, "terminate_tree") as terminate,
+            patch.object(tools_process.subprocess, "Popen", return_value=proc),
+            patch.object(tools_process.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            read_media.run_ffprobe(self.movie)
+        terminate.assert_called_once_with(proc)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
 
 
 if __name__ == "__main__":

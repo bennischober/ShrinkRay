@@ -18,7 +18,13 @@ from typing import Any, cast
 
 from shrinkray.config import Conf, load_config
 from shrinkray.logger import log
-from shrinkray.tools.process import Cancelled, run_captured
+from shrinkray.tools.process import (
+    CAPTURED_CANCELLED,
+    CAPTURED_OVERFLOW,
+    CAPTURED_TIMED_OUT,
+    Cancelled,
+    run_captured,
+)
 
 FFPROBE_TIMEOUT = 60  # seconds
 # one bounded packet window has its own budget: the split reads up to five
@@ -36,9 +42,12 @@ FFPROBE_PACKET_TIMEOUT = 120  # seconds per packet window
 FFPROBE_PACKET_MAX_BYTES = 64 * 1024 * 1024
 # hard ceiling on the json one metadata read may capture: `-show_chapters`
 # makes run_ffprobe's output grow with the file's chapter list, which a
-# crafted or damaged file controls (issue #1041). 16 MiB leaves ample room for
-# large multi-track files and chapter lists while bounding the read in memory
-FFPROBE_METADATA_MAX_BYTES = 16 * 1024 * 1024
+# crafted or damaged file controls (issue #1041). Measured: a 3-chapter MKV
+# serializes ~5 KiB and a 2,000-chapter MKV 594 KiB, so 2 MiB still fits
+# thousands of chapters; parsing a cap-sized 2 MiB chapter payload adds
+# ~12 MiB peak RSS, keeping eight concurrent scans around 100 MiB instead of
+# the ~0.7 GiB a 16 MiB ceiling could reach (issue #1041 security review)
+FFPROBE_METADATA_MAX_BYTES = 2 * 1024 * 1024
 # `-read_intervals start%+length` seeks to the keyframe at or before `start`
 # and reads `length` seconds from there, so a window that must cover
 # [start, start + length) is over-requested by a GOP margin and the returned
@@ -118,12 +127,33 @@ def _ffprobe_exec_error(path: Path, error: BaseException) -> RuntimeError:
     return RuntimeError(f"ffprobe failed for '{path}': {error}")
 
 
+def _format_byte_limit(limit: int) -> str:
+    """Renders an output ceiling for an operator-facing error message.
+
+    The metadata ceiling is a whole number of MiB, so naming the MiB value
+    and the exact byte count keeps the message readable for a NAS operator
+    while stating the byte ceiling (issue #1041 review).
+
+    Args:
+        limit (int): The byte ceiling.
+
+    Returns:
+        str: For example '2 MiB (2097152 bytes)', or '<N> bytes' when the
+            ceiling is not a whole number of MiB.
+    """
+    if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
+        return f"{limit // (1024 * 1024)} MiB ({limit} bytes)"
+    return f"{limit} bytes"
+
+
 def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
     """Runs one bounded ffprobe metadata read with the shared timeout and error shape.
 
     `-show_chapters` grows the json with the file's chapter list, which a
     crafted or damaged file controls, so the capture goes through
-    `tools.process.run_captured` with `FFPROBE_METADATA_MAX_BYTES`.
+    `tools.process.run_captured` with `FFPROBE_METADATA_MAX_BYTES`. The child
+    stays in the caller's process group (`own_session=False`) so a terminal
+    Ctrl-C reaches ffprobe directly, as it did under `subprocess.run`.
 
     Args:
         arguments (list[str]): The full argument list, including 'ffprobe'.
@@ -141,17 +171,19 @@ def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
             arguments,
             timeout=FFPROBE_TIMEOUT,
             max_stdout_bytes=FFPROBE_METADATA_MAX_BYTES,
+            own_session=False,
         )
     except OSError as e:
         raise _ffprobe_exec_error(path, e) from (
             None if isinstance(e, (FileNotFoundError, PermissionError)) else e
         )
 
-    if code == -2:
+    if code == CAPTURED_TIMED_OUT:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {FFPROBE_TIMEOUT:.0f}s")
-    if code == -3:
+    if code == CAPTURED_OVERFLOW:
         raise RuntimeError(
-            f"ffprobe metadata read for '{path}' exceeded {FFPROBE_METADATA_MAX_BYTES} bytes"
+            f"ffprobe metadata read for '{path}' exceeded "
+            f"{_format_byte_limit(FFPROBE_METADATA_MAX_BYTES)}"
         )
     if code != 0:
         stderr = stderr_bytes.decode(errors="replace").strip()
@@ -238,11 +270,11 @@ def _run_ffprobe_packets_json(
         raise _ffprobe_exec_error(path, e) from (
             None if isinstance(e, (FileNotFoundError, PermissionError)) else e
         )
-    if code == -1:
+    if code == CAPTURED_CANCELLED:
         raise Cancelled("cancelled by user")
-    if code == -2:
+    if code == CAPTURED_TIMED_OUT:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {timeout:.0f}s")
-    if code == -3:
+    if code == CAPTURED_OVERFLOW:
         raise RuntimeError(f"ffprobe packet read for '{path}' exceeded {max_stdout_bytes} bytes")
     if code != 0:
         stderr = stderr_bytes.decode(errors="replace").strip()
