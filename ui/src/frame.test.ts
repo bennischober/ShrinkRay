@@ -27,11 +27,35 @@ describe('addresses', () => {
       '#/jobs/5',
       '#/film',
       '#/film/',
-      '#/film/%E0%A4%A',
       '#/films/x',
       '#/nowhere',
     ])
       expect(parseRoute(hash), hash).toEqual({ page: 'unknown' })
+  })
+
+  it('takes a raw % in a film path literally and calls a broken escape an invalid link (issue #1032)', () => {
+    for (const hash of [
+      '#/film//media/100%.mkv',
+      '#/film/%2Fmedia%2F100%.mkv',
+      filmHref('/media/100%.mkv'),
+    ])
+      expect(parseRoute(hash), hash).toEqual({ page: 'film', path: '/media/100%.mkv' })
+    expect(redirectHash('#/title//media/100%.mkv')).toBe('#/film/%2Fmedia%2F100%25.mkv')
+    expect(parseRoute(redirectHash('#/title//media/100%.mkv')!)).toEqual({
+      page: 'film',
+      path: '/media/100%.mkv',
+    })
+
+    for (const hash of ['#/film/%E0%A4%A', '#/film/%2Fmedia%2F%E0%A4%A'])
+      expect(parseRoute(hash), hash).toEqual({ page: 'invalid-link' })
+    expect(redirectHash('#/title/%E0%A4%A')).toBe('#/film/%E0%A4%A')
+    expect(parseRoute(redirectHash('#/title/%E0%A4%A')!)).toEqual({ page: 'invalid-link' })
+  })
+
+  it('redirects an old-title link with an unpaired surrogate without throwing (issue #1032)', () => {
+    const redirect = redirectHash('#/title/\ud800')
+    expect(redirect).toBe(filmHref('\ud800'))
+    expect(parseRoute(redirect!)).toEqual({ page: 'film', path: '\ud800' })
   })
 
   it('leads saved old addresses to the page that took their place (issue #906)', () => {
