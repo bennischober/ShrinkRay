@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from shrinkray.logger import log_error
 from shrinkray.replace import swap_leftover
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 if TYPE_CHECKING:
     # engine is ABOVE db in the layer contract; the summary type arrives as
@@ -61,7 +61,13 @@ CREATE TABLE IF NOT EXISTS files (
     -- when the film was first seen: when it was catalogued, or earlier by the
     -- watcher while its copy was still in progress; NULL for a row older than
     -- the column (unknown, never guessed when it is next scanned, issue #945)
-    first_seen TEXT
+    first_seen TEXT,
+    -- 1 when a swap wrote this row for the output it put at the path (issue
+    -- #1037); a write with the same mtime and size keeps the mark (a scan of
+    -- the unchanged output), any other write clears it, so a later scan/plan
+    -- row of different bytes with the same size cannot pass as the swap's
+    -- output
+    from_swap INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
@@ -648,6 +654,14 @@ MIGRATIONS = {
         )
         """,
     ],
+    31: [
+        # mark the catalog row a swap wrote for its output (issue #1037), so
+        # `is_swapped_in` cannot mistake a later scan/plan row of another file
+        # with the same size for that output. Older rows default to 0: they
+        # cannot prove a swap wrote them, and treating one as not swapped only
+        # queues it once (its job finds it already encoded).
+        "ALTER TABLE files ADD COLUMN from_swap INTEGER NOT NULL DEFAULT 0",
+    ],
 }
 
 
@@ -884,13 +898,18 @@ def is_unchanged(row: sqlite3.Row, path: Path) -> bool:
     )
 
 
-def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
+def upsert_file(
+    connection: sqlite3.Connection, record: MovieRecord, *, from_swap: bool = False
+) -> int:
     """Inserts or updates a movie record and returns the file id.
 
     `first_seen` is written on insert (None means now); an update keeps the
     stored value, takes an earlier one when both are known (a scan-written row
     and the watcher's earlier sighting), never moves it later, and never fills
-    a stored NULL (unknown, issue #945).
+    a stored NULL (unknown, issue #945). `from_swap` marks the row as the
+    output row a swap wrote (issue #1037); a write with the same mtime and
+    size keeps the mark (a scan of the unchanged output), any other write
+    clears it.
 
     The row's own id is read back by path in the same transaction, before the
     commit; `lastrowid` is the connection's last insert, which on a conflict
@@ -899,6 +918,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
     Args:
         connection (sqlite3.Connection): The database connection.
         record (MovieRecord): The record to store.
+        from_swap (bool): Whether a swap wrote this row for the output it put
+            at the path.
 
     Returns:
         int: The file id.
@@ -915,8 +936,8 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
         INSERT INTO files (
             path, mtime, size, hash, name, category, duration, duration_raw, fps,
             codec, bitrate, aspect_ratio, width, height, crop, hdr,
-            other_codecs, audio_languages, scanned_at, first_seen
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), COALESCE(?, datetime('now')))
+            other_codecs, audio_languages, scanned_at, first_seen, from_swap
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), COALESCE(?, datetime('now')), ?)
         ON CONFLICT(path) DO UPDATE SET
             mtime = excluded.mtime,
             size = excluded.size,
@@ -935,6 +956,12 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             hdr = excluded.hdr,
             other_codecs = excluded.other_codecs,
             audio_languages = excluded.audio_languages,
+            from_swap = CASE
+                WHEN excluded.from_swap = 1 THEN 1
+                WHEN files.mtime = excluded.mtime AND files.size = excluded.size
+                    THEN files.from_swap
+                ELSE 0
+            END,
             missing_scans = 0,
             missing_since = NULL,
             first_seen = CASE
@@ -964,6 +991,7 @@ def upsert_file(connection: sqlite3.Connection, record: MovieRecord) -> int:
             record.other_codecs,
             record.audio_languages,
             record.first_seen,
+            1 if from_swap else 0,
             record.first_seen,
             record.first_seen,
             record.first_seen,
@@ -2068,8 +2096,10 @@ def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:
     """Whether the file is an output that a swap put at its path (issue #780).
 
     The ledger names the path and the output's size, and the file's row, which
-    the swap rewrote, its modification time. The row alone is not enough: any
-    scan writes one, also for a file that nothing has decided.
+    the swap rewrote, its modification time and `from_swap` mark. The row alone
+    is not enough: any scan writes one, also for a file that nothing has
+    decided, and a later scan row of different bytes with the same size as the
+    retained original must not pass as the swap's output (issue #1037).
 
     Args:
         connection (sqlite3.Connection): The database connection.
@@ -2088,7 +2118,8 @@ def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:
     row = connection.execute(
         """
         SELECT 1 FROM files f JOIN retained r ON r.size_after = f.size
-        WHERE f.path = ? AND f.mtime = ? AND f.size = ? AND r.source_path IN (?, ?)
+        WHERE f.path = ? AND f.mtime = ? AND f.size = ? AND f.from_swap = 1
+          AND r.source_path IN (?, ?)
         """,
         (resolved, found.st_mtime, found.st_size, own, resolved),
     ).fetchone()
