@@ -520,10 +520,10 @@ deleting it (delete that file yourself when you are satisfied). It records the r
 (path, size and modification time) as an operator-kept original in the database, which the
 command needs in order to record it; the running watcher re-scans the file within one poll and
 leaves it alone until its bytes change, and `plan` and `encode` without `--db` still check an
-existing instance database read-only for that record. Only a missing database path
-(`ENOENT`/`ENOTDIR`) means no database: a path that cannot be inspected (an unsearchable
-folder, a stale mount) is reported as unreadable with its path, and the command exits 1.
-Without a database (`restore` refuses),
+existing instance database read-only for that record. `retained list` and `retained
+restore` treat only a missing database path as no database; when the path cannot be
+inspected (an unsearchable folder, a stale mount), they report it as unreadable with its
+path and exit 1. Without a database (`restore` refuses),
 the undo is the manual rename of the `.shrinkray-original` back to the film’s name; see
 [docs/docker.md](docs/docker.md#restoring-an-original) for the stateless fallback and the
 remaining restore notes. `doctor` names a kept original as `operator kept original` without
