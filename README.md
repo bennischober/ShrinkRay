@@ -596,7 +596,7 @@ last fork). A gate that fails skips the file cheaply; no later gate runs.
 
 | # | Gate | Question | Default | If it fails |
 |---|---|---|---|---|
-| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a database that exists but cannot be read skips as `kept-original check failed` |
+| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a missing or non-regular database path is no record, while an existing regular database that cannot be inspected or read skips as `kept-original check failed` |
 | 1 | HDR | Is the source's transfer characteristic HDR (PQ/HLG, fixed in code — [#518](https://github.com/bennischober/ShrinkRay/issues/518))? | not supported yet | skip — `hdr not supported` (returns with libvmaf's HDR models, [#519](https://github.com/bennischober/ShrinkRay/issues/519)) |
 | 2 | Duration | At least 90 s? | fixed | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width 1920 OR height 1080? (`is_1080p_class`; `eligibility.min_source_width`/`min_source_height`) | 1920x1080 (each floor may be raised, e.g. `2160` for 4K only; a lower value is rejected at load) | skip — a lower-resolution source saves too little |

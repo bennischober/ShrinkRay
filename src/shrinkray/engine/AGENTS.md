@@ -26,7 +26,9 @@ answers — is this file bigger than its quality requires, and does it carry bar
 
 Gate 0 is `kept_original_skip` (issue #776): a restored original the operator kept
 is skipped as `operator kept original` until its bytes change, and a kept-original
-database that exists but cannot be read as `kept-original check failed` (fail-closed).
+database that exists as a regular file but cannot be inspected (any stat error other
+than absence) or read as `kept-original check failed` (fail-closed); a missing path
+(`ENOENT`/`ENOTDIR`) or a non-regular entry at the database name is no record.
 `plan_quality` and `encode_with_quality` then run the same gates in the same order —
 duration (`plan.py`), resolution class, size, codec whitelist —
 then bar detection, then sample extraction, then the CRF search. The only

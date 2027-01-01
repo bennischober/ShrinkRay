@@ -1141,6 +1141,77 @@ class TestEngineRespectsKeptOriginal(unittest.TestCase):
                 engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
             )
 
+    def test_an_unreadable_database_directory_fails_closed(self) -> None:
+        """Issue #1036: a stat that fails for a reason other than absence must
+        report the lookup as failed, not treat the database as absent."""
+        state = self.root / "state"
+        state.mkdir()
+        db_file = state / "metadata.db"
+        connection = db.connect(db_file)
+        try:
+            stat = self.movie.stat()
+            db.record_kept_original(connection, self.movie, stat.st_mtime, stat.st_size)
+        finally:
+            connection.close()
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("POSIX permission bits, and root ignores them")
+        state.chmod(0o000)
+        try:
+            self.assertEqual(
+                engine_plan.kept_original_skip(self.movie, db_file),
+                engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+            )
+            with patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(state / "config.json")}):
+                self.assertEqual(
+                    engine_plan.kept_original_skip(self.movie, None),
+                    engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+                )
+        finally:
+            state.chmod(0o755)
+
+    def test_a_stat_error_other_than_absence_is_not_a_missing_database(self) -> None:
+        real_stat = Path.stat
+
+        def denied_stat(path, *args, **kwargs):
+            if path == self.db_file:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        # patch Path.stat, not os.stat: on Python 3.10 pathlib binds os.stat
+        # through _NormalAccessor at import time, so patching os.stat never
+        # reaches Path.stat() there
+        with patch.object(Path, "stat", denied_stat):
+            self.assertEqual(
+                engine_plan.kept_original_skip(self.movie, self.db_file),
+                engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+            )
+            with patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(self.root / "config.json")}):
+                self.assertEqual(
+                    engine_plan.kept_original_skip(self.movie, None),
+                    engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+                )
+
+    def test_a_database_path_that_cannot_be_statted_fails_closed(self) -> None:
+        # pathlib's is_file() returned False for a ValueError (embedded NUL);
+        # the stat-based lookup must fail closed instead of raising
+        self.assertEqual(
+            engine_plan.kept_original_skip(self.movie, Path("a\x00b")),
+            engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+        )
+
+    def test_a_non_regular_path_is_no_record(self) -> None:
+        directory = self.root / "not-a-database"
+        directory.mkdir()
+        self.assertIsNone(engine_plan.kept_original_skip(self.movie, directory))
+
+    def test_a_missing_database_is_still_no_record(self) -> None:
+        missing = self.root / "missing"
+        self.assertIsNone(engine_plan.kept_original_skip(self.movie, missing / "metadata.db"))
+        # ENOTDIR: a path component is not a directory, so nothing is there
+        self.assertIsNone(engine_plan.kept_original_skip(self.movie, self.movie / "metadata.db"))
+        with patch.dict(os.environ, {"SHRINKRAY_CONFIG": str(missing / "config.json")}):
+            self.assertIsNone(engine_plan.kept_original_skip(self.movie, None))
+
 
 class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
     def setUp(self) -> None:
