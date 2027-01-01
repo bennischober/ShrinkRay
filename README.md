@@ -565,10 +565,15 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   stopped between its two renames; the finding names the recover command
   (`shrinkray retained recover --dir <folder>`) that restores the original.
 - **source missing, original retained**, without a staging copy: the swap completed and
-  the new file is gone since (or a restore stopped between its two renames, with the
-  smaller version at `<name>.shrinkray-previous`: that case names the recover/restore
-  command and says the kept record stands); the finding names where the original is, and
-  restoring it is your decision (no command otherwise).
+  the new file is gone since, or a restore stopped between its two renames, with the
+  smaller version at `<name>.shrinkray-previous` and the in-flight restore marker at
+  `<name>.shrinkray-restore` (an old aside left from an earlier restore beside a later
+  re-encode's original has no marker and is not taken for an interrupted restore): the
+  restore case names the recover/restore command and says the kept record stands; the
+  finding names where the original is, and restoring it is your decision (no command
+  otherwise; when the aside is beside the original the detail names `shrinkray retained
+  restore <path>`, which also finishes a restore a crash stopped under an earlier
+  version that wrote no marker).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
@@ -606,7 +611,7 @@ last fork). A gate that fails skips the file cheaply; no later gate runs.
 
 | # | Gate | Question | Default | If it fails |
 |---|---|---|---|---|
-| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a database that exists but cannot be read skips as `kept-original check failed` |
+| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a missing or non-regular database path is no record, while an existing regular database that cannot be inspected or read skips as `kept-original check failed` |
 | 1 | HDR | Is the source's transfer characteristic HDR (PQ/HLG, fixed in code — [#518](https://github.com/bennischober/ShrinkRay/issues/518))? | not supported yet | skip — `hdr not supported` (returns with libvmaf's HDR models, [#519](https://github.com/bennischober/ShrinkRay/issues/519)) |
 | 2 | Duration | At least 90 s? | fixed | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width 1920 OR height 1080? (`is_1080p_class`; `eligibility.min_source_width`/`min_source_height`) | 1920x1080 (each floor may be raised, e.g. `2160` for 4K only; a lower value is rejected at load) | skip — a lower-resolution source saves too little |
@@ -661,16 +666,19 @@ The resolved path is logged at startup (`Using config ...`). There is no
 package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
-that fails validation is not applied, is logged, and is shown on the dashboard
+that fails validation, does not parse or is not a JSON object is not applied, is logged, and is shown on the dashboard
 while the previous settings stay in effect (issue #247). The dashboard's
 Settings page shows the settings **in effect** — the loader's own values, never a
 second parse of the file (issue #541): a broken `config.json` renders as a
 "Settings not applied" block naming the reason (the same sentence `docker logs`
 carries) above those values, and the open dashboard's poll notices a broken edit
 within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
-defaults on a broken file: the defaults can widen what gets encoded. A file that
-fails validation on a fresh start or a one-shot command stops it with one line naming
-the file, the rule and the remedy (`shrinkray setup`).
+defaults on a broken file: the defaults can widen what gets encoded. A broken `config.json` (unreadable, empty, invalid
+or unparseable JSON, not a JSON object, or failing validation) stops a fresh start or a one-shot command with one line
+naming the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a
+valid JSON object); a config path that is a directory or another non-regular file is refused by `shrinkray setup` and a
+running server's reload, while a fresh `plan`/`encode`/`serve` still reports it as missing and uses the defaults
+([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error

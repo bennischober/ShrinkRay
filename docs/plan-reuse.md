@@ -42,7 +42,10 @@ approximation.
    => normal probing path (fail-safe to re-probe, never guess):
    input mtime+size, encoder, encoder_preset, target_vmaf, crf_range,
    sample_count, sample_seconds, crop_sample_count, vmaf_statistic,
-   vmaf_recipe, min_saving_percent, audio_languages, subtitle_languages.
+   vmaf_recipe, min_saving_percent, audio_languages, subtitle_languages,
+   measurement_version (v32, issue #1033: the copied-stream size
+   measurement's version; the column default 0 never matches the current
+   version, so a row an older binary writes after a downgrade misses).
    HDR: `encode_with_quality()` overrides target_vmaf/crf_range
    for HDR before the lookup — the lookup derives from the OVERRIDDEN
    values, so HDR consistency falls out of the same rule.
@@ -59,7 +62,11 @@ approximation.
    size prediction's model or measurement (v29, issue #778: the predicted
    whole-file size is the video stream's bytes × the video-only factor plus
    the kept copied streams' bytes, not the whole file × factor any more, so
-   every pre-#778 plan was dropped by migration).
+   every pre-#778 plan was dropped by migration; v32, issue #1033: stored
+   size tags with no stream bitrate × duration cross-check are measured from
+   packets instead of trusted, so every pre-#1033 plan was dropped, and the
+   new `measurement_version` fingerprint column's default 0 makes a plan an
+   older binary writes after a downgrade miss the lookup too).
    A recipe bump therefore re-probes every file; the probe cache carries the
    full recipe (`VmafRecipe.identifier`), so its rows miss too.
    `min_saving_percent` (issue #316) and the configured language filters
@@ -90,7 +97,9 @@ approximation.
   target_vmaf, crf_low, crf_high, sample_count, sample_seconds,
   crop_sample_count, vmaf_statistic, vmaf_recipe, min_saving_percent,
   audio_languages, subtitle_languages (canonical comma-separated filter
-  keys, '' = no filter), created_at.
+  keys, '' = no filter), measurement_version (v32, issue #1033: the
+  copied-stream size measurement's version; default 0 never matches the
+  current version), created_at.
 - `encodes` gains `crf_source` (nullable TEXT: 'plan' | 'probe') and
   `plan_created_at` (nullable TEXT).
 - `encodes` gains `encode_fingerprint` (v24, nullable TEXT): what a finished
@@ -124,26 +133,50 @@ approximation.
   without them misses the lookup. The next plan run re-plans and rewrites
   them; old gate skips with an empty recipe could never be hit anyway
   (`get_valid_plan` requires one).
+- Migration 32 (issue #1033) added the `measurement_version` fingerprint
+  column (default 0, never matching the current version, so a plan row an
+  older binary writes after a downgrade misses the lookup) and dropped every
+  stored plan: a plan stored before it could carry an inflated copied-stream
+  size and a gate-8 pass decided on it when a stale-small stored size tag had
+  no stream bitrate × duration cross-check. It also cleared old plan-job
+  results: the whole result of done rows, and the per-file `plans` list of
+  unfinished rows (cancelled, interrupted, running and queued, keeping their
+  resume ledger). Plans and job results from before it are re-planned by the
+  next plan run.
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
-  HandBrake-muxed Matroska): `run_ffprobe_packets` in `tools/ffprobe.py`, up
-  to five reads per pass — 30 s from the start, then four 15 s windows spread
-  across the film, read for any packet-sampled audio stream too (so a quiet
-  opening is not extrapolated over the whole film) and for a copied stream
-  with no packet in the first — and the stale-tag retry repeats the
-  pass once without stored tags, so a split makes at most ten reads. Each
-  read is its own call with its own timeout (`FFPROBE_PACKET_TIMEOUT`),
-  cancel event and 64 MiB captured-output ceiling
-  (`FFPROBE_PACKET_MAX_BYTES`). Intervals are shifted by the container's
-  `start_time` to the absolute timestamps ffprobe seeks to. Later windows
-  over-request a 30 s keyframe margin (ffprobe seeks to the keyframe at or
-  before the start and reads its length from there), packets outside the
-  window are ignored, and the subtitle rate divides by the media seconds
-  actually covered. A kept audio stream with no packet in any sampled window
-  is unmeasured (never counted as zero); a kept subtitle stream with none
-  counts as 0 bytes — an optimistic bound of at most that track's size
-  (subtitles are a small share and the film is re-encoded only when the
-  video-sized saving clears the threshold). A failed read raises and is
+  HandBrake-muxed Matroska), and for stored size tags that are not
+  cross-checked by the stream's own positive bitrate × duration (including a
+  stored zero, issue #1033; a positive stored tag without its own bitrate or
+  beside a zero estimate falls back to the bitrate estimate where it has a usable one
+  and otherwise to this sample, while a tag whose own bitrate estimate
+  exceeds the file, or a stream reporting no duration itself where the
+  container reports none, keeps its tag; a video tag has no packet sample,
+  so it falls back to its bitrate estimate where it has a usable one and
+  otherwise the video bytes stay the file remainder): `run_ffprobe_packets`
+  in `tools/ffprobe.py`, up to five reads per pass — 30 s from the start,
+  then four 15 s windows spread across the film, read for any packet-sampled
+  audio stream too (so a quiet opening is not extrapolated over the whole
+  film) and for a copied stream with no
+  packet in the first; a stale-tag retry for sums exceeding the file repeats
+  the pass once without stored tags (including stored zeros), so a split
+  makes at most ten reads. Each read is its own call with its own timeout
+  (`FFPROBE_PACKET_TIMEOUT`), cancel event and 64 MiB captured-output
+  ceiling (`FFPROBE_PACKET_MAX_BYTES`). Intervals are shifted by the
+  container's `start_time` to the absolute timestamps ffprobe seeks to.
+  Later windows over-request a 30 s keyframe margin (ffprobe seeks to the
+  keyframe at or before the start and reads its length from there), packets
+  outside the window are ignored, and the subtitle rate divides by the media
+  seconds actually covered. A kept audio stream with no packet in any sampled
+  window is unmeasured (never counted as zero), except a stream whose stored
+  size tag is zero (an empty track), which counts as 0 bytes; a kept
+  subtitle stream with none uses its stored size tag when it has one not
+  larger than the file, otherwise counts as 0 bytes — an optimistic bound of
+  at most that track's size (subtitles are a small share and the film is
+  re-encoded only when the video-sized saving clears the threshold). A stored
+  tag rejected for lack of a cross-check therefore costs that bounded packet
+  read, and a kept audio stream with none of its packets in the sampled
+  windows leaves the split `size unmeasured`; a failed read raises and is
   reported as a failure, never stored as a `size unmeasured` skip; only a
   genuinely unmeasurable split is a skip.
 - Plans for soft-missing files are ignored (mtime+size guard covers a
