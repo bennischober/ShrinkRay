@@ -158,17 +158,22 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   watch pass got through every folder since the start; a folder that cannot be
   read keeps it false. It says nothing about the library: a file the watcher
   skips has no row (#936). `unreadable_folders`
-  (`engine.watch.UNREADABLE_FOLDERS`, #935) names the sorted folders the watcher
-  could not list or enter in its last walk, updated on every full pass (also
+  (`engine.watch.UNREADABLE_FOLDERS.folders`, #935) names the sorted folders the
+  watcher could not list or enter in its last walk (in the `db.escaped_text`
+  form the scan job's folder message uses), updated on every full pass (also
   after the first scan) and, while paused, outside the encode window or low on
   disk, by a read-only walk every 4 minutes (the idle backoff), not on every
   poll or fs event, while a newly unreadable folder is logged once per change,
   and cleared when a continuous watch stops. `unreadable_folders_at`
-  (`engine.watch.UNREADABLE_FOLDERS_AT`, #1040) is when the walk that published
-  the list ran (UTC), None until a walk has run and cleared together with the
-  list when a continuous watch stops, so a finished scan job's unreadable-folder
-  message is settled once a walk after the job's `finished_at` published the
-  list without the folder.
+  (`engine.watch.UNREADABLE_FOLDERS.at`, #1040) is when the walk that published
+  the list ran (UTC), None until a walk has run; the two are one frozen value
+  (`engine.watch.UnreadableFolders`) read together, so a status read never
+  pairs one walk's list with another walk's stamp. A continuous watch's stop
+  clears the list and the stamp together when the last walk named a folder,
+  and keeps the stamp when the last walk found every folder readable, so a
+  finished scan job's unreadable-folder message is settled once a walk after
+  the job's `finished_at` published the list without the folder and stays
+  settled while the watcher is stopped.
   `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the

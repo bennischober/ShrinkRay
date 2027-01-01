@@ -249,7 +249,14 @@ describe('failedJobFiles (issue #966)', () => {
       '/media/Other/b.mkv',
     ])
     // an unwatched folder needs nobody
-    expect(failedJobFiles([job(failed)], ['/other'], { failures: [], library: [] })).toEqual([])
+    expect(
+      failedJobFiles([job(failed)], ['/other'], {
+        failures: [],
+        library: [],
+        unreadableFolders: [],
+        unreadableFoldersAt: null,
+      }),
+    ).toEqual([])
   })
 
   it('lets a newer finished scan settle every kind, and a failed or stopped run settles nothing', () => {
@@ -355,8 +362,11 @@ describe('failedJobFiles (issue #966)', () => {
   })
 
   it('matches status and message folder spellings, and shows a folder error once', () => {
-    const folder = '/media/Movies\n2026'
-    const message = `Cannot list the folder '/media/Movies\\x0a2026': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    // the server escapes odd names with `db.escaped_text` in both the status
+    // list and a scan job's folder message (`_unreadable_folders_field`,
+    // `engine/scan.py`)
+    const folder = '/media/Movies\\x0a2026'
+    const message = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
     expect(
       find([{ kind: 'scan', result: { errors: [message] } }], { unreadableFolders: [folder] }),
     ).toEqual([])

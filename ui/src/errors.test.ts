@@ -432,7 +432,7 @@ describe('errors', () => {
   })
 
   const folderAction =
-    "Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay's next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again. If Settings says “After a restart: every unfinished film”, a restart scans your folder again; if it says “After a restart: only new and changed films”, open shrinkray setup in a terminal, turn on “Work the backlog on start”, save, then restart ShrinkRay: it scans your folder again."
+    'Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay’s next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again.'
   const folderMessage = (folder: string) =>
     `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
 
@@ -514,7 +514,12 @@ describe('errors', () => {
     expect(
       check([], '2026-12-27 09:00:01', { watcher: 'running', watcher_looked_at: null }),
     ).toMatchObject({ count: 0, entries: [] })
-    // the watcher is stopped (no current walk), or its walk predates the scan
+    // a continuous watcher that stopped after a clean walk keeps its stamp,
+    // so the error stays settled while the watcher is stopped
+    expect(
+      check([], '2026-12-27 09:05:00', { watcher: 'stopped', watcher_looked_at: null }),
+    ).toMatchObject({ count: 0, entries: [] })
+    // the watcher is stopped without a clean walk's stamp, or its walk predates the scan
     const stopped = check([], null)
     expect(stopped.count).toBe(1)
     expect(stopped.entries[0].answers[2].text).toBe(folderAction)

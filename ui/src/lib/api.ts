@@ -191,25 +191,6 @@ function folderUnreadablePath(message: string): string | null {
   return message.slice(FOLDER_UNREADABLE_PREFIX.length, message.length - FOLDER_UNREADABLE_SUFFIX.length)
 }
 
-/** The scan message escapes control characters and line separators the way
- * `db.escaped_text` does (`db.py`), while `status.unreadable_folders` arrives
- * through `servable` with only lone surrogates escaped; escape the status path
- * the same way to match a folder named by a scan job (issue #1040). */
-function escapedText(value: string): string {
-  let out = ''
-  for (const char of value) {
-    const code = char.codePointAt(0)!
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
-      out += `\\x${code.toString(16).padStart(2, '0')}`
-    } else if (code === 0x2028 || code === 0x2029 || (code >= 0xd800 && code <= 0xdfff)) {
-      out += `\\u${code.toString(16).padStart(4, '0')}`
-    } else {
-      out += char
-    }
-  }
-  return out
-}
-
 /** The file a scan message names: the server writes two forms, a read error
  * (`A reading error occured in '<name>' at '<path>'. Exception: ...`) and a
  * path sqlite cannot hold (`'<escaped path>': the path is not valid UTF-8...`).
@@ -257,7 +238,7 @@ function jobFileFailures(
       .flatMap((error): JobFileFailureFields[] => {
         const folder = folderUnreadablePath(error)
         if (folder !== null) {
-          if (unreadable.has(pathKey(escapedText(folder)))) return []
+          if (unreadable.has(pathKey(folder))) return []
           if (walked !== null && finished !== null && walked > finished) return []
           return [{ path: folder, movie: fileName(folder), error, unstorable: false, folder: true }]
         }
@@ -302,12 +283,12 @@ export function failedJobFiles(
   named: {
     failures: readonly { path: string }[]
     library: readonly { path: string }[]
-    unreadableFolders?: readonly string[]
-    unreadableFoldersAt?: string | null
+    unreadableFolders: readonly string[]
+    unreadableFoldersAt: string | null
   },
 ): JobFileFailure[] {
   const watched = new Set(roots.map(pathKey))
-  const unreadable = new Set((named.unreadableFolders ?? []).map((folder) => pathKey(escapedText(folder))))
+  const unreadable = new Set(named.unreadableFolders.map(pathKey))
   const walked = serverTime(named.unreadableFoldersAt)
   const known = new Set([
     ...named.failures.map((failure) => pathKey(failure.path)),
@@ -701,13 +682,18 @@ export interface Status {
    * in the library, so an empty one does not mean an empty folder */
   first_scan_done?: boolean
   /** the library folders the watcher could not list in its last look (issue
-   * #935), sorted; empty when it can read all. Updated on every walk, also
-   * after the first scan; a folder that cannot be read keeps `first_scan_done`
-   * false until a pass gets through every folder */
+   * #935), sorted, escaped as `db.escaped_text` does (the scan job's folder
+   * message uses the same form); empty when it can read all or while the
+   * watcher is stopped. Updated on every walk, also after the first scan; a
+   * folder that cannot be read keeps `first_scan_done` false until a pass gets
+   * through every folder */
   unreadable_folders?: string[]
   /** when the watcher last published `unreadable_folders` (on a full pass or
-   * the held-back read-only walk), in UTC; null until a walk has run and while
-   * the watcher is stopped (issue #1040) */
+   * the held-back read-only walk), in UTC; null until a walk has run. A
+   * continuous watch keeps the stamp of a last walk that found every folder
+   * readable when it stops (still settling an older scan's folder message)
+   * and clears it with the list when the last walk named a folder (issue
+   * #1040) */
   unreadable_folders_at?: string | null
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null

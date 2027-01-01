@@ -424,9 +424,69 @@ class TestTheWatcherReportsUnreadableFolders(unittest.TestCase):
                 stop_event=stop,
                 db_file=self.root / "metadata.db",
             )
+        # the last walk named a folder, so both the list and its stamp clear:
+        # a finished scan's folder message is shown again while stopped
         for status in self.statuses():
             self.assertEqual(status["unreadable_folders"], [])
             self.assertIsNone(status["unreadable_folders_at"])
+
+    def test_a_stopped_watcher_keeps_the_stamp_of_a_last_clean_walk(self) -> None:
+        blocked = self.media / "Movies"
+        blocked.mkdir()
+        stop = threading.Event()
+        state = {"blocked": True, "stamp": "2026-12-27 10:04:00"}
+        seen: list[dict] = []
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            if state["blocked"] and not isinstance(path, int) and Path(path) == blocked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        def between_passes(*args: object, **kwargs: object) -> None:
+            seen.append(self.statuses()[0])
+            if len(seen) == 1:
+                state["blocked"] = False
+                state["stamp"] = "2026-12-27 10:05:00"
+            else:
+                stop.set()
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=scandir),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=between_passes),
+            mock.patch.object(watch_mod, "_utc_stamp", side_effect=lambda: state["stamp"]),
+            mock.patch.object(watch_mod, "disk_free_bytes", return_value=1 << 40),
+            mock.patch.object(watch_mod, "log_error"),
+        ):
+            watch_mod.watch(
+                [self.media],
+                self.root / "out",
+                stop_event=stop,
+                db_file=self.root / "metadata.db",
+            )
+        self.assertEqual(
+            [status["unreadable_folders"] for status in seen],
+            [[str(blocked)], []],
+        )
+        # the last walk found every folder readable: its stamp survives the
+        # stop, so a finished scan's folder message stays settled (issue #1040)
+        for status in self.statuses():
+            self.assertEqual(status["unreadable_folders"], [])
+            self.assertEqual(status["unreadable_folders_at"], "2026-12-27 10:05:00")
+
+    def test_an_odd_folder_name_is_published_in_the_scan_messages_escaped_form(self) -> None:
+        folder = Path("/media/Movies\n2026")
+        with (
+            mock.patch.object(watch_mod, "log_error"),
+            mock.patch.object(watch_mod, "_utc_stamp", return_value="2026-12-27 10:04:00"),
+        ):
+            watch_mod._publish_unreadable([folder], set())
+        escaped = db.escaped_text(str(folder))
+        self.assertEqual(escaped, "/media/Movies\\x0a2026")
+        self.assertIn(escaped, watch_mod.unreadable_folder_message(folder))
+        for status in self.statuses():
+            self.assertEqual(status["unreadable_folders"], [escaped])
+            self.assertEqual(status["unreadable_folders_at"], "2026-12-27 10:04:00")
 
 
 class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
