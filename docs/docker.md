@@ -101,12 +101,13 @@ the killed run's encode lock left to its heartbeat.
 - **A saved config applies at the next file** (issue #247): the resident app re-reads
   `/data/config.json` between files — the watcher before each candidate, a plan or
   encode job before each movie — so a running encode finishes with the settings it
-  started with and no restart is needed. An edit that does not parse or validate is
-  **not applied**: the previous settings stay in effect, the error is logged once, and
-  the dashboard shows it until the file is fixed. A file that cannot be read, is not valid
-  JSON or fails validation on a fresh start or a one-shot command stops it with one line
-  naming the config file, the problem and the remedy (`shrinkray setup` can rewrite the
-  file only when the file it reads is valid JSON) instead of a traceback. `resources.idle_priority`,
+  started with and no restart is needed. An edit that does not parse or validate, or whose
+  top level is not a JSON object, is **not applied**: the previous settings stay in effect,
+  the error is logged once, and the dashboard shows it until the file is fixed. A file that
+  cannot be read, is not valid JSON, is not a JSON object or fails validation on a fresh
+  start or a one-shot command stops it with one line naming the config file, the problem and
+  the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a valid
+  JSON object) instead of a traceback. `resources.idle_priority`,
   `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
   cannot be undone, and the backlog-on-start flag and watched extensions are read when
   the server or watcher starts.

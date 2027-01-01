@@ -220,6 +220,7 @@ def app_command(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
     port: int = typer.Option(8420, "--port", min=1, max=65535, help="Bind port."),
@@ -506,6 +507,7 @@ def encode(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
 ) -> None:
     """Re-encodes the found movies with HandBrake to reduce their file size.
@@ -1457,6 +1459,7 @@ def plan(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
 ) -> None:
     """Probes the movies and predicts the encode outcome without encoding.
@@ -1779,6 +1782,7 @@ def setup(
         None,
         "--config",
         help="The config.json to edit (default: $SHRINKRAY_CONFIG, else ./config.json).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
     db_file: Path | None = typer.Option(
         None,

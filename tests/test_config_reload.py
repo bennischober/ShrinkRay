@@ -301,6 +301,7 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn(str(self.path), message)
         self.assertIn("could not be read", message)
         self.assertIn("permissions", message)
+        self.assertIn("folder", message)
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_an_unreadable_file_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
@@ -317,6 +318,62 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn("could not be read", error)
         self.assertIn("permissions", error)
         self.assertNotIn("\n", error)
+
+    def test_a_non_object_json_on_load_is_refused_with_one_line_naming_the_fix(self) -> None:
+        for text, kind in (
+            ('"hello"', "a string"),
+            ("1", "a number"),
+            ("true", "a boolean"),
+            ("[]", "a list"),
+            ("null", "null"),
+            ("[1, 2]", "a list"),
+        ):
+            with self.subTest(text=text):
+                reset_config()
+                self._write(text, bump=True)
+                with self.assertRaises(config_module.ConfigError) as ctx:
+                    load_config(config_file=self.path)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.path), message)
+                self.assertIn("JSON object", message)
+                self.assertIn(kind, message)
+                self.assertIn("Fix the file", message)
+                self.assertNotIn("Traceback", message)
+
+    def test_a_non_object_json_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        for text in ('"abc"', "42", "true", "[]", "null", "[1, 2]"):
+            with self.subTest(text=text):
+                self._write(text, bump=True)
+                self.assertIs(refresh_config(), kept)
+                self.assertEqual(kept.target_vmaf, 94)
+                error = config_module.config_error or ""
+                self.assertIn("not applied", error)
+                self.assertIn(str(self.path), error)
+                self.assertIn("JSON object", error)
+                self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_a_utf8_bom_config_loads_and_reloads(self) -> None:
+        self._write('\ufeff{"quality": {"target_vmaf": 94}}')
+        self.assertEqual(load_config(config_file=self.path).target_vmaf, 94)
+        self._write('\ufeff{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+
+    def test_a_config_path_that_is_a_directory_names_the_directory_not_permissions(self) -> None:
+        directory = Path(self.tmp.name) / "not-a-file"
+        directory.mkdir()
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            config_module.read_config_data(directory)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(directory), message)
+        self.assertIn("directory", message)
+        self.assertNotIn("permissions", message)
 
 
 class TestWatcherAppliesSettingsPerFile(unittest.TestCase):

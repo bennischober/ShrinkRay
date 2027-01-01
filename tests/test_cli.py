@@ -411,6 +411,95 @@ class TestInvalidConfigJsonCli(unittest.TestCase):
         self.assertIn("Fix the JSON syntax in the file", line)
         self.assertNotIn("Traceback", result.output)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_plan_and_encode_refuse_an_unreadable_config_option_with_one_line(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            try:
+                for command in ("encode", "plan"):
+                    with self.subTest(command=command):
+                        config_helper.reset_config()
+                        captured: list[str] = []
+                        sink_id = logger.add(
+                            lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                        )
+                        try:
+                            result = CliRunner().invoke(
+                                app,
+                                [command, str(Path(tmp) / "missing.mkv"), "--config", str(cfg)],
+                            )
+                        finally:
+                            logger.remove(sink_id)
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        self.assertNotIn("Invalid value for '--config'", result.output)
+                        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                        self.assertEqual(len(captured), 1, captured)
+                        line = captured[0].rstrip("\n")
+                        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                        self.assertIn(str(cfg), line)
+                        self.assertIn("could not be read", line)
+                        self.assertIn("permissions", line)
+                        self.assertNotIn("Traceback", result.output)
+            finally:
+                cfg.chmod(0o644)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_serve_refuses_an_unreadable_config_option_with_one_line_and_no_database(
+        self,
+    ) -> None:
+        from loguru import logger
+
+        captured: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            config_helper.reset_config()
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "serve",
+                        "--db",
+                        str(Path(tmp) / "x.db"),
+                        "--root",
+                        tmp,
+                        "--config",
+                        str(cfg),
+                    ],
+                )
+            finally:
+                logger.remove(sink_id)
+                cfg.chmod(0o644)
+                config_helper.reset_config()
+            self.assertFalse((Path(tmp) / "x.db").exists(), "the refused start opened the database")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertNotIn("Invalid value for '--config'", result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the refusal is one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be read", line)
+        self.assertIn("permissions", line)
+        self.assertNotIn("Traceback", result.output)
+
 
 class TestDoctorCli(unittest.TestCase):
     """The doctor command's CLI surface (service logic tested in TestDb)."""

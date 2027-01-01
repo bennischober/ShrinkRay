@@ -293,9 +293,15 @@ def _read_problem(error: OSError | UnicodeDecodeError) -> str:
             f"the file is not valid UTF-8 text ({error.reason} at byte position "
             f"{error.start}). Save the file as UTF-8 or rewrite it."
         )
+    if isinstance(error, IsADirectoryError):
+        return (
+            "the config path is a directory, not a file. Point the config path at "
+            "the config.json file itself."
+        )
     reason = error.strerror or str(error)
     return (
-        f"the file could not be read ({reason}). Check the file's permissions, then fix the file."
+        f"the file could not be read ({reason}). Check the permissions of the file "
+        "and its folder, then fix the file."
     )
 
 
@@ -308,17 +314,41 @@ def _json_problem(error: json.JSONDecodeError) -> str:
     )
 
 
+def _shape_problem(value: object) -> str:
+    """One actionable sentence for valid JSON whose top level is not an object."""
+    if value is None:
+        kind = "null"
+    elif isinstance(value, bool):
+        kind = "a boolean"
+    elif isinstance(value, (int, float)):
+        kind = "a number"
+    elif isinstance(value, str):
+        kind = "a string"
+    elif isinstance(value, list):
+        kind = "a list"
+    else:
+        kind = type(value).__name__
+    return (
+        f"its top level must be a JSON object ({{...}} of settings), not {kind}. "
+        "Fix the file so it holds a JSON object."
+    )
+
+
 def _read_config_data(path: Path) -> dict[str, Any]:
     """Reads and parses one config file, raising ConfigError with the problem
-    and remedy (without the path; callers add it)."""
+    and remedy (without the path; callers add it). A UTF-8 byte-order mark is
+    accepted; a valid JSON value whose top level is not an object is refused."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise ConfigError(_read_problem(error)) from None
     try:
-        return cast(dict[str, Any], json.loads(text))
+        parsed: object = json.loads(text)
     except json.JSONDecodeError as error:
         raise ConfigError(_json_problem(error)) from None
+    if not isinstance(parsed, dict):
+        raise ConfigError(_shape_problem(parsed))
+    return cast(dict[str, Any], parsed)
 
 
 def read_config_data(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
@@ -336,8 +366,9 @@ def read_config_data(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
         dict[str, Any]: The parsed config object.
 
     Raises:
-        ConfigError: The file cannot be read or is not valid JSON; the
-            one-line message names the file, the problem and the remedy.
+        ConfigError: The file cannot be read, is not valid JSON or is not a
+            JSON object; the one-line message names the file, the problem and
+            the remedy.
     """
     if missing_ok:
         try:
@@ -927,8 +958,8 @@ def refresh_config() -> Conf:
             except ValidationError as e:
                 raise ConfigError(_config_problem(e)) from None
         except ConfigError as e:
-            # covers invalid JSON, an unreadable file and a validation rule
-            # flattened to one line
+            # covers invalid JSON, a non-object JSON value, an unreadable file
+            # and a validation rule flattened to one line
             config_error = f"'{path}' was not applied, the previous settings stay in effect: {e}"
             log_error(config_error)
             return _config
@@ -1035,9 +1066,9 @@ def load_config(
         Conf: The config settings.
 
     Raises:
-        ConfigError: The file cannot be read, is not valid JSON, or fails
-            validation; the one-line message names the file, the problem and
-            the remedy (issues #596, #785, #1031).
+        ConfigError: The file cannot be read, is not valid JSON, is not a JSON
+            object or fails validation; the one-line message names the file,
+            the problem and the remedy (issues #596, #785, #1031).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:

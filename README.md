@@ -646,7 +646,7 @@ The resolved path is logged at startup (`Using config ...`). There is no
 package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
-that fails validation or does not parse is not applied, is logged, and is shown on the dashboard
+that fails validation, does not parse or is not a JSON object is not applied, is logged, and is shown on the dashboard
 while the previous settings stay in effect (issue #247). The dashboard's
 Settings page shows the settings **in effect** — the loader's own values, never a
 second parse of the file (issue #541): a broken `config.json` renders as a
@@ -654,8 +654,8 @@ second parse of the file (issue #541): a broken `config.json` renders as a
 carries) above those values, and the open dashboard's poll notices a broken edit
 within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
 defaults on a broken file: the defaults can widen what gets encoded. A file that
-cannot be read, is not valid JSON or fails validation on a fresh start or a one-shot command stops it with one line naming
-the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is valid JSON).
+cannot be read, is not valid JSON, is not a JSON object or fails validation on a fresh start or a one-shot command stops it with one line naming
+the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a valid JSON object).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
