@@ -196,8 +196,8 @@ def _busy_message(output_dir: Path, lock: Path, silence: float) -> str:
     lock can be taken over (issue #1035): a killed restore or recovery leaves
     a fresh lock whose holder will never beat again, and the operator needs to
     know how long the refusal lasts. A lock that is still being beaten stays
-    busy past that time, so the wait is conditioned on the holder having
-    stopped and names the command to run again.
+    busy past that time, so the message conditions the wait on the holder
+    having stopped and says to run the command again.
 
     Args:
         output_dir (Path): The guarded directory.

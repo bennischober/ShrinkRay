@@ -459,9 +459,10 @@ between its two renames (the restore marker `<name>.shrinkray-restore` and
 its first rename is resumed only by `restore`: `retained recover --dir` does not put it
 back - with `<name>.shrinkray-restore` beside the present film it only removes that
 orphaned marker and leaves the film as it is, and with only the lock left behind it
-reports no interrupted swap and exits 0. A restore killed after its second rename has
-already put the original back: `retained recover --dir` is refused as busy until the lock
-goes stale, then removes the leftover marker.
+reports no interrupted swap and exits 0. A restore killed after its second rename but
+before removing the marker has already put the original back: `retained recover --dir` is
+refused as busy until the lock goes stale, then removes the leftover marker; with the
+marker already removed, only the stale lock is left to expire.
 Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
 only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
 restore writes the marker before its two renames and removes it when they finish), so an
