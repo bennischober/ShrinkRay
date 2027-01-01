@@ -5723,10 +5723,11 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertEqual(breakdown.video_bytes, 950_000)
 
     def test_stored_tags_stand_when_no_duration_is_reported(self) -> None:
-        """Correctness 5 / data and compatibility 3, 4: with no duration
-        anywhere neither a bitrate cross-check nor a packet sample can run, so
-        the stored tags stay (as before #1033) instead of making the split
-        unmeasured or counting a subtitle as 0."""
+        """Correctness 5 / data and compatibility 3, 4: when neither the
+        stream nor the container reports a duration, neither a bitrate
+        cross-check nor a packet sample can run, so the stored tags stay (as
+        before #1033) instead of making the split unmeasured or counting a
+        subtitle as 0."""
         probe = {
             "format": {},
             "streams": [
@@ -5753,9 +5754,49 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         self.assertEqual(breakdown.copied_bytes, 6_000)
         self.assertEqual(breakdown.video_bytes, 994_000)
 
+    def test_a_stream_with_no_own_duration_keeps_its_tag_when_the_container_has_none(self) -> None:
+        """Data and compatibility 6: the no-duration fallback is per stream —
+        a stream with no duration of its own and no container duration keeps
+        its stored tag even when another stream reports a duration, because
+        that stream's duration is unknown so no cross-check or packet sample
+        can use it."""
+        probe = {
+            "format": {"format_name": "matroska,webm"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "tags": {
+                        "DURATION": "00:01:40.000",
+                        "BPS": "72000",
+                        "NUMBER_OF_BYTES": "900000",
+                    },
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "tags": {"NUMBER_OF_BYTES": "1000"},
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "tags": {"NUMBER_OF_BYTES": "5000"},
+                },
+            ],
+        }
+        with (
+            patch.object(tools_ffprobe, "run_ffprobe", return_value=probe),
+            patch.object(tools_ffprobe, "run_ffprobe_packets") as packets,
+        ):
+            breakdown = tools_ffprobe.stream_size_breakdown(self.movie, total_size=1_000_000)
+        packets.assert_not_called()
+        self.assertIsNotNone(breakdown)
+        self.assertEqual(breakdown.video_bytes, 900_000)
+        self.assertEqual(breakdown.copied_bytes, 6_000)
+
     def test_a_stored_zero_with_no_duration_counts_as_zero(self) -> None:
-        """Correctness 5: a stored zero tag with no duration anywhere stays a
-        measured zero, not an unmeasured split."""
+        """Correctness 5: a stored zero tag with no duration on the stream or
+        in the container stays a measured zero, not an unmeasured split."""
         probe = {
             "format": {},
             "streams": [

@@ -894,13 +894,13 @@ def _stream_bytes(
 
     A stored statistics tag is accepted only when the stream's own positive
     `bit_rate` field or `BPS` tag times its duration cross-checks it (within a
-    factor of two), or when no cross-check is possible: no duration is
-    reported anywhere (neither a cross-check nor a packet sample can run, so
-    the stored tag is the only size information) or the stream's own bitrate
-    estimate exceeds the whole file (an unusable estimate, not a missing
-    tag). On a subtitle stream an estimate built from a `BPS` tag never
-    rejects the stored byte count beside it (sparse subtitle tracks carry
-    inflated `BPS` tags). A stored tag with no own `bit_rate`/`BPS`, or a
+    factor of two), or when no cross-check is possible: the stream reports no
+    duration and the container reports none (neither a cross-check nor a
+    packet sample can run, so the stored tag is the only size information) or
+    the stream's own bitrate estimate exceeds the whole file (an unusable
+    estimate, not a missing tag). On a subtitle stream an estimate built from a `BPS` tag
+    never rejects the stored byte count beside it (sparse subtitle tracks carry inflated `BPS`
+    tags). A stored tag with no own `bit_rate`/`BPS`, or a
     positive stored tag beside a zero bitrate estimate, cannot be told apart
     from a stale-small tag copied from a shorter earlier version of the file:
     it returns None so the caller measures the stream from its bounded packet
@@ -939,8 +939,9 @@ def _stream_bytes(
         bit_rate_from_tag = bit_rate is not None
     duration = _stream_duration(stream, format_duration, matroska=matroska, start_time=start_time)
     if stored is not None and duration is None:
-        # no duration anywhere: neither a cross-check nor a packet sample can
-        # run, so the stored tag is the only size information the file carries
+        # the stream and the container report no duration: neither a
+        # cross-check nor a packet sample can run, so the stored tag is the
+        # only size information the stream carries
         return int(stored)
     estimate: float | None = None
     estimate_over_file = False
@@ -1279,18 +1280,20 @@ def stream_size_breakdown(
     stream's own positive `bit_rate`/`BPS` times its duration cross-checks it
     (except that on a subtitle stream a `BPS` tag never rejects the stored byte
     count beside it), when the stream's own bitrate estimate exceeds the file,
-    or when no duration is reported anywhere so neither a cross-check nor a
-    sample can run; a positive stored tag with no own bitrate or beside a zero
-    estimate is ignored in favour of the bitrate estimate where there is one
-    and otherwise the packet sample (issue #1033). The configured language filters
-    decide which audio and subtitle streams the encode copies, mirroring
-    HandBrake's selection. When the video stream carries no trusted size of its
-    own, its bytes are the file's total size minus every measured audio and
-    subtitle stream — the tracks the filters drop leave the output too and are
-    not charged to the shrinking video (#778); a video stream has no packet
-    sample path, so an untrusted stored video tag leaves the video bytes as
-    that remainder. A kept audio stream that still has no measured bytes after
-    the packet sample leaves the split unmeasured (None, `size unmeasured`):
+    or when the stream reports no duration and the container reports none so
+    neither a cross-check nor a sample can run; a positive stored tag with no
+    own bitrate or beside a zero estimate is ignored in favour of the bitrate
+    estimate where there is one and otherwise the packet sample (issue #1033).
+    The configured language filters decide which audio and subtitle streams the
+    encode copies, mirroring HandBrake's selection. When the video stream
+    carries no trusted size of its own, its bytes are the file's total size
+    minus every measured audio and subtitle stream — the tracks the filters
+    drop leave the output too and are not charged to the shrinking video
+    (#778); a video stream has no packet sample path, so an untrusted stored
+    video tag falls back to its bitrate x duration estimate where it has a
+    usable one and leaves the video bytes as that remainder only without one. A
+    kept audio stream that still has no measured bytes after the packet sample
+    leaves the split unmeasured (None, `size unmeasured`):
     guessing a large audio track as zero would make the prediction optimistic.
     A kept subtitle stream with no packet in any sampled window uses its stored
     size tag when it has one not larger than the file, otherwise counts as 0

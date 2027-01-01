@@ -969,12 +969,13 @@ class TestDb(unittest.TestCase):
     def test_migration_v30_to_v31_drops_stored_plans(self) -> None:
         """Issue #1033: a plan stored before the stale-tag measurement fix
         could carry an inflated estimated_size and a gate-8 pass decided on
-        it, so migration 31 drops every stored plan, clears finished plan-job
+        it, so migration 31 drops every stored plan, clears old plan-job
         results (whole result for done rows; the per-file plans list of
-        cancelled and interrupted rows, keeping their resume ledger) and adds
-        the measurement_version fingerprint column whose default 0 makes a row
-        an older binary writes after a downgrade miss the lookup; file,
-        retained and non-plan job rows stay."""
+        unfinished rows — cancelled, interrupted, running and queued —
+        keeping their resume ledger) and adds the measurement_version
+        fingerprint column whose default 0 makes a row an older binary writes
+        after a downgrade miss the lookup; file, retained and non-plan job
+        rows stay."""
         path = Path(self.tmp.name) / "test.db"
         movie = Path(self.tmp.name) / "a.mkv"
         movie.write_bytes(b"x")
@@ -1033,6 +1034,30 @@ class TestDb(unittest.TestCase):
                 json.dumps(
                     {
                         "plans": [{"movie": "a.mkv", "state": "cancelled", "estimated_size": 600}],
+                        "resumed_at": "2027-01-01T00:00:00Z",
+                        "resume_count": 2,
+                    }
+                ),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'running', ?)",
+            (
+                json.dumps(
+                    {
+                        "plans": [{"movie": "a.mkv", "state": "encode", "estimated_size": 600}],
+                        "resumed_at": "2027-01-01T00:00:00Z",
+                        "resume_count": 1,
+                    }
+                ),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO jobs (kind, payload, state, result) VALUES ('plan', '{}', 'queued', ?)",
+            (
+                json.dumps(
+                    {
+                        "plans": [{"movie": "a.mkv", "state": "encode", "estimated_size": 600}],
                         "resumed_at": "2027-01-01T00:00:00Z",
                         "resume_count": 2,
                     }
@@ -1105,7 +1130,7 @@ class TestDb(unittest.TestCase):
         self.assertEqual(version["version"], 31)
         self.assertEqual(db.SCHEMA_VERSION, 31)
         self.assertIn("measurement_version", columns)
-        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 4})
+        self.assertEqual(counts, {"files": 1, "plans": 0, "retained": 1, "jobs": 6})
         self.assertIsNone(plan_jobs["done"], "old plan-job predictions must not survive")
         cancelled_result = json.loads(plan_jobs["cancelled"])
         self.assertNotIn("plans", cancelled_result)
@@ -1114,6 +1139,11 @@ class TestDb(unittest.TestCase):
         self.assertNotIn("plans", interrupted_result)
         self.assertEqual(interrupted_result["resumed_at"], "2027-01-01T00:00:00Z")
         self.assertEqual(interrupted_result["resume_count"], 2)
+        for state, resume_count in (("running", 1), ("queued", 2)):
+            result = json.loads(plan_jobs[state])
+            self.assertNotIn("plans", result, f"a {state} plan job's predictions must not survive")
+            self.assertEqual(result["resumed_at"], "2027-01-01T00:00:00Z")
+            self.assertEqual(result["resume_count"], resume_count)
         self.assertIsNotNone(encode_job["result"], "non-plan job results stay")
         self.assertEqual(stored_version, db.PLAN_MEASUREMENT_VERSION)
         self.assertIsNotNone(new_plan, "a plan written by this code is valid")

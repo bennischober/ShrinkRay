@@ -138,10 +138,11 @@ approximation.
   older binary writes after a downgrade misses the lookup) and dropped every
   stored plan: a plan stored before it could carry an inflated copied-stream
   size and a gate-8 pass decided on it when a stale-small stored size tag had
-  no stream bitrate × duration cross-check. It also cleared finished plan-job
+  no stream bitrate × duration cross-check. It also cleared old plan-job
   results: the whole result of done rows, and the per-file `plans` list of
-  cancelled and interrupted rows (keeping their resume ledger). Plans and
-  job results from before it are re-planned by the next plan run.
+  unfinished rows (cancelled, interrupted, running and queued, keeping their
+  resume ledger). Plans and job results from before it are re-planned by the
+  next plan run.
 - The size prediction uses a bounded `ffprobe` packet read for copied
   streams whose container reports neither size nor bitrate (ffmpeg- and
   HandBrake-muxed Matroska), and for stored size tags that are not
@@ -149,12 +150,14 @@ approximation.
   stored zero, issue #1033; a positive stored tag without its own bitrate or
   beside a zero estimate falls back to the bitrate estimate where it has a usable one
   and otherwise to this sample, while a tag whose own bitrate estimate
-  exceeds the file or a file reporting no duration anywhere keeps its tag; a
-  video tag has no packet sample, so the video bytes stay the file
-  remainder): `run_ffprobe_packets` in `tools/ffprobe.py`, up to five reads
-  per pass — 30 s from the start, then four 15 s windows spread across the
-  film, read for any packet-sampled audio stream too (so a quiet opening is
-  not extrapolated over the whole film) and for a copied stream with no
+  exceeds the file, or a stream reporting no duration itself where the
+  container reports none, keeps its tag; a video tag has no packet sample,
+  so it falls back to its bitrate estimate where it has a usable one and
+  otherwise the video bytes stay the file remainder): `run_ffprobe_packets`
+  in `tools/ffprobe.py`, up to five reads per pass — 30 s from the start,
+  then four 15 s windows spread across the film, read for any packet-sampled
+  audio stream too (so a quiet opening is not extrapolated over the whole
+  film) and for a copied stream with no
   packet in the first; a stale-tag retry for sums exceeding the file repeats
   the pass once without stored tags (including stored zeros), so a split
   makes at most ten reads. Each read is its own call with its own timeout

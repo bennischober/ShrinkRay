@@ -658,19 +658,21 @@ MIGRATIONS = {
         # the copied-stream size measurement changed (issue #1033): a plan
         # stored before this change could carry an inflated estimated_size
         # and a gate-8 verdict decided on it, so drop the stored plans and
-        # clear finished plan-job results as v29 did for #778; the next plan
-        # run rewrites them. The measurement-version column's default 0 never
+        # clear old plan-job results as v29 did for #778; the next plan run
+        # rewrites them. The measurement-version column's default 0 never
         # matches the current version (as v29's filter default '*' never
         # matches a filter key), so a row an older binary writes after a
         # downgrade misses the lookup too.
         "ALTER TABLE plans ADD COLUMN measurement_version INTEGER NOT NULL DEFAULT 0",
         "DELETE FROM plans",
-        # a done plan job's whole result is old per-file predictions; a
-        # cancelled or interrupted plan job keeps its resume ledger but loses
-        # the per-file plans list computed with the old measurement.
+        # a done plan job's whole result is old per-file predictions; an
+        # unfinished plan job (cancelled, interrupted, running or queued)
+        # keeps its resume ledger but loses the per-file plans list computed
+        # with the old measurement.
         "UPDATE jobs SET result = NULL WHERE kind = 'plan' AND state = 'done' AND result IS NOT NULL",
         "UPDATE jobs SET result = json_remove(result, '$.plans') "
-        "WHERE kind = 'plan' AND state IN ('cancelled', 'interrupted') "
+        "WHERE kind = 'plan' "
+        "AND state IN ('cancelled', 'interrupted', 'running', 'queued') "
         "AND result IS NOT NULL AND json_valid(result) = 1",
     ],
 }
