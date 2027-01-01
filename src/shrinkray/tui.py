@@ -39,6 +39,7 @@ from shrinkray.config import (
     TARGET_VMAF_HINT,
     Conf,
     TargetVmafError,
+    read_config_data,
     target_vmaf_warning,
     validate_target_vmaf,
 )
@@ -522,9 +523,7 @@ class SetupApp(App[None]):
             if db_file is not None
             else (state_dir / "metadata.db" if state_dir is not None else None)
         )
-        self.data: dict[str, Any] = (
-            json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-        )
+        self.data: dict[str, Any] = read_config_data(config_path, missing_ok=True)
         self.fields = fields_for(Conf({}))
 
     def compose(self) -> ComposeResult:
