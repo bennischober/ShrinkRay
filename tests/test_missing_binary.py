@@ -25,7 +25,7 @@ class TestMissingBinaryMessages(unittest.TestCase):
     def test_run_ffprobe_missing_names_the_install_action(self) -> None:
         with (
             patch(
-                "shrinkray.tools.ffprobe.subprocess.run",
+                "shrinkray.tools.process.subprocess.Popen",
                 side_effect=FileNotFoundError(2, "No such file or directory"),
             ),
             self.assertRaises(RuntimeError) as ctx,
@@ -39,7 +39,7 @@ class TestMissingBinaryMessages(unittest.TestCase):
     def test_run_ffprobe_unexecutable_names_the_permission_cause(self) -> None:
         with (
             patch(
-                "shrinkray.tools.ffprobe.subprocess.run",
+                "shrinkray.tools.process.subprocess.Popen",
                 side_effect=PermissionError(13, "Permission denied"),
             ),
             self.assertRaises(RuntimeError) as ctx,

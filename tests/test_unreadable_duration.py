@@ -53,6 +53,12 @@ def _tools(command: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(command, 0, stdout=out, stderr=b"")
 
 
+def _captured(command: list[str], **kwargs) -> tuple[int, bytes, bytes]:
+    """The bounded runner's shape over the same fake ffprobe answers."""
+    proc = _tools(command)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 class TestARunGoesOnAfterAFileWithoutADuration(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -71,6 +77,7 @@ class TestARunGoesOnAfterAFileWithoutADuration(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for target, kwargs in (
                 ("subprocess.run", {"side_effect": _tools}),
+                ("shrinkray.tools.ffprobe.run_captured", {"side_effect": _captured}),
                 ("shrinkray.service.all_problems", {"return_value": []}),
                 ("shrinkray.engine.plan.find_handbrake", {"return_value": "hb"}),
                 ("shrinkray.engine.pipeline.find_handbrake", {"return_value": "hb"}),

@@ -6265,6 +6265,7 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         it all. The runner's terminate_tree is patched so no test PID can be
         signalled on Windows either (simplicity 11)."""
         import io
+        import subprocess
 
         class FakeProc:
             def __init__(self, data: bytes) -> None:
@@ -6273,12 +6274,9 @@ class TestStreamSizeBreakdown(unittest.TestCase):
                 self.pid = os.getpid()
                 self.returncode: int | None = None
 
-            def poll(self) -> int | None:
-                return self.returncode
-
             def wait(self, timeout: float | None = None) -> int:
                 if self.returncode is None:
-                    self.returncode = -9
+                    raise subprocess.TimeoutExpired("ffprobe", timeout)
                 return self.returncode
 
             def terminate(self) -> None:
@@ -6305,7 +6303,6 @@ class TestStreamSizeBreakdown(unittest.TestCase):
             patch.object(tools_process, "terminate_tree"),
             patch.object(tools_process.subprocess, "Popen", return_value=proc),
             patch.object(tools_process.time, "monotonic", side_effect=[0.0, 0.0, 5.0]),
-            patch.object(tools_process.time, "sleep"),
             self.assertRaises(RuntimeError) as ctx,
         ):
             tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)], timeout=1.0)
@@ -6314,11 +6311,18 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         import threading
 
         cancel = threading.Event()
-        proc2 = FakeProc(b"{}")
+
+        class CancelProc(FakeProc):
+            def wait(self, timeout: float | None = None) -> int:
+                if self.returncode is None:
+                    cancel.set()
+                    raise subprocess.TimeoutExpired("ffprobe", timeout)
+                return self.returncode
+
+        proc2 = CancelProc(b"{}")
         with (
             patch.object(tools_process, "terminate_tree"),
             patch.object(tools_process.subprocess, "Popen", return_value=proc2),
-            patch.object(tools_process.time, "sleep", side_effect=lambda _s: cancel.set()),
             self.assertRaises(tools_ffprobe.Cancelled),
         ):
             tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)], cancel=cancel)

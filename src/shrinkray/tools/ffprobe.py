@@ -18,7 +18,13 @@ from typing import Any, cast
 
 from shrinkray.config import Conf, load_config
 from shrinkray.logger import log
-from shrinkray.tools.process import Cancelled, run_captured
+from shrinkray.tools.process import (
+    CAPTURED_CANCELLED,
+    CAPTURED_OVERFLOW,
+    CAPTURED_TIMED_OUT,
+    Cancelled,
+    run_captured,
+)
 
 FFPROBE_TIMEOUT = 60  # seconds
 # one bounded packet window has its own budget: the split reads up to five
@@ -34,6 +40,14 @@ FFPROBE_PACKET_TIMEOUT = 120  # seconds per packet window
 # for a 30 s window, and a 40-audio-track tag-less MKV ~9 MB (issue #778
 # security and integration review)
 FFPROBE_PACKET_MAX_BYTES = 64 * 1024 * 1024
+# hard ceiling on the json one metadata read may capture: `-show_chapters`
+# makes run_ffprobe's output grow with the file's chapter list, which a
+# crafted or damaged file controls (issue #1041). Measured: a 3-chapter MKV
+# serializes ~5 KiB and a 2,000-chapter MKV 594 KiB, so 2 MiB still fits
+# thousands of chapters; parsing a cap-sized 2 MiB chapter payload adds
+# ~12 MiB peak RSS, keeping eight concurrent scans around 100 MiB instead of
+# the ~0.7 GiB a 16 MiB ceiling could reach (issue #1041 security review)
+FFPROBE_METADATA_MAX_BYTES = 2 * 1024 * 1024
 # `-read_intervals start%+length` seeks to the keyframe at or before `start`
 # and reads `length` seconds from there, so a window that must cover
 # [start, start + length) is over-requested by a GOP margin and the returned
@@ -113,8 +127,33 @@ def _ffprobe_exec_error(path: Path, error: BaseException) -> RuntimeError:
     return RuntimeError(f"ffprobe failed for '{path}': {error}")
 
 
+def _format_byte_limit(limit: int) -> str:
+    """Renders an output ceiling for an operator: MiB plus exact bytes when whole.
+
+    A NAS operator can read '2 MiB (2097152 bytes)' more easily than a raw
+    eight-digit byte count, while the exact ceiling stays stated (issue #1041
+    review).
+
+    Args:
+        limit (int): The byte ceiling.
+
+    Returns:
+        str: For example '2 MiB (2097152 bytes)', or '<N> bytes' when the
+            ceiling is not a whole number of MiB.
+    """
+    if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
+        return f"{limit // (1024 * 1024)} MiB ({limit} bytes)"
+    return f"{limit} bytes"
+
+
 def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
-    """Runs one ffprobe command with the shared timeout and error shape.
+    """Runs one bounded ffprobe metadata read with the shared timeout and error shape.
+
+    `-show_chapters` grows the json with the file's chapter list, which a
+    crafted or damaged file controls, so the capture goes through
+    `tools.process.run_captured` with `FFPROBE_METADATA_MAX_BYTES`. The child
+    stays in the caller's process group (`own_session=False`) so a terminal
+    Ctrl-C reaches ffprobe directly, as it did under `subprocess.run`.
 
     Args:
         arguments (list[str]): The full argument list, including 'ffprobe'.
@@ -124,26 +163,35 @@ def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
         dict: The parsed json output.
 
     Raises:
-        RuntimeError: If ffprobe is missing, fails, times out or returns
-            invalid json.
+        RuntimeError: If ffprobe is missing, fails, times out, exceeds the
+            metadata output ceiling or returns invalid json.
     """
     try:
-        proc = subprocess.run(
+        code, stdout, stderr_bytes = run_captured(
             arguments,
-            capture_output=True,
             timeout=FFPROBE_TIMEOUT,
+            max_stdout_bytes=FFPROBE_METADATA_MAX_BYTES,
+            own_session=False,
         )
-    except (OSError, subprocess.SubprocessError) as e:
+    except OSError as e:
         raise _ffprobe_exec_error(path, e) from (
             None if isinstance(e, (FileNotFoundError, PermissionError)) else e
         )
 
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode(errors="replace").strip()
+    if code == CAPTURED_TIMED_OUT:
+        raise RuntimeError(f"ffprobe failed for '{path}': timed out after {FFPROBE_TIMEOUT:.0f}s")
+    if code == CAPTURED_OVERFLOW:
+        raise RuntimeError(
+            f"ffprobe could not read '{path}': its metadata (for example its chapter list) "
+            f"is larger than {_format_byte_limit(FFPROBE_METADATA_MAX_BYTES)}; "
+            f"check that the film is intact"
+        )
+    if code != 0:
+        stderr = stderr_bytes.decode(errors="replace").strip()
         raise RuntimeError(f"ffprobe error for '{path}': {stderr}")
 
     try:
-        return cast("dict[str, Any]", json.loads(proc.stdout))
+        return cast("dict[str, Any]", json.loads(stdout))
     except json.JSONDecodeError as e:
         raise RuntimeError(f"ffprobe returned invalid json for '{path}'") from e
 
@@ -159,7 +207,8 @@ def run_ffprobe(path: Path) -> dict:
             'chapters' (when the container has chapters).
 
     Raises:
-        RuntimeError: If ffprobe fails or returns invalid json.
+        RuntimeError: If ffprobe fails, times out, exceeds the metadata
+            output ceiling or returns invalid json.
     """
     return _run_ffprobe_json(
         [
@@ -187,12 +236,12 @@ def _run_ffprobe_packets_json(
 ) -> dict:
     """Runs one bounded ffprobe packet read with a hard output ceiling.
 
-    Unlike `_run_ffprobe_json` (metadata, bounded by the stream count), a
-    packet read's output grows with the packet count, which a crafted file
-    controls. The child runs through `tools.process.run_captured`, whose
-    stdout drainer enforces the hard byte ceiling and whose poll loop honours
-    the timeout and the caller's cancel event, killing the child tree on
-    either.
+    Unlike `_run_ffprobe_json` (one metadata object with the shared timeout
+    and metadata ceiling), a packet read's output grows with the packet count
+    across a window, which a crafted file controls and which sets its own
+    budget. The child runs through `tools.process.run_captured`, whose stdout
+    drainer enforces the hard byte ceiling and whose wait loop honours the
+    timeout and the caller's cancel event, killing the child tree on either.
 
     Args:
         arguments (list[str]): The full argument list, including 'ffprobe'.
@@ -222,12 +271,14 @@ def _run_ffprobe_packets_json(
         raise _ffprobe_exec_error(path, e) from (
             None if isinstance(e, (FileNotFoundError, PermissionError)) else e
         )
-    if code == -1:
+    if code == CAPTURED_CANCELLED:
         raise Cancelled("cancelled by user")
-    if code == -2:
+    if code == CAPTURED_TIMED_OUT:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {timeout:.0f}s")
-    if code == -3:
-        raise RuntimeError(f"ffprobe packet read for '{path}' exceeded {max_stdout_bytes} bytes")
+    if code == CAPTURED_OVERFLOW:
+        raise RuntimeError(
+            f"ffprobe packet read for '{path}' exceeded {_format_byte_limit(max_stdout_bytes)}"
+        )
     if code != 0:
         stderr = stderr_bytes.decode(errors="replace").strip()
         raise RuntimeError(f"ffprobe error for '{path}': {stderr}")
