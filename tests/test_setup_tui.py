@@ -19,6 +19,7 @@ from textual.pilot import Pilot
 from textual.widgets import Input, Static, Switch
 
 from shrinkray import db
+from shrinkray.config import ConfigError
 from shrinkray.engine.pause import operator_paused
 from shrinkray.server import jobs
 from shrinkray.tui import JobsScreen, SetupApp, read_pending_jobs
@@ -86,6 +87,18 @@ class TestSetupApp(unittest.TestCase):
             self.assertIn("how close the output looks to the source", hint)
 
         run(app, steps)
+
+    def test_it_refuses_config_json_that_is_not_an_object(self) -> None:
+        for text in ("[]", "null", '"hello"', "[1, 2]", "42"):
+            with self.subTest(text=text):
+                self.config.write_text(text, encoding="utf-8")
+                with self.assertRaises(ConfigError) as ctx:
+                    SetupApp(self.config, None)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.config), message)
+                self.assertIn("JSON object", message)
+                self.assertIn("Fix the file", message)
 
     def test_the_language_filters_are_editable(self) -> None:
         """Issue #337: the TUI is the operator's only control surface, but the
@@ -510,6 +523,162 @@ class TestSetupCommand(unittest.TestCase):
 
         result = CliRunner().invoke(app, ["setup"])
         self.assertEqual(result.exit_code, 1)
+
+    def test_it_refuses_invalid_json_with_one_line_not_a_traceback(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96,}}', encoding="utf-8")
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=cfg, db_file=None)
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("JSON syntax", line)
+        self.assertIn("Fix the JSON syntax in the file", line)
+        self.assertNotIn("Traceback", line)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_it_refuses_an_unreadable_config_with_one_line_not_a_traceback(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=cfg, db_file=None)
+            finally:
+                logger.remove(sink_id)
+                cfg.chmod(0o644)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be read", line)
+        self.assertIn("permissions", line)
+        self.assertNotIn("Traceback", line)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_the_config_option_lets_the_loader_report_an_unreadable_path(self) -> None:
+        from loguru import logger
+        from typer.testing import CliRunner
+
+        from shrinkray.__main__ import app
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            # CliRunner's isolated stdin is not a tty; a stand-in sys whose
+            # stdio is a tty lets setup reach the loader instead of its
+            # interactive-terminal guard.
+            fake_sys = mock.Mock()
+            fake_sys.stdin.isatty.return_value = True
+            fake_sys.stdout.isatty.return_value = True
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with mock.patch("shrinkray.__main__.sys", fake_sys):
+                    result = CliRunner().invoke(app, ["setup", "--config", str(cfg)])
+            finally:
+                logger.remove(sink_id)
+                cfg.chmod(0o644)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertNotIn("Invalid value for '--config'", result.output)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be read", line)
+        self.assertIn("permissions", line)
+        self.assertNotIn("setup is interactive", line)
+        self.assertNotIn("Traceback", result.output)
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_it_refuses_a_non_regular_config_path_without_opening_it(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "config.fifo"
+            os.mkfifo(fifo)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    mock.patch.object(
+                        Path, "read_text", side_effect=AssertionError("must not open a FIFO")
+                    ),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=fifo, db_file=None)
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(fifo), line)
+        self.assertIn("not a regular file", line)
+
+    def test_it_refuses_a_config_path_that_is_a_directory_naming_the_directory(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "config-dir"
+            directory.mkdir()
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=directory, db_file=None)
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(directory), line)
+        self.assertIn("directory", line)
+        self.assertNotIn("permissions", line)
 
     def test_setup_db_is_the_operator_database(self) -> None:
         from shrinkray.__main__ import setup

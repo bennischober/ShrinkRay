@@ -246,6 +246,7 @@ def app_command(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
     port: int = typer.Option(8420, "--port", min=1, max=65535, help="Bind port."),
@@ -391,8 +392,9 @@ def _config_for_cli(config_file: Path | None) -> "Conf":
     the configured one), so a run never shows the sentence twice (issue #785).
 
     Raises:
-        typer.Exit: The config file fails validation (exit code 1); the
-            one-line error names the file, the rule and the remedy.
+        typer.Exit: The config file cannot be read, is not valid JSON or fails
+            validation (exit code 1); the one-line error names the file, the
+            problem and the remedy.
     """
     try:
         return load_config(config_file=config_file, warn_target=False)
@@ -531,6 +533,7 @@ def encode(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
 ) -> None:
     """Re-encodes the found movies with HandBrake to reduce their file size.
@@ -1482,6 +1485,7 @@ def plan(
         None,
         "--config",
         help="Path of the config.json file (default: next to the db, or $SHRINKRAY_CONFIG).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
 ) -> None:
     """Probes the movies and predicts the encode outcome without encoding.
@@ -1756,7 +1760,10 @@ def plan(
             if errors:
                 problems.append(f"{errors} of {len(movies)} movie(s) could not be planned")
             if folders_unreadable:
-                problems.append(f"{len(folders_unreadable)} folder(s) could not be listed")
+                problems.append(
+                    f"{len(folders_unreadable)} folder(s) could not be listed "
+                    "(films in them may be missing)"
+                )
             if plans:
                 console.print(f"[yellow]{' and '.join(problems)}; see {where}.[/yellow]")
             else:
@@ -1804,6 +1811,7 @@ def setup(
         None,
         "--config",
         help="The config.json to edit (default: $SHRINKRAY_CONFIG, else ./config.json).",
+        readable=False,  # the loader names an unreadable file and the fix
     ),
     db_file: Path | None = typer.Option(
         None,
@@ -1833,11 +1841,16 @@ def setup(
     from shrinkray.engine.pause import state_dir_for_cli
     from shrinkray.tui import SetupApp
 
-    SetupApp(
-        resolve_config_path(config_file=config_file),
-        state_dir_for_cli(db_file),
-        db_file,
-    ).run()
+    try:
+        setup_app = SetupApp(
+            resolve_config_path(config_file=config_file),
+            state_dir_for_cli(db_file),
+            db_file,
+        )
+    except ConfigError as error:
+        log_error(str(error))
+        raise typer.Exit(1) from None
+    setup_app.run()
 
 
 @dataclass

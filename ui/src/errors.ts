@@ -150,6 +150,7 @@ function lastSegment(path: string): string {
 }
 
 function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
+  if (failure.folder) return unreadableEntry(failure.path, { fromJob: true, container })
   const name = failure.movie ? splitName(failure.movie).head : ''
   const unstorable = failure.unstorable
   const said = JOB_FAILURES[failure.kind]
@@ -362,7 +363,13 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
   }
 }
 
-function unreadableEntry(folder: string): ErrorEntry {
+const FOLDER_JOB_ACTION =
+  'Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay’s next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again.'
+
+function unreadableEntry(
+  folder: string,
+  { fromJob = false, container = false }: { fromJob?: boolean; container?: boolean } = {},
+): ErrorEntry {
   return {
     key: `folder ${folder}`,
     title: `Folder cannot be read: ${folder}`,
@@ -376,9 +383,11 @@ function unreadableEntry(folder: string): ErrorEntry {
         ? `ShrinkRay cannot list the folder ${folder}.`
         : `ShrinkRay cannot list the folder '${folder}'.`,
       'What it holds is not in the list.',
-      'Check that the folder is there and that ShrinkRay may read it on the server.',
+      fromJob
+        ? FOLDER_JOB_ACTION
+        : 'Check that the folder is there and that ShrinkRay may read it on the server.',
     ),
-    extras: [],
+    extras: fromJob && container ? [{ type: 'command', text: RESTART }] : [],
     path: null,
     details: null,
   }
@@ -465,6 +474,8 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
   const jobFailures = failedJobFiles(input.jobs, input.status.roots ?? [], {
     failures: input.failures.newest,
     library: input.library,
+    unreadableFolders: foldersUnreadable,
+    unreadableFoldersAt: input.status.unreadable_folders_at ?? null,
   })
   for (const failure of jobFailures) entries.push(jobFailureEntry(failure, container))
   const unlisted = input.failures.ids.length - input.failures.newest.length
