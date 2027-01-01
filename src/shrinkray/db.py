@@ -2125,26 +2125,23 @@ def recorded_skip(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | N
     return latest if plan["skipped_reason"] == planned else None
 
 
-def plan_skips_to_retry(connection: sqlite3.Connection, reason: str) -> list[tuple[Path, int]]:
-    """Returns files whose stored plan is a skip with `reason` about these bytes.
+def plan_skip_rows(connection: sqlite3.Connection, reason: str) -> list[sqlite3.Row]:
+    """Returns files whose stored plan is a skip with `reason`.
 
     The stored plan is the latest verdict on a file (one row per file). A plan
     job records only this row for a gate skip; an encode job records the
-    encode skip row too. The plan matches while its input size and mtime equal
-    the file's current stat, and an open failure means something went wrong
-    since, so the skip is not a verdict to retry (the checks `recorded_skip`
-    makes for an encode row, applied to the plan itself). The watcher uses
-    this to retry films left alone by a failed kept-original lookup once the
-    database can be read again (issue #1047).
+    encode skip row too. The row carries the plan's byte pin (`input_mtime`,
+    `input_size`), which `plan_skip_matches` checks against the file.
 
     Args:
         connection (sqlite3.Connection): The database connection.
         reason (str): The skip reason to look for.
 
     Returns:
-        list[tuple[Path, int]]: (file path, plan row id) for each such skip.
+        list[sqlite3.Row]: The matching rows (path, plan_id, input_mtime,
+            input_size).
     """
-    rows = connection.execute(
+    return connection.execute(
         """
         SELECT f.path AS path, p.id AS plan_id, p.input_mtime, p.input_size
         FROM files f
@@ -2153,18 +2150,51 @@ def plan_skips_to_retry(connection: sqlite3.Connection, reason: str) -> list[tup
         """,
         (reason,),
     ).fetchall()
-    matches: list[tuple[Path, int]] = []
-    for row in rows:
-        path = Path(str(row["path"]))
-        if _has_open_failure(connection, path):
-            continue
-        try:
-            found = path.stat()
-        except OSError:
-            continue
-        if found.st_size == int(row["input_size"]) and found.st_mtime == float(row["input_mtime"]):
-            matches.append((path, int(row["plan_id"])))
-    return matches
+
+
+def plan_skip_matches(
+    connection: sqlite3.Connection, path: Path, input_mtime: float, input_size: int
+) -> bool:
+    """Whether the stored skip still describes these bytes and stands unbroken.
+
+    The plan matches while its input size and mtime equal the file's current
+    stat, and an open failure means something went wrong since, so the skip is
+    not a verdict to retry (the checks `recorded_skip` makes for an encode row,
+    applied to the plan itself). The watcher uses this to retry films left
+    alone by a failed kept-original lookup once the database can be read again
+    (issue #1047).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        path (Path): The movie file.
+        input_mtime (float): The plan's recorded mtime.
+        input_size (int): The plan's recorded size.
+
+    Returns:
+        bool: True when the file still has those bytes and no failure is open.
+    """
+    if _has_open_failure(connection, path):
+        return False
+    try:
+        found = path.stat()
+    except OSError:
+        return False
+    return found.st_size == input_size and found.st_mtime == input_mtime
+
+
+def delete_plan(connection: sqlite3.Connection, plan_id: int) -> None:
+    """Deletes one stored plan row by its id (issue #1047).
+
+    The watcher uses this to drop a recorded kept-original failure plan once it
+    recorded the gate verdict that replaces it. Matching the row id keeps a
+    newer plan from a concurrent job.
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        plan_id (int): The plan row id.
+    """
+    with shared_write(connection):
+        connection.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
 
 
 def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:

@@ -2191,17 +2191,26 @@ def _decided_skip(
             decided now.
     """
     from shrinkray.engine.identity import RunIdentity
-    from shrinkray.engine.plan import _plan_crop, encode_fingerprint
+    from shrinkray.engine.plan import (
+        KEPT_ORIGINAL_UNREADABLE_REASON,
+        _plan_crop,
+        encode_fingerprint,
+    )
 
     try:
         skip = db.recorded_skip(connection, movie)
         if skip is None:
             return None
+        reason = str(skip["outcome_reason"])
+        if reason == KEPT_ORIGINAL_UNREADABLE_REASON:
+            # the fail-closed kept-original skip is not a durable verdict
+            # (issue #1047): re-decide and record a fresh verdict, also when
+            # the database is unreadable again when the job runs
+            return None
         decision = _decide(movie, config, _db_file_of(connection))
     except (RuntimeError, OSError):
         # not decided: the stages that follow meet the same error and report it
         return None
-    reason = str(skip["outcome_reason"])
     if not decision.eligible:
         return reason if decision.skipped_reason == reason else None
     stored = _stored_plan(connection, movie, decision, config, payload)

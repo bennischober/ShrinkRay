@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +66,7 @@ from shrinkray.server.jobs import (
     JobWorker,
     ProgressBus,
     merge_job_result,
+    payload_paths,
     servable,
     utc_timestamp,
 )
@@ -3271,6 +3272,22 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
             encode_window_end=config.encode_window_end,
         )
 
+    def active_watch_paths() -> set[Path]:
+        """Returns the paths films with a queued or running job name.
+
+        The watcher's retry of a recorded kept-original failure reads this so
+        a film whose job is still waiting or running is not queued twice, and
+        is offered again once its job ended without replacing the plan
+        (issue #1047).
+        """
+        found: set[Path] = set()
+        for job in state.queue.queued_jobs():
+            for path in payload_paths(job.payload):
+                found.add(path)
+                with suppress(OSError, RuntimeError):
+                    found.add(path.resolve())
+        return found
+
     def submit_watch_candidate(movie: Path) -> bool:
         """Enqueues one discovered file's encode job (issue #231).
 
@@ -3311,6 +3328,7 @@ def start_watch(state: "AppState", roots: list[Path], output_dir: Path | None) -
                 record=record_watch_outcome,
                 submit=submit_watch_candidate,
                 extensions=list(refresh_config().extensions),
+                active_jobs=active_watch_paths,
             )
         except Exception as e:
             # a stopped watcher says why (issue #648): the crash reaches
