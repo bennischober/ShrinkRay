@@ -640,6 +640,75 @@ class TestRestoreCommand(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_a_retained_original_replaced_after_the_record_is_refused_and_the_record_restored(
+        self,
+    ) -> None:
+        from shrinkray import service
+        from shrinkray.engine.lock import try_encode_slot
+
+        real_record = db.record_kept_original
+
+        def record_then_replace(connection, path, mtime, size, **kwargs):
+            real_record(connection, path, mtime, size, **kwargs)
+            self.retained.write_bytes(b"X" * 1100)
+            replacement = time.time() - 3600
+            os.utime(self.retained, (replacement, replacement))
+
+        connection = db.connect(self.db_file)
+        try:
+            stat = self.movie.stat()
+            db.record_kept_original(connection, self.movie, stat.st_mtime, stat.st_size)
+            before = db.kept_original_for(connection, self.movie)
+            assert before is not None
+            with (
+                patch("shrinkray.service.db.record_kept_original", side_effect=record_then_replace),
+                self.assertRaisesRegex(RestoreError, "changed after the keep record was written"),
+            ):
+                service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+            self.assertEqual(self.retained.read_bytes(), b"X" * 1100)
+            after = db.kept_original_for(connection, self.movie)
+            assert after is not None
+            self.assertEqual(
+                (float(after["mtime"]), int(after["size"]), str(after["created_at"])),
+                (float(before["mtime"]), int(before["size"]), str(before["created_at"])),
+            )
+            self.assertIsNotNone(db.kept_original_active(connection, self.movie))
+        finally:
+            connection.close()
+
+    def test_a_retained_original_with_the_same_size_but_a_new_mtime_is_refused(self) -> None:
+        from shrinkray import service
+        from shrinkray.engine.lock import try_encode_slot
+
+        real_record = db.record_kept_original
+
+        def record_then_touch(connection, path, mtime, size, **kwargs):
+            real_record(connection, path, mtime, size, **kwargs)
+            replacement = time.time() - 3600
+            os.utime(self.retained, (replacement, replacement))
+
+        connection = db.connect(self.db_file)
+        try:
+            with (
+                patch("shrinkray.service.db.record_kept_original", side_effect=record_then_touch),
+                self.assertRaisesRegex(RestoreError, "changed after the keep record was written"),
+            ):
+                service.restore_retained(
+                    connection,
+                    self.movie,
+                    claim_folder=lambda folder: try_encode_slot(folder, "retained-restore"),
+                )
+            self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+            self.assertEqual(self.retained.read_bytes(), b"O" * 1000)
+            self.assertIsNone(db.kept_original_for(connection, self.movie))
+        finally:
+            connection.close()
+
     def test_an_overlapping_restore_refused_by_the_slot_keeps_the_record(self) -> None:
         from shrinkray import replace, service
         from shrinkray.engine.lock import try_encode_slot

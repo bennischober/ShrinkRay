@@ -750,18 +750,22 @@ def _regular_or_missing(path: Path, *, what: str) -> os.stat_result | None:
     return info
 
 
-def check_restore(source: Path) -> os.stat_result:
+def check_restore(source: Path, *, expected: os.stat_result | None = None) -> os.stat_result:
     """Checks that a restore may run and returns the retained original's stat.
 
     Nothing is renamed or recorded. Refuses a missing or non-regular retained
-    original, a source path holding something other than a regular file, and
-    an occupied aside name while a source is present, so a refused restore
-    never changes a file or the kept record; called before the folder is
-    claimed, it refuses without creating a missing parent folder (issue #776
-    review).
+    original, a retained original whose size or mtime no longer matches the
+    stat recorded for the restore (`expected`), a source path holding
+    something other than a regular file, and an occupied aside name while a
+    source is present, so a refused restore never changes a file or the kept
+    record; called before the folder is claimed, it refuses without creating a
+    missing parent folder (issue #776 review).
 
     Args:
         source (Path): The resolved library file.
+        expected (os.stat_result | None): The retained original's stat when the
+            restore's kept record was written, or None when no identity was
+            recorded.
 
     Returns:
         os.stat_result: The retained original's lstat (size and mtime).
@@ -773,6 +777,13 @@ def check_restore(source: Path) -> os.stat_result:
     original = _regular_or_missing(retained, what="the retained original")
     if original is None:
         raise RestoreError(f"no retained original at '{retained}'")
+    if expected is not None and (
+        original.st_size != expected.st_size or original.st_mtime != expected.st_mtime
+    ):
+        raise RestoreError(
+            f"the retained original '{retained}' changed after the keep record was "
+            "written; refusing to restore it"
+        )
     if _regular_or_missing(source, what="the file at the source path") is not None:
         aside = restore_aside_path_for(source)
         if _is_present(aside):
@@ -837,7 +848,7 @@ def _write_restore_marker(source: Path) -> None:
     os.close(descriptor)
 
 
-def restore_original(source: Path) -> Path | None:
+def restore_original(source: Path, *, expected: os.stat_result | None = None) -> Path | None:
     """Puts the retained original back, keeping the displaced file beside it.
 
     Never deletes a source file: a file in the source's place is renamed to
@@ -850,11 +861,16 @@ def restore_original(source: Path) -> Path | None:
 
     The validation runs here, next to the renames, every time: a caller's
     earlier check cannot see a file that appears in the meantime (the aside
-    name or a non-regular retained original), and `os.rename(source, aside)`
-    would overwrite a file at the aside name on POSIX (issue #776 review).
+    name, a non-regular retained original, or one whose size or mtime no
+    longer matches `expected`, the stat its kept record was written for),
+    and `os.rename(source, aside)` would overwrite a file at the aside name
+    on POSIX (issue #776 review, #1038).
 
     Args:
         source (Path): The resolved library file.
+        expected (os.stat_result | None): The retained original's stat when
+            the restore's kept record was written, or None when no identity
+            was recorded.
 
     Returns:
         Path | None: Where the displaced file was kept, or None when the source
@@ -862,13 +878,14 @@ def restore_original(source: Path) -> Path | None:
 
     Raises:
         RestoreError: No regular retained original exists, the source or
-            retained path is not a regular file, the aside name is occupied,
-            the restore marker cannot be created or removed, or a rename
-            failed. The source is left as it was found, except that the
+            retained path is not a regular file, the retained original
+            changed after its keep record was written, the aside name is
+            occupied, the restore marker cannot be created or removed, or a
+            rename failed. The source is left as it was found, except that the
             original may have been put back when only the marker cleanup
             failed.
     """
-    check_restore(source)
+    check_restore(source, expected=expected)
     retained = retained_path_for(source)
     aside = restore_aside_path_for(source)
     aside_exists = _is_present(aside)

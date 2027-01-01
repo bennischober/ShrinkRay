@@ -2409,7 +2409,8 @@ def restore_retained(
     overlapping restore never writes or drops another call's record.
     `restore_original` validates once more next to the renames, so a file that
     appears at the aside name or replaces the retained original after the
-    record write is refused rather than overwritten (issue #776 review). If
+    record write is refused rather than overwritten (issue #776 review; the
+    recorded identity is checked for a replaced regular file too, #1038). If
     the restore fails without changing the source path, the previous record is
     restored (or the fresh one dropped); a half-restored state keeps the new
     record so `recover` completes the restore as a kept original.
@@ -2447,7 +2448,7 @@ def restore_retained(
         # described the kept bytes and the file on disk has changed).
         db.record_kept_original(connection, source, original.st_mtime, original.st_size)
         try:
-            smaller = restore_in_place(source)
+            smaller = restore_in_place(source, expected=original)
         except BaseException:
             if _source_unchanged(before, source):
                 try:
