@@ -9,6 +9,7 @@ import contextlib
 import os
 import signal
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -162,6 +163,31 @@ def _unreachable_skip_note(name: str, result: "QualityResult") -> str | None:
         f"{db.escaped_text(name)}: Skipped: "
         f"{unreachable_skip_text(result.target_vmaf, result.best_probe_crf, result.best_probe_vmaf)}"
     )
+
+
+def _database_file_status(db_file: Path) -> tuple[bool, str | None]:
+    """Tells whether the database file is there, or why it cannot be inspected.
+
+    Path.is_file returns False for every OSError (and raises it up to Python
+    3.13 for a path below a folder that may not be entered), so a database in
+    an unsearchable folder read as absent. Only ENOENT/ENOTDIR means the
+    database is not found (issue #1048); any other stat error is returned so
+    the command reports the path as unreadable.
+
+    Args:
+        db_file (Path): The database path to inspect.
+
+    Returns:
+        tuple[bool, str | None]: Whether a regular file stands at the path, or
+            the error text when the path could not be inspected (None then).
+    """
+    try:
+        info = db_file.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except (OSError, ValueError) as error:
+        return False, str(error)
+    return stat.S_ISREG(info.st_mode), None
 
 
 def _resolve_cli_db(db_file: Path | None) -> Path:
@@ -1991,7 +2017,15 @@ def retained(
             log_error("restore needs a path: the film to restore.")
             raise typer.Exit(1)
         db_file = _resolve_cli_db(db_file)
-        if not db_file.is_file():
+        db_present, db_error = _database_file_status(db_file)
+        if db_error is not None:
+            log_error(
+                f"Database '{db.escaped_text(str(db_file))}' cannot be inspected or read: "
+                f"{db.escaped_text(db_error)}. Check the path, the folder's permissions and"
+                " its mount; nothing was restored."
+            )
+            raise typer.Exit(1)
+        if not db_present:
             log_error(
                 f"Database '{db.escaped_text(str(db_file))}' not found. It is created by the"
                 " resident app (shrinkray serve) or by an encode or plan run given --db;"
@@ -2070,7 +2104,15 @@ def retained(
         log_error(f"Unknown action '{action}': use 'list', 'recover' or 'restore'.")
         raise typer.Exit(1)
     db_file = _resolve_cli_db(db_file)
-    if not db_file.is_file():
+    db_present, db_error = _database_file_status(db_file)
+    if db_error is not None:
+        log_error(
+            f"Database '{db.escaped_text(str(db_file))}' cannot be inspected or read: "
+            f"{db.escaped_text(db_error)}. Check the path, the folder's permissions and"
+            " its mount."
+        )
+        raise typer.Exit(1)
+    if not db_present:
         log_error(
             f"Database '{db_file}' not found. It is created by the resident app"
             " (shrinkray serve) or by an encode or plan run given --db; a run"
@@ -2213,14 +2255,28 @@ def doctor(
     single file is not usable, database or not. The first line then
     states that the library was not checked (issue #789): "toolchain
     healthy" alone read as a verdict on a library no run had ever
-    opened.
+    opened. A database path that cannot be inspected is reported as
+    unreadable, not as absent: the toolchain check still runs and the
+    command exits 1 (issue #1048).
     """
     from shrinkray.service import all_problems
     from shrinkray.service import doctor as run_doctor
 
     db_file = _resolve_cli_db(db_file)
-    no_database = not db_file.is_file()
-    if no_database:
+    db_present, db_error = _database_file_status(db_file)
+    no_database = not db_present and db_error is None
+    if db_error is not None:
+        # the FIRST line, before any toolchain verdict: what this run did
+        # not do is the fact the operator needs first (issue #789); an
+        # unsearchable path is not "no database" (issue #1048)
+        console.print(
+            f"[red]Library was not checked: database at '{escape(str(db_file))}' cannot be"
+            f" inspected or read: {escape(db_error)}. Check the path, the folder's"
+            " permissions and its mount.[/red]",
+            emoji=False,
+            soft_wrap=True,
+        )
+    elif no_database:
         # the FIRST line, before any toolchain verdict: what this run did
         # not do is the fact the operator needs first (issue #789); it is
         # not a health claim, so the toolchain check below keeps its
@@ -2242,14 +2298,14 @@ def doctor(
         log_error(problem)
         console.print(f"[red]{escape(problem)}[/red]", emoji=False, soft_wrap=True)
 
-    if no_database:
-        # a fresh install: the library check cannot run (and must not
-        # create a database just to report on it); the toolchain result
-        # above is the install check (issue #241). The SCRATCH check still
-        # runs: crash debris is a no-database fact (#440) - the stateless
-        # one-shot container's probe workdirs live on the same scratch and
-        # die the same death, and this is exactly the section of the docs
-        # that names that deployment
+    if no_database or db_error is not None:
+        # no database, or one that cannot be inspected: the library check
+        # cannot run (and must not create a database just to report on it);
+        # the toolchain result above is the install check (issue #241). The
+        # SCRATCH check still runs: crash debris is a no-database fact (#440)
+        # - the stateless one-shot container's probe workdirs live on the
+        # same scratch and die the same death, and this is exactly the
+        # section of the docs that names that deployment
         from shrinkray.service import stale_scratch_findings as _scratch
 
         scratch_findings = _scratch()
@@ -2281,6 +2337,9 @@ def doctor(
             emoji=False,
             soft_wrap=True,
         )
+        if db_error is not None:
+            # the toolchain check ran, but the library could not be read
+            raise typer.Exit(1)
         return
 
     connection = db.connect(db_file)
