@@ -430,4 +430,16 @@ describe('the pages of the dashboard', () => {
     expect(text()).toContain('No connection to server. Try again.')
     expect(localStorage.getItem('shrinkray.token')).toBe('right')
   })
+
+  it('calls a film link with a broken percent-encoding an invalid link (issue #1032)', async () => {
+    poll.mockResolvedValue(snapshot())
+    await open('#/title/%E0%A4%A')
+    expect(heading()).toBe('Invalid link')
+    expect(document.title).toBe('Invalid link · ShrinkRay')
+    expect(text()).toContain(
+      'This address has a broken percent-encoding. Open the film from the Films list instead.',
+    )
+    expect(document.querySelector('main a')!.textContent).toBe('Go to the Films')
+    expect(location.hash).toBe('#/film/%E0%A4%A')
+  })
 })
