@@ -342,13 +342,17 @@ folder when it cannot list it (to expand a wildcard or search a recursive `**`
 subtree) or cannot enter it; a folder the pattern only enters to reach a known
 literal name is reported only if it cannot be entered. A `**` subtree is always
 listed to find films at any depth, so an enterable-not-listable folder there is
-reported even when the glob resolves a film through it, and the recursive
-search does not follow folder symbolic links. When the glob finds the film
-through an enterable-not-listable folder that it only traverses to a known
-literal name, the listing does not report it and the run does not fail because
-of it (an `encode` swap-recovery walk may still warn that it could not read the
-folder). When a glob matches no movie file and a folder could not be listed for
-lack of permission, its error says how many folders could not be listed. A failed file
+reported even when the glob resolves a film through it, and the check for
+unreadable folders in a recursive `**` search does not follow folder symbolic
+links, so an unreadable folder inside a linked folder is not reported
+([#1061](https://github.com/bennischober/ShrinkRay/issues/1061)). When the
+glob finds the film through an enterable-not-listable folder that it only
+traverses to a known literal name, the listing does not report it and the run
+does not fail because of it (an `encode` swap-recovery walk may still warn that
+it could not read the folder). When a glob matches nothing and the pattern
+reached a folder it could not list or enter for lack of permission, its error
+says how many folders could not be listed or entered, so films in them were not
+searched. A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.

@@ -149,6 +149,25 @@ def _report_unreadable_folders(
             log_error(unreadable_folder_message(folder))
 
 
+def _unlisted_folders_note(folders: list[Path]) -> str:
+    """The no-match error's hint when folders could not be listed or entered.
+
+    Args:
+        folders (list[Path]): The folders the pattern's probe could not list
+            or enter.
+
+    Returns:
+        str: ``; N folder(s) could not be listed or entered, so films in them
+            were not searched``, or an empty string when there are none.
+    """
+    unlisted = len(set(folders))
+    if not unlisted:
+        return ""
+    return (
+        f"; {unlisted} folder(s) could not be listed or entered, so films in them were not searched"
+    )
+
+
 def resolve_input_paths(
     argument: str,
     extensions: list[str],
@@ -243,11 +262,14 @@ def resolve_input_paths(
                     False,
                 )
             reason = error if error is not None else (skipped[0] if skipped else None)
+            note = _unlisted_folders_note(folders)
             if reason is not None:
                 raise FileNotFoundError(
                     f"'{db.escaped_text(argument)}' could not be read: "
-                    f"{db.escaped_text(str(reason))}"
+                    f"{db.escaped_text(str(reason))}{note}"
                 )
+            if note:
+                raise FileNotFoundError(f"'{db.escaped_text(argument)}' could not be checked{note}")
             raise FileNotFoundError(f"'{argument}' does not exist")
         return (
             Path(os.path.realpath(path)),
@@ -272,12 +294,7 @@ def resolve_input_paths(
     if not matches:
         suffixes = {"." + extension.lower().lstrip(".") for extension in extensions}
         message = f"'{argument}' matched no movie file (extensions: {', '.join(sorted(suffixes))})"
-        unlisted = len(set(folders))
-        if unlisted:
-            message += (
-                f"; {unlisted} folder(s) could not be listed, so films in them were not searched"
-            )
-        raise FileNotFoundError(message)
+        raise FileNotFoundError(message + _unlisted_folders_note(folders))
     # the category root is the pattern's leading literal directory, so a glob
     # over one folder still groups its movies the way a directory scan would
     return Path(os.path.realpath(literal_folder(argument))), sorted(dict.fromkeys(matches)), False
@@ -376,8 +393,9 @@ def _unreadable_in_pattern(
     down are probed (issue #1039): a folder is listed (and entered) when the
     next part of the pattern is a wildcard (including `**`), or when it lies in
     a `**` subtree; when the next part is a known literal name the folder is
-    only checked for entry, so an enterable-not-listable (`0311`) folder is
-    reported for `*/sub/*.mkv` but not for `*/film.mkv` or `*/sub/film.mkv`.
+    only checked for entry, so an enterable-not-listable (`0311`) folder whose
+    next part is `*.mkv` is reported for `*/sub/*.mkv`, while `*/film.mkv` and
+    `*/sub/film.mkv` only enter it.
     A `**` subtree is always listed to find films at any depth, so such a
     folder under `**` is reported even when the glob resolves a film through
     it. The recursive subtree is walked by `discover_movie_files` (`os.walk`),

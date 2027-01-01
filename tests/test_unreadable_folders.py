@@ -543,8 +543,8 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         self.assertIn(str(self.blocked), listing_logged.call_args.args[0])
         self.assertTrue(
             any(
-                "matched no movie file (extensions: .mkv); 1 folder(s) could not be listed, "
-                "so films in them were not searched" in message
+                "matched no movie file (extensions: .mkv); 1 folder(s) could not be listed or "
+                "entered, so films in them were not searched" in message
                 for message in messages
             ),
             messages,
@@ -630,7 +630,7 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
         no_match = [message for message in logged if "matched no movie file" in message]
         self.assertEqual(len(no_match), 1, logged)
         self.assertIn(
-            "1 folder(s) could not be listed, so films in them were not searched",
+            "1 folder(s) could not be listed or entered, so films in them were not searched",
             no_match[0],
         )
 
@@ -970,16 +970,18 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
                 ),
                 mock.patch.object(scan_mod, "log_error") as logged,
             ):
-                result = CliRunner().invoke(app, ["plan", str(library / "**" / "film.mkv")])
+                result = CliRunner().invoke(
+                    app, ["plan", str(library / "**" / "film.mkv"), "--no-table"]
+                )
         finally:
             listable.chmod(0o755)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(planned, [film.resolve()])
-        table = out.getvalue()
-        self.assertIn("film.mkv", table)
-        self.assertIn("Listable", table)
-        self.assertEqual(table.count("Cannot list the folder"), 1, table)
-        self.assertIn("1 folder(s) could not be listed (films in them may be missing)", table)
+        printed = out.getvalue()
+        self.assertIn("Plan: 1 of 1 movies", printed)
+        self.assertIn("Listable", printed)
+        self.assertEqual(printed.count("Cannot list the folder"), 1, printed)
+        self.assertIn("1 folder(s) could not be listed (films in them may be missing)", printed)
         logged.assert_not_called()
 
     @unittest.skipIf(
@@ -1051,11 +1053,65 @@ class TestTheListingRunsReportUnreadableFolders(unittest.TestCase):
             listable.chmod(0o755)
         self.assertIn("matched no movie file", str(raised.exception))
         self.assertIn(
-            "1 folder(s) could not be listed, so films in them were not searched",
+            "1 folder(s) could not be listed or entered, so films in them were not searched",
             str(raised.exception),
         )
         self.assertEqual(unreadable, [listable])
         self.assertIn(str(listable), logged.call_args.args[0])
+
+    @unittest.skipIf(
+        os.name == "nt" or os.geteuid() == 0, "POSIX permission bits, and root ignores them"
+    )
+    def test_a_bracket_glob_below_an_unreadable_folder_names_it_and_counts_it(self) -> None:
+        library = self.root / "library"
+        listable = library / "Listable"
+        listable.mkdir(parents=True)
+        (listable / "A film.mkv").write_bytes(b"x" * 16)
+        locked = library / "Locked"
+        locked.mkdir()
+        (locked / "1film.mkv").write_bytes(b"x" * 16)
+        listable.chmod(0o311)
+        locked.chmod(0o000)
+        logged: list[str] = []
+
+        def record(message: object) -> None:
+            logged.append(str(message))
+
+        try:
+            for argument, folder in (
+                (str(listable / "[AB] film.mkv"), listable),
+                (str(locked / "[12]film.mkv"), locked),
+            ):
+                for command in (("plan", "--no-table"), ("encode", "--dry-run")):
+                    with self.subTest(command=command, argument=argument):
+                        logged.clear()
+                        with (
+                            mock.patch("shrinkray.service.all_problems", return_value=[]),
+                            mock.patch.object(scan_mod, "log_error", side_effect=record),
+                            mock.patch("shrinkray.__main__.log_error", side_effect=record),
+                        ):
+                            result = CliRunner().invoke(app, [*command, argument])
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        folder_errors = [
+                            message for message in logged if "Cannot list the folder" in message
+                        ]
+                        self.assertEqual(len(folder_errors), 1, logged)
+                        self.assertIn(str(folder), folder_errors[0])
+                        no_match = [
+                            message
+                            for message in logged
+                            if argument in message and message not in folder_errors
+                        ]
+                        self.assertEqual(len(no_match), 1, logged)
+                        self.assertIn(
+                            "1 folder(s) could not be listed or entered, "
+                            "so films in them were not searched",
+                            no_match[0],
+                        )
+                        self.assertNotIn("does not exist", no_match[0])
+        finally:
+            listable.chmod(0o755)
+            locked.chmod(0o755)
 
     def test_a_cancelled_plan_still_names_the_unreadable_folder(self) -> None:
         from shrinkray.tools.process import Cancelled
