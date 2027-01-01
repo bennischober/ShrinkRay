@@ -296,14 +296,14 @@ _NOT_REGULAR_PROBLEM = (
 )
 
 
-def _read_problem(error: OSError | UnicodeDecodeError) -> str:
+def _read_problem(error: OSError | UnicodeDecodeError | ValueError) -> str:
     """One actionable sentence for a config file that cannot be read as text."""
     if isinstance(error, UnicodeDecodeError):
         return (
             f"the file is not valid UTF-8 text ({error.reason} at byte position "
             f"{error.start}). Save the file as UTF-8 or rewrite it."
         )
-    reason = error.strerror or str(error)
+    reason = (error.strerror if isinstance(error, OSError) else None) or str(error)
     if isinstance(error, PermissionError):
         return (
             f"the file could not be read ({reason}). Check the permissions of the "
@@ -381,7 +381,7 @@ def _read_config_data(path: Path) -> dict[str, Any]:
     JSON value whose top level is not an object is refused."""
     try:
         mode = path.stat().st_mode
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise ConfigError(_read_problem(error)) from None
     if S_ISDIR(mode):
         raise ConfigError(_DIRECTORY_PROBLEM)
@@ -428,7 +428,7 @@ def read_config_data(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
             path.stat()
         except FileNotFoundError:
             return {}
-        except OSError:
+        except (OSError, ValueError):
             pass  # the read below names the failure
     try:
         return _read_config_data(path)
@@ -984,7 +984,7 @@ def refresh_config() -> Conf:
         path = config_file_used
         try:
             signature = _file_signature(path)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             # the path cannot even be statted (a directory without execute
             # permission): judged like a file that does not parse - last-good
             # stays in effect and the reason is reported (issue #541, review
@@ -1148,9 +1148,12 @@ def load_config(
     data: dict[str, Any] = {}
     try:
         signature = _file_signature(path)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise ConfigError(f"cannot load config file '{path}': {_read_problem(error)}") from None
-    if path.is_file():
+    # the signature's own stat decides whether a regular file stands there:
+    # a second Path.is_file() call swallowed a stat error on Python 3.14+
+    # (silently using the code defaults) and raised on 3.13 and older (#1046)
+    if signature is not None and S_ISREG(signature[3]):
         data = read_config_data(path)
         log(f"Using config {path}")
     else:

@@ -190,6 +190,34 @@ def _database_file_status(db_file: Path) -> tuple[bool, str | None]:
     return stat.S_ISREG(info.st_mode), None
 
 
+def _connect_cli_db(db_file: Path, *, nothing_done: str) -> "sqlite3.Connection":
+    """Opens an explicit --db for a one-shot run, or exits on a refused open.
+
+    A database under an unsearchable folder or on a stale mount raises
+    sqlite3.OperationalError; the run reports the path and the remedy in one
+    line instead of a traceback (issue #1046).
+
+    Args:
+        db_file (Path): The explicit --db path to open.
+        nothing_done (str): The closing consequence for this command.
+
+    Returns:
+        sqlite3.Connection: The open database connection.
+
+    Raises:
+        typer.Exit: The database could not be opened (exit code 1).
+    """
+    try:
+        return db.connect(db_file)
+    except (OSError, sqlite3.Error) as error:
+        log_error(
+            f"Database '{db.escaped_text(str(db_file))}' could not be opened: "
+            f"{db.escaped_text(str(error))}. Check the path, the folder's permissions and"
+            f" its mount; {nothing_done}."
+        )
+        raise typer.Exit(1) from None
+
+
 def _resolve_cli_db(db_file: Path | None) -> Path:
     """Resolves the database a CLI command reads.
 
@@ -572,7 +600,11 @@ def encode(
         for problem in encode_problems:
             log_error(problem)
         raise typer.Exit(1)
-    connection = db.connect(db_file) if db_file is not None else None
+    connection = (
+        _connect_cli_db(db_file, nothing_done="nothing was encoded")
+        if db_file is not None
+        else None
+    )
     try:
         # a named file whose swap a crash interrupted is put back first, through
         # the folder's slot, or the resolution below reports it as missing
@@ -1531,7 +1563,11 @@ def plan(
         for problem in plan_problems:
             log_error(problem)
         raise typer.Exit(1)
-    connection = db.connect(db_file) if db_file is not None else None
+    connection = (
+        _connect_cli_db(db_file, nothing_done="nothing was planned")
+        if db_file is not None
+        else None
+    )
     # measured-facts lines for target-unreachable skips (issue #820): printed
     # with the table, or flushed in the cancellation handler so completed
     # skips are not lost when a later file stops the run
