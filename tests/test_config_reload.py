@@ -322,6 +322,41 @@ class TestConfigFileReadErrors(unittest.TestCase):
         self.assertIn("permissions", error)
         self.assertNotIn("\n", error)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_restoring_read_permission_after_a_failed_reload_applies_the_file(self) -> None:
+        """Issue #1052: restoring read permission changes neither mtime nor
+        size, so the reload signature must notice the permission change."""
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        self.assertIs(refresh_config(), kept)
+        self.assertEqual(kept.target_vmaf, 94)
+        self.assertIn("permissions", config_module.config_error or "")
+
+        before = self.path.stat()
+        self.path.chmod(0o644)
+        after = self.path.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_size), (before.st_mtime_ns, before.st_size))
+
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_reload_is_reported_once_while_permissions_stay_denied(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        with mock.patch.object(config_module, "log_error") as log_error:
+            refresh_config()
+            refresh_config()
+            refresh_config()
+        log_error.assert_called_once()
+        self.assertIs(refresh_config(), kept)
+
     def test_a_non_object_json_on_load_is_refused_with_one_line_naming_the_fix(self) -> None:
         for text, kind in (
             ('"hello"', "a string"),
