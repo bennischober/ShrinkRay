@@ -120,7 +120,10 @@ const REASON_WORDS: Record<string, string> = {
   'no size gain': 'No size gain',
   'target unreachable': 'Quality target unreachable',
   'saving below minimum': 'Predicted saving below the minimum',
+  'size unmeasured': 'Size unmeasured',
   'output not smaller': 'Output not smaller',
+  'operator kept original': 'You kept the original',
+  'kept-original check failed': 'Could not check the kept original',
 }
 
 /** The screen wording for an engine skip/outcome reason. The completeness

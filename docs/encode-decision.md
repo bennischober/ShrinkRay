@@ -86,6 +86,7 @@ Every gate is a cheap question asked before the expensive next step.
 
 | # | Gate | Question | If it fails |
 |---|---|---|---|
+| 0 | **Kept original** | Did the operator restore this original through `shrinkray retained restore`, and do the file's bytes still match the recorded path, size and mtime? (`kept_original_skip`, `engine/plan.py` + `engine/pipeline.py`; the record is `kept_originals`, schema v30). An explicit `--db` is used when a regular file exists there; a run without `--db` checks an existing instance database as a regular file (beside `$SHRINKRAY_CONFIG`, else `./metadata.db`) read-only. | skip — `operator kept original`: the file is left alone until its bytes change. A missing path (`ENOENT`/`ENOTDIR`) or a non-regular entry at the database name is no record; a database that exists as a regular file but cannot be inspected (any other stat error) or read skips and reports `kept-original check failed` — the file is left alone, never encoded on a failed lookup (invariant 5) |
 | 1 | **HDR** | Is the source's TRANSFER characteristic HDR (PQ `smpte2084` or HLG `arib-std-b67`) — fixed in code (`HDR_TRANSFERS`, `tools/ffprobe.py:is_hdr`; no config reaches it)? (`is_hdr_file`, `engine/plan.py` + `engine/pipeline.py`) | skip — `hdr not supported`: the tone-mapped SDR measurement is not valid for HDR (the maintainer's #340 decision, 2026-10-31; support returns with libvmaf's HDR models, #519). A bt2020nc SDR master and a 10-bit SDR source stay eligible — bit depth is not the problem, the HDR transfer is. |
 | 2 | Duration | At least 90 s? (`MIN_ENCODE_SECONDS` in `engine/plan.py`) | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width >= 1920 OR height >= 1080? (`is_1080p_class` in `engine/plan.py`; the floors may be raised, never lowered — issue #246; the width arm is issue #233) | skip — too few pixels to save |
@@ -93,12 +94,14 @@ Every gate is a cheap question asked before the expensive next step.
 | 5 | Codec age | In the candidate codec list? (`SOURCE_CODECS` in `engine/plan.py`, extended by the config's `candidate_codecs` in `config.py`; the list may be extended, never shrunk — issue #233) | skip — a source codec outside the list is not re-encoded |
 | 6 | **Bar detection** | Which bars are common to every sustained timeline reading? (`crop_summary_from_timeline`, `engine/crop.py`, called at `engine/plan.py` and `engine/pipeline.py` through `detect_crop_summary_cached`; `detect_crop_rect` is the sampled fallback, run only when the pass learned nothing). Every cropdetect run measures black at the source's own bit depth: the threshold is 24 for 8-bit and scales with the depth (`cropdetect_limit`: 96 at 10-bit, 384 at 12-bit), because ffmpeg reads an absolute limit in the stream's native range and limited-range 10-bit black is code 64 (issue #637) | the timeline verdict stands: bars common to every sustained reading are cropped; a MEASURED "no common bars" — the full-frame veto, noise-sized bars, or readings with no sustained run — leaves the file uncropped, and the sampled detector never runs over it: ten windows of a variable-aspect film can miss its full-frame sections and cut picture the verdict protected (issue #525). The sampled fallback runs only when the pass learned nothing — the summary is absent (a failed pass; `detect_crop_summary_cached` returns None) or cropdetect produced no readings. A sampled window that yields no reading — ffmpeg fails (any positive exit, including — believed from `fftools/ffmpeg.c`, not run — 255 from a caught signal) or exits 0 without printing a crop line (a window past the stream's end) — leaves the file uncropped and is logged: that window measured nothing, so the common-bars rule cannot be evaluated and the safe direction wins. **Interim rule** (issue #403 carries `needs-decision`; the maintainer's call is open) — the reading this document's own safe-direction principle argues for, applied so the veto cannot be lost silently. The vetoed file is UNCROPPED, not unencoded: the plan's crop field records no-crop, which is indistinguishable from a genuine no-bars measurement in the plans table, so a stored plan reuses the uncropped decision without re-detecting (the plan fingerprint does not carry an unmeasured flag; changing that is a product decision beyond #403). The log line at detection time is the record |
 | 7 | **CRF search** | Largest CRF that meets the VMAF target? (`find_optimal_crf_and_skip` in `engine/search.py`; the verdict is `target_unreachable`, asked before any size verdict — issue #591; a probe score is recorded at two decimals but never rounded across the target, so the recorded score keeps the search's verdict — `recorded_vmaf`, issue #595) | skip — target unreachable |
-| 8 | **Size gate** | Would the result be smaller **by at least the minimum saving**? (`quality.min_saving_percent`, default 15; 0 = any real shrink, issue #316) — the all-window factor the decision computed (`check_chosen_crf_shrinks` in `engine/search.py`: the factor at the bound CRF and at the chosen CRF from every window's cached encoded bytes, the all-window read and return, the one-window fallback): skipped when `1 - factor < min_saving_percent / 100` | skip — "saving below minimum"; the error names both percentages (`predicted saving 6.2% < required 15%`) |
+| 8 | **Size gate** | Would the **whole file** be smaller **by at least the minimum saving**? (`quality.min_saving_percent`, default 15; 0 = any real shrink, issue #316) — the all-window factor the decision computed (`check_chosen_crf_shrinks` in `engine/search.py`: the factor at the bound CRF and at the chosen CRF from every window's cached encoded bytes, the all-window read and return, the one-window fallback) is measured on video-only sample windows, so the predicted whole-file size applies it to the **video stream's bytes only** and adds every copied audio and subtitle stream's bytes the configured `handbrake.audio_languages`/`subtitle_languages` filters keep (`source_stream_split` and `predicted_size_from_split` in `engine/plan.py`, the split from `stream_size_breakdown` in `tools/ffprobe.py`: per-stream `NUMBER_OF_BYTES`/`size` — rejected when larger than the file or when the stream's own positive `bit_rate` field or `BPS` tag times its duration disagrees with it by more than a factor of two, except that on a subtitle stream a `BPS` tag never rejects the stored byte count beside it; a stored tag with no own `bit_rate`/`BPS` to cross-check it (or a positive tag beside a zero bitrate estimate) cannot be told apart from a stale-small tag copied from a shorter earlier version of the file, so it is ignored and the stream falls back to its bitrate × duration where it has a usable estimate and otherwise to the bounded packet sample (issue #1033), while a stored tag is kept when the stream's own bitrate estimate exceeds the file (an unusable estimate) and when the stream reports no duration and the container reports none (neither cross-check nor sample can run); a video stream has no packet-sample path, so an untrusted video tag falls back to its bitrate × duration estimate where it has a usable one and otherwise leaves the video bytes as the file remainder below — else bitrate × duration, else a bounded packet sample's average bitrate × duration for a stream whose container reports neither (up to five windows per pass — 30 s at the start and four 15 s windows across the film, sampled for audio streams too so a quiet opening is not extrapolated over the whole film — with the windows over-requesting a keyframe margin and counting only the media actually covered); a file-level sum of video plus copied streams exceeding the file triggers one retry without stored tags (including stored zeros); a kept subtitle stream with no packet in the sampled windows uses its stored size tag when it has one not larger than the file, otherwise counts as 0 bytes — an explicit optimistic bound, since subtitles are a small share — while a kept audio stream with none leaves the split unmeasured, never guessed as zero, except that a stored size tag of zero (an empty track) counts as 0 bytes when the sample finds no packet either (issue #1033, #778): skipped when `1 - predicted_size / input_size < min_saving_percent / 100`; a split that cannot be measured is reported as `size unmeasured` and the file is left alone, never guessed. When the video stream carries no trusted size of its own (no trusted stored tag and no bitrate estimate) its bytes are the file's total size minus every measured audio and subtitle stream, including the tracks the filters drop; a trusted stored video tag keeps its exact split whatever attachments or other streams the file carries, while attachment, data and extra video streams are in this remainder when the video has no trusted size of its own. The split is measured before the probe encodes, so an unmeasurable file is reported at once; the search's own verdicts (`target unreachable`, `no size gain`) still apply to a measurable split | skip — "saving below minimum"; the error names both percentages (`predicted saving 6.2% < required 15%`) or "size unmeasured" |
 | 9 | Encode | One full encode at the chosen CRF, **with the crop** | — |
 
 Note gate 6 cannot fail in the sense of aborting: "no bars found" is a normal outcome and the
 encode continues. That is the whole point of removing the codec branch — every codec takes the same
 path through this table.
+
+Gate 8 is a prediction gate on spending the encode. Once the encode exists, the only post-encode size rule is that the output must be smaller than the source (`output not smaller`, `engine/pipeline.py`): a verified output that is smaller is still swapped in when its actual saving lands below `min_saving_percent` (the #316 decision left the post-encode rule unchanged; recorded by #778). A prediction whose size split cannot be measured is reported as unmeasured and the file is left alone (hard invariant 5); a failed ffprobe read (timeout, missing binary, unreadable file) raises and is reported as a failure, never stored as an unmeasured skip. A kept subtitle track the packet sample finds no packet for uses its stored size tag when it has one not larger than the file and otherwise adds 0 bytes — an optimistic bound by at most that track's size, so a sparse or empty subtitle track never leaves an otherwise measurable film alone — while a kept audio track that still cannot be measured leaves the split unmeasured.
 
 ## Every scenario
 
@@ -117,6 +120,8 @@ path through this table.
 | K | any | above floor | bars, target unreachable | skipped at gate 7 |
 | L | any | above floor | bars, shrinks | encoded **with the crop**, original retained |
 | M | any HDR transfer (PQ/HLG) | any | any | skipped at gate 1 — `hdr not supported` (issue #518) |
+| N | any kind, restored through `shrinkray retained restore` | unchanged | any | skipped at gate 0 — `operator kept original` until its bytes change |
+| O | any, with a kept-original database that exists as a regular file but cannot be inspected or read | any | any | skipped at gate 0 — `kept-original check failed` (fail-closed) |
 
 Scenario E is the case the old rules forbade: a large HEVC file with no bars is probed and encoded.
 Scenario J is why gate 6 runs before gate 8 — the estimate must reflect the crop, or a file that
@@ -131,6 +136,37 @@ would only shrink *after* cropping gets a false "won't shrink".
 - **Never re-encodes an older codec.** H.264 is the floor; MPEG-2/VC-1/VC-1 are left alone.
 - **Never skips an encode because quality could not be measured.** An unmeasured file is reported as
   unmeasured, never silently encoded and never silently dropped.
+- **Never guesses a size it cannot measure.** The video/copied-stream split comes from ffprobe's
+  stream sizes or bitrate × duration, and from a bounded packet sample's average bitrate × duration
+  when the container reports neither (an ffmpeg- or HandBrake-muxed Matroska without statistics
+  tags, issue #778); a stored tag that is ignored falls back to the stream's bitrate × duration
+  estimate where it has a usable one and otherwise to the bounded packet sample; a video stream
+  has no packet-sample path, so an untrusted video tag falls back to its bitrate × duration
+  estimate where it has a usable one and the video bytes become the file's total minus the
+  measured audio and subtitle streams only without one. The packet sample reads up to five windows
+  per pass across the film — not only the opening — so a quiet or silent opening does not set the bitrate
+  extrapolated over the whole film (Matroska audio often reports no bitrate for FLAC, TrueHD, AAC or
+  Opus). A stored statistics tag is ignored when larger than the file, when the stream's own
+  positive `bit_rate`/`BPS` times its duration disagrees with it by more than a factor of two, or
+  when the stream has no own `bit_rate`/`BPS` to cross-check it (or a positive tag sits beside a zero
+  bitrate estimate) — a stored tag with no such estimate cannot be told apart from a stale-small
+  tag left from a shorter earlier version of the file (issue #1033). On a subtitle stream a `BPS`
+  tag never rejects the stored byte count beside it; a stored tag is kept when the stream's own
+  bitrate estimate exceeds the file (an unusable estimate) and when the stream reports no duration
+  and the container reports none, because neither a cross-check nor a packet sample can run; a
+  Matroska track's own `DURATION` tag is its span. A file-level sum of video plus copied streams
+  exceeding the file
+  triggers one retry without stored tags (including stored zeros). A stored size tag of zero with
+  no estimate to cross-check it is verified by the same sample (a zero stored tag beside a zero
+  bitrate over a known duration is a measured zero): a kept audio stream that yields no packet
+  counts as 0 bytes (an empty track) instead of leaving the split unmeasured. The copied
+  tracks follow the configured language filters. A kept subtitle stream with no packet in any
+  sampled window uses its stored size tag when it has one not larger than the file, and otherwise
+  counts as 0 bytes — an explicit optimistic bound (subtitles are a small share, and the film is
+  re-encoded only when the video-sized saving clears the threshold); a kept audio stream with no
+  packet in any sampled window is unmeasured rather than counted as zero, except the zero stored
+  tag above. A split that still cannot be measured is reported as `size unmeasured` and the file is
+  left alone (issue #778).
 - **Never leaves bars in a re-encoded file.** There is no flag to keep them.
 
 ## The search's shape: probe count and the early stop
@@ -293,11 +329,27 @@ the claim, because `--verify` arrived in v0.11.7.
   the #306 harness uses it. The deviation is narrower: ab-av1 has no BAR DETECTION — the operator
   supplies the rectangle, ShrinkRay measures it.
 - **The post-encode verification is an ARTIFACT check, not a quality re-measurement** (`engine/pipeline.py`,
-  `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
+  `restore_subtitle_flags` + `tracks_survived` + `durations_match`): the samples are 4 s windows, and the quality evidence
   is the probe search itself (the full-file VMAF re-measurement was removed in v0.8.0, issue #605). ab-av1
   v0.11.7 verifies DECODEABILITY (`--verify`/`--verify-decode`/`--verify-duration`: the artifact decodes
   and has the right duration); ShrinkRay checks the same artifact properties and no longer re-measures the
-  quality after the encode. What is verified is the artifact, and the sampling density is the quality lever.
+  quality after the encode. HandBrake 1.11.2 marks a pass-through default subtitle forced and drops a source
+  forced flag, so before the 1:1 check a kept subtitle track whose default/forced flag differs from the source's
+  is rewritten by one ffmpeg stream-copy remux; the remuxed file's duration, size, chapter count, content stream
+  counts and subtitle flags are verified before it replaces the output (issue #889), so a remux that drops a chapter
+  or track is refused and the encode left intact. An MP4 remux pins `-movie_timescale 1000`: without it ffmpeg's mov
+  muxer derives a large movie timescale from the audio/video timebases, a long chapter's duration overflows and ffmpeg
+  silently drops the chapter while exiting 0 (issue #889 review). When a kept subtitle track carries a default or forced flag, the
+  check before the final encode budgets one extra copy of the predicted output plus the free-space floor and
+  refuses a drive that cannot hold it. `tracks_survived` then checks the subtitle default/forced flags as well as
+  every track, and a flag mismatch that could not be restored declines the swap (the result also carries the
+  restore cause). In MP4/MOV-family containers the muxer always enables the first subtitle track when no source
+  subtitle is default, and that container-required default is accepted and logged instead of refusing the film. `output_muxer` maps `.mov` to the MP4
+  muxer: HandBrake 1.6–1.10 have no MOV container row and write MP4 for `.mov`, while HandBrake 1.11's MOV muxer
+  cannot carry AV1 (pre-existing, [#1005](https://github.com/bennischober/ShrinkRay/issues/1005)), so no AV1 output
+  that reaches the remux is a MOV container. The remux passes HandBrake's MP4 muxer options (`movflags`, major brand
+  `mp42`, `strict=experimental`) and carries each named audio/subtitle stream's title across. What is verified is
+  the artifact, and the sampling density is the quality lever.
 
 **Search-side differences outside this milestone** (the measurement is not the search): #313 (the round
 structure of the CRF search), #314 (the size estimate), #315 (the CRF range), #316 (the minimum saving),
@@ -349,10 +401,12 @@ path, until it stands at that path. When a run is killed right after the move, t
 run to the same output path that comes to the file completes the row, provided the file
 there has the recorded size and was last written during that encode (#837). The
 identity rule exists because in-place encoding (#232) made the output path equal
-the source path: without it, a restored original — the documented recovery path,
-delete the AV1 output and rename the retained `<name>.shrinkray-original` back —
-passes a bare existence check, the surfaces keep claiming savings that are no
-longer on disk, and the file silently drops out of the pipeline for good.
+the source path: without it, a restored original — the operator's undo, done through
+`shrinkray retained restore <path>` (which puts the original back, keeps the smaller
+version as `<name>.shrinkray-previous` and records that the operator kept it) or by
+putting the retained `<name>.shrinkray-original` back by hand — passes a bare existence
+check, the surfaces keep claiming savings that are no longer on disk, and the file
+silently drops out of the pipeline for good.
 
 An encode job also leaves a file alone that an earlier job **skipped** (outcome
 `skipped`, "already decided: <reason>", issue #780): the newest record is a skip, the
@@ -390,8 +444,7 @@ output-directory run), and rows with no path claim (`output_file` IS NULL).
 still corroborate it: an in-place row while the file's recorded size matches
 the record, an output-directory row always (its artifact lives outside the
 library and the database cannot verify it), a legacy row with no path claim
-(`output_file` IS NULL) always, and never a file the scans report missing. A restored original is re-decided by the watcher and, if
-eligible, encoded again: a new row, the old one staying in the history.
+(`output_file` IS NULL) always, and never a file the scans report missing. An original restored through `shrinkray retained restore` is not re-encoded while its bytes are unchanged (gate 0): the running watcher re-scans it within one poll and the decision reports `operator kept original`; a changed stat makes the record inactive and a scan of the changed bytes clears the row (`upsert_file`) only when the catalog row it replaces described the kept bytes and the file on disk no longer matches them. A restored original put back by hand, with no record, is re-decided by the watcher within one poll and, if eligible, encoded again: a new row, the old one staying in the history. `doctor` names the kept original as `operator kept original` without making it a finding, and the watcher tracks one current identity per path so a restored version is never hidden behind an old identity it carried before its encode.
 
 The dashboard's space story (issue #646) reads a different, deliberately named quantity for what the films made smaller took before: the true per-title library delta plus output-directory savings. For a title whose applied in-place row claims the file's own path AND its recorded output size matches the file's current size (both halves of the #647 identity predicate), the library delta is the chain's first applied in-place row's `input_size` minus the file's current size; every applied output-directory/legacy row adds its own `input_size - output_size`; every term clamps at 0, and a missing title contributes nothing. The two totals therefore intentionally differ on a multi-hop in-place chain - the dashboard reports the whole library delta, `/metrics` the corroborated row sum - and agree on output-directory rows. The space story reads that server field (`reclaimed_bytes`); the client keeps only the missing-file guard, and a discarded latest row no longer zeroes the corroborated chain delta (#625 applies to the row, not the title).
 

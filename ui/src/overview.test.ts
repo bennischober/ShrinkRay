@@ -278,6 +278,69 @@ describe('the Overview', () => {
     expect(clean(document.querySelector('header .state')!.textContent!)).toBe('Converting, 88% done')
   })
 
+  it('names a folder the watcher could not list as an error (issue #935)', async () => {
+    await open('overview', (snapshot) => {
+      snapshot.status.unreadable_folders = ['/media/Movies']
+    })
+    expect(heading()).toBe('Converting, 1 error')
+    expect(sections()[0]).toBe('Errors (1)')
+    expect(unfolded()).toContain('Folder cannot be read: /media/Movies')
+    expect(unfolded()).toContain("ShrinkRay cannot list the folder '/media/Movies'.")
+  })
+
+  it.each([
+    ['status lacks it', []],
+    ['status lists it', ['/media/Movies']],
+  ])(
+    'names a folder a finished scan could not list once when %s (issue #1040)',
+    async (_, statusFolders) => {
+      const folder = '/media/Movies'
+      const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+      const scan = {
+        id: 99,
+        kind: 'scan' as const,
+        payload: { paths: ['/media'] },
+        state: 'done' as const,
+        result: { errors: [folderMessage] },
+        error: null,
+        finished_at: '2026-12-27 09:00:00',
+      }
+      await open('overview', (snapshot) => {
+        snapshot.status.unreadable_folders = statusFolders
+        snapshot.status.unreadable_folders_at = statusFolders.length
+          ? '2026-12-27 08:59:00'
+          : null
+        snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+      })
+      expect(heading()).toBe('Converting, 1 error')
+      expect(sections()[0]).toBe('Errors (1)')
+      expect(unfolded()).toContain('Folder cannot be read: /media/Movies')
+      expect(unfolded()).not.toContain('damaged')
+    },
+  )
+
+  it('clears a finished scan folder error when a later watcher walk published the empty list (issue #1040)', async () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const scan = {
+      id: 99,
+      kind: 'scan' as const,
+      payload: { paths: ['/media'] },
+      state: 'done' as const,
+      result: { errors: [folderMessage] },
+      error: null,
+      finished_at: '2026-12-27 09:00:00',
+    }
+    await open('overview', (snapshot) => {
+      snapshot.status.unreadable_folders = []
+      snapshot.status.unreadable_folders_at = '2026-12-27 09:05:00'
+      snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+    })
+    expect(heading()).toBe('Converting')
+    expect(sections()).not.toContain('Errors (1)')
+    expect(unfolded()).not.toContain('Folder cannot be read')
+  })
+
   it('counts the errors in the sentence and shows each with three answers', async () => {
     await open('overview-errors')
     expect(heading()).toMatch(/^Converting, \d+ errors$/)
@@ -417,10 +480,13 @@ describe('the Overview', () => {
             achieved_vmaf: null,
             skipped_reason: 'saving below minimum',
             estimated_size: null,
+            tested_size: null,
+            tested_black_bars: null,
             created_at: '2099-01-01 00:00:00',
             encoder: null,
             encoder_preset: null,
             target_vmaf: 96,
+            min_saving_percent: 15,
             stale,
           }
         : null
@@ -439,6 +505,15 @@ describe('the Overview', () => {
     expect(main()).toMatch(/Queue is empty\. Last film finished \S+/)
     expect(sections()).not.toContain('Up next')
     expect(main()).toMatch(/were made smaller\. \d+ (was|were) left alone, because/)
+  })
+
+  it('names an operator-kept film in the left-alone explanation', async () => {
+    await open('overview-done', (snapshot) => {
+      const film = snapshot.library!.find((m) => m.encode?.outcome === 'applied')!
+      film.encode = { ...film.encode!, outcome: 'skipped', outcome_reason: 'operator kept original' }
+    })
+    expect(main()).toContain('you kept the original')
+    expect(main()).toContain('ShrinkRay couldn’t check the kept-original record')
   })
 
   it('does not turn a missing film into an all-clear', async () => {

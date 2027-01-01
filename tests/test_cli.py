@@ -324,6 +324,209 @@ class TestTargetVmafBoundsCli(unittest.TestCase):
                     self.assertNotIn("Traceback", result.output)
 
 
+class TestInvalidConfigJsonCli(unittest.TestCase):
+    """Issue #1031: invalid JSON is one line naming the config file and the
+    fix, not a JSONDecodeError traceback, in plan/encode and serve boot."""
+
+    def setUp(self) -> None:
+        config_helper.reset_config()
+
+    def tearDown(self) -> None:
+        config_helper.reset_config()
+
+    def test_plan_and_encode_refuse_invalid_json_with_one_line_not_a_traceback(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96,}}', encoding="utf-8")
+            runner = CliRunner()
+            for command in ("encode", "plan"):
+                with self.subTest(command=command):
+                    config_helper.reset_config()
+                    captured: list[str] = []
+                    sink_id = logger.add(
+                        lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                    )
+                    try:
+                        result = runner.invoke(
+                            app, [command, str(Path(tmp) / "missing.mkv"), "--config", str(cfg)]
+                        )
+                    finally:
+                        logger.remove(sink_id)
+                    self.assertEqual(result.exit_code, 1, result.output)
+                    self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                    self.assertEqual(len(captured), 1, captured)
+                    line = captured[0].rstrip("\n")
+                    self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                    self.assertIn(str(cfg), line)
+                    self.assertIn("JSON syntax", line)
+                    self.assertIn("Fix the JSON syntax in the file", line)
+                    self.assertNotIn("Traceback", result.output)
+
+    def test_serve_refuses_invalid_json_with_one_line_and_no_database(self) -> None:
+        from loguru import logger
+
+        captured: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            config_helper.reset_config()
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96,}}', encoding="utf-8")
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "serve",
+                        "--db",
+                        str(Path(tmp) / "x.db"),
+                        "--root",
+                        tmp,
+                        "--config",
+                        str(cfg),
+                    ],
+                )
+            finally:
+                logger.remove(sink_id)
+                config_helper.reset_config()
+            self.assertFalse((Path(tmp) / "x.db").exists(), "the refused start opened the database")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the refusal is one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("JSON syntax", line)
+        self.assertIn("Fix the JSON syntax in the file", line)
+        self.assertNotIn("Traceback", result.output)
+
+    def test_plan_refuses_a_json_number_past_the_digit_limit_with_one_line(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"a": ' + "9" * 5000 + "}", encoding="utf-8")
+            captured: list[str] = []
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app, ["plan", str(Path(tmp) / "missing.mkv"), "--config", str(cfg)]
+                )
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be parsed", line)
+        self.assertIn("a number in it is too long to parse", line)
+        self.assertNotIn("sys.set_int_max_str_digits", line)
+        self.assertNotIn("Exceeds the limit", line)
+        self.assertNotIn("Traceback", result.output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_plan_and_encode_refuse_an_unreadable_config_option_with_one_line(self) -> None:
+        from loguru import logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            try:
+                for command in ("encode", "plan"):
+                    with self.subTest(command=command):
+                        config_helper.reset_config()
+                        captured: list[str] = []
+                        sink_id = logger.add(
+                            lambda message, sink=captured: sink.append(str(message)), level="ERROR"
+                        )
+                        try:
+                            result = CliRunner().invoke(
+                                app,
+                                [command, str(Path(tmp) / "missing.mkv"), "--config", str(cfg)],
+                            )
+                        finally:
+                            logger.remove(sink_id)
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        self.assertNotIn("Invalid value for '--config'", result.output)
+                        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+                        self.assertEqual(len(captured), 1, captured)
+                        line = captured[0].rstrip("\n")
+                        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+                        self.assertIn(str(cfg), line)
+                        self.assertIn("could not be read", line)
+                        self.assertIn("permissions", line)
+                        self.assertNotIn("Traceback", result.output)
+            finally:
+                cfg.chmod(0o644)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_serve_refuses_an_unreadable_config_option_with_one_line_and_no_database(
+        self,
+    ) -> None:
+        from loguru import logger
+
+        captured: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=False),
+            patch("shrinkray.service.all_problems", return_value=[]),
+        ):
+            for name in (
+                "SHRINKRAY_TOKEN",
+                "SHRINKRAY_TOKEN_FILE",
+                "SHRINKRAY_CONFIG",
+                "SHRINKRAY_CONFIG_SEED",
+            ):
+                os.environ.pop(name, None)
+            config_helper.reset_config()
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96}}', encoding="utf-8")
+            cfg.chmod(0o000)
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                result = CliRunner().invoke(
+                    app,
+                    [
+                        "serve",
+                        "--db",
+                        str(Path(tmp) / "x.db"),
+                        "--root",
+                        tmp,
+                        "--config",
+                        str(cfg),
+                    ],
+                )
+            finally:
+                logger.remove(sink_id)
+                cfg.chmod(0o644)
+                config_helper.reset_config()
+            self.assertFalse((Path(tmp) / "x.db").exists(), "the refused start opened the database")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertNotIn("Invalid value for '--config'", result.output)
+        self.assertIsInstance(result.exception, SystemExit, repr(result.exception))
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the refusal is one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("could not be read", line)
+        self.assertIn("permissions", line)
+        self.assertNotIn("Traceback", result.output)
+
+
 class TestDoctorCli(unittest.TestCase):
     """The doctor command's CLI surface (service logic tested in TestDb)."""
 
@@ -1074,7 +1277,7 @@ class TestTerminalCloseCancelsEncode(unittest.TestCase):
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  *show_entries=format=duration*) echo \'{"format":{"duration":"300.0"}}\';;\n'
-            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0"}]}\';;\n'
+            '  *-show_streams*) echo \'{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"duration":"300.0","bit_rate":"1"},{"index":1,"codec_name":"aac","codec_type":"audio","duration":"300.0","bit_rate":"0"}]}\';;\n'
             '  *) echo \'{"format":{"duration":"300.0"},"streams":[]}\';;\n'
             "esac\n"
         )
@@ -2452,7 +2655,11 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                self.assertEqual(result.exit_code, int(argv[0] == "retained"), result.output)
+                # issue #935/#1039: a real folder or glob encode counts the
+                # unreadable folder apart from the failed files and exits
+                # non-zero; a dry run still only reports it
+                expected = 1 if argv[0] == "retained" or "--dry-run" not in argv else 0
+                self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
                 named = [m for m in self.messages if f"'{locked}'" in m]
                 self.assertEqual(len(named), 1, self.messages)
@@ -2527,18 +2734,34 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
     def _assert_unreachable_root(self, folder: Path) -> None:
-        """A glob below a folder that cannot be reached names it and ends in
-        the ordinary "no match" error, not in a traceback."""
+        """A glob below a folder that cannot be reached names it once and ends
+        in the ordinary "no match" error, not in a traceback."""
         pattern = str(folder / "*.mkv")
         for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
             with self.subTest(argv=argv):
                 self.messages.clear()
-                result, _scanned = self._run(*argv)
+                with (
+                    patch("shrinkray.engine.scan.log_error") as listing_error,
+                    patch("shrinkray.engine.scan.log_warning") as listing_warning,
+                ):
+                    result, _scanned = self._run(*argv)
                 self.assertIsInstance(result.exception, SystemExit)
                 self.assertEqual(result.exit_code, 1, result.output)
-                self.assertEqual(len(self.messages), 2, self.messages)
-                self.assertIn(f"skipped '{folder}': could not be read", self.messages[0])
-                self.assertIn("matched no movie file", self.messages[1])
+                self.assertIn("matched no movie file", self.messages[-1])
+                # the listing names the folder with its own reason (error for a
+                # blocked folder, warning for a link loop); the recovery's
+                # skipped warning is suppressed for the folder the listing
+                # already named (issues #935/#1039)
+                listed = [
+                    str(call.args[0])
+                    for calls in (listing_error.call_args_list, listing_warning.call_args_list)
+                    for call in calls
+                ]
+                named = [message for message in listed if str(folder) in message]
+                self.assertEqual(len(named), 1, listed)
+                self.assertIn("Cannot list the folder", named[0])
+                skipped = [m for m in self.messages if "skipped '" in m]
+                self.assertEqual(skipped, [], self.messages)
 
     def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
         below = self.root / "Locked" / "sub"
@@ -2550,6 +2773,22 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
         loop = self.root / "loop"
         self._link(loop, loop)
         self._assert_unreachable_root(loop)
+
+    def test_an_interrupted_resolve_still_names_the_recovery_unreadable_folder(self) -> None:
+        locked = self.root / "Locked"
+        locked.mkdir()
+        self._lock_folder(locked, 0)
+        try:
+            with patch("shrinkray.__main__.resolve_input_paths", side_effect=KeyboardInterrupt):
+                result, _scanned = self._run("encode", str(self.root))
+        finally:
+            locked.chmod(0o755)
+        self.assertIsInstance(result.exception, SystemExit)
+        self.assertEqual(result.exit_code, 130, result.output)
+        named = [m for m in self.messages if str(locked) in m]
+        self.assertEqual(len(named), 1, self.messages)
+        self.assertIn("skipped '", named[0])
+        self.assertIn("could not be read", named[0])
 
     def _longest_staged(self, folder: Path) -> Path:
         """A source whose staging name just fits a 255-byte limit, so that its

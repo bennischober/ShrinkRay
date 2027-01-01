@@ -150,6 +150,7 @@ function lastSegment(path: string): string {
 }
 
 function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
+  if (failure.folder) return unreadableEntry(failure.path, { fromJob: true, container })
   const name = failure.movie ? splitName(failure.movie).head : ''
   const unstorable = failure.unstorable
   const said = JOB_FAILURES[failure.kind]
@@ -178,6 +179,8 @@ function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntr
 export function notUsedReason(error: string): string {
   if (error.includes('the source changed during the encode'))
     return ' The film’s file changed while it was being converted.'
+  if (subtitleFlags(error))
+    return ' ShrinkRay could not keep the source’s subtitle default or forced flags.'
   if (error.includes('the encode failed verification'))
     return ' The new version did not pass the final check, for example because a sound or subtitle track is missing.'
   if (error.includes('the output is not smaller')) return ' The new version was not smaller.'
@@ -188,6 +191,9 @@ export function notUsedReason(error: string): string {
   return ''
 }
 
+const subtitleFlags = (error: string) => error.includes('output changed subtitle flags')
+const restoreNoRoom = (error: string) =>
+  subtitleFlags(error) && error.includes('not enough disk space')
 const noRoom = (error: string) =>
   error.includes('could not stage the output next to the source') &&
   error.includes('No space left on device')
@@ -297,9 +303,22 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
       const said = `The conversion finished, but ShrinkRay did not use the new version.${notUsedReason(failure.error)}`
       const untouched = 'ShrinkRay did not touch the film and does not keep the new version.'
       const title = titled('New version not used', name)
-      if (noRoom(failure.error)) {
+      if (noRoom(failure.error) || restoreNoRoom(failure.error)) {
         const { action, extras } = spaceExtras(input, container)
         return { ...entry, ...title, answers: answers(said, untouched, action), extras }
+      }
+      if (subtitleFlags(failure.error)) {
+        const extras: Extra[] = container ? [{ type: 'command', text: RESTART }] : []
+        return {
+          ...entry,
+          ...title,
+          answers: answers(
+            said,
+            untouched,
+            'Look at the cause under Technical details. Until that cause is fixed, every try converts this film again without a result; after fixing it, restart ShrinkRay.',
+          ),
+          extras,
+        }
       }
       if (olderOriginal(failure.error)) {
         const extras: Extra[] = [
@@ -341,6 +360,36 @@ function filmEntry(failure: FileFailure, input: ErrorInput): ErrorEntry {
         answers: failure.kind === 'failed' ? all : all.filter((a) => a.label !== 'File status'),
       }
     }
+  }
+}
+
+const FOLDER_JOB_ACTION =
+  'Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay’s next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again.'
+
+function unreadableEntry(
+  folder: string,
+  { fromJob = false, container = false }: { fromJob?: boolean; container?: boolean } = {},
+): ErrorEntry {
+  return {
+    key: `folder ${folder}`,
+    title: `Folder cannot be read: ${folder}`,
+    heading: 'Folder cannot be read',
+    name: folder,
+    answers: answers(
+      // prose, not a copied shell argument: quoted() returns null for the
+      // server's escaped \udcXX bytes and shell-escapes an apostrophe; and a
+      // path with its own apostrophe would end the prose quoting early
+      folder.includes("'")
+        ? `ShrinkRay cannot list the folder ${folder}.`
+        : `ShrinkRay cannot list the folder '${folder}'.`,
+      'What it holds is not in the list.',
+      fromJob
+        ? FOLDER_JOB_ACTION
+        : 'Check that the folder is there and that ShrinkRay may read it on the server.',
+    ),
+    extras: fromJob && container ? [{ type: 'command', text: RESTART }] : [],
+    path: null,
+    details: null,
   }
 }
 
@@ -406,9 +455,11 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
   const container = input.status.in_container === true
   const folders = listed(input.status.roots ?? []) || 'your folder'
   const runs = failedRuns(input.jobs, input.status.roots ?? [])
+  const foldersUnreadable = input.status.unreadable_folders ?? []
   const films = new Map(input.library.map((m) => [m.path, m]))
   const failed = new Set(input.failures.newest.map((f) => f.path))
   const entries = runs.map((run) => runEntry(run, container, folders))
+  for (const folder of foldersUnreadable) entries.push(unreadableEntry(folder))
   for (const failure of input.failures.newest) {
     const movie = films.get(failure.path)
     // one entry per film; an empty place was emptied by ShrinkRay, so it comes
@@ -423,6 +474,8 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
   const jobFailures = failedJobFiles(input.jobs, input.status.roots ?? [], {
     failures: input.failures.newest,
     library: input.library,
+    unreadableFolders: foldersUnreadable,
+    unreadableFoldersAt: input.status.unreadable_folders_at ?? null,
   })
   for (const failure of jobFailures) entries.push(jobFailureEntry(failure, container))
   const unlisted = input.failures.ids.length - input.failures.newest.length
@@ -436,6 +489,11 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
     entries,
     runs: runs.length,
     unlisted: Math.max(0, unlisted),
-    count: runs.length + input.failures.ids.length + jobFailures.length + gone,
+    count:
+      runs.length +
+      foldersUnreadable.length +
+      input.failures.ids.length +
+      jobFailures.length +
+      gone,
   }
 }

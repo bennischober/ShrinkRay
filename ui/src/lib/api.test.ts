@@ -119,12 +119,22 @@ describe('failedJobFiles (issue #966)', () => {
   })
   const find = (
     jobs: Partial<Job>[],
-    options: { failures?: { path: string }[]; library?: { path: string }[] } = {},
+    options: {
+      failures?: { path: string }[]
+      library?: { path: string }[]
+      unreadableFolders?: string[]
+      unreadableFoldersAt?: string | null
+    } = {},
   ) =>
     failedJobFiles(
       jobs.map((over, i) => job({ id: 9 - i, payload: { paths: ['/media'] }, ...over })),
       ['/media'],
-      { failures: options.failures ?? [], library: options.library ?? [] },
+      {
+        failures: options.failures ?? [],
+        library: options.library ?? [],
+        unreadableFolders: options.unreadableFolders ?? [],
+        unreadableFoldersAt: options.unreadableFoldersAt ?? null,
+      },
     )
   const odd = '/media/caf\\udce9.mkv'
   const oddMessage = `'${odd}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
@@ -239,7 +249,14 @@ describe('failedJobFiles (issue #966)', () => {
       '/media/Other/b.mkv',
     ])
     // an unwatched folder needs nobody
-    expect(failedJobFiles([job(failed)], ['/other'], { failures: [], library: [] })).toEqual([])
+    expect(
+      failedJobFiles([job(failed)], ['/other'], {
+        failures: [],
+        library: [],
+        unreadableFolders: [],
+        unreadableFoldersAt: null,
+      }),
+    ).toEqual([])
   })
 
   it('lets a newer finished scan settle every kind, and a failed or stopped run settles nothing', () => {
@@ -310,6 +327,89 @@ describe('failedJobFiles (issue #966)', () => {
       find([{ result: { outcomes: [{ movie: 'a.mkv', state: 'failed', error: 'boom' }] } }]),
     ).toEqual([])
   })
+
+  it('leaves out a scan folder error status lists, and keeps it as a folder failure when status lacks it', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const readMessage = "A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage] } }], { unreadableFolders: [folder] }),
+    ).toEqual([])
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }], {
+        unreadableFolders: [folder],
+      }),
+    ).toEqual([
+      expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: readMessage }),
+    ])
+    expect(find([{ kind: 'scan', result: { errors: [folderMessage] } }])).toEqual([
+      expect.objectContaining({
+        kind: 'scan',
+        path: folder,
+        error: folderMessage,
+        folder: true,
+      }),
+    ])
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }]).map((file) => ({
+        path: file.path,
+        folder: file.folder,
+      })),
+    ).toEqual([
+      { path: folder, folder: true },
+      { path: '/media/x.mkv', folder: false },
+    ])
+  })
+
+  it('matches status and message folder spellings, and shows a folder error once', () => {
+    // the server escapes odd names with `db.escaped_text` in both the status
+    // list and a scan job's folder message (`_unreadable_folders_field`,
+    // `engine/scan.py`)
+    const folder = '/media/Movies\\x0a2026'
+    const message = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    expect(
+      find([{ kind: 'scan', result: { errors: [message] } }], { unreadableFolders: [folder] }),
+    ).toEqual([])
+    expect(find([{ kind: 'scan', result: { errors: [message] } }])[0]).toMatchObject({
+      path: '/media/Movies\\x0a2026',
+      folder: true,
+    })
+    // an apostrophe and escaped odd bytes are part of the folder's name
+    const odd = "/media/Bob\\udcff's Movies"
+    const oddMessage = `Cannot list the folder '${odd}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    expect(
+      find([{ kind: 'scan', result: { errors: [oddMessage] } }], { unreadableFolders: [odd] }),
+    ).toEqual([])
+    expect(find([{ kind: 'scan', result: { errors: [oddMessage] } }])[0]).toMatchObject({
+      path: odd,
+      folder: true,
+    })
+    const scan = (errors: string[]) => ({ kind: 'scan' as const, result: { errors } })
+    expect(find([scan([message]), scan([message])])).toHaveLength(1)
+    expect(find([scan([]), scan([message])])).toEqual([])
+  })
+
+  it('settles a scan folder error once a later watcher walk published the status list', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const scan = {
+      kind: 'scan' as const,
+      finished_at: '2026-12-27 09:00:00',
+      result: { errors: [folderMessage] },
+    }
+    const walk = (unreadableFolders: string[], unreadableFoldersAt: string | null) =>
+      find([scan], { unreadableFolders, unreadableFoldersAt })
+    // the watcher is stopped (no current walk) or its last walk predates the
+    // scan: the scan's message stands while the list lacks the folder
+    expect(walk([], null)).toHaveLength(1)
+    expect(walk([], '2026-12-27 08:59:59')).toHaveLength(1)
+    // a walk after the scan that did not list the folder settles the message,
+    // also after the list named the folder and later cleared it (a held-back
+    // read-only walk sets the same stamp without updating watcher_looked_at)
+    expect(walk([], '2026-12-27 09:00:01')).toEqual([])
+    expect(walk([folder], '2026-12-27 09:00:01')).toEqual([])
+    expect(walk([], '2026-12-27 09:05:00')).toEqual([])
+  })
 })
 
 describe('server message forms (issue #966)', () => {
@@ -322,6 +422,8 @@ describe('server message forms (issue #966)', () => {
     expect(db).toContain(`return f"'{escaped_text(str(bad))}': {UNSTORABLE_REASON}"`)
     const scan = readFileSync(resolve(server, 'engine/scan.py'), 'utf8')
     expect(scan).toContain(`f"A reading error occured in '{name}' at '{filename}'. Exception: {e}"`)
+    expect(scan).toContain(`f"Cannot list the folder '{name}': what it holds is unknown => "`)
+    expect(scan).toContain('"check that it is there and that ShrinkRay may enter and read it."')
   })
 })
 

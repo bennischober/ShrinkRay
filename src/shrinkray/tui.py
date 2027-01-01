@@ -39,6 +39,7 @@ from shrinkray.config import (
     TARGET_VMAF_HINT,
     Conf,
     TargetVmafError,
+    read_config_data,
     target_vmaf_warning,
     validate_target_vmaf,
 )
@@ -209,7 +210,8 @@ def fields_for(defaults: Conf) -> list[Field]:
             "Audio languages kept",
             "list",
             list(defaults.handbrake_audio_languages),
-            "empty = keep every track; ISO 639-2 codes (issue #330/#297)",
+            "empty = keep every track; codes or names like eng, en, English (issue #330/#297)",
+            remeasures=True,
         ),
         Field(
             "Quality",
@@ -217,7 +219,8 @@ def fields_for(defaults: Conf) -> list[Field]:
             "Subtitle languages kept",
             "list",
             list(defaults.handbrake_subtitle_languages),
-            "empty = keep every track; ISO 639-2 codes",
+            "empty = keep every track; codes or names like eng, en, English",
+            remeasures=True,
         ),
         Field(
             "Quality",
@@ -520,9 +523,7 @@ class SetupApp(App[None]):
             if db_file is not None
             else (state_dir / "metadata.db" if state_dir is not None else None)
         )
-        self.data: dict[str, Any] = (
-            json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-        )
+        self.data: dict[str, Any] = read_config_data(config_path, missing_ok=True)
         self.fields = fields_for(Conf({}))
 
     def compose(self) -> ComposeResult:
@@ -643,10 +644,10 @@ class SetupApp(App[None]):
         except ValueError:
             changed = []
         self.query_one("#warning", Static).update(
-            f"Saving invalidates every stored plan: {', '.join(changed)} is part of all of "
-            "them. The resident app re-measures a film the next time it looks at it; films it "
-            "already left alone are looked at again when the file changes, or on a restart "
-            "with “Work the backlog on start” on."
+            f"Changing {', '.join(changed)} invalidates every stored plan: the setting is part "
+            "of all of them. The resident app re-measures a film the next time it looks at it; "
+            "films it already left alone are looked at again when the file changes, or on a "
+            "restart with “Work the backlog on start” on."
             if changed
             else ""
         )

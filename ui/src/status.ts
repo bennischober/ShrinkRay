@@ -65,7 +65,9 @@ export interface ReasonWords {
 
 /** Why a film was left alone: the line of the lists and the sentence its page
  * adds (the specification's "Films"). Null for a reason this page does not
- * know: the server's text then stands under Technical details. On an unstale
+ * know: the server's text then stands under Technical details. `decidedSaving`
+ * is the saving limit the plan was decided under, from the stored plan; without
+ * one the configured limit stands in (issue #946). On an unstale
  * `target unreachable` skip the sentence adds the best test's measured quality
  * and, above the 80 floor, the lower required quality and next step that
  * would let ShrinkRay test whether the film can get smaller (issue #820). */
@@ -74,12 +76,18 @@ export function reasonWords(
   config: Config | null,
   target?: number | null,
   plan?: Pick<MoviePlan, 'skipped_reason' | 'best_probe_vmaf' | 'stale'> | null,
+  decidedSaving?: number | null,
 ): ReasonWords | null {
   const eligibility = config?.eligibility
   const usualLimit =
     (eligibility?.min_source_width ?? 1920) === 1920 &&
     (eligibility?.min_source_height ?? 1080) === 1080
-  const saving = config?.quality?.min_saving_percent ?? 15
+  // the limit the plan was decided under, when it carries one (a stored plan);
+  // the configured limit stands in without a plan or record (issue #946)
+  const saving =
+    decidedSaving != null && decidedSaving > 0
+      ? decidedSaving
+      : (config?.quality?.min_saving_percent ?? 15)
   const quality = target ?? config?.quality?.target_vmaf ?? 96
   const smaller: [string, string] = [
     'It would not get smaller',
@@ -89,6 +97,10 @@ export function reasonWords(
     'saving below minimum': [
       'It would not get enough smaller',
       `ShrinkRay replaces a film only when that saves at least ${saving}%.`,
+    ],
+    'size unmeasured': [
+      'ShrinkRay could not measure how much of it is audio and subtitles',
+      'Without that it cannot tell how much space a conversion would save, so it leaves the film alone. If the file is missing per-stream size or bitrate information, or its stream statistics tags are stale or inconsistent, remuxing it with a tool that writes stream statistics tags (for example mkvmerge) can make it measurable.',
     ],
     'no size gain': smaller,
     'output not smaller': smaller,
@@ -121,6 +133,14 @@ export function reasonWords(
     'below min size': [
       'It is smaller than the limit in your settings',
       'ShrinkRay leaves films below that size alone.',
+    ],
+    'operator kept original': [
+      'You kept the original',
+      'ShrinkRay leaves the film alone until its bytes change.',
+    ],
+    'kept-original check failed': [
+      'ShrinkRay couldn’t check the kept-original record',
+      'ShrinkRay leaves the film alone until it can read the kept-original record.',
     ],
   }
   const found = words[reason ?? '']

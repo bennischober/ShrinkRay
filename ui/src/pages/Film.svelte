@@ -9,7 +9,7 @@
   import { encodeEta } from '../lib/progress.svelte'
   import type { DashboardData } from '../data.svelte'
   import { filmError, notUsed, notUsedReason, type ErrorEntry } from '../errors'
-  import { appliedRecord, history, savedPercent, sizeBars, technical } from '../film'
+  import { appliedRecord, history, savedPercent, sizeBars, technical, testedSize } from '../film'
   import { fileName, splitName } from '../names'
   import { isPlainClick } from '../navigation.svelte'
   import type { Originals } from '../originals.svelte'
@@ -111,6 +111,38 @@
   const original = $derived(originals.list?.find((row) => row.source_path === path))
   const applied = $derived(appliedRecord(detail))
   const result = $derived(movie ? verdict(movie, copying) : null)
+  const plan = $derived(detail?.plan ?? movie?.plan ?? null)
+  const tested = $derived(movie ? testedSize(movie, plan) : null)
+  // the plan behind a left-alone verdict: either the plan gave it, or the
+  // resident encode job wrote a skipped encode row with the same reason right
+  // after storing the plan (issue #946) - its stored settings still word the box
+  const leftPlan = $derived(
+    result?.result === 'left' &&
+      plan &&
+      !plan.stale &&
+      plan.skipped_reason != null &&
+      plan.skipped_reason === result.reason
+      ? plan
+      : null,
+  )
+  // the saving limit the plan was decided under; the configured one stands in
+  // without a plan or an older record (issue #946)
+  const decidedSaving = $derived(
+    leftPlan?.min_saving_percent != null && leftPlan.min_saving_percent > 0
+      ? leftPlan.min_saving_percent
+      : null,
+  )
+  const minSaving = $derived(decidedSaving ?? data.config?.quality?.min_saving_percent ?? 15)
+  // the tested saving, worded once for the box and the bars: only a saving
+  // below the applicable limit has something to say, and the bars show only
+  // then (issue #946)
+  const saving = $derived(
+    tested && tested.percent < minSaving
+      ? tested.percent >= 1
+        ? `about ${tested.percent}%`
+        : 'less than 1%'
+      : null,
+  )
   const elsewhere = $derived(
     movie?.encode?.outcome === 'applied' && movie.encode.output_elsewhere ? movie.encode : null,
   )
@@ -232,16 +264,56 @@
       }
     }
     if (result!.result === 'left') {
-      const plan = detail?.plan
-      const words = reasonWords(result!.reason, data.config, plan?.target_vmaf, plan)
-      // the suggestion is an action, so the box must not also say there is
-      // nothing to do (issue #820)
+      const detailPlan = detail?.plan
+      const words = reasonWords(
+        result!.reason,
+        data.config,
+        leftPlan?.target_vmaf ?? detailPlan?.target_vmaf,
+        detailPlan,
+        decidedSaving,
+      )
+      const kept =
+        result!.reason === 'operator kept original' ||
+        result!.reason === 'kept-original check failed'
+      const currentSaving = data.config?.quality?.min_saving_percent ?? null
+      const changedLimit =
+        result!.reason === 'saving below minimum' &&
+        decidedSaving !== null &&
+        currentSaving !== null &&
+        decidedSaving !== currentSaving
+      // a suggestion or the remux advice of `size unmeasured` is an action, so
+      // the box must not also say there is nothing to do (issues #820, #778)
       const closing = words?.suggestion
         ? `The film is unchanged. ${words.suggestion}`
-        : 'The film is unchanged and there is nothing to do.'
+        : result!.reason === 'size unmeasured'
+          ? 'The film is unchanged.'
+          : 'The film is unchanged and there is nothing to do.'
+      // a changed limit needs a new test, which a restart with the backlog on
+      // start asks for; a film left alone under the old limit is not "nothing
+      // to do" (issue #946)
+      const changedClosing =
+        'The film is unchanged. To have ShrinkRay test it under the new limit, restart ShrinkRay with “Work the backlog on start” on.'
+      let text: string
+      if (saving && changedLimit) {
+        text = `Its last test found it would only get ${saving} smaller, and ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. ${changedClosing}`
+      } else if (saving) {
+        text = `It would only get ${saving} smaller, and ShrinkRay replaces a film only when that saves at least ${minSaving}%. The film is unchanged and there is nothing to do.`
+      } else if (changedLimit) {
+        text = `ShrinkRay left it alone because the limit was ${minSaving}% then. Your limit is now ${currentSaving}%, and the film has not been tested under it yet. ${changedClosing}`
+      } else if (kept) {
+        // kept originals and failed kept-original checks carry their own
+        // sentence, not the generic "nothing to do" closing (issue #776)
+        text = words ? words.sentence : ''
+      } else {
+        text = `${words ? `${words.sentence} ` : ''}${closing}`
+      }
       return {
-        heading: words ? `Left alone. ${words.line}.` : 'Left alone.',
-        text: [`${words ? `${words.sentence} ` : ''}${closing}`],
+        heading: changedLimit
+          ? `Left alone. It did not get enough smaller at the ${minSaving}% limit.`
+          : words
+            ? `Left alone. ${words.line}.`
+            : 'Left alone.',
+        text: [text],
       }
     }
     return {
@@ -262,7 +334,20 @@
         ? sizeBars(['Now', movie.size], ['After conversion', after], true)
         : []
     }
-    if (work || result?.result !== 'smaller' || movie.missing) return []
+    if (work || movie.missing) return []
+    if (result?.result === 'left') {
+      // the bars belong to the same tested saving the box words; without one
+      // below the limit there is no tested size to show (issue #946)
+      if (!(tested && movie.size && saving !== null)) return []
+      // a difference below 1% can round to the same text as "Now": name it
+      return sizeBars(
+        ['Now', movie.size],
+        ['Smallest size that still looked the same', tested.size],
+        true,
+        tested.percent === 0 ? 'about the same size, estimated' : undefined,
+      )
+    }
+    if (result?.result !== 'smaller') return []
     if (!applied?.input_size || !applied.output_size) return []
     if (elsewhere) {
       return movie.size === applied.input_size
@@ -492,10 +577,12 @@
   }
   .figure {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 16px;
+    gap: 4px 16px;
     margin-bottom: 4px;
   }
+  .figure strong { white-space: nowrap; }
   ol { list-style: none; }
   li {
     display: grid;

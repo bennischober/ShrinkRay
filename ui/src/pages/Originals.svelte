@@ -28,6 +28,9 @@
     { order: 'oldest', label: 'Oldest first' },
   ]
 
+  /** how often the originals are asked for again while the page is open */
+  const ORIGINALS_MS = 300_000
+
   const current = $derived(data.stateLine === '')
 
   // on opening, on contact, after a reconnect and after a new conversion
@@ -37,6 +40,15 @@
     void data.conversions
     untrack(() => void originals.load())
   })
+  // the operator deletes originals outside the page, which nothing reports
+  $effect(() => {
+    if (!current) return
+    const timer = setInterval(() => originals.retry(), ORIGINALS_MS)
+    return () => clearInterval(timer)
+  })
+  function lookedAtAgain() {
+    if (current && !document.hidden) void originals.load()
+  }
 
   $effect(() => {
     if (!current || !originals.failed) return
@@ -51,6 +63,7 @@
   const onlyCopy = (row: RetainedFile) => row.new_version !== 'there'
 
   const kept = $derived((list ?? []).filter((row) => row.present === true))
+  const restored = $derived((list ?? []).filter((row) => row.restored === true))
   const deletable = $derived(kept.filter((row) => !onlyCopy(row)))
   const risky = $derived(kept.length - deletable.length)
   /** A way back is offered for every original but one with another file in its place. */
@@ -61,6 +74,8 @@
   const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'original' : 'originals'}`
   const heading = $derived.by(() => {
     if (kept.length) return `${count(kept.length)} ${kept.length === 1 ? 'takes' : 'take'} up ${total(kept)}`
+    if (restored.length)
+      return restored.length === 1 ? '1 original was restored' : `${restored.length} originals were restored`
     return list === null || unchecked ? 'Originals' : 'No originals'
   })
 
@@ -120,12 +135,12 @@
     return 'ShrinkRay could not check the smaller version. Do not delete this original before you have.'
   }
 
-  /** `mv -n` overwrites nothing, should the smaller version be back. Null
-   * where no command can be written. */
+  /** Restores the original and records that the operator kept it; the
+   * smaller version is kept beside it, never deleted. Null where no command
+   * can be written. */
   function restore(row: RetainedFile): string | null {
-    const from = quoted(row.retained_path)
-    const to = quoted(row.source_path)
-    return container && from && to ? `docker exec shrinkray mv -n ${from} ${to}` : null
+    const source = quoted(row.source_path)
+    return container && source ? `docker exec shrinkray shrinkray retained restore ${source}` : null
   }
 
   let items = $state<HTMLElement>()
@@ -139,6 +154,8 @@
     if (shown >= rows.length) items?.querySelectorAll('li')[first]?.querySelector('button')?.focus()
   }
 </script>
+
+<svelte:document onvisibilitychange={lookedAtAgain} />
 
 <h1 tabindex="-1">{heading}</h1>
 
@@ -174,8 +191,8 @@
     {/if}
     {#if restorable}
       <p>
-        {#if deletable.length}To bring one back, on the server, give the original its old name in place of the smaller version.{/if}
-        For now, a film you bring back may be converted again within a few minutes, at the latest after ShrinkRay’s next restart.
+        To bring one back, on the server, run <code>shrinkray retained restore</code> with the film’s path.
+        It puts the original back and keeps the smaller version beside it as <strong>.shrinkray-previous</strong>; ShrinkRay leaves the film alone until its bytes change.
       </p>
     {/if}
   </div>
@@ -226,7 +243,7 @@
                   <p>To bring it back:</p>
                   <Command text={command} />
                 {:else}
-                  <p>To bring it back, on the server, take .shrinkray-original off the end of its name. Do not replace a file that has that name.</p>
+                  <p>To bring it back, on the server, run shrinkray retained restore with the film’s path. It puts the original back in the film’s place and keeps any file there as .shrinkray-previous (it refuses if that name is taken). ShrinkRay leaves the film alone until its bytes change.</p>
                 {/if}
               </div>
             {/if}
@@ -238,6 +255,47 @@
   {#if rows.length > shown}
     <button type="button" class="button start" onclick={more}>Show {PAGE_SIZE} more</button>
   {/if}
+{/if}
+
+{#if current && restored.length}
+  <section class="restored">
+    <h2>Restored originals</h2>
+    <p class="prose">
+      {#if restored.some((row) => !!row.aside_path)}
+        ShrinkRay put the original back at the film’s place and kept the smaller version as <strong>.shrinkray-previous</strong>. Delete it in your file manager once you are satisfied.
+      {:else}
+        ShrinkRay put the original back at the film’s place; no smaller version is kept beside it.
+      {/if}
+    </p>
+    <ul>
+      {#each restored as row (row.source_path)}
+        {@const name = fileName(row.source_path)}
+        {@const parts = splitName(name)}
+        {@const folder = folderName(row.source_path)}
+        <li>
+          <div class="text" title={name}>
+            <span class="head"><Bidi text={parts.head} /></span>
+            {#if parts.tail}<span class="tail"><Bidi text={parts.tail} /></span>{/if}
+            <span class="folder">In <Bidi text={folder} /></span>
+            <span class="info"
+              >{row.aside_path ? `Smaller version kept as ${row.aside_path}` : 'No smaller version is kept aside'}{#if row.kept !== true}
+                · No active kept-original record; ShrinkRay decides it again.{/if}</span
+            >
+          </div>
+          <span class="size">{row.aside_path ? fileSize(row.aside_size ?? row.size_after) : ''}</span>
+          <div class="actions">
+            {#if row.aside_path}
+              <Command
+                text={row.aside_path}
+                label="Copy path"
+                ariaLabel={`Copy path of the smaller version of ${name}`}
+              />
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+  </section>
 {/if}
 
 <style>
@@ -296,6 +354,8 @@
   }
   /* a path shown for copying needs the row's width, not the buttons' column */
   .actions:has(:global(.command)) { grid-column: 1 / -1; }
+  .restored { margin-top: 32px; }
+  .restored .info { overflow-wrap: anywhere; }
   .back {
     grid-column: 1 / -1;
     display: flex;

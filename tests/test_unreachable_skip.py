@@ -20,8 +20,14 @@ from shrinkray.engine import plan as engine_plan
 from shrinkray.engine import search as engine_search
 from shrinkray.engine.plan import QualityResult
 from shrinkray.engine.search import SampleProbe, SkipEncode
+from shrinkray.tools import ffprobe as tools_ffprobe
 
 FLOOR = engine_search.DEFAULT_CRF_RANGE[0]
+
+
+def _whole_file_streams(path: Path, **_kwargs: object) -> tools_ffprobe.StreamSizeBreakdown:
+    """The old whole-file split for tests that fake the search without audio."""
+    return tools_ffprobe.StreamSizeBreakdown(video_bytes=path.stat().st_size, copied_bytes=0)
 
 
 class TestBestProbeAndSkipText(unittest.TestCase):
@@ -118,6 +124,9 @@ class TestUnreachableSkipResults(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(engine_plan, name, return_value=value))
             stack.enter_context(
+                patch.object(engine_plan, "stream_size_breakdown", side_effect=_whole_file_streams)
+            )
+            stack.enter_context(
                 patch.object(
                     engine_plan,
                     "find_optimal_crf_and_skip",
@@ -160,6 +169,9 @@ class TestUnreachableSkipResults(unittest.TestCase):
             stack.enter_context(patch.object(engine_pipeline, "find_handbrake", return_value="hb"))
             for name in ("detect_crop_summary_cached", "detect_crop_rect"):
                 stack.enter_context(patch.object(engine_pipeline, name, return_value=None))
+            stack.enter_context(
+                patch.object(engine_plan, "stream_size_breakdown", side_effect=_whole_file_streams)
+            )
             stack.enter_context(
                 patch.object(
                     engine_pipeline,

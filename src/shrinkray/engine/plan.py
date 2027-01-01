@@ -9,6 +9,7 @@ QualityResult, which lands in pipeline).
 import json
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -57,9 +58,15 @@ from shrinkray.engine.search import (
     target_unreachable,
     unreachable_skip_text,
 )
-from shrinkray.logger import log
-from shrinkray.tools.ffprobe import get_data, probe_duration_seconds
+from shrinkray.logger import log, log_error
+from shrinkray.tools.ffprobe import (
+    StreamSizeBreakdown,
+    get_data,
+    probe_duration_seconds,
+    stream_size_breakdown,
+)
 from shrinkray.tools.handbrake import HANDBRAKE_BINARY, find_handbrake
+from shrinkray.tools.process import Cancelled
 from shrinkray.tools.vmaf import vmaf_recipe
 
 # the codec gate: which source codecs are candidates at all (issue #21).
@@ -78,6 +85,162 @@ CANDIDATE_CODECS = SOURCE_CODECS
 
 # files shorter than this are not treated as encodable movies
 MIN_ENCODE_SECONDS = 90.0
+
+# the skip reason for a restored original the operator explicitly kept (issue
+# #776): it is left alone until its bytes change, in plan and encode alike
+KEPT_ORIGINAL_REASON = "operator kept original"
+# a database that exists for the keep lookup but cannot be read: the file is
+# left alone and reported, never encoded on a failed lookup (invariant 5)
+KEPT_ORIGINAL_UNREADABLE_REASON = "kept-original check failed"
+KEPT_ORIGINAL_ERROR = (
+    "the operator kept the original of this file; ShrinkRay leaves it alone until its bytes change"
+)
+KEPT_ORIGINAL_UNREADABLE_ERROR = (
+    "the kept-original record could not be read; "
+    "ShrinkRay leaves the file alone until the database can be checked"
+)
+
+
+def kept_original_error(reason: str) -> str:
+    """Returns the result error text for a kept-original skip reason.
+
+    Args:
+        reason (str): The skip reason returned by `kept_original_skip`.
+
+    Returns:
+        str: The operator-facing explanation.
+    """
+    if reason == KEPT_ORIGINAL_REASON:
+        return KEPT_ORIGINAL_ERROR
+    return KEPT_ORIGINAL_UNREADABLE_ERROR
+
+
+def _database_file_present(path: Path) -> bool:
+    """Whether a regular database file stands at a path.
+
+    True for a regular file; False when no regular file stands at the path
+    (nothing is there, or a non-regular entry such as a directory or FIFO).
+    Only absence (ENOENT/ENOTDIR) is treated as a missing path. Any other stat
+    error - an unreadable folder, a stale network handle - propagates so the
+    keep lookup fails closed instead of reading the database as absent
+    (issue #1036).
+
+    Args:
+        path (Path): The database path to inspect.
+
+    Returns:
+        bool: True for a regular file, False when no regular file stands at
+            the path (nothing there, or a non-regular entry).
+
+    Raises:
+        OSError: When the path cannot be inspected for a reason other than
+            absence.
+        ValueError: When the path cannot be represented as a system path
+            (for example an embedded NUL).
+    """
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(mode)
+
+
+def _instance_kept_db() -> Path | None:
+    """Returns the instance database the keep lookup may read, when it exists.
+
+    A stateless run creates no database, but a restore records its keep in the
+    instance database - the folder of `$SHRINKRAY_CONFIG`, else `metadata.db` in
+    the working directory, the way `retained` and `doctor` resolve it. The
+    lookup is read-only; an absent database is simply no record.
+
+    Returns:
+        Path | None: The existing instance database, or None when none is
+            there.
+
+    Raises:
+        OSError: When the database path cannot be inspected for a reason other
+            than absence.
+        ValueError: When the database path cannot be represented as a system
+            path.
+    """
+    from shrinkray.engine.pause import state_dir_for_cli
+
+    state_dir = state_dir_for_cli(None)
+    candidate = state_dir / "metadata.db" if state_dir is not None else Path("metadata.db")
+    return candidate if _database_file_present(candidate) else None
+
+
+def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
+    """Returns the kept-original skip reason while the file's bytes match one.
+
+    An explicit `db_file` is used when a regular file exists there (opened
+    with schema setup as before). Without one the run creates and writes no
+    database, but an existing instance database is still consulted read-only
+    for a keep recorded by `shrinkray retained restore`. A missing path
+    (ENOENT/ENOTDIR) or a non-regular entry at the database name is no record;
+    a database that cannot be inspected (any other stat error, or an
+    unrepresentable path) or read is logged and reported as
+    KEPT_ORIGINAL_UNREADABLE_REASON: the file is left alone (invariant 5)
+    rather than encoded on a failed lookup.
+
+    Args:
+        input_file (Path): The movie file being decided.
+        db_file (Path | None): The database file; None for a stateless run.
+
+    Returns:
+        str | None: KEPT_ORIGINAL_REASON when the operator kept these bytes,
+            KEPT_ORIGINAL_UNREADABLE_REASON when the record could not be read,
+            otherwise None.
+    """
+    from shrinkray import db as _db
+
+    if db_file is not None:
+        try:
+            present = _database_file_present(db_file)
+        except (OSError, ValueError) as e:
+            log_error(
+                f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+                f"failed: {e} => leaving the file alone until the database can be checked."
+            )
+            return KEPT_ORIGINAL_UNREADABLE_REASON
+        if not present:
+            return None
+        connection = None
+        try:
+            connection = _db.connect(db_file)
+            if _db.kept_original_active(connection, input_file) is not None:
+                return KEPT_ORIGINAL_REASON
+        except (OSError, sqlite3.Error) as e:
+            log_error(
+                f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+                f"failed: {e} => leaving the file alone until the database can be checked."
+            )
+            return KEPT_ORIGINAL_UNREADABLE_REASON
+        finally:
+            if connection is not None:
+                connection.close()
+        return None
+    try:
+        lookup = _instance_kept_db()
+    except (OSError, ValueError) as e:
+        log_error(
+            f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+            f"failed: {e} => leaving the file alone until the database can be checked."
+        )
+        return KEPT_ORIGINAL_UNREADABLE_REASON
+    if lookup is None:
+        return None
+    try:
+        if _db.kept_original_active_in(lookup, input_file):
+            return KEPT_ORIGINAL_REASON
+    except (OSError, sqlite3.Error) as e:
+        log_error(
+            f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+            f"in '{_db.escaped_text(str(lookup))}' failed: {e}"
+            " => leaving the file alone until the database can be checked."
+        )
+        return KEPT_ORIGINAL_UNREADABLE_REASON
+    return None
 
 
 def _plan_crop(plan: sqlite3.Row) -> tuple[int, int, int, int] | None:
@@ -191,6 +354,8 @@ def _lookup_plan(
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
     vmaf_recipe: str = "",
     min_saving_percent: int = 0,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Consults the plan cache for a valid plan of this movie+settings.
 
@@ -215,6 +380,9 @@ def _lookup_plan(
         vmaf_recipe (str): The crop-independent part of the measurement
             recipe (`VmafRecipe.fingerprint`, issue #308). A stored plan
             without one never matches (`db.get_valid_plan`).
+        audio_languages (list[str] | None): The configured audio language
+            filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -239,6 +407,8 @@ def _lookup_plan(
             vmaf_statistic=VMAF_STATISTIC,
             vmaf_recipe=vmaf_recipe,
             min_saving_percent=min_saving_percent,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     except (OSError, sqlite3.Error) as e:
         # a damaged or unopenable metadata.db must not stop the job: no
@@ -400,6 +570,10 @@ class QualityResult:
         probes (list[SampleProbe]): All CRF probes performed during the search.
         input_size (int): Size of the input file in bytes.
         output_size (int): Size of the output file in bytes.
+        tested_size (int | None): The output size the search measured at the
+            chosen CRF when the film was left alone after a test (issue #946).
+            None when no size at a quality-passing CRF was measured (a gate
+            skip, an unreachable search, or the top-of-range growth probe).
         error (str | None): The error message if the encode failed.
         input_bit_depth (int | None): The source's bit depth (issue #234).
         input_mtime (float | None): The run-start st_mtime (issue #436): the
@@ -408,6 +582,10 @@ class QualityResult:
             (a result built outside the engine's capture).
         encode_fingerprint (str | None): What the finished encode was made
             from and with (`encode_fingerprint`), when its size is the reason of the skip.
+        audio_languages (list[str] | None): The audio language filter the
+            decision was made under (None/empty keeps every track); part of
+            the plan fingerprint (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
         best_probe_crf (int | None): On a `target unreachable` skip, the CRF
             of the probe with the highest measured VMAF, built from the probes
             list (issue #820).
@@ -424,6 +602,7 @@ class QualityResult:
     probes: list[SampleProbe] = field(default_factory=list)
     input_size: int = 0
     output_size: int = 0
+    tested_size: int | None = None
     error: str | None = None
     skipped_reason: str | None = None
     encoder_preset: str | None = None
@@ -463,6 +642,8 @@ class QualityResult:
     # the record and the plan cache
     encoder: str = DEFAULT_ENCODER
     encode_fingerprint: str | None = None
+    audio_languages: list[str] | None = None
+    subtitle_languages: list[str] | None = None
     # set when the space check before the encode refused it (issue #923)
     disk_free_bytes: int | None = None
     disk_needed_bytes: int | None = None
@@ -534,6 +715,7 @@ def decide_quality(
     min_source_width: int = DEFAULT_MIN_SOURCE_WIDTH,
     min_source_size_gb: float = 0.0,
     candidate_codecs: tuple[str, ...] = CANDIDATE_CODECS,
+    db_file: Path | None = None,
 ) -> Decision:
     """Runs the eligibility gates for one file, measuring nothing.
 
@@ -560,6 +742,9 @@ def decide_quality(
         min_source_size_gb (float): Skip sources below this size (0 = off).
         candidate_codecs (tuple[str, ...]): Source codecs accepted beyond the
             product whitelist SOURCE_CODECS (issue #271).
+        db_file (Path | None): The database file, used to look up whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only); None for a stateless run.
 
     Returns:
         Decision: eligible=False with the gate's reason, or eligible=True
@@ -576,6 +761,21 @@ def decide_quality(
     # record-time rechecks below compare against this capture - not against
     # an ad hoc stat per stage
     identity = capture_run_identity(input_file)
+
+    kept = kept_original_skip(input_file, db_file)
+    if kept is not None:
+        from shrinkray import db as _db
+
+        log(f"Plan for '{_db.escaped_text(input_file.name)}': skip ({kept})")
+        return Decision(
+            input=input_file,
+            eligible=False,
+            error=kept_original_error(kept),
+            skipped_reason=kept,
+            identity=identity,
+            crf_range=crf_range,
+            sample_seconds=sample_seconds,
+        )
 
     hdr = is_hdr_file(input_file)
     # The encoder follows the SOURCE's bit depth (issue #234): a 10-bit
@@ -784,6 +984,8 @@ def stored_plan_row(
     probe_encoder_preset: str,
     crop_sample_count: int,
     db_file: Path | None,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> sqlite3.Row | None:
     """Reads the stored plan an eligible decision may reuse.
 
@@ -803,6 +1005,9 @@ def stored_plan_row(
             with (the fingerprint keys on it, issue #22).
         crop_sample_count (int): The stored plan's crop sample count.
         db_file (Path | None): The database file (None = no cache).
+        audio_languages (list[str] | None): The configured audio language
+            filter (fingerprint, issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         sqlite3.Row | None: The valid plan row, or None.
@@ -829,7 +1034,61 @@ def stored_plan_row(
         crop_sample_count=crop_sample_count,
         vmaf_recipe=recipe.fingerprint(),
         min_saving_percent=min_saving_percent,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
+
+
+def source_stream_split(
+    input_file: Path,
+    input_size: int,
+    *,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
+    cancel: threading.Event | None = None,
+) -> StreamSizeBreakdown | None:
+    """Measures the source's video and copied-stream bytes (issue #778).
+
+    The one gate-8 split call: the run-start size is handed to the split so
+    the video fallback and the copied-bytes guard use the same bytes the
+    decision was made about, and the cancel event interrupts the packet read.
+
+    Args:
+        input_file (Path): The source movie file.
+        input_size (int): The source file's total size in bytes (the run
+            identity's size).
+        audio_languages (list[str] | None): The configured audio filter.
+        subtitle_languages (list[str] | None): The configured subtitle filter.
+        cancel (threading.Event | None): Cooperative cancellation.
+
+    Returns:
+        StreamSizeBreakdown | None: The split, or None when unmeasurable.
+
+    Raises:
+        Cancelled: When the cancel event fires.
+        RuntimeError: If an ffprobe read fails.
+        OSError: If the file cannot be stat'ed.
+    """
+    return stream_size_breakdown(
+        input_file,
+        total_size=input_size,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
+        cancel=cancel,
+    )
+
+
+def predicted_size_from_split(split: StreamSizeBreakdown, factor: float) -> int:
+    """Applies the video-only factor to the video bytes and adds copied bytes.
+
+    Args:
+        split (StreamSizeBreakdown): The measured source split.
+        factor (float): The video-only size factor at the chosen CRF.
+
+    Returns:
+        int: The predicted whole-file size in bytes.
+    """
+    return int(split.video_bytes * factor + split.copied_bytes)
 
 
 def search_quality(
@@ -845,6 +1104,8 @@ def search_quality(
     progress: ProgressCallback | None = None,
     use_probe_cache: bool = True,
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> QualityResult:
     """Runs the bar pass, the sample extraction and the CRF search.
 
@@ -872,6 +1133,10 @@ def search_quality(
         use_probe_cache (bool): Reuse stored probe scores (issue #29).
         crop_sample_count (int): cropdetect windows per movie; more samples
             can only shrink the crop (issue #181).
+        audio_languages (list[str] | None): The configured audio language
+            filter; the copied-share prediction counts only the tracks the
+            encode keeps (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         QualityResult: The prediction (success=False with a skipped_reason
@@ -953,6 +1218,69 @@ def search_quality(
             height=height,
             bit_depth=source_bit_depth(input_file),
         )
+        # gate 8's source split is measured BEFORE the samples and the CRF
+        # search (issue #778): a file whose copied streams cannot be measured
+        # is reported at once instead of spending minutes of probe encodes
+        # only to be left alone. A probe failure raises (never a stored skip):
+        # a transient error is reported as a failure and retried.
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled by user")
+        split = source_stream_split(
+            input_file,
+            identity.size,
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
+            cancel=cancel,
+        )
+        if split is None:
+            if progress:
+                progress(
+                    progress_event(
+                        "crf-search",
+                        file=file_state(input_file.name, str(input_file), "crf-search"),
+                        target_vmaf=target_vmaf,
+                        chosen={
+                            "crf": None,
+                            "vmaf": None,
+                            "predicted_bytes": None,
+                            "reason": "size unmeasured",
+                            "source": probe_source([]),
+                        },
+                        source=probe_source([]),
+                        measured_at=None,
+                    )
+                )
+            ensure_unchanged(input_file, identity, "plan")
+            log(f"Plan for '{input_file.name}': skip (size unmeasured)")
+            return QualityResult(
+                input=input_file,
+                output=input_file,
+                success=False,
+                target_vmaf=target_vmaf,
+                min_saving_percent=min_saving_percent,
+                chosen_crf=None,
+                achieved_vmaf=None,
+                probes=[],
+                input_size=identity.size,
+                output_size=identity.size,
+                error=(
+                    "skipped: size prediction unmeasured "
+                    "(copied stream bytes could not be measured)"
+                ),
+                skipped_reason="size unmeasured",
+                input_mtime=identity.mtime,
+                encoder_preset=encoder_preset,
+                probe_encoder_preset=probe_encoder_preset,
+                crop=crop,
+                crf_range=crf_range,
+                sample_count=sample_count,
+                sample_seconds=sample_seconds,
+                hdr=hdr,
+                encoder=effective_encoder,
+                vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
+            )
         log(f"Probing '{input_file.name}' (target VMAF {target_vmaf})...")
         # extract the windows once and hand the same list to the search and
         # the reported size factor: each extraction decodes and writes every
@@ -1046,6 +1374,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
 
         # the minimum-saving threshold (issue #316, the maintainer's
@@ -1054,8 +1384,14 @@ def search_quality(
         # fifth element above) is the prediction, and a saving below the
         # configured threshold is not worth the encode's cost. 0 reproduces
         # the old rule. The search's own would-not-shrink skip (factor >= 1.0)
-        # needs no threshold.
-        saving_percent = (1.0 - factor) * 100.0
+        # needs no threshold. Gate 8 judges the WHOLE-file prediction (issue
+        # #778): the factor applies to the video stream's bytes only, copied
+        # audio and subtitle streams keep their bytes. `split` is non-None
+        # here (the unmeasured case returned above) and the prediction is a
+        # pure multiplication, so it is computed once for both the gate and
+        # the success result.
+        predicted_size = predicted_size_from_split(split, factor)
+        saving_percent = (1.0 - predicted_size / identity.size) * 100.0
         if not skip and saving_percent < min_saving_percent:
             if progress:
                 progress(
@@ -1090,6 +1426,7 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                tested_size=predicted_size,
                 error=(
                     f"skipped: predicted saving {saving_percent:.1f}% "
                     f"< required {min_saving_percent}%"
@@ -1105,6 +1442,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
 
         if skip:
@@ -1143,6 +1482,9 @@ def search_quality(
                 probes=probes,
                 input_size=identity.size,
                 output_size=identity.size,
+                # the bound probe (top CRF) measures no VMAF, so no size at a
+                # quality-passing CRF exists; a chosen-CRF growth does
+                tested_size=(predicted_size if achieved > 0 and achieved >= target_vmaf else None),
                 error="skipped: re-encode would not shrink the file",
                 skipped_reason="no size gain",
                 input_mtime=identity.mtime,
@@ -1155,6 +1497,8 @@ def search_quality(
                 hdr=hdr,
                 encoder=effective_encoder,
                 vmaf_recipe=recipe.fingerprint(),
+                audio_languages=audio_languages,
+                subtitle_languages=subtitle_languages,
             )
         # the record-time recheck on the SUCCESS path too (issue #436): the
         # chosen CRF and the size estimate are decisions about these bytes,
@@ -1163,7 +1507,8 @@ def search_quality(
         # worded as a prediction, never a promise (issue #471): the swap is
         # a later, separately-reported step
         log(
-            f"Plan for '{input_file.name}': encode at CRF {crf} (predicted {factor:.2f}x of source)"
+            f"Plan for '{input_file.name}': encode at CRF {crf} "
+            f"(predicted {predicted_size / identity.size:.2f}x of source)"
         )
         if progress:
             progress(
@@ -1174,7 +1519,7 @@ def search_quality(
                     chosen={
                         "crf": crf,
                         "vmaf": achieved,
-                        "predicted_bytes": int(identity.size * factor),
+                        "predicted_bytes": predicted_size,
                         "reason": None,
                         "source": probe_source(probes),
                     },
@@ -1192,7 +1537,7 @@ def search_quality(
             achieved_vmaf=achieved,
             probes=probes,
             input_size=identity.size,
-            output_size=int(identity.size * factor),
+            output_size=predicted_size,
             input_mtime=identity.mtime,
             error=None,
             encoder_preset=encoder_preset,
@@ -1204,6 +1549,8 @@ def search_quality(
             hdr=hdr,
             encoder=effective_encoder,
             vmaf_recipe=recipe.fingerprint(),
+            audio_languages=audio_languages,
+            subtitle_languages=subtitle_languages,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1229,6 +1576,8 @@ def plan_quality(
     min_source_size_gb: float = 0.0,
     candidate_codecs: tuple[str, ...] = CANDIDATE_CODECS,
     crop_sample_count: int = DEFAULT_CROP_SAMPLE_COUNT,
+    audio_languages: list[str] | None = None,
+    subtitle_languages: list[str] | None = None,
 ) -> QualityResult:
     """Probes a movie and predicts the outcome without encoding it.
 
@@ -1253,8 +1602,10 @@ def plan_quality(
             setting, issue #22); plan never encodes, so this is recorded
             on the result for provenance only.
         cancel (threading.Event | None): Cooperative cancellation.
-        db_file (Path | None): The database file, used to locate the logs
-            directory for failure evidence (None => cwd metadata.db).
+        db_file (Path | None): The database file, used to check whether the
+            operator kept these bytes (issue #776; None checks an existing
+            instance database read-only) and to locate the logs directory for
+            failure evidence (None => cwd metadata.db).
         encoder_threads (int | None): Thread limit for the probe encodes
             (None = no limit; must match a later encode's cap).
         progress (callable | None): Callback progress(dict) for live step
@@ -1278,11 +1629,16 @@ def plan_quality(
             samples can only shrink the crop once the bars are the ones
             common to every sample, the safe direction for an
             irreversible crop.
+        audio_languages (list[str] | None): The configured audio language
+            filter; the copied-share prediction counts only the tracks the
+            encode keeps (issue #778).
+        subtitle_languages (list[str] | None): Same, for subtitle tracks.
 
     Returns:
         QualityResult: The prediction (success=False with a skipped_reason
-            for skip decisions; input/output sizes carry the size estimate
-            as output_size = input_size * estimated factor).
+            for skip decisions; output_size carries the whole-file size
+            estimate: the video stream's bytes times the estimated factor
+            plus the copied audio and subtitle streams' bytes, issue #778).
 
     Raises:
         FileNotFoundError: If the input file does not exist.
@@ -1299,6 +1655,7 @@ def plan_quality(
         min_source_width=min_source_width,
         min_source_size_gb=min_source_size_gb,
         candidate_codecs=candidate_codecs,
+        db_file=db_file,
     )
     if not decision.eligible:
         return skipped_result(decision, target_vmaf)
@@ -1314,6 +1671,8 @@ def plan_quality(
         progress=progress,
         use_probe_cache=use_probe_cache,
         crop_sample_count=crop_sample_count,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
 
 

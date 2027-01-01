@@ -51,7 +51,12 @@ from shrinkray.engine.pause import (
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.search import DEFAULT_TARGET_VMAF, best_probe
 from shrinkray.logger import log, log_error, log_warning
-from shrinkray.replace import STAGING_DIR_PREFIX, RecoveryReport, place_is_empty
+from shrinkray.replace import (
+    STAGING_DIR_PREFIX,
+    RecoveryReport,
+    place_is_empty,
+    restore_aside_path_for,
+)
 from shrinkray.server.jobs import (
     Job,
     JobKind,
@@ -177,7 +182,9 @@ _PLAN_STALE = """
 _PLAN_COLUMNS = f"""
                     p.chosen_crf AS plan_crf, p.achieved_vmaf AS plan_vmaf,
                     p.skipped_reason AS plan_reason, p.estimated_size AS plan_size,
+                    p.tested_size AS plan_tested_size, p.crop AS plan_crop,
                     p.created_at AS plan_created, p.target_vmaf AS plan_target,
+                    p.min_saving_percent AS plan_min_saving,
                     p.encoder AS plan_encoder, p.encoder_preset AS plan_preset,
                     p.input_mtime AS plan_mtime, {_PLAN_STALE} AS plan_stale
 """
@@ -193,6 +200,30 @@ _PLAN_FINGERPRINT_QUERY = f"""
 
 # the output format is never a source (issue #650)
 _AV1_PLAN_REASON = "already AV1 (the output format)"
+
+
+def _bars(raw: str | None) -> list[int] | None:
+    """Parses a stored crop rect (``"top,bottom,left,right"``).
+
+    A damaged value reads as unknown, like the engine's `_plan_crop`: one
+    bad row never takes down the library, snapshot or movie route.
+
+    Args:
+        raw (str | None): The stored crop or bars column.
+
+    Returns:
+        list[int] | None: The four values, or None when nothing recorded or
+            the value is not four integers.
+    """
+    if not raw:
+        return None
+    parts = str(raw).split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        return [int(v) for v in parts]
+    except ValueError:
+        return None
 
 
 def _library_plan(row: sqlite3.Row) -> dict | None:
@@ -217,10 +248,13 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
             "achieved_vmaf": None,
             "skipped_reason": _AV1_PLAN_REASON,
             "estimated_size": None,
+            "tested_size": None,
+            "tested_black_bars": None,
             "created_at": row["plan_created"],
             "encoder": None,
             "encoder_preset": None,
             "target_vmaf": None,
+            "min_saving_percent": None,
             "stale": False,
         }
     return {
@@ -228,10 +262,13 @@ def _library_plan(row: sqlite3.Row) -> dict | None:
         "achieved_vmaf": row["plan_vmaf"],
         "skipped_reason": row["plan_reason"],
         "estimated_size": row["plan_size"],
+        "tested_size": row["plan_tested_size"],
+        "tested_black_bars": _bars(row["plan_crop"]),
         "created_at": row["plan_created"],
         "encoder": row["plan_encoder"],
         "encoder_preset": row["plan_preset"],
         "target_vmaf": row["plan_target"],
+        "min_saving_percent": row["plan_min_saving"],
         "stale": bool(row["plan_stale"]),
     }
 
@@ -1130,13 +1167,20 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
         now ("there", "other", "gone", see `service.file_state`). "there" is a
         file of the size the swap put there, for a film the catalog held then;
         a row without that link never says it. Either is None when the path
-        cannot be read.
+        cannot be read. `restored` says the original was put back at its path
+        (`service.retained_states` status "restored", issue #776), with
+        `aside_path`/`aside_size` naming the smaller version kept aside when
+        one was kept (None otherwise). `kept` says whether an active
+        kept-original record matches the restored bytes (so only that case may
+        promise ShrinkRay leaves the film alone; a hand restore or a record
+        whose stat no longer matches the file has no active one).
     """
     s = get_state()
     # a file encoded, restored and encoded again has one row per swap, and the
     # file at the retained path belongs to the newest of them (issue #809)
+    rows, kept_rows = s.with_lock(lambda c: (db.list_retained(c), db.list_kept_originals(c)))
     newest: dict[str, RetainedState] = {}
-    for found in retained_states(s.with_lock(db.list_retained)):
+    for found in retained_states(rows, kept_records=kept_rows):
         newest.setdefault(found.row["retained_path"], found)
     return [
         {
@@ -1147,6 +1191,14 @@ def retained_list(conn: sqlite3.Connection = Depends(db_access)) -> list[dict]:
             "created_at": state.row["created_at"],
             "present": None if state.status == "unchecked" else state.status == "held",
             "new_version": _new_version(state.row),
+            "restored": state.status == "restored",
+            "kept": state.kept,
+            "aside_path": (
+                str(restore_aside_path_for(Path(state.row["source_path"])))
+                if state.status == "restored" and state.size
+                else None
+            ),
+            "aside_size": state.size if state.status == "restored" and state.size else None,
         }
         for state in newest.values()
     ]
@@ -1327,6 +1379,32 @@ def _copying_field() -> dict:
     }
 
 
+def _unreadable_folders_field() -> dict:
+    """The library folders the watcher could not list in its last walk.
+
+    One read of the watcher's published state for both /api/status and
+    /api/snapshot (issues #935, #1040). The watcher updates the list on every
+    full pass, and on held-back passes on the idle backoff (every 4 minutes by
+    default), so a folder that becomes unreadable after the first scan is
+    named too; a continuous watch clears the list when it stops, keeping the
+    stamp only when the last walk found every folder readable (so a finished
+    scan's folder message it settled stays settled). The paths are escaped
+    with `db.escaped_text`, the same way `engine/scan.py` writes a scan job's
+    unreadable-folder message, so the dashboard compares the two spellings.
+
+    Returns:
+        dict: `unreadable_folders`: the sorted paths in `db.escaped_text`'s
+            escaped form, empty when all can be read; `unreadable_folders_at`:
+            when the walk that published the list ran (UTC), None until a walk
+            has run.
+    """
+    unreadable = watch_mod.UNREADABLE_FOLDERS
+    return {
+        "unreadable_folders": [db.escaped_text(folder) for folder in unreadable.folders],
+        "unreadable_folders_at": unreadable.at,
+    }
+
+
 def _setup_fields(s: "AppState") -> dict:
     """What this server is and where it writes (issue #924).
 
@@ -1389,6 +1467,7 @@ def status(conn: sqlite3.Connection = Depends(db_access)) -> dict:
     return {
         "run": s.queue.run_position(),
         "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+        **_unreadable_folders_field(),
         # when the watcher last went through its files without being held back
         # (UTC), null until it has (issue #945)
         "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
@@ -1706,6 +1785,7 @@ def snapshot(
         "status": {
             "run": s.queue.run_position(),
             "first_scan_done": watch_mod.FIRST_SCAN_DONE,
+            **_unreadable_folders_field(),
             "watcher_looked_at": watch_mod.WATCHER_LOOKED_AT,
             "watcher": "running" if _watcher_running(s) else "stopped",
             # a stopped watcher says why (issue #648): the refusal reason, null
@@ -1973,11 +2053,16 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         output produced it or whose input it produced — in generation
         order, ties by id; for a file ShrinkRay made, without the skips
         recorded after the conversion], "plan": {crf, achieved_vmaf, skipped_reason,
-        estimated_size, created_at, encoder, encoder_preset, target_vmaf,
-        stale} | None} — 404 when the path is unknown to the database.
-        `generation` counts the encodes that made the file's content, 0 for a
-        file ShrinkRay did not make. For a file it made, `plan` is the search
-        that led to it (issue #804).
+        estimated_size, tested_size, tested_black_bars, created_at, encoder,
+        encoder_preset, target_vmaf, min_saving_percent, stale} | None} — 404
+        when the path is unknown to the database. `generation` counts the
+        encodes that made the file's content, 0 for a file ShrinkRay did not
+        make. For a file it made, `plan` is the search that led to it (issue
+        #804). `estimated_size` is the prediction of a plan that encodes and
+        null on every skip; a search skip's tested size is `tested_size`, and
+        `tested_black_bars` is the bars the test measured and would crop (issue
+        #946). `min_saving_percent` is the saving limit the verdict was decided
+        under (issue #316), null where the record does not carry one.
     """
     p = validate_path(path, "path")
     s = get_state()
@@ -2035,9 +2120,7 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                     [r["source_width"], r["source_height"]] if r["source_width"] else None
                 ),
                 "target_vmaf": r["target_vmaf"],
-                "black_bars": (
-                    None if r["crop"] is None else [int(v) for v in r["crop"].split(",")]
-                ),
+                "black_bars": _bars(r["crop"]),
             }
             for r in s.connection.execute(
                 """
@@ -2062,8 +2145,9 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
         plan_row = s.connection.execute(
             """
             SELECT p.chosen_crf, p.achieved_vmaf, p.skipped_reason,
-                   p.estimated_size, p.created_at, p.input_mtime, p.input_size,
-                   p.encoder, p.encoder_preset, p.target_vmaf, p.probes
+                   p.estimated_size, p.tested_size, p.crop, p.created_at,
+                   p.input_mtime, p.input_size, p.encoder, p.encoder_preset,
+                   p.target_vmaf, p.min_saving_percent, p.probes
             FROM plans p JOIN files f ON f.id = p.file_id
             WHERE f.path = ?
             """,
@@ -2094,11 +2178,14 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "achieved_vmaf": None,
                 "skipped_reason": _AV1_PLAN_REASON,
                 "estimated_size": None,
+                "tested_size": None,
+                "tested_black_bars": None,
                 "created_at": plan_row["created_at"],
                 "encoder": None,
                 "encoder_preset": None,
                 "probe_encoder_preset": None,
                 "target_vmaf": None,
+                "min_saving_percent": None,
                 "stale": False,
                 "estimate_note": None,
                 "probes": [],
@@ -2125,17 +2212,24 @@ def movie_detail(path: str, conn: sqlite3.Connection = Depends(db_access)) -> di
                 "achieved_vmaf": plan_row["achieved_vmaf"],
                 "skipped_reason": plan_row["skipped_reason"],
                 "estimated_size": plan_row["estimated_size"],
+                "tested_size": plan_row["tested_size"],
+                # what the test measured and would crop (issue #946): a
+                # tested result, not a record of what an encode did (that is
+                # history[].black_bars)
+                "tested_black_bars": _bars(plan_row["crop"]),
                 "created_at": plan_row["created_at"],
                 "encoder": plan_row["encoder"],
                 "encoder_preset": plan_row["encoder_preset"],
                 "probe_encoder_preset": plan_row["encoder_preset"],
                 "target_vmaf": plan_row["target_vmaf"],
+                "min_saving_percent": plan_row["min_saving_percent"],
                 "stale": not file_ok,
                 # the persisted probe trail (issue #631): the film page reads
                 # it to date a stored plan's "Tested short pieces." line when
                 # the job rows are gone. The search does not compute a
                 # predicted size per probe, so the pairs carry only crf/vmaf
-                # (the plan's estimated_size is the whole-file prediction).
+                # (estimated_size is the prediction of a plan that encodes; a
+                # skip's tested size is in tested_size).
                 "probes": plan_probes,
                 # the target-unreachable skip's measured facts, built from the
                 # probes list (issue #820); None for every other plan
@@ -2231,6 +2325,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "achieved_vmaf": row["achieved_vmaf"],
         "skipped_reason": None,
         "estimated_size": None,
+        "tested_size": None,
+        "tested_black_bars": None,
         # when the reused plan was measured. An encode call that had no stored
         # plan to reuse kept no time for its search: the record's own time then
         # places it at the conversion (no time would sort it as the oldest)
@@ -2239,6 +2335,8 @@ def _plan_of_encode(row: sqlite3.Row, *, stale: bool) -> dict | None:
         "encoder_preset": row["probe_encoder_preset"],
         "probe_encoder_preset": row["probe_encoder_preset"],
         "target_vmaf": row["target_vmaf"],
+        # an encode row does not keep the threshold its search used
+        "min_saving_percent": None,
         "stale": stale,
         "estimate_note": None,
         "probes": _plan_probes(row["probes"]),

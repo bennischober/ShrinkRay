@@ -3,6 +3,8 @@
     "copying": [],
     "run": null,
     "first_scan_done": false,
+    "unreadable_folders": [],
+    "unreadable_folders_at": null,
     "watcher_looked_at": null,
     "watcher": "stopped",
     "watcher_error": null,

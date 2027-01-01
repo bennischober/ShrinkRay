@@ -101,6 +101,30 @@ class TestSwap(unittest.TestCase):
             replace.swap(self.source, staged)
         self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
 
+    def test_swap_refuses_when_an_orphan_restore_marker_cannot_be_removed(self) -> None:
+        """Issue #1034 review: a marker beside a present source that cannot be
+        removed must refuse the swap before a retained original is created, so
+        the stale marker cannot make a later delete look like an interrupted
+        restore."""
+        marker = replace.restore_marker_path_for(self.source)
+        marker.write_bytes(b"")
+        staged = replace.stage(self.output, self.source)
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == marker:
+                raise PermissionError(13, "in use", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        with (
+            mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink),
+            self.assertRaisesRegex(replace.SwapError, "could not be removed"),
+        ):
+            replace.swap(self.source, staged)
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL" * 100)
+        self.assertFalse(replace.retained_path_for(self.source).exists())
+        self.assertTrue(marker.exists())
+
     def test_a_source_changed_during_the_encode_declines_the_swap(self) -> None:
         """Issue #585: the swap is the most consequential write - a source whose
         size or mtime moved since the run identity must not be replaced by an
@@ -587,7 +611,7 @@ class TestTheSwapRecordsTheNewFile(unittest.TestCase):
             if got:
                 self.connection.lock.release()
 
-        def ask(*args) -> None:
+        def ask(*args, **kwargs) -> None:
             other = threading.Thread(target=try_lock)
             other.start()
             other.join()
@@ -691,6 +715,292 @@ class TestRecovery(unittest.TestCase):
         self.retained.write_bytes(b"ORIGINAL")
         self.source.unlink()
         self.assertEqual(replace.recover(self.source), "source missing with its original retained")
+
+    def test_an_uninspectable_restore_marker_is_not_read_as_absent(self) -> None:
+        """A marker that cannot be stat'ed surfaces as an uninspected recovery
+        entry instead of demoting a genuine interrupted restore to a missing
+        source (issue #1034 review)."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        self.source.unlink()
+        real_stat = Path.stat
+        real_lstat = os.lstat
+
+        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if Path(str(path)) == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "stat", stat),
+            mock.patch("os.lstat", lstat),
+        ):
+            with self.assertRaises(OSError):
+                replace.recover(self.source)
+            report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(report.resolved, {})
+        self.assertIn(str(aside), report.unchecked)
+        self.assertIn("Input/output error", report.unchecked[str(aside)])
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
+    def test_a_directory_at_the_restore_marker_is_not_an_interrupted_restore(self) -> None:
+        """Issue #1034 review: the marker is only ever a regular file; a
+        directory at that name is not evidence of a restore stopped between
+        its renames."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        aside.write_bytes(b"SMALLER")
+        marker.mkdir()
+        self.source.unlink()
+        self.assertFalse(replace.restore_interrupted(self.source))
+        with self.assertRaises(OSError):
+            replace.recover(self.source)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+        self.assertTrue(marker.is_dir())
+
+    def test_a_marker_left_by_a_finished_restore_is_discarded_by_recovery(self) -> None:
+        """Issue #1034 review: a restore that crashed after its second rename
+        (or before its first) leaves the marker beside a present source; the
+        recovery walk cleans it and reports it."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        preview = replace.preview_recovery(self.root)
+        self.assertEqual(
+            preview.resolved,
+            {str(self.source): "would discard an orphaned restore marker"},
+        )
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved,
+            {str(self.source): "discarded an orphaned restore marker"},
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(aside.read_bytes(), b"SMALLER")
+
+    def test_recover_directory_cleans_a_marker_left_before_the_first_rename(self) -> None:
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        marker.write_bytes(b"")
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved,
+            {str(self.source): "discarded an orphaned restore marker"},
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.source.read_bytes(), b"ORIGINAL")
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
+    def test_recover_folder_keeps_recovering_when_one_marker_cannot_be_inspected(self) -> None:
+        """Issue #1034 review: one uninspectable marker is recorded, not a
+        whole folder reported unreadable, so the other swaps in it recover."""
+        other = self.root / "other.mkv"
+        replace.retained_path_for(other).write_bytes(b"ORIGINAL")
+        replace.staging_path_for(other).write_bytes(b"NEW")
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        real_stat = Path.stat
+        real_lstat = os.lstat
+
+        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if Path(str(path)) == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "stat", stat),
+            mock.patch("os.lstat", lstat),
+        ):
+            preview = replace.preview_folder(self.root)
+            report = replace.recover_folder(self.root)
+        self.assertEqual(preview.unreadable, {})
+        self.assertIn(str(aside), preview.unchecked)
+        self.assertEqual(
+            preview.resolved.get(str(other)),
+            "would restore the original",
+        )
+        self.assertEqual(report.unreadable, {})
+        self.assertIn(str(aside), report.unchecked)
+        self.assertEqual(
+            report.resolved.get(str(other)),
+            "restored the original",
+        )
+        self.assertEqual(other.read_bytes(), b"ORIGINAL")
+        self.assertFalse(replace.staging_path_for(other).exists())
+
+    def test_folder_listing_records_an_aside_whose_kind_cannot_be_inspected(self) -> None:
+        """Issue #1034 review: an entry whose kind cannot be read is recorded
+        unchecked by the folder listing, as the recovery walk records it."""
+        aside = replace.restore_aside_path_for(self.source)
+        _symlink_or_skip(self, aside, aside)
+        preview = replace.preview_folder(self.root)
+        report = replace.recover_folder(self.root)
+        self.assertEqual(preview.unreadable, {})
+        self.assertEqual(report.unreadable, {})
+        self.assertIn(str(aside), preview.unchecked)
+        self.assertIn(str(aside), report.unchecked)
+        self.assertIn("was not checked for an interrupted swap", preview.unchecked[str(aside)])
+
+    def test_folder_listing_diagnoses_a_link_loop_as_the_walk_does(self) -> None:
+        """Issue #1034 review: a recovery sibling that is a symbolic link loop
+        gets the walk's link diagnosis and manual step from `preview_folder`
+        and `recover_folder` too."""
+        aside = replace.restore_aside_path_for(self.source)
+        _symlink_or_skip(self, aside, aside)
+        preview = replace.preview_folder(self.root)
+        report = replace.recover_folder(self.root)
+        walked = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertIn(str(aside), walked.unchecked)
+        self.assertEqual(preview.unchecked, walked.unchecked)
+        self.assertEqual(report.unchecked, walked.unchecked)
+        self.assertIn("the link leads to itself", report.unchecked[str(aside)])
+        self.assertIn("remove the link", report.unchecked[str(aside)])
+
+    def test_preview_reports_an_orphan_marker_beside_a_retained_original(self) -> None:
+        """Issue #1034 review: preview lists the marker recovery discards even
+        when the source path is empty and the original is retained."""
+        marker = replace.restore_marker_path_for(self.source)
+        self.retained.write_bytes(b"ORIGINAL")
+        marker.write_bytes(b"")
+        self.source.unlink()
+        preview = replace.preview_recovery(self.root)
+        self.assertEqual(
+            preview.resolved.get(str(self.source)),
+            "would discard an orphaned restore marker",
+        )
+        self.assertTrue(marker.exists())
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved.get(str(self.source)),
+            "source missing with its original retained",
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+
+    def test_a_symbolic_link_at_the_restore_marker_is_not_an_interrupted_restore(self) -> None:
+        """Issue #1034 review: the marker is only ever created as a regular
+        file, so a symbolic link at its name is not taken for one."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        victim = self.root / "victim.mkv"
+        victim.write_bytes(b"VICTIM")
+        self.retained.write_bytes(b"ORIGINAL")
+        aside.write_bytes(b"SMALLER")
+        self.source.unlink()
+        _symlink_or_skip(self, marker, victim)
+        self.assertFalse(replace.restore_interrupted(self.source))
+        report = replace.recover_directory(self.root, claim_folder=_claim)
+        self.assertEqual(
+            report.resolved.get(str(self.source)),
+            "source missing with its original retained",
+        )
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.retained.read_bytes(), b"ORIGINAL")
+        self.assertEqual(victim.read_bytes(), b"VICTIM")
+
+    def test_taking_the_slot_logs_an_uninspected_entry(self) -> None:
+        """Issue #1034 review: the slot holder's recovery names an entry it
+        could not inspect, as the boot walk and `retained recover` do."""
+        aside = replace.restore_aside_path_for(self.source)
+        marker = replace.restore_marker_path_for(self.source)
+        aside.write_bytes(b"SMALLER")
+        marker.write_bytes(b"")
+        real_stat = Path.stat
+        real_lstat = os.lstat
+
+        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if Path(str(path)) == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "stat", stat),
+            mock.patch("os.lstat", lstat),
+            mock.patch.object(lock_mod, "log_error") as log_error,
+            mock.patch.object(lock_mod, "log"),
+            mock.patch.object(lock_mod, "log_warning"),
+            lock_mod.guard_encodes(self.root, holder="watch"),
+        ):
+            pass
+        messages = [call.args[0] for call in log_error.call_args_list]
+        self.assertTrue(
+            any(str(aside) in message and "Input/output error" in message for message in messages),
+            messages,
+        )
+
+    def test_a_named_source_reports_an_entry_that_could_not_be_inspected(self) -> None:
+        """Issue #1034 review: when the folder's listing could not inspect the
+        entry recovery needed, `restore_interrupted_source` returns that reason
+        instead of the generic 'still empty'."""
+        folder = self.root / "Title"
+        folder.mkdir()
+        source = folder / "movie.mkv"
+        replace.retained_path_for(source).write_bytes(b"ORIGINAL")
+        staging = replace.staging_path_for(source)
+        staging.write_bytes(b"NEW")
+        real_scandir = os.scandir
+
+        class UnreadableEntry:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def is_dir(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+            def is_symlink(self) -> bool:
+                raise PermissionError(13, "Permission denied")
+
+        class FakeScandir:
+            def __init__(self) -> None:
+                self._entries = [UnreadableEntry(staging.name)]
+
+            def __enter__(self) -> list[UnreadableEntry]:
+                return self._entries
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        def scandir(directory: object) -> object:
+            if Path(str(directory)) == folder:
+                return FakeScandir()
+            return real_scandir(directory)
+
+        with (
+            mock.patch("shrinkray.replace.os.scandir", side_effect=scandir),
+            mock.patch.object(lock_mod, "log_error"),
+        ):
+            reason = lock_mod.restore_interrupted_source(source, "encode-job")
+        self.assertIsNotNone(reason)
+        self.assertIn(f"'{staging}' was not checked for an interrupted swap", reason or "")
+        self.assertIn("could not inspect the entry", reason or "")
+        self.assertIn("Permission denied", reason or "")
+        self.assertEqual(staging.read_bytes(), b"NEW")
+        self.assertFalse(source.exists())
+        self.assertEqual(replace.retained_path_for(source).read_bytes(), b"ORIGINAL")
 
     def test_recover_directory_resolves_every_interrupted_swap(self) -> None:
         second = self.root / "other.mkv"

@@ -63,10 +63,12 @@ terminal: `shrinkray setup` (see [`setup`](#setup--configure-pause-and-resume)).
 > file is replaced then. An AV1 file with the source's running time is most likely an earlier
 > output too, but could be a library file: it is renamed aside and kept as
 > `<name>.shrinkray-original`, for you to delete. Any other file stays where it is, and the
-> source is skipped. An encode that lost a track never takes the place of a file that is
-> there, and one whose source changed while it ran is discarded. If something removed the
-> source meanwhile, the encode can be the last copy: it is kept in the output directory as
-> `<name>.shrinkray-kept`, for you to rename or delete.
+> source is skipped. An encode that lost a track or changed a subtitle track's default or
+> forced flag (apart from the first subtitle track's default that an MP4/MOV-family
+> container always enables) never takes the place of a file that is there, and one whose
+> source changed while it ran is discarded. If something removed the source meanwhile, the encode can be
+> the last copy: it is kept in the output directory as `<name>.shrinkray-kept`, for you to
+> rename or delete.
 > The output directory must lie outside the folder you encode: inside it, every file is
 > refused, because an output could land on another source. For a pattern, that folder is the
 > part before the first wildcard: `lib` for `lib/*/x.mkv`, and `/mnt` for `/mnt/Mov*/*.mkv`.
@@ -315,7 +317,7 @@ removed it: an unmeasured encode can take a library file's path).
 | `--sample-every S` | seconds of runtime per probe window — the default (`quality.sample_every`, 240 s, i.e. one per 4 minutes); a configured `quality.sample_count` overrides it ([#526](https://github.com/bennischober/ShrinkRay/issues/526)) |
 | `--replan` | ignore stored plans and re-probe every movie |
 | `--threads N` | per-encode thread cap; 0 or omitted uses `handbrake.max_threads`, whose 0 means all cores |
-| `--db PATH` | keep a database (scan cache, plans, history); omitted, the run is stateless |
+| `--db PATH` | keep a database (scan cache, plans, history); omitted, the run creates and records nothing, and decides every file afresh except a restored original an existing instance database records as kept ([`retained`](#retained--the-originals-kept-aside)) |
 | `--config PATH` | the config.json to use |
 | `--dry-run` | show what would be encoded, without encoding |
 | `--overwrite` | re-encode even if the output already exists; an output the database records for the file is replaced, one that only looks like an earlier output is kept as `<name>.shrinkray-original`, any other file stays and the source is skipped |
@@ -324,13 +326,33 @@ removed it: an unmeasured encode can take a library file's path).
 finished encode is recorded, so an interrupted run skips its completed work on the
 next start, and movies whose quality target is unreachable (e.g. already-efficient
 HEVC) or that would not shrink are remembered — future runs do not re-probe them.
-A stateless run (no `--db`) records nothing and decides every file afresh; with an output
-directory it skips the files whose output is already there.
+A stateless run (no `--db`) creates and records nothing and decides every file afresh, except a
+restored original that an existing instance database (beside `$SHRINKRAY_CONFIG`, else
+`./metadata.db`) records as kept; with an output directory it skips the files whose output is
+already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
-when at least one file failed or the run was cancelled or aborted. A run that
-completes ends with one summary line (encoded, skipped, failed and the byte
-totals); a `--dry-run`, a cancelled or an aborted run prints none. A failed file
+when at least one file failed, a folder the listing could not list or enter for
+lack of permission was found (a folder argument, or a folder a glob's pattern
+reaches), or the run was cancelled or aborted. A run that completes ends with
+one summary line (encoded, skipped, failed, the folders the listing could not
+read and the byte totals); a `--dry-run`, a cancelled or an aborted run prints
+none (a dry run reports such a folder but exits 0). A glob argument reports a
+folder when it cannot list it (to expand a wildcard or search a recursive `**`
+subtree) or cannot enter it; a folder the pattern only enters to reach a known
+literal name is reported only if it cannot be entered. A `**` subtree is always
+listed to find films at any depth, so an enterable-not-listable folder there is
+reported even when the glob resolves a film through it, and the check for
+unreadable folders in a recursive `**` search does not follow folder symbolic
+links, so an unreadable folder inside a linked folder is not reported
+([#1061](https://github.com/bennischober/ShrinkRay/issues/1061)). When the
+glob finds the film through an enterable-not-listable folder that it only
+traverses to a known literal name, the listing does not report it and the run
+does not fail because of it (an `encode` swap-recovery walk may still warn that
+it could not read the folder). When a glob matches nothing and the pattern
+reached a folder it could not list or enter for lack of permission, its error
+says how many folders could not be listed or entered, so films in them were not
+searched. A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
@@ -361,9 +383,9 @@ with the other files. A folder another encoder is working
 in is named and left alone, a source with only its staging copy left is named and never
 discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
 touching a file. A folder left alone or a recovery that failed does not change the exit
-code, which is about the files the run itself encoded (a glob left with no file to match
-still exits 1): the error is printed, and the summary line counts and names every source
-whose path is still empty.
+code, which is about the files the run itself encoded and the folders the listing could
+not read (a glob left with no file to match still exits 1): the error is
+printed, and the summary line counts and names every source whose path is still empty.
 
 ### `plan` — look before you leap
 
@@ -375,10 +397,18 @@ Runs the same probing pipeline as a quality encode (samples, CRF search, bar
 detection) and prints the predicted outcome per movie — encode or skip, with
 CRF, VMAF and an estimated size — plus the estimated total savings. Use it to
 decide whether (and with which options) a real encode run is worth it. The
-size estimate is the decision's own factor at the chosen CRF — the total over
-every probe window's encoded size when the cache carries them all ([#314](https://github.com/bennischober/ShrinkRay/issues/314)), the
-one-window fallback when it does not — so plan and encode no longer disagree
-about the size they measured ([#388](https://github.com/bennischober/ShrinkRay/issues/388)). It is still a prediction: the probe
+size estimate applies the decision's own factor at the chosen CRF — the total
+over every probe window's encoded size when the cache carries them all ([#314](https://github.com/bennischober/ShrinkRay/issues/314)), the
+one-window fallback when it does not — to the video stream's bytes only, and
+adds the bytes of the copied audio and subtitle streams the configured
+`handbrake.audio_languages`/`handbrake.subtitle_languages` filters keep ([#778](https://github.com/bennischober/ShrinkRay/issues/778)).
+Per-stream sizes come from `ffprobe`, or bitrate × duration, or a bounded
+packet sample when the container reports neither; a kept audio stream that
+still cannot be measured skips the film as `size unmeasured` and leaves it
+alone, while a subtitle track the packet sample finds no packet for counts as
+0 bytes (an optimistic bound) (gate 8 of
+[docs/encode-decision.md](docs/encode-decision.md)). So plan and encode no
+longer disagree about the size they measured ([#388](https://github.com/bennischober/ShrinkRay/issues/388)). It is still a prediction: the probe
 runs at the probe preset, the encode at the final one, and the chosen CRF can
 differ by ±1 between runs.
 
@@ -406,7 +436,7 @@ floor, for example, can be raised but not lowered). The required VMAF field says
 value means and the decided bounds (`Default 96. Values below 93 warn; values below 80 are
 refused.`), and refuses a value below 80 with the same rule the config loader enforces
 ([#785](https://github.com/bennischober/ShrinkRay/issues/785)). A change to a setting that is part of
-every stored plan (the VMAF, the probe preset, the probe density, the probe window length) says that it re-measures
+every stored plan (the VMAF, the minimum saving, the probe preset, the probe density, the probe window length, the language filters) says that it re-measures
 the library before you save it. The resident app applies a save at its next file. The
 dashboard cannot do any of this: it only observes.
 
@@ -463,6 +493,7 @@ the next start.
 ```bash
 uv run shrinkray retained                          # list every retained original (reads metadata.db, or --db)
 uv run shrinkray retained recover --dir 'D:\Movies\Some Film'   # resolve an interrupted swap
+uv run shrinkray retained restore 'D:\Movies\Some Film\film.mkv'   # put the original back and keep it
 ```
 
 ShrinkRay never deletes a source: a replaced original is renamed to
@@ -497,6 +528,23 @@ copy may be the file's only content, so `recover` and `doctor` name it and leave
 rename to you. Deleting an original is your own action, once you are satisfied with the
 result.
 
+`restore <path>` is the undo in a database-backed setup: it names the path of the film or its
+`.shrinkray-original` path, takes the folder’s encode lock, puts the original back at the
+film’s path and renames the smaller version aside as `<name>.shrinkray-previous` instead of
+deleting it (delete that file yourself when you are satisfied). It records the restored bytes
+(path, size and modification time) as an operator-kept original in the database, which the
+command needs in order to record it; the running watcher re-scans the file within one poll and
+leaves it alone until its bytes change, and `plan` and `encode` without `--db` still check an
+existing instance database read-only for that record. Without a database (`restore` refuses),
+the undo is the manual rename of the `.shrinkray-original` back to the film’s name; see
+[docs/docker.md](docs/docker.md#restoring-an-original) for the stateless fallback and the
+remaining restore notes. `doctor` names a kept original as `operator kept original` without
+making it a finding, and `retained list` marks a restored row `restored`, says whether an
+active kept-original record matches the restored bytes, and names the `.shrinkray-previous`
+file (or says no smaller version is kept aside). The dashboard’s
+Originals page lists originals still at their `.shrinkray-original` path and a section with
+restored films and the smaller versions kept aside. Delete the aside file in your file manager.
+
 ### `doctor` — check the toolchain and the library
 
 ```bash
@@ -517,8 +565,15 @@ For a catalogued file, `doctor` also reports what an interrupted swap left:
   stopped between its two renames; the finding names the recover command
   (`shrinkray retained recover --dir <folder>`) that restores the original.
 - **source missing, original retained**, without a staging copy: the swap completed and
-  the new file is gone since; the finding names where the original is, and restoring it
-  is your decision (no command).
+  the new file is gone since, or a restore stopped between its two renames, with the
+  smaller version at `<name>.shrinkray-previous` and the in-flight restore marker at
+  `<name>.shrinkray-restore` (an old aside left from an earlier restore beside a later
+  re-encode's original has no marker and is not taken for an interrupted restore): the
+  restore case names the recover/restore command and says the kept record stands; the
+  finding names where the original is, and restoring it is your decision (no command
+  otherwise; when the aside is beside the original the detail names `shrinkray retained
+  restore <path>`, which also finishes a restore a crash stopped under an earlier
+  version that wrote no marker).
 - **source missing, only a staging copy remains**: most likely the original was deleted
   after the swap stopped; the staging copy may be the file's only content, so the finding names it
   and the rename to do by hand once you have checked it (no command).
@@ -531,9 +586,10 @@ For a swap recorded in the database, once a scan has read the encode, `doctor` a
 the file's size with the catalog. It reports when they differ because you put the original
 back by hand, or replaced or edited the encode. The next scan that can read the file corrects
 the catalog and ends the finding: a `plan` run on it with `--db`, or the resident app on one
-of its next passes (at its next start at the latest), which encodes the file again if it is
-still eligible. After that, further changes to a replaced or edited file are ordinary ones
-and are not reported.
+of its next passes (at its next start at the latest), which decides the file again if it is
+still eligible. An original restored with `shrinkray retained restore` reads `operator kept
+original` in `doctor` without a finding, and is left alone until its bytes change. After that,
+further changes to a replaced or edited file are ordinary ones and are not reported.
 
 Each command is repeated after the table on a line of its own, ready to paste. These
 findings cover the files the database knows: a crash during a stateless
@@ -555,6 +611,7 @@ last fork). A gate that fails skips the file cheaply; no later gate runs.
 
 | # | Gate | Question | Default | If it fails |
 |---|---|---|---|---|
+| 0 | Kept original | Did you restore this original through `shrinkray retained restore`, and are its bytes still unchanged? (`kept_original_skip`) | no record | skip — `operator kept original`, left alone until its bytes change; a missing or non-regular database path is no record, while an existing regular database that cannot be inspected or read skips as `kept-original check failed` |
 | 1 | HDR | Is the source's transfer characteristic HDR (PQ/HLG, fixed in code — [#518](https://github.com/bennischober/ShrinkRay/issues/518))? | not supported yet | skip — `hdr not supported` (returns with libvmaf's HDR models, [#519](https://github.com/bennischober/ShrinkRay/issues/519)) |
 | 2 | Duration | At least 90 s? | fixed | skip — not a movie |
 | 3 | Resolution | At least the 1080p class — width 1920 OR height 1080? (`is_1080p_class`; `eligibility.min_source_width`/`min_source_height`) | 1920x1080 (each floor may be raised, e.g. `2160` for 4K only; a lower value is rejected at load) | skip — a lower-resolution source saves too little |
@@ -609,16 +666,19 @@ The resolved path is logged at startup (`Using config ...`). There is no
 package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
-that fails validation is not applied, is logged, and is shown on the dashboard
+that fails validation, does not parse or is not a JSON object is not applied, is logged, and is shown on the dashboard
 while the previous settings stay in effect (issue #247). The dashboard's
 Settings page shows the settings **in effect** — the loader's own values, never a
 second parse of the file (issue #541): a broken `config.json` renders as a
 "Settings not applied" block naming the reason (the same sentence `docker logs`
 carries) above those values, and the open dashboard's poll notices a broken edit
 within seconds rather than waiting for the watcher's next file boundary. There is deliberately no fall-back to the code
-defaults on a broken file: the defaults can widen what gets encoded. A file that
-fails validation on a fresh start or a one-shot command stops it with one line naming
-the file, the rule and the remedy (`shrinkray setup`).
+defaults on a broken file: the defaults can widen what gets encoded. A broken `config.json` (unreadable, empty, invalid
+or unparseable JSON, not a JSON object, or failing validation) stops a fresh start or a one-shot command with one line
+naming the file, the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it reads is a
+valid JSON object); a config path that is a directory or another non-regular file is refused by `shrinkray setup` and a
+running server's reload, while a fresh `plan`/`encode`/`serve` still reports it as missing and uses the defaults
+([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)).
 
 **Every value is validated** against a schema (issue #61): an unknown key, a
 string where a boolean belongs, an out-of-range number — each is an **error
@@ -873,8 +933,20 @@ The behaviour, per file:
 - **Output.** AV1 only, encoded on the CPU. 8-bit and 10-bit sources are both
   supported. Only the video stream is re-encoded; audio and subtitle tracks are carried
   over from the source — all of them by default, or only the languages set in
-  `handbrake.audio_languages` / `handbrake.subtitle_languages`. An audio codec HandBrake
-  cannot pass through is converted losslessly (FLAC) rather than copied.
+  `handbrake.audio_languages` / `handbrake.subtitle_languages` — and each subtitle track
+  keeps its source's default and forced flags (restored from the source when HandBrake
+  changes them, with the remux's chapter and stream counts verified before it replaces
+  the output, [#889](https://github.com/bennischober/ShrinkRay/issues/889)); in an
+  MP4/MOV-family container (HandBrake 1.6–1.10 write MP4 for every extension except
+  `.mkv` and `.webm`, including `.mov`; HandBrake 1.11 selects its MOV muxer for `.mov`,
+  which cannot carry AV1 — pre-existing,
+  [#1005](https://github.com/bennischober/ShrinkRay/issues/1005)), whose muxer always
+  enables the first subtitle track, a source with no default subtitle keeps that
+  container-required default. An encode whose flags could not be restored is reported as a
+  verification finding: it never replaces an existing file, and at a free output path in
+  two-folder mode the file is placed there with HandBrake's changed flags while the run
+  records the finding. An audio codec HandBrake cannot pass through is converted losslessly
+  (FLAC) rather than copied.
 
 The boundary that shape implies: **ShrinkRay may change a file's bytes, never its
 identity.** Path, filename and the set of files stay as they are. Re-encoding

@@ -123,12 +123,14 @@ export class DashboardData {
 
   failedRuns = $derived(failedRuns(this.jobs, this.status?.roots ?? []))
 
-  /** Files the newest finished (`done`) scan, plan or encode run reports
-   * failed that no failure or library row names (issue #966). */
+  /** Files and folders the newest finished (`done`) scan, plan or encode run
+   * reports failed that no failure or library row names (issues #966, #1040). */
   jobFailures = $derived(
     failedJobFiles(this.jobs, this.status?.roots ?? [], {
       failures: this.failures.newest,
       library: this.library ?? [],
+      unreadableFolders: this.status?.unreadable_folders ?? [],
+      unreadableFoldersAt: this.status?.unreadable_folders_at ?? null,
     }),
   )
 
@@ -192,7 +194,11 @@ export class DashboardData {
       eventsUp: eventsConnected(),
       errors:
         this.errorFilms +
-        (this.connection === 'live' ? this.failedRuns.length + this.jobFailures.length : 0),
+        (this.connection === 'live'
+          ? this.failedRuns.length +
+            this.jobFailures.length +
+            (this.status?.unreadable_folders?.length ?? 0)
+          : 0),
       failedRuns: this.failedRuns,
       waiting: waiting.length,
       waitingOutsideCopying: waiting.filter((movie) => !this.copyingOf.has(movie.path)).length,

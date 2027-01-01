@@ -101,11 +101,16 @@ the killed run's encode lock left to its heartbeat.
 - **A saved config applies at the next file** (issue #247): the resident app re-reads
   `/data/config.json` between files — the watcher before each candidate, a plan or
   encode job before each movie — so a running encode finishes with the settings it
-  started with and no restart is needed. An edit that does not parse or validate is
-  **not applied**: the previous settings stay in effect, the error is logged once, and
-  the dashboard shows it until the file is fixed. A file that fails validation on a fresh
-  start or a one-shot command stops it with one line naming the config file, the rule and
-  the remedy (`shrinkray setup`) instead of a traceback. `resources.idle_priority`,
+  started with and no restart is needed. An edit that does not parse or validate, or whose
+  top level is not a JSON object, is **not applied**: the previous settings stay in effect,
+  the error is logged once, and the dashboard shows it until the file is fixed. A broken
+  config file (unreadable, empty, invalid or unparseable JSON, not a JSON object, or failing
+  validation) stops a fresh start or a one-shot command with one line naming the config file,
+  the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it
+  reads is a valid JSON object) instead of a traceback; a config path that is a directory or
+  another non-regular file is refused by `shrinkray setup` and the reload, while a fresh
+  `plan`/`encode`/`serve` still reports it as missing and uses the defaults
+  ([#1053](https://github.com/bennischober/ShrinkRay/issues/1053)). `resources.idle_priority`,
   `app.auto_backlog` and `file.extensions` need a restart: lowering a process's priority
   cannot be undone, and the backlog-on-start flag and watched extensions are read when
   the server or watcher starts.
@@ -200,7 +205,10 @@ the killed run's encode lock left to its heartbeat.
    the dead run's encode lock has been silent for five minutes; until then the file
    counts as busy. When the source is gone, or the output path itself is refused
    (it is a link now, for example), it stays as a hidden `.shrinkray-partial-*` file
-   that may be deleted by hand. A file
+   that may be deleted by hand. While the encode's subtitle flags are restored, a
+   full-size copy of the output stands beside the partial as a hidden
+   `.shrinkray-flags-<16 hex digits><suffix>` file; the next run that comes to that
+   output removes it, and a leftover may be deleted by hand. A file
    matching that file's recorded encode that the run does not accept as
    finished (the output folder moved, or its duration does not verify) is kept,
    and the skip names the path the encode was recorded at; when the source was replaced
@@ -416,6 +424,52 @@ the dashboard nor in `retained list`.
 The watcher, `shrinkray encode`, `shrinkray plan` and the server's jobs leave a file alone until it looks complete: its last write is at least a minute old and, where the mount reports how much of a file is allocated, at least 90 % of its size is actually written to disk (`docs/encode-decision.md`, *Before any gate: is the file complete?*). A container that starts while a copy into `/media` is still being written reports the file in its boot backlog with the reason and leaves it for a later pass (#586); a `plan` run during a copy lists the file as not decidable yet and neither probes nor records it (#587). The scan itself leaves the file unprobed until it settles: it is catalogued from the `stat()` alone and re-probed on a later pass (#738). And the witness cannot see everything. A download that reserves its whole size up front and then stalls looks complete, and so does a sparse download that stalls with less than 10 % left to write. On a mount that reports no allocation (0 blocks; the Unraid user share's reporting is not yet measured), only the age check applies, so any stalled download looks complete after a minute. A file on a network mount that caches metadata can look complete too.
 
 The reliable setup leaves nothing for the witness to judge: **write new files outside the library, then move them in.** Point your downloader's incomplete folder outside the library, but on the same filesystem, and make sure the program that moves finished files sees both folders inside **one** mount. Then the move is a rename, which is atomic, so a half-written file never appears in the library. Across two mounts the move becomes a copy, even when both are the same disk: two separate bind mounts in the downloader's container are two mounts, and `rename` fails across them (EXDEV). The copy is not atomic, and the watcher and `shrinkray encode` then rely on the witness: the watcher re-judges the file on its next pass, and the CLI's `wait_until_settled` sleeps until the copy has been quiet for a minute (or skips it at its wait limit).
+
+## Restoring an original
+
+ShrinkRay never deletes an original; to undo an in-place encode and keep the original
+(issue #776), run this in the container's console:
+
+```bash
+docker exec <container> shrinkray retained restore '/media/Movies/film.mkv'
+```
+
+Name the film's path or its `.shrinkray-original` path. The command holds the folder's
+encode lock, puts the original back, and renames the smaller version aside as
+`<name>.shrinkray-previous` instead of deleting it; delete that file in your file manager
+once you are satisfied. It records the restored bytes (path, size and modification time)
+as an operator-kept original in `/data/metadata.db`: the running watcher re-scans the file
+within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
+as `operator kept original` (without failing). A restore a crash stopped between its two
+renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
+again. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
+only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
+restore writes the marker before its two renames and removes it when they finish), so an
+old aside left from an earlier restore beside a later re-encode's
+`<name>.shrinkray-original` does not bring a deleted film back. A restore a crash stopped
+under an earlier ShrinkRay version has no marker: `shrinkray retained recover --dir`
+leaves it alone and `shrinkray doctor` reports `source missing, original retained`, naming
+`shrinkray retained restore <path>` to finish it. The marker is one empty file created
+beside the film before the renames, so a restore on a filesystem with no room for it is
+refused (`No space left on device`) until a little space is freed; like the renames, the
+marker's directory entry is not fsynced, so after a power cut on a filesystem that does
+not order metadata writes an interrupted restore can read as `source missing, original
+retained`, which `shrinkray retained restore <path>` still completes. The command
+needs the database and refuses when none exists; a stateless one-shot
+run records nothing, so there is no watcher to keep the file from. Without a database, put
+the original back by hand: move the smaller version in the film's place aside and rename the
+film's `.shrinkray-original` back to the film's name; nothing records a kept original then.
+A one-shot `shrinkray plan` or `shrinkray encode` without `--db` still checks an existing
+instance database read-only for a kept original: for a cleanly closed database (no `-wal`
+sidecar) it writes nothing and creates no sidecar files, while a database with a `-wal`
+beside it (a live or crash-left writer) is read through its sidecar files and needs the
+folder to allow them; where that is refused it leaves the file alone as `kept-original check
+failed`. `shrinkray retained list` marks a restored row `restored`, says whether an
+active kept-original record matches the restored bytes, and names the smaller version kept as
+`<name>.shrinkray-previous` (or says no smaller version is kept aside); the dashboard's
+Originals page lists originals still at their `.shrinkray-original` path and a section with
+restored films and their aside files (a restore with no active kept-original record is worded
+as decided again). Delete the aside file in your file manager.
 
 ## Files that disappear from the library
 

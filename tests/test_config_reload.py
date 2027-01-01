@@ -6,6 +6,7 @@ it. A long-running process applies a saved change at its next file, and an edit
 that does not parse or validate never replaces a working config.
 """
 
+import errno
 import json
 import os
 import tempfile
@@ -225,6 +226,352 @@ class TestRefreshConfig(unittest.TestCase):
             load_config(config_file=bad)
         # the cache still refers to the good file, and still yields its settings
         self.assertEqual(load_config().handbrake_max_threads, 2)
+
+
+class TestConfigFileReadErrors(unittest.TestCase):
+    """Issue #1031: invalid JSON or an unreadable config file is one actionable
+    line naming the file and the fix, not a raw JSONDecodeError or OSError; a
+    running process keeps its last-good settings and reports it in
+    config_error."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "config.json"
+        reset_config()
+        self.addCleanup(reset_config)
+        self.stamp = time.time_ns() - 10**12
+
+    def _write(self, text: str, *, bump: bool = False) -> None:
+        if bump:
+            self.stamp += 10**9
+        self.path.write_text(text, encoding="utf-8")
+        os.utime(self.path, ns=(self.stamp, self.stamp))
+
+    def test_invalid_json_on_load_names_the_file_syntax_and_fix_in_one_line(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96,}}')
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("JSON syntax", message)
+        self.assertIn("Fix the JSON syntax in the file", message)
+        self.assertNotIn("Traceback", message)
+        self.assertNotIn("json.decoder", message)
+
+    def test_invalid_json_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 95}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 95,}}', bump=True)
+        self.assertIs(refresh_config(), kept)
+        self.assertEqual(kept.target_vmaf, 95)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("JSON syntax", error)
+        self.assertIn("Fix the JSON syntax in the file", error)
+        self.assertNotIn("\n", error)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_file_on_load_names_the_file_read_and_fix_in_one_line(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96}}')
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("permissions", message)
+        self.assertIn("folder", message)
+        self.assertNotIn("then fix the file", message)
+        self.assertNotIn("Traceback", message)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_folder_holding_the_config_is_refused_not_defaults(self) -> None:
+        """A stat that cannot enter the folder must not read as a missing file:
+        the code defaults can widen what gets encoded."""
+        self._write('{"quality": {"target_vmaf": 96}}')
+        self.path.parent.chmod(0o000)
+        self.addCleanup(self.path.parent.chmod, 0o755)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("permissions", message)
+        self.assertIn("folder", message)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_file_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 94}}', bump=True)
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be read", error)
+        self.assertIn("permissions", error)
+        self.assertNotIn("\n", error)
+
+    def test_a_non_object_json_on_load_is_refused_with_one_line_naming_the_fix(self) -> None:
+        for text, kind in (
+            ('"hello"', "a string"),
+            ("1", "a number"),
+            ("true", "a boolean"),
+            ("[]", "a list"),
+            ("null", "null"),
+            ("[1, 2]", "a list"),
+        ):
+            with self.subTest(text=text):
+                reset_config()
+                self._write(text, bump=True)
+                with self.assertRaises(config_module.ConfigError) as ctx:
+                    load_config(config_file=self.path)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.path), message)
+                self.assertIn("JSON object", message)
+                self.assertIn(kind, message)
+                self.assertIn("Fix the file", message)
+                self.assertNotIn("Traceback", message)
+
+    def test_a_non_object_json_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        for text in ('"abc"', "42", "true", "[]", "null", "[1, 2]"):
+            with self.subTest(text=text):
+                self._write(text, bump=True)
+                self.assertIs(refresh_config(), kept)
+                self.assertEqual(kept.target_vmaf, 94)
+                error = config_module.config_error or ""
+                self.assertIn("not applied", error)
+                self.assertIn(str(self.path), error)
+                self.assertIn("JSON object", error)
+                self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_a_utf8_bom_config_loads_and_reloads(self) -> None:
+        self._write('\ufeff{"quality": {"target_vmaf": 94}}')
+        self.assertEqual(load_config(config_file=self.path).target_vmaf, 94)
+        self._write('\ufeff{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+
+    def test_a_config_path_that_is_a_directory_names_the_directory_not_permissions(self) -> None:
+        directory = Path(self.tmp.name) / "not-a-file"
+        directory.mkdir()
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            config_module.read_config_data(directory)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(directory), message)
+        self.assertIn("directory", message)
+        self.assertNotIn("permissions", message)
+
+    def test_a_directory_config_path_is_named_before_it_is_read(self) -> None:
+        """On Windows opening a directory raises PermissionError, so the
+        directory is recognised from its mode before any read is attempted."""
+        directory = Path(self.tmp.name) / "not-a-file"
+        directory.mkdir()
+        denied = PermissionError(13, "Permission denied", str(directory))
+        with (
+            mock.patch.object(Path, "read_text", side_effect=denied),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            config_module.read_config_data(directory)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(directory), message)
+        self.assertIn("directory", message)
+        self.assertNotIn("permissions", message)
+
+    def test_a_json_integer_past_the_digit_limit_is_refused_in_one_line(self) -> None:
+        self._write('{"a": ' + "9" * 5000 + "}")
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be parsed", message)
+        self.assertIn("a number in it is too long to parse", message)
+        self.assertIn("Fix the JSON", message)
+        self.assertNotIn("sys.set_int_max_str_digits", message)
+        self.assertNotIn("Exceeds the limit", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_a_json_integer_past_the_digit_limit_on_reload_keeps_last_good(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"a": ' + "9" * 5000 + "}", bump=True)
+        self.assertIs(refresh_config(), kept)
+        self.assertEqual(kept.target_vmaf, 94)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be parsed", error)
+        self.assertIn("a number in it is too long to parse", error)
+        self.assertNotIn("sys.set_int_max_str_digits", error)
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_a_decoder_recursion_error_on_load_is_refused_with_operator_wording(self) -> None:
+        """The operator wording is pinned without depending on how deep the
+        interpreter's JSON decoder can recurse before raising."""
+        self._write('{"quality": {"target_vmaf": 96}}')
+        failure = RecursionError(
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        )
+        with (
+            mock.patch.object(config_module.json, "loads", side_effect=failure),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be parsed", message)
+        self.assertIn("its nesting is too deep", message)
+        self.assertIn("Fix the JSON", message)
+        self.assertNotIn("Stack overflow", message)
+        self.assertNotIn("recursion", message.lower())
+        self.assertNotIn("decoding a JSON", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_a_decoder_recursion_error_on_reload_keeps_last_good_and_clears_after_fix(
+        self,
+    ) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 95}}', bump=True)
+        failure = RecursionError(
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        )
+        with mock.patch.object(config_module.json, "loads", side_effect=failure):
+            self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be parsed", error)
+        self.assertIn("its nesting is too deep", error)
+        self.assertIn("Fix the JSON", error)
+        self.assertNotIn("Stack overflow", error)
+        self.assertNotIn("recursion", error.lower())
+        self.assertNotIn("decoding a JSON", error)
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_a_deeply_nested_json_is_refused_with_operator_wording(self) -> None:
+        self._write("[" * 100000 + "]" * 100000)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        # CPython 3.15.3's decoder returns this array as a list instead of
+        # raising RecursionError (3.10 and 3.15.0b3 raise), so either refusal is
+        # valid: nesting too deep or a top-level value that is not an object.
+        parse_refusal = (
+            "could not be parsed" in message
+            and "its nesting is too deep" in message
+            and "Fix the JSON" in message
+        )
+        shape_refusal = (
+            "top level must be a JSON object" in message
+            and "not a list" in message
+            and "Fix the file" in message
+        )
+        self.assertTrue(parse_refusal or shape_refusal, message)
+        self.assertNotIn("Stack overflow", message)
+        self.assertNotIn("recursion", message.lower())
+        self.assertNotIn("decoding a JSON", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_a_deeply_nested_json_on_reload_keeps_last_good(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write("[" * 100000 + "]" * 100000, bump=True)
+        self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        # CPython 3.15.3's decoder returns this array as a list instead of
+        # raising RecursionError (3.10 and 3.15.0b3 raise), so either refusal is
+        # valid: nesting too deep or a top-level value that is not an object.
+        parse_refusal = (
+            "could not be parsed" in error
+            and "its nesting is too deep" in error
+            and "Fix the JSON" in error
+        )
+        shape_refusal = (
+            "top level must be a JSON object" in error
+            and "not a list" in error
+            and "Fix the file" in error
+        )
+        self.assertTrue(parse_refusal or shape_refusal, error)
+        self.assertNotIn("Stack overflow", error)
+        self.assertNotIn("recursion", error.lower())
+        self.assertNotIn("\n", error)
+        self._write('{"quality": {"target_vmaf": 93}}', bump=True)
+        self.assertEqual(refresh_config().target_vmaf, 93)
+        self.assertIsNone(config_module.config_error)
+
+    def test_an_other_oserror_states_a_remedy_too(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96}}')
+        failure = OSError(errno.EIO, "Input/output error")
+        with (
+            mock.patch.object(Path, "read_text", side_effect=failure),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("Input/output error", message)
+        self.assertIn("Check the config path", message)
+        self.assertNotIn("then fix the file", message)
+
+    def test_an_empty_config_file_is_refused_as_empty_not_decoder_wording(self) -> None:
+        for text in ("", "   \n\t\n"):
+            with self.subTest(text=repr(text)):
+                reset_config()
+                self._write(text, bump=True)
+                with self.assertRaises(config_module.ConfigError) as ctx:
+                    load_config(config_file=self.path)
+                message = str(ctx.exception)
+                self.assertNotIn("\n", message)
+                self.assertIn(str(self.path), message)
+                self.assertIn("empty", message)
+                self.assertNotIn("Expecting value", message)
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_a_non_regular_config_path_is_refused_without_reading_it(self) -> None:
+        fifo = Path(self.tmp.name) / "config.fifo"
+        os.mkfifo(fifo)
+        with (
+            mock.patch.object(
+                Path, "read_text", side_effect=AssertionError("must not open a FIFO")
+            ),
+            self.assertRaises(config_module.ConfigError) as ctx,
+        ):
+            config_module.read_config_data(fifo, missing_ok=True)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(fifo), message)
+        self.assertIn("not a regular file", message)
 
 
 class TestWatcherAppliesSettingsPerFile(unittest.TestCase):

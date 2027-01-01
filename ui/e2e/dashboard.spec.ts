@@ -17,6 +17,7 @@ const PAGES = [
   { hash: '#/originals', heading: /^(No originals|[\d,]+ originals? takes? up \d[\d,.]*\s[GT]B)$/ },
   { hash: '#/settings', heading: 'Settings' },
   { hash: '#/nowhere', heading: 'Page not found' },
+  { hash: '#/film/%E0%A4%A', heading: 'Invalid link' },
   { hash: filmHash('/media/not there.mkv'), heading: 'Film not found' },
 ]
 
@@ -196,6 +197,34 @@ test('a film that is still being copied shows why it waits', async ({ page }) =>
     await expectAccessible(page)
   }
 })
+
+/** A film left alone after a test, with its tested size and bars (issue #946):
+ * the box text, the long bar label and the estimate bar at all four widths
+ * in both themes. */
+for (const theme of ['light', 'dark'] as const) {
+  test(`a film left alone after a test · ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(120_000)
+    await page.emulateMedia({ colorScheme: theme })
+    const errors = watchErrors(page)
+    const left = '/media/Filme/Kurz/A B C (2016) 1080p.mkv'
+    await page.goto(`/?fixture=nasty-names${filmHash(left)}`)
+    await expect(page.locator('main h2').first()).toHaveText('Left alone. It would not get enough smaller.')
+    await expect(
+      page.getByText(
+        'It would only get about 8% smaller, and ShrinkRay replaces a film only when that saves at least 15%. The film is unchanged and there is nothing to do.',
+      ),
+    ).toBeVisible()
+    await expect(page.getByText('Smallest size that still looked the same')).toBeVisible()
+    await expect(page.getByText('about 25 GB, estimated')).toBeVisible()
+    await page.evaluate(() => document.fonts.ready)
+    await expectSoundLayout(page)
+    await expectAccessible(page)
+    await page.screenshot({
+      path: `test-results/screenshots/dashboard-film-left-alone-${theme}-${testInfo.project.name}.png`,
+    })
+    expect(errors).toEqual([])
+  })
+}
 
 test('the typeface is loaded and the theme follows the device', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' })
@@ -463,6 +492,7 @@ test('saved addresses of the old dashboard lead to the page that took their plac
     ['#/config', '#/settings', 'Settings'],
     ['#/title', '#/films', 'Films'],
     [`#/title/${encodeURIComponent(path)}`, `#/film/${encodeURIComponent(path)}`, 'Titel 0 (2000).mkv'],
+    ['#/title/%E0%A4%A', '#/film/%E0%A4%A', 'Invalid link'],
   ]
   for (const [old, settled, heading] of cases) {
     await page.goto(`/?fixture=busy${old}`)
@@ -725,7 +755,7 @@ test('without a clipboard, a shown path leaves its row readable and keeps every 
   expect(await width()).toBeGreaterThanOrEqual(before - 1)
   await expectSoundLayout(page)
   await row.getByRole('button', { name: 'Copy', exact: true }).click()
-  await expect.poll(selected).toContain(`'${path}.shrinkray-original' '${path}'`)
+  await expect.poll(selected).toContain(`shrinkray retained restore '${path}'`)
 })
 
 test('thousands of originals are listed 30 at a time, and Back finds the place', async ({ page }) => {

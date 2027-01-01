@@ -94,9 +94,16 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   `source`/`measured_at`. `plans.probes` stores the per-probe measured_at/cached so a
   later reuse can say when the measurement was taken.
   `chosen.reason` is `null` for a prediction, else the skip reason (`no size gain`,
-  `target unreachable`, `saving below minimum`). The search does not compute a
+  `target unreachable`, `saving below minimum`, `size unmeasured`). The search does not compute a
   predicted size per probe, so `probe.predicted_bytes` is always `null`; the plan's
-  `estimated_size` is the whole-file prediction.
+  `estimated_size` is the whole-file prediction for a plan that encodes and `null`
+  on every skip. A search skip carries the tested output size at the chosen
+  quality-passing CRF in `plans.tested_size` (issue #946), and the plan payloads
+  send the measured crop as `tested_black_bars` (`[top, bottom, left, right]`, null
+  when absent) — a tested/would-crop result, not an encode result (that is
+  `history[].black_bars`). The plan payloads send `min_saving_percent` (the
+  threshold the verdict was decided under); a plan job's skip entry carries
+  `estimated_size: null` and the measured size in `tested_size` (null when unknown).
 - `encode.percent`/`fps`/`avg_fps`/`eta_seconds` are parsed from HandBrake's
   own line by `tools/handbrake.parse_progress_line`; a field the line does not
   print is `null`, never a guess. `sample` is the sample-extraction position and
@@ -149,9 +156,28 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   those queued, each file once (by path: a restart queues files twice), and once more when its modification time or size changed after a job for it began (`Job.version`); cancelling the last waiting one with none at work ends the run. The progress events' `run` says the same (a scan's keeps its own
   counter). `first_scan_done` (`engine.watch.FIRST_SCAN_DONE`) is true once a
   watch pass got through every folder since the start; a folder that cannot be
-  read keeps it false and is logged (#935). It says nothing about the library: a
-  file the watcher skips has no row (#936). `probe.sample` and
-  `probe.samples` on a running probe's events name the test piece at work.
+  read keeps it false. It says nothing about the library: a file the watcher
+  skips has no row (#936). `unreadable_folders`
+  (`engine.watch.UNREADABLE_FOLDERS.folders`, #935) names the sorted folders the
+  watcher could not list or enter in its last walk (in the `db.escaped_text`
+  form the scan job's folder message uses), updated on every full pass (also
+  after the first scan) and, while paused, outside the encode window or low on
+  disk, by a read-only walk every 4 minutes (the idle backoff), not on every
+  poll or fs event, while a newly unreadable folder is logged once per change,
+  and cleared when a continuous watch stops. `unreadable_folders_at`
+  (`engine.watch.UNREADABLE_FOLDERS.at`, #1040) is when the walk that published
+  the list ran (UTC), None until a walk has run; the two are one frozen value
+  (`engine.watch.UnreadableFolders`) read together, so a status read never
+  pairs one walk's list with another walk's stamp. A continuous watch's stop
+  clears the list and the stamp together when the last walk named a folder,
+  and keeps the stamp when the last walk found every folder readable, so a
+  finished scan job's unreadable-folder message is settled once a walk after
+  the job's `finished_at` published the list without the folder and stays
+  settled while the watcher is stopped (within the same process). The value
+  lives in memory: a process restart starts with an empty list and `None`, so
+  a clean walk's stamp does not survive the restart and the scan message
+  shows again until the restarted watcher's first walk publishes the list.
+  `probe.sample` and `probe.samples` on a running probe's events name the test piece at work.
 - `/api/status` and `/api/snapshot` say what this server is and where it writes
   from one read (`_setup_fields`, #924): `version`, `data_folder` (the
   database's folder) and `output_folder` (the folder this start validated,
@@ -168,7 +194,11 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   newest), with `present` (`null`: unreadable) and `new_version`
   (`service.file_state` of the film's place against `size_after`: `there`,
   `other`, `gone`, `null`; a ledger row without a `file_id` never says `there`,
-  because no version is known to be made from it); `/api/movie`'s history rows
+  because no version is known to be made from it), and for a restored original
+  `restored`, `aside_path`/`aside_size` (the `.shrinkray-previous` file kept
+  aside, when one is there) and `kept` (an active kept-original record matches
+  the restored bytes; `retained_list` and `service.retained_states`, issue
+  #776); `/api/movie`'s history rows
   carry `output_elsewhere` and `output_state`, the same for a version put into
   another folder (an old in-place run's temporary `.shrinkray-` folder is not
   one). Library

@@ -1,5 +1,6 @@
 /** Typed client for the resident app's API. */
 
+import { serverTime } from '../words'
 import { isFailedOutcome, isStageRow } from './format'
 
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
@@ -66,10 +67,13 @@ export interface JobOutcome {
   crf?: number | null
   vmaf?: number | null
   /** the sizes the server writes on an encode outcome (`jobs.py`); a
-   * plan entry carries an estimate instead and no sizes */
+   * plan entry carries an estimate for an encoding plan and null for a skip,
+   * and the measured tested size of a search skip in `tested_size` (issue
+   * #946) */
   input_size?: number | null
   output_size?: number | null
   estimated_size?: number | null
+  tested_size?: number | null
   saved_percent?: number | null
   reason?: string
 }
@@ -111,21 +115,26 @@ export function fileName(path: string): string {
   return parts[parts.length - 1] ?? ''
 }
 
-/** One file a finished scan, plan or encode run reported as failed, and that
- * no `failures` row or library row names (issue #966). */
+/** One item a finished scan, plan or encode run reported as failed, and that
+ * no `failures` row or library row names (issue #966): a file, or a folder a
+ * scan could not list (issue #1040). */
 export interface JobFileFailure {
-  /** stable within the run that reported it: job id and file */
+  /** stable within the run that reported it: job id and item */
   key: string
   /** the kind of run that reported it */
   kind: 'scan' | 'plan' | 'encode'
-  /** the file's path, as the run reported it */
+  /** the file's path, or the folder's path for a folder entry, as the run
+   * reported it */
   path: string
-  /** the file's name */
+  /** the file's name, or the folder's last part for a folder entry */
   movie: string
   /** the run's text for the file, as the server wrote it */
   error: string
   /** the run's text is the server's `db.unstorable_message` for the file */
   unstorable: boolean
+  /** the run's text names a folder the walk could not list, not a file
+   * (issue #1040) */
+  folder: boolean
 }
 
 /** The server's reason for a path sqlite cannot hold (`db.UNSTORABLE_REASON`). */
@@ -161,6 +170,27 @@ function readingErrorPath(message: string, watched: ReadonlySet<string>): string
   return path
 }
 
+/** The server's unreadable-folder message (`engine/scan.py`, issue #935): a
+ * folder the walk could not list, not a file. It becomes the same folder entry
+ * as `status.unreadable_folders` when that list lacks the folder (issue #1040),
+ * and never a per-file failure with film advice. The name may hold quotes or
+ * escaped bytes; the message's own prefix and suffix identify it. Returns the
+ * folder path the message names, or null when the text is not that message. */
+const FOLDER_UNREADABLE_PREFIX = "Cannot list the folder '"
+const FOLDER_UNREADABLE_SUFFIX =
+  "': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it."
+
+function folderUnreadablePath(message: string): string | null {
+  if (
+    message.length < FOLDER_UNREADABLE_PREFIX.length + FOLDER_UNREADABLE_SUFFIX.length ||
+    !message.startsWith(FOLDER_UNREADABLE_PREFIX) ||
+    !message.endsWith(FOLDER_UNREADABLE_SUFFIX)
+  ) {
+    return null
+  }
+  return message.slice(FOLDER_UNREADABLE_PREFIX.length, message.length - FOLDER_UNREADABLE_SUFFIX.length)
+}
+
 /** The file a scan message names: the server writes two forms, a read error
  * (`A reading error occured in '<name>' at '<path>'. Exception: ...`) and a
  * path sqlite cannot hold (`'<escaped path>': the path is not valid UTF-8...`).
@@ -175,14 +205,25 @@ function scanErrorFile(
   return { path, movie: fileName(path), unstorable: false }
 }
 
-/** The files a finished run's result reports failed (issue #966): a scan
+type JobFileFailureFields = Pick<
+  JobFileFailure,
+  'path' | 'movie' | 'error' | 'unstorable' | 'folder'
+>
+
+/** The items a finished run's result reports failed (issue #966): a scan
  * writes `errors` strings, a plan `plans` and an encode `outcomes`. A plan or
  * encode result entry without a path names no file whose other rows can be
- * checked and is left out. */
+ * checked and is left out. A scan's unreadable-folder message names a folder,
+ * not a file: it is left out when `status.unreadable_folders` already shows
+ * that folder or when a watcher walk after the job's `finished_at` published
+ * the list without it (`walked`), and otherwise appears once as a folder
+ * failure (issue #1040). */
 function jobFileFailures(
   job: Job,
   watched: ReadonlySet<string>,
-): { path: string; movie: string; error: string; unstorable: boolean }[] {
+  unreadable: ReadonlySet<string>,
+  walked: number | null,
+): JobFileFailureFields[] {
   const result = job.result as {
     errors?: unknown
     plans?: JobOutcome[]
@@ -191,9 +232,18 @@ function jobFileFailures(
   if (!result) return []
   if (job.kind === 'scan') {
     if (!Array.isArray(result.errors)) return []
+    const finished = serverTime(job.finished_at)
     return result.errors
       .filter((error): error is string => typeof error === 'string')
-      .map((error) => ({ ...scanErrorFile(error, watched), error }))
+      .flatMap((error): JobFileFailureFields[] => {
+        const folder = folderUnreadablePath(error)
+        if (folder !== null) {
+          if (unreadable.has(pathKey(folder))) return []
+          if (walked !== null && finished !== null && walked > finished) return []
+          return [{ path: folder, movie: fileName(folder), error, unstorable: false, folder: true }]
+        }
+        return [{ ...scanErrorFile(error, watched), error, folder: false }]
+      })
   }
   if (job.kind !== 'plan' && job.kind !== 'encode') return []
   const list = job.kind === 'plan' ? result.plans : result.outcomes
@@ -207,28 +257,39 @@ function jobFileFailures(
         movie: fileName(outcome.path),
         error,
         unstorable: unstorablePath(error) !== null,
+        folder: false,
       },
     ]
   })
 }
 
-/** The files the newest finished (`done`) scan, plan or encode run of each
- * kind over a folder reports failed, when no `failures` row or library row
- * names them (issue #966). The jobs are newest first, like `failedRuns`: a
- * newer finished run of the same kind settles every file its folders cover,
- * and a newer finished scan settles them too, because a scan reports every
- * file it cannot read or hold and catalogues the rest. A run that failed as a
- * whole has no per-file result and reports its own row (`failedRuns`), and a
- * run that was stopped reports nothing; neither settles a file. A stage row
- * and a watcher's job name one file whose failure is the server's `failures`
- * list, and a file reported by more than one kind appears once, from the
- * newest run that reported it. */
+/** The files and folders the newest finished (`done`) scan, plan or encode run
+ * of each kind over a folder reports failed, when no `failures` row or library
+ * row names them (issues #966, #1040). The jobs are newest first, like
+ * `failedRuns`: a newer finished run of the same kind settles every item its
+ * folders cover, and a newer finished scan settles them too, because a scan
+ * reports every file it cannot read or hold and catalogues the rest. A scan
+ * folder message is also settled by a watcher walk after the job's
+ * `finished_at` that published `status.unreadable_folders` without the folder
+ * (`unreadableFoldersAt`), so the fallback covers a stopped watcher and the
+ * lag before its next walk. A run that failed as a whole has no per-file result
+ * and reports its own row (`failedRuns`), and a run that was stopped reports
+ * nothing; neither settles an item. A stage row and a watcher's job name one
+ * file whose failure is the server's `failures` list, and an item reported by
+ * more than one kind appears once, from the newest run that reported it. */
 export function failedJobFiles(
   jobs: readonly Job[],
   roots: readonly string[],
-  named: { failures: readonly { path: string }[]; library: readonly { path: string }[] },
+  named: {
+    failures: readonly { path: string }[]
+    library: readonly { path: string }[]
+    unreadableFolders: readonly string[]
+    unreadableFoldersAt: string | null
+  },
 ): JobFileFailure[] {
   const watched = new Set(roots.map(pathKey))
+  const unreadable = new Set(named.unreadableFolders.map(pathKey))
+  const walked = serverTime(named.unreadableFoldersAt)
   const known = new Set([
     ...named.failures.map((failure) => pathKey(failure.path)),
     ...named.library.map((movie) => pathKey(movie.path)),
@@ -245,7 +306,7 @@ export function failedJobFiles(
     const folders = jobPaths(job).map(pathKey)
     const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
     if (open) {
-      for (const failure of jobFileFailures(job, watched)) {
+      for (const failure of jobFileFailures(job, watched, unreadable, walked)) {
         const key = failure.path ? pathKey(failure.path) : `error:${failure.error}`
         if (seen.has(key)) continue
         if (failure.path) {
@@ -262,6 +323,7 @@ export function failedJobFiles(
           movie: failure.movie,
           error: failure.error,
           unstorable: failure.unstorable,
+          folder: failure.folder,
         })
       }
     }
@@ -456,10 +518,13 @@ export interface MovieDetail {
   history: EncodeRecord[]
   /** the stored plan ("quicksave"): the prediction display's data —
    * what a future encode would do with this file. `stale` = the file's
-   * mtime/size changed since the plan was probed. For a file ShrinkRay made,
-   * the search that led to it (issue #804): no estimate, `stale` = the
-   * file on disk is no longer that conversion's output, and `created_at` is
-   * the conversion record's time where the search kept none of its own. */
+   * mtime/size changed since the plan was probed. For a search that left the
+   * film alone, `tested_size` is the tested output size it measured (or null
+   * when unknown), never a prediction of a conversion (issue #946). For a
+   * file ShrinkRay made, the search that led to it (issue #804): no estimate,
+   * `stale` = the file on disk is no longer that conversion's output, and
+   * `created_at` is the conversion record's time where the search kept none
+   * of its own. */
   plan?: MoviePlan | null
 }
 
@@ -469,11 +534,26 @@ export interface LibraryPlan {
   crf: number | null
   achieved_vmaf: number | null
   skipped_reason: string | null
+  /** For a plan that encodes: the predicted output size. Null on every skip
+   * (the tested size of a search skip is `tested_size`, issue #946). */
   estimated_size: number | null
+  /** For a search skip that measured a size at a quality-passing CRF: the
+   * tested output size in bytes; null on a plan that encodes and when unknown
+   * (a gate skip, an unreachable search, an older record). */
+  tested_size: number | null
+  /** The black bars the test measured and would remove, [top, bottom, left,
+   * right] in pixels; null when absent (no bars or not recorded). A
+   * tested/would-crop result, never a record of what an encode did (that is
+   * `movie.history[].black_bars`). */
+  tested_black_bars: [number, number, number, number] | null
   created_at: string | null
   encoder: string | null
   encoder_preset: string | null
   target_vmaf: number | null
+  /** the minimum-saving threshold the verdict was decided under
+   * (`plans.min_saving_percent`, issue #316); null where the record does not
+   * carry one (a file ShrinkRay made, the AV1 rule's plan) */
+  min_saving_percent: number | null
   /** the scanned file is not the one the plan was probed on */
   stale: boolean
 }
@@ -485,8 +565,8 @@ export interface MoviePlan extends LibraryPlan {
   probe_encoder_preset?: string | null
   /** the persisted CRF -> VMAF trail (issue #631): one entry per probe the
    * search measured, in stored order. The search does not compute a predicted
-   * size per probe, so the pairs carry only crf/vmaf (the plan's estimated_size
-   * is the whole-file prediction). */
+   * size per probe, so the pairs carry only crf/vmaf (estimated_size is the
+   * prediction of a plan that encodes; a skip's tested size is tested_size). */
   probes?: {
     crf: number
     vmaf: number
@@ -548,6 +628,17 @@ export interface RetainedFile {
    * this original; "other" is another file, or one nothing ties to this
    * original (issue #925) */
   new_version?: FileState
+  /** the original was put back at its source path (issue #776) */
+  restored?: boolean
+  /** an active kept-original record matches the restored bytes; false for a
+   * hand restore or a record that no longer matches the file, so only `true`
+   * may promise ShrinkRay leaves the film alone */
+  kept?: boolean
+  /** where the smaller version is kept aside as .shrinkray-previous, or null
+   * when none is */
+  aside_path?: string | null
+  /** the bytes of the smaller version kept aside, or null when none is */
+  aside_size?: number | null
 }
 
 /** Where the running run stands, counted in files (issue #922). The watcher
@@ -590,6 +681,20 @@ export interface Status {
    * folder that cannot be read keeps it false. A file the watcher skips is not
    * in the library, so an empty one does not mean an empty folder */
   first_scan_done?: boolean
+  /** the library folders the watcher could not list in its last look (issue
+   * #935), sorted, escaped as `db.escaped_text` does (the scan job's folder
+   * message uses the same form); empty when it can read all or while the
+   * watcher is stopped. Updated on every walk, also after the first scan; a
+   * folder that cannot be read keeps `first_scan_done` false until a pass gets
+   * through every folder */
+  unreadable_folders?: string[]
+  /** when the watcher last published `unreadable_folders` (on a full pass or
+   * the held-back read-only walk), in UTC; null until a walk has run. A
+   * continuous watch keeps the stamp of a last walk that found every folder
+   * readable when it stops (still settling an older scan's folder message)
+   * and clears it with the list when the last walk named a folder (issue
+   * #1040) */
+  unreadable_folders_at?: string | null
   watcher: 'running' | 'stopped'
   /** why the watcher did not start (issue #648): the refusal reason, null
    * while it runs. Stopped with null also means not started yet: at every

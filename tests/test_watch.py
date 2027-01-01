@@ -215,9 +215,9 @@ class TestWatch(unittest.TestCase):
             captured: dict = {}
             real_find = watch_mod.find_new_movies
 
-            def spy(inbox_dir, extensions, known):
+            def spy(inbox_dir, extensions, known, **kwargs):
                 captured["known"] = known
-                return real_find(inbox_dir, extensions, known)
+                return real_find(inbox_dir, extensions, known, **kwargs)
 
             stack = ExitStack()
             with (
@@ -1443,7 +1443,7 @@ class TestWatchExtensionsDefault(unittest.TestCase):
 
         seen: list[list[str]] = []
 
-        def fake_find_new_movies(inbox, extensions, known):
+        def fake_find_new_movies(inbox, extensions, known, **kwargs):
             seen.append(list(extensions))
             return []
 
@@ -1458,7 +1458,7 @@ class TestWatchExtensionsDefault(unittest.TestCase):
     def test_an_explicit_extensions_list_wins(self) -> None:
         seen: list[list[str]] = []
 
-        def fake_find_new_movies(inbox, extensions, known):
+        def fake_find_new_movies(inbox, extensions, known, **kwargs):
             seen.append(list(extensions))
             return []
 
