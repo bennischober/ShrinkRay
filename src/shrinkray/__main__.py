@@ -1734,7 +1734,10 @@ def plan(
             if errors:
                 problems.append(f"{errors} of {len(movies)} movie(s) could not be planned")
             if folders_unreadable:
-                problems.append(f"{len(folders_unreadable)} folder(s) could not be listed")
+                problems.append(
+                    f"{len(folders_unreadable)} folder(s) could not be listed "
+                    "(films in them may be missing)"
+                )
             if plans:
                 console.print(f"[yellow]{' and '.join(problems)}; see {where}.[/yellow]")
             else:

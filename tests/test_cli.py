@@ -2655,11 +2655,10 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                # issue #935: a folder encode counts the unreadable folder
-                # apart from the failed files and exits non-zero; a dry run
-                # still only reports it (a glob listing does not report it)
-                folder = argv[-1] == str(self.root)
-                expected = 1 if argv[0] == "retained" or (folder and "--dry-run" not in argv) else 0
+                # issue #935/#1039: a real folder or glob encode counts the
+                # unreadable folder apart from the failed files and exits
+                # non-zero; a dry run still only reports it
+                expected = 1 if argv[0] == "retained" or "--dry-run" not in argv else 0
                 self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
                 named = [m for m in self.messages if f"'{locked}'" in m]
@@ -2735,18 +2734,34 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
     def _assert_unreachable_root(self, folder: Path) -> None:
-        """A glob below a folder that cannot be reached names it and ends in
-        the ordinary "no match" error, not in a traceback."""
+        """A glob below a folder that cannot be reached names it once and ends
+        in the ordinary "no match" error, not in a traceback."""
         pattern = str(folder / "*.mkv")
         for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
             with self.subTest(argv=argv):
                 self.messages.clear()
-                result, _scanned = self._run(*argv)
+                with (
+                    patch("shrinkray.engine.scan.log_error") as listing_error,
+                    patch("shrinkray.engine.scan.log_warning") as listing_warning,
+                ):
+                    result, _scanned = self._run(*argv)
                 self.assertIsInstance(result.exception, SystemExit)
                 self.assertEqual(result.exit_code, 1, result.output)
-                self.assertEqual(len(self.messages), 2, self.messages)
-                self.assertIn(f"skipped '{folder}': could not be read", self.messages[0])
-                self.assertIn("matched no movie file", self.messages[1])
+                self.assertIn("matched no movie file", self.messages[-1])
+                # the listing names the folder with its own reason (error for a
+                # blocked folder, warning for a link loop); the recovery's
+                # skipped warning is suppressed for the folder the listing
+                # already named (issues #935/#1039)
+                listed = [
+                    str(call.args[0])
+                    for calls in (listing_error.call_args_list, listing_warning.call_args_list)
+                    for call in calls
+                ]
+                named = [message for message in listed if str(folder) in message]
+                self.assertEqual(len(named), 1, listed)
+                self.assertIn("Cannot list the folder", named[0])
+                skipped = [m for m in self.messages if "skipped '" in m]
+                self.assertEqual(skipped, [], self.messages)
 
     def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
         below = self.root / "Locked" / "sub"
