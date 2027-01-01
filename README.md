@@ -673,9 +673,10 @@ package-relative lookup: in an installed wheel that directory is not a
 user-writable location. The resident app (`serve`) re-reads the file between
 files, so a saved change applies at the next file without a restart; an edit
 that fails validation, does not parse or is not a JSON object is not applied, is logged, and is shown on the dashboard
-while the previous settings stay in effect (issue #247). Restoring read permission on a config file that could not be
-read re-judges it at the next reload even when its mtime and size did not change, applying the waiting settings and
-clearing the error ([#1052](https://github.com/bennischober/ShrinkRay/issues/1052)). The dashboard's
+while the previous settings stay in effect (issue #247). On POSIX, changing a config file's permission bits or
+ownership (for example `chmod` or `chown` to restore read permission) re-judges it at the next reload even when its
+mtime and size did not change, applying the waiting settings and clearing the error
+([#1052](https://github.com/bennischober/ShrinkRay/issues/1052)). The dashboard's
 Settings page shows the settings **in effect** — the loader's own values, never a
 second parse of the file (issue #541): a broken `config.json` renders as a
 "Settings not applied" block naming the reason (the same sentence `docker logs`

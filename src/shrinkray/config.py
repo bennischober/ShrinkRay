@@ -863,9 +863,10 @@ config_file_used: Path | None = None
 
 # what refresh_config() last judged (issue #247): the file's stat identity
 # (mtime_ns, size, ctime_ns, mode), or None when it did not exist. A changed
-# signature means "read it again"; ctime_ns and mode catch a permission change
-# (chmod) that leaves mtime and size untouched (issue #1052), so restoring
-# read permission re-judges a file whose reload failed.
+# signature means "read it again"; ctime_ns and mode catch a permission-bit
+# or owner change (chmod/chown on POSIX) that leaves mtime and size untouched
+# (issue #1052), so fixing read permission that way re-judges a file whose
+# reload failed.
 _config_signature: tuple[int, int, int, int] | None = None
 # the judged-state marker for a path that cannot even be statted (never a
 # real signature, and never None - None is a DELETED file's signature, and
@@ -948,9 +949,10 @@ def reset_config() -> None:
 
 def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
     """Returns a file's (mtime_ns, size, ctime_ns, mode), or None when it does
-    not exist. ctime_ns and mode change on chmod without touching mtime or
-    size, so a permission fix re-judges a reload that failed to read (issue
-    #1052)."""
+    not exist. A change to the file's own permission bits or ownership (for
+    example chmod or chown on POSIX) changes ctime_ns or mode without touching
+    mtime or size, so such a permission fix re-judges a reload that failed to
+    read (issue #1052)."""
     try:
         stat = path.stat()
     except FileNotFoundError:
