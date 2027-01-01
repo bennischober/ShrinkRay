@@ -780,9 +780,8 @@ def find_movies(
         root, extensions, exclude, unreadable=folders, errors=other_errors, warned=warned
     )
     _report_unreadable_folders(folders, unreadable, report=report)
-    if report:
-        for message in sorted(set(other_errors)):
-            log_warning(message)
+    for message in sorted(set(other_errors)):
+        log_warning(message)
     # dedupe before resolving: on Windows both extension globs find the same
     # path, and one bad link must be named once (#898)
     resolved = (_resolved_movie(movie, warn=True) for movie in dict.fromkeys(found))
