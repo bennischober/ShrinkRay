@@ -445,7 +445,12 @@ as an operator-kept original in `/data/metadata.db`: the running watcher re-scan
 within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
-again. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
+again. A restore killed while it holds the folder's encode lock (a power cut, `docker kill`)
+leaves that lock in place: an immediate `restore` or `retained recover --dir` for the folder
+is refused as busy until the lock has been silent for five minutes, and the busy message
+names the holder and how many minutes of silence remain before the slot can be reclaimed.
+After that window `restore` or `retained recover --dir` takes the lock and finishes the
+restore. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
 only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
 restore writes the marker before its two renames and removes it when they finish), so an
 old aside left from an earlier restore beside a later re-encode's

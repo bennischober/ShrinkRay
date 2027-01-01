@@ -777,6 +777,42 @@ class TestEncodeLock(unittest.TestCase):
         self.assertIn("pid", str(ctx.exception))
         self.assertIn("heartbeat", str(ctx.exception))
 
+    def test_the_busy_message_names_the_wait_until_the_slot_goes_stale(self):
+        """Issue #1035: a dead holder's lock names the wait left before it can
+        be reclaimed, and that wait shrinks as the last heartbeat ages."""
+        from shrinkray.engine import lock as lock_mod
+
+        self.out.mkdir(parents=True, exist_ok=True)
+        lock = lock_mod._lock_path(self.out)
+        lock.write_text("999999999 retained-restore 0123456789ab", encoding="ascii")
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn("retained-restore", message)
+        self.assertIn("last heartbeat 0 min ago", message)
+        self.assertIn("reclaimed after 5 min of silence", message)
+        self.assertIn("up to 5 min to go", message)
+
+        # 90 s of silence: 3.5 min of the 5 min window remain
+        old = time.time() - 90
+        os.utime(lock, (old, old))
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn("last heartbeat 1 min ago", message)
+        self.assertIn("up to 4 min to go", message)
+
+        # an mtime in the future (clock skew) cannot give a countdown, but the
+        # rule that frees the lock is still stated
+        future = time.time() + 30
+        os.utime(lock, (future, future))
+        with self.assertRaises(lock_mod.EncodeBusyError) as ctx:
+            lock_mod.acquire_encode_slot(self.out, holder="test")
+        message = str(ctx.exception)
+        self.assertIn("reclaimed after 5 min", message)
+        self.assertNotIn("up to", message)
+        lock.unlink()
+
     def test_a_silent_lock_is_stolen(self):
         """A lock whose holder stopped beating is reclaimed (issue #383):
         the window measures silence, never the pid or the run's age."""
