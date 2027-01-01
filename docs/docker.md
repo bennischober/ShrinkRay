@@ -437,7 +437,20 @@ as an operator-kept original in `/data/metadata.db`: the running watcher re-scan
 within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
-again. The command needs the database and refuses when none exists; a stateless one-shot
+again. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
+only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
+restore writes the marker before its two renames and removes it when they finish), so an
+old aside left from an earlier restore beside a later re-encode's
+`<name>.shrinkray-original` does not bring a deleted film back. A restore a crash stopped
+under an earlier ShrinkRay version has no marker: `shrinkray retained recover --dir`
+leaves it alone and `shrinkray doctor` reports `source missing, original retained`, naming
+`shrinkray retained restore <path>` to finish it. The marker is one empty file created
+beside the film before the renames, so a restore on a filesystem with no room for it is
+refused (`No space left on device`) until a little space is freed; like the renames, the
+marker's directory entry is not fsynced, so after a power cut on a filesystem that does
+not order metadata writes an interrupted restore can read as `source missing, original
+retained`, which `shrinkray retained restore <path>` still completes. The command
+needs the database and refuses when none exists; a stateless one-shot
 run records nothing, so there is no watcher to keep the file from. Without a database, put
 the original back by hand: move the smaller version in the film's place aside and rename the
 film's `.shrinkray-original` back to the film's name; nothing records a kept original then.

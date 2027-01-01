@@ -1927,7 +1927,12 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
             recover_command = retained_recover_command(path.parent)
             retained = retained_path_for(path)
             if retained.exists():
-                mid_restore = restore_interrupted(path)
+                inspect_failure: OSError | None = None
+                try:
+                    mid_restore = restore_interrupted(path)
+                except OSError as error:
+                    mid_restore = False
+                    inspect_failure = error
                 restorable = staging_path_for(path).exists() or mid_restore
                 if mid_restore:
                     aside = restore_aside_path_for(path)
@@ -1947,6 +1952,19 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
                         f"the original is retained at '{retained}' (if the command "
                         f"fails, rename it back to '{path}' by hand); restore it "
                         f"with: {recover_command}"
+                    )
+                elif inspect_failure is not None:
+                    why = inspect_failure.strerror or str(inspect_failure)
+                    detail = (
+                        f"the original is retained at '{retained}'; the restore state beside it "
+                        f"could not be checked ({why}) - restore it by hand if wanted"
+                    )
+                elif restore_aside_path_for(path).exists():
+                    detail = (
+                        f"the original is retained at '{retained}'; the source path is empty "
+                        "- restore it by hand if wanted, or with "
+                        f"{retained_restore_command(path)} (which also finishes a restore "
+                        "a crash stopped under an earlier version)"
                     )
                 else:
                     detail = (
