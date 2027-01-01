@@ -8,6 +8,7 @@
   import AccessKey from './pages/AccessKey.svelte'
   import Film from './pages/Film.svelte'
   import Films from './pages/Films.svelte'
+  import InvalidLink from './pages/InvalidLink.svelte'
   import Originals from './pages/Originals.svelte'
   import Overview from './pages/Overview.svelte'
   import Settings from './pages/Settings.svelte'
@@ -52,7 +53,9 @@
       : null,
   )
   /** the navigation entry the page belongs to */
-  const current = $derived(route.page === 'film' ? 'films' : route.page)
+  const current = $derived(
+    route.page === 'film' || route.page === 'invalid-link' ? 'films' : route.page,
+  )
   const filmFound = $derived(
     route.page !== 'film' || data.library === null ? null : data.films.has(route.path),
   )
@@ -76,6 +79,7 @@
           ? 'Film not listed'
           : 'Film not found'
         : fileName(route.path)
+    if (route.page === 'invalid-link') return 'Invalid link'
     return PAGES.find((p) => p.page === route.page)?.label ?? 'Page not found'
   })
   $effect(() => {
@@ -143,6 +147,8 @@
         <Originals {data} {originals} shown={nav.shown} onmore={() => (nav.shown += PAGE_SIZE)} />
       {:else if route.page === 'settings'}
         <Settings {data} />
+      {:else if route.page === 'invalid-link'}
+        <InvalidLink />
       {:else}
         <Unknown />
       {/if}
