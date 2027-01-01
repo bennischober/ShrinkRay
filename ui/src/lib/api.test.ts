@@ -119,12 +119,20 @@ describe('failedJobFiles (issue #966)', () => {
   })
   const find = (
     jobs: Partial<Job>[],
-    options: { failures?: { path: string }[]; library?: { path: string }[] } = {},
+    options: {
+      failures?: { path: string }[]
+      library?: { path: string }[]
+      unreadableFolders?: string[]
+    } = {},
   ) =>
     failedJobFiles(
       jobs.map((over, i) => job({ id: 9 - i, payload: { paths: ['/media'] }, ...over })),
       ['/media'],
-      { failures: options.failures ?? [], library: options.library ?? [] },
+      {
+        failures: options.failures ?? [],
+        library: options.library ?? [],
+        unreadableFolders: options.unreadableFolders ?? [],
+      },
     )
   const odd = '/media/caf\\udce9.mkv'
   const oddMessage = `'${odd}': the path is not valid UTF-8, so ShrinkRay cannot handle it; rename the file or folder to a valid UTF-8 name and run again`
@@ -311,13 +319,62 @@ describe('failedJobFiles (issue #966)', () => {
     ).toEqual([])
   })
 
-  it('leaves out a scan error that names an unreadable folder, not a file', () => {
-    const folderMessage = `Cannot list the folder '/media/Movies': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+  it('leaves out a scan folder error status lists, and keeps it as a folder failure when status lacks it', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
     const readMessage = "A reading error occured in 'x' at '/media/x.mkv'. Exception: boom"
-    expect(find([{ kind: 'scan', result: { errors: [folderMessage] } }])).toEqual([])
-    expect(find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }])).toEqual([
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage] } }], { unreadableFolders: [folder] }),
+    ).toEqual([])
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }], {
+        unreadableFolders: [folder],
+      }),
+    ).toEqual([
       expect.objectContaining({ path: '/media/x.mkv', movie: 'x.mkv', error: readMessage }),
     ])
+    expect(find([{ kind: 'scan', result: { errors: [folderMessage] } }])).toEqual([
+      expect.objectContaining({
+        kind: 'scan',
+        path: folder,
+        error: folderMessage,
+        folder: true,
+      }),
+    ])
+    expect(
+      find([{ kind: 'scan', result: { errors: [folderMessage, readMessage] } }]).map((file) => ({
+        path: file.path,
+        folder: file.folder,
+      })),
+    ).toEqual([
+      { path: folder, folder: true },
+      { path: '/media/x.mkv', folder: false },
+    ])
+  })
+
+  it('matches status and message folder spellings, and shows a folder error once', () => {
+    const folder = '/media/Movies\n2026'
+    const message = `Cannot list the folder '/media/Movies\\x0a2026': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    expect(
+      find([{ kind: 'scan', result: { errors: [message] } }], { unreadableFolders: [folder] }),
+    ).toEqual([])
+    expect(find([{ kind: 'scan', result: { errors: [message] } }])[0]).toMatchObject({
+      path: '/media/Movies\\x0a2026',
+      folder: true,
+    })
+    // an apostrophe and escaped odd bytes are part of the folder's name
+    const odd = "/media/Bob\\udcff's Movies"
+    const oddMessage = `Cannot list the folder '${odd}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    expect(
+      find([{ kind: 'scan', result: { errors: [oddMessage] } }], { unreadableFolders: [odd] }),
+    ).toEqual([])
+    expect(find([{ kind: 'scan', result: { errors: [oddMessage] } }])[0]).toMatchObject({
+      path: odd,
+      folder: true,
+    })
+    const scan = (errors: string[]) => ({ kind: 'scan' as const, result: { errors } })
+    expect(find([scan([message]), scan([message])])).toHaveLength(1)
+    expect(find([scan([]), scan([message])])).toEqual([])
   })
 })
 

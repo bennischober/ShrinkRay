@@ -288,6 +288,33 @@ describe('the Overview', () => {
     expect(unfolded()).toContain("ShrinkRay cannot list the folder '/media/Movies'.")
   })
 
+  it.each([
+    ['status lacks it', []],
+    ['status lists it', ['/media/Movies']],
+  ])(
+    'names a folder a finished scan could not list once when %s (issue #1040)',
+    async (_, statusFolders) => {
+      const folder = '/media/Movies'
+      const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+      const scan = {
+        id: 99,
+        kind: 'scan' as const,
+        payload: { paths: ['/media'] },
+        state: 'done' as const,
+        result: { errors: [folderMessage] },
+        error: null,
+      }
+      await open('overview', (snapshot) => {
+        snapshot.status.unreadable_folders = statusFolders
+        snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+      })
+      expect(heading()).toBe('Converting, 1 error')
+      expect(sections()[0]).toBe('Errors (1)')
+      expect(unfolded()).toContain('Folder cannot be read: /media/Movies')
+      expect(unfolded()).not.toContain('damaged')
+    },
+  )
+
   it('counts the errors in the sentence and shows each with three answers', async () => {
     await open('overview-errors')
     expect(heading()).toMatch(/^Converting, \d+ errors$/)

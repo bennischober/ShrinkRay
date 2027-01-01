@@ -129,6 +129,9 @@ export interface JobFileFailure {
   error: string
   /** the run's text is the server's `db.unstorable_message` for the file */
   unstorable: boolean
+  /** the run's text names a folder the walk could not list, not a file
+   * (issue #1040) */
+  folder: boolean
 }
 
 /** The server's reason for a path sqlite cannot hold (`db.UNSTORABLE_REASON`). */
@@ -165,16 +168,43 @@ function readingErrorPath(message: string, watched: ReadonlySet<string>): string
 }
 
 /** The server's unreadable-folder message (`engine/scan.py`, issue #935): a
- * folder the walk could not list, not a file. `status.unreadable_folders` shows
- * it as its own folder entry, so a scan job's copy must not become a per-file
- * failure with film advice. The name may hold quotes or escaped bytes; the
- * message's own prefix and suffix identify it. */
+ * folder the walk could not list, not a file. It becomes the same folder entry
+ * as `status.unreadable_folders` when that list lacks the folder (issue #1040),
+ * and never a per-file failure with film advice. The name may hold quotes or
+ * escaped bytes; the message's own prefix and suffix identify it. Returns the
+ * folder path the message names, or null when the text is not that message. */
 const FOLDER_UNREADABLE_PREFIX = "Cannot list the folder '"
 const FOLDER_UNREADABLE_SUFFIX =
   "': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it."
 
-function isFolderUnreadableMessage(message: string): boolean {
-  return message.startsWith(FOLDER_UNREADABLE_PREFIX) && message.endsWith(FOLDER_UNREADABLE_SUFFIX)
+function folderUnreadablePath(message: string): string | null {
+  if (
+    message.length < FOLDER_UNREADABLE_PREFIX.length + FOLDER_UNREADABLE_SUFFIX.length ||
+    !message.startsWith(FOLDER_UNREADABLE_PREFIX) ||
+    !message.endsWith(FOLDER_UNREADABLE_SUFFIX)
+  ) {
+    return null
+  }
+  return message.slice(FOLDER_UNREADABLE_PREFIX.length, message.length - FOLDER_UNREADABLE_SUFFIX.length)
+}
+
+/** The scan message escapes control characters and line separators the way
+ * `db.escaped_text` does (`db.py`), while `status.unreadable_folders` arrives
+ * through `servable` with only lone surrogates escaped; escape the status path
+ * the same way to match a folder named by a scan job (issue #1040). */
+function escapedText(value: string): string {
+  let out = ''
+  for (const char of value) {
+    const code = char.codePointAt(0)!
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      out += `\\x${code.toString(16).padStart(2, '0')}`
+    } else if (code === 0x2028 || code === 0x2029 || (code >= 0xd800 && code <= 0xdfff)) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`
+    } else {
+      out += char
+    }
+  }
+  return out
 }
 
 /** The file a scan message names: the server writes two forms, a read error
@@ -191,15 +221,22 @@ function scanErrorFile(
   return { path, movie: fileName(path), unstorable: false }
 }
 
-/** The files a finished run's result reports failed (issue #966): a scan
+type JobFileFailureFields = Pick<
+  JobFileFailure,
+  'path' | 'movie' | 'error' | 'unstorable' | 'folder'
+>
+
+/** The items a finished run's result reports failed (issue #966): a scan
  * writes `errors` strings, a plan `plans` and an encode `outcomes`. A plan or
  * encode result entry without a path names no file whose other rows can be
  * checked and is left out. A scan's unreadable-folder message names a folder,
- * not a file, and is left out too (`status.unreadable_folders` shows it). */
+ * not a file: it is left out when `status.unreadable_folders` already shows
+ * that folder, and otherwise appears once as a folder failure (issue #1040). */
 function jobFileFailures(
   job: Job,
   watched: ReadonlySet<string>,
-): { path: string; movie: string; error: string; unstorable: boolean }[] {
+  unreadable: ReadonlySet<string>,
+): JobFileFailureFields[] {
   const result = job.result as {
     errors?: unknown
     plans?: JobOutcome[]
@@ -210,8 +247,14 @@ function jobFileFailures(
     if (!Array.isArray(result.errors)) return []
     return result.errors
       .filter((error): error is string => typeof error === 'string')
-      .filter((error) => !isFolderUnreadableMessage(error))
-      .map((error) => ({ ...scanErrorFile(error, watched), error }))
+      .flatMap((error): JobFileFailureFields[] => {
+        const folder = folderUnreadablePath(error)
+        if (folder !== null) {
+          if (unreadable.has(pathKey(escapedText(folder)))) return []
+          return [{ path: folder, movie: fileName(folder), error, unstorable: false, folder: true }]
+        }
+        return [{ ...scanErrorFile(error, watched), error, folder: false }]
+      })
   }
   if (job.kind !== 'plan' && job.kind !== 'encode') return []
   const list = job.kind === 'plan' ? result.plans : result.outcomes
@@ -225,6 +268,7 @@ function jobFileFailures(
         movie: fileName(outcome.path),
         error,
         unstorable: unstorablePath(error) !== null,
+        folder: false,
       },
     ]
   })
@@ -244,9 +288,14 @@ function jobFileFailures(
 export function failedJobFiles(
   jobs: readonly Job[],
   roots: readonly string[],
-  named: { failures: readonly { path: string }[]; library: readonly { path: string }[] },
+  named: {
+    failures: readonly { path: string }[]
+    library: readonly { path: string }[]
+    unreadableFolders?: readonly string[]
+  },
 ): JobFileFailure[] {
   const watched = new Set(roots.map(pathKey))
+  const unreadable = new Set((named.unreadableFolders ?? []).map((folder) => pathKey(escapedText(folder))))
   const known = new Set([
     ...named.failures.map((failure) => pathKey(failure.path)),
     ...named.library.map((movie) => pathKey(movie.path)),
@@ -263,7 +312,7 @@ export function failedJobFiles(
     const folders = jobPaths(job).map(pathKey)
     const open = folders.some((folder) => isCovered(folder, watched) && !isCovered(folder, newer))
     if (open) {
-      for (const failure of jobFileFailures(job, watched)) {
+      for (const failure of jobFileFailures(job, watched, unreadable)) {
         const key = failure.path ? pathKey(failure.path) : `error:${failure.error}`
         if (seen.has(key)) continue
         if (failure.path) {
@@ -280,6 +329,7 @@ export function failedJobFiles(
           movie: failure.movie,
           error: failure.error,
           unstorable: failure.unstorable,
+          folder: failure.folder,
         })
       }
     }

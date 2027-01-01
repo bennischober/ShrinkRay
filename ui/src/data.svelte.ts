@@ -129,6 +129,7 @@ export class DashboardData {
     failedJobFiles(this.jobs, this.status?.roots ?? [], {
       failures: this.failures.newest,
       library: this.library ?? [],
+      unreadableFolders: this.status?.unreadable_folders ?? [],
     }),
   )
 

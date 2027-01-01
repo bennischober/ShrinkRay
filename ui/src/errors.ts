@@ -150,6 +150,7 @@ function lastSegment(path: string): string {
 }
 
 function jobFailureEntry(failure: JobFileFailure, container: boolean): ErrorEntry {
+  if (failure.folder) return unreadableEntry(failure.path)
   const name = failure.movie ? splitName(failure.movie).head : ''
   const unstorable = failure.unstorable
   const said = JOB_FAILURES[failure.kind]
@@ -465,6 +466,7 @@ export function errorList(input: ErrorInput): { entries: ErrorEntry[]; count: nu
   const jobFailures = failedJobFiles(input.jobs, input.status.roots ?? [], {
     failures: input.failures.newest,
     library: input.library,
+    unreadableFolders: foldersUnreadable,
   })
   for (const failure of jobFailures) entries.push(jobFailureEntry(failure, container))
   const unlisted = input.failures.ids.length - input.failures.newest.length

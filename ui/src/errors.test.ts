@@ -430,4 +430,32 @@ describe('errors', () => {
     expect(said(result.entries[0])).not.toContain('damaged')
     expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
   })
+
+  it('shows a scan job folder error when status does not list the folder', () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const status = { roots: ['/media'], unreadable_folders: [] as string[] } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [
+        job({
+          id: 4,
+          kind: 'scan',
+          payload: { paths: ['/media'] },
+          result: { errors: [folderMessage] },
+        }),
+      ],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(1)
+    expect(result.entries).toHaveLength(1)
+    expect(said(result.entries[0])).toBe(
+      "Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | Check that the folder is there and that ShrinkRay may read it on the server.",
+    )
+    expect(result.entries[0]).toMatchObject({ path: null, details: null })
+    expect(said(result.entries[0])).not.toContain('damaged')
+    expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
+  })
 })
