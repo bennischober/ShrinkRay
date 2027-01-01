@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import stat
@@ -45,6 +44,8 @@ from shrinkray.replace import (
     restore_aside_path_for,
     restore_interrupted,
     retained_path_for,
+    retained_recover_command,
+    retained_restore_command,
     staging_only_reason,
     staging_path_for,
 )
@@ -2057,69 +2058,6 @@ def doctor(connection: sqlite3.Connection, probe_all: bool = False) -> list[Doct
     return findings
 
 
-def retained_recover_command(folder: Path, *, windows: bool = os.name == "nt") -> str:
-    """Spells the `retained recover` command for one folder, ready to paste.
-
-    A library path carries anything a file name may (`$`, a backtick, quotes,
-    spaces), and a command wrapped in plain double quotes expands `$` and
-    backticks in a POSIX shell and in PowerShell, so the operator would run
-    it against another folder (issue #774 round 10).
-
-    Args:
-        folder (Path): The folder to recover.
-        windows (bool): Quote for PowerShell (single quotes, every embedded
-            single-quote character doubled) instead of a POSIX shell
-            (`shlex.quote`); the host's shell by default.
-
-    Returns:
-        str: The full command line.
-    """
-    return f"shrinkray retained recover --dir {_shell_quoted(folder, windows=windows)}"
-
-
-def retained_restore_command(path: Path, *, windows: bool = os.name == "nt") -> str:
-    """Spells the `retained restore` command for one film, ready to paste.
-
-    Like `retained_recover_command`, the path is quoted for the host's shell:
-    a film name can carry quotes, spaces, `;`, `#` or a dollar sign, and an
-    unquoted suggestion would break or run something else when pasted (issue
-    #776 review).
-
-    Args:
-        path (Path): The film's path.
-        windows (bool): Quote for PowerShell instead of a POSIX shell; the
-            host's shell by default.
-
-    Returns:
-        str: The full command line.
-    """
-    return f"shrinkray retained restore {_shell_quoted(path, windows=windows)}"
-
-
-_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
-
-
-def _shell_quoted(path: Path, *, windows: bool) -> str:
-    """Quotes one path as a single literal shell argument.
-
-    Args:
-        path (Path): The path.
-        windows (bool): PowerShell single quotes instead of `shlex.quote`.
-
-    Returns:
-        str: The quoted argument.
-    """
-    text = str(path)
-    if not windows:
-        return shlex.quote(text)
-    # PowerShell ends a single-quoted string at any of these five quote
-    # characters, not only `'`, and reads each one doubled as itself; a name
-    # with a typographic apostrophe otherwise broke the command (#774 round 17)
-    for quote in _POWERSHELL_SINGLE_QUOTES:
-        text = text.replace(quote, quote * 2)
-    return f"'{text}'"
-
-
 def _stale_catalog_findings(
     connection: sqlite3.Connection, files: dict[str, sqlite3.Row]
 ) -> list[DoctorFinding]:
@@ -2409,7 +2347,8 @@ def restore_retained(
     overlapping restore never writes or drops another call's record.
     `restore_original` validates once more next to the renames, so a file that
     appears at the aside name or replaces the retained original after the
-    record write is refused rather than overwritten (issue #776 review). If
+    record write is refused rather than overwritten (issue #776 review; the
+    recorded identity is checked for a replaced regular file too, #1038). If
     the restore fails without changing the source path, the previous record is
     restored (or the fresh one dropped); a half-restored state keeps the new
     record so `recover` completes the restore as a kept original.
@@ -2424,8 +2363,9 @@ def restore_retained(
         RestoreOutcome: The restored path and the file kept aside, if any.
 
     Raises:
-        RestoreError: The original is missing or not a regular file, the slot
-            is busy, a rename was refused, or the aside name is occupied.
+        RestoreError: The original is missing or not a regular file, the
+            retained original changed after its keep record was written, the
+            slot is busy, a rename was refused, or the aside name is occupied.
         ValueError: The path is not valid UTF-8 and cannot be recorded.
         sqlite3.Error: The kept-original record could not be written.
     """
@@ -2447,7 +2387,7 @@ def restore_retained(
         # described the kept bytes and the file on disk has changed).
         db.record_kept_original(connection, source, original.st_mtime, original.st_size)
         try:
-            smaller = restore_in_place(source)
+            smaller = restore_in_place(source, expected=original)
         except BaseException:
             if _source_unchanged(before, source):
                 try:
