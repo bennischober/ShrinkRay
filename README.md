@@ -332,12 +332,27 @@ restored original that an existing instance database (beside `$SHRINKRAY_CONFIG`
 already there.
 
 **Exit codes:** the run exits 0 when every file was encoded or skipped, and 1
-when at least one file failed, a folder argument that could not be listed or
-entered for lack of permission was found, or the run was cancelled or aborted.
-A run that completes ends with one summary line (encoded, skipped, failed, the
-folders a folder argument's listing could not read and the byte totals); a
-`--dry-run`, a cancelled or an aborted run prints none (a dry run reports such a
-folder but exits 0). A failed file
+when at least one file failed, a folder the listing could not list or enter for
+lack of permission was found (a folder argument, or a folder a glob's pattern
+reaches), or the run was cancelled or aborted. A run that completes ends with
+one summary line (encoded, skipped, failed, the folders the listing could not
+read and the byte totals); a `--dry-run`, a cancelled or an aborted run prints
+none (a dry run reports such a folder but exits 0). A glob argument reports a
+folder when it cannot list it (to expand a wildcard or search a recursive `**`
+subtree) or cannot enter it; a folder the pattern only enters to reach a known
+literal name is reported only if it cannot be entered. A `**` subtree is always
+listed to find films at any depth, so an enterable-not-listable folder there is
+reported even when the glob resolves a film through it, and the check for
+unreadable folders in a recursive `**` search does not follow folder symbolic
+links, so an unreadable folder inside a linked folder is not reported
+([#1061](https://github.com/bennischober/ShrinkRay/issues/1061)). When the
+glob finds the film through an enterable-not-listable folder that it only
+traverses to a known literal name, the listing does not report it and the run
+does not fail because of it (an `encode` swap-recovery walk may still warn that
+it could not read the folder). When a glob matches nothing and the pattern
+reached a folder it could not list or enter for lack of permission, its error
+says how many folders could not be listed or entered, so films in them were not
+searched. A failed file
 is left untouched, except when a swap moved the original aside and could neither
 put the new file in place nor restore the original: the source's path is then
 empty, the original is kept as `<name>.shrinkray-original`, and the summary says so.
@@ -368,8 +383,8 @@ with the other files. A folder another encoder is working
 in is named and left alone, a source with only its staging copy left is named and never
 discarded, and `--dry-run` reports what a real run would resolve without taking a lock or
 touching a file. A folder left alone or a recovery that failed does not change the exit
-code, which is about the files the run itself encoded and the folders a folder argument's
-listing could not read (a glob left with no file to match still exits 1): the error is
+code, which is about the files the run itself encoded and the folders the listing could
+not read (a glob left with no file to match still exits 1): the error is
 printed, and the summary line counts and names every source whose path is still empty.
 
 ### `plan` — look before you leap
