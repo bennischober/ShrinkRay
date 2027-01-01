@@ -227,6 +227,98 @@ class TestRefreshConfig(unittest.TestCase):
         self.assertEqual(load_config().handbrake_max_threads, 2)
 
 
+class TestConfigFileReadErrors(unittest.TestCase):
+    """Issue #1031: invalid JSON or an unreadable config file is one actionable
+    line naming the file and the fix, not a raw JSONDecodeError or OSError; a
+    running process keeps its last-good settings and reports it in
+    config_error."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "config.json"
+        reset_config()
+        self.addCleanup(reset_config)
+        self.stamp = time.time_ns() - 10**12
+
+    def _write(self, text: str, *, bump: bool = False) -> None:
+        if bump:
+            self.stamp += 10**9
+        self.path.write_text(text, encoding="utf-8")
+        os.utime(self.path, ns=(self.stamp, self.stamp))
+
+    def test_invalid_json_on_load_names_the_file_syntax_and_fix_in_one_line(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96,}}')
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("JSON syntax", message)
+        self.assertIn("Fix the JSON syntax in the file", message)
+        self.assertNotIn("Traceback", message)
+        self.assertNotIn("json.decoder", message)
+
+    def test_invalid_json_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 95}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 95,}}', bump=True)
+        self.assertIs(refresh_config(), kept)
+        self.assertEqual(kept.target_vmaf, 95)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("JSON syntax", error)
+        self.assertIn("Fix the JSON syntax in the file", error)
+        self.assertNotIn("\n", error)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_file_on_load_names_the_file_read_and_fix_in_one_line(self) -> None:
+        self._write('{"quality": {"target_vmaf": 96}}')
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("permissions", message)
+        self.assertNotIn("Traceback", message)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_folder_holding_the_config_is_refused_not_defaults(self) -> None:
+        """A stat that cannot enter the folder must not read as a missing file:
+        the code defaults can widen what gets encoded."""
+        self._write('{"quality": {"target_vmaf": 96}}')
+        self.path.parent.chmod(0o000)
+        self.addCleanup(self.path.parent.chmod, 0o755)
+        with self.assertRaises(config_module.ConfigError) as ctx:
+            load_config(config_file=self.path)
+        message = str(ctx.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("could not be read", message)
+        self.assertIn("permissions", message)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_an_unreadable_file_on_reload_keeps_last_good_and_reports_the_fix(self) -> None:
+        self._write('{"quality": {"target_vmaf": 94}}')
+        kept = load_config(config_file=self.path)
+        self._write('{"quality": {"target_vmaf": 94}}', bump=True)
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        self.assertIs(refresh_config(), kept)
+        error = config_module.config_error or ""
+        self.assertIn("not applied", error)
+        self.assertIn("previous settings stay in effect", error)
+        self.assertIn(str(self.path), error)
+        self.assertIn("could not be read", error)
+        self.assertIn("permissions", error)
+        self.assertNotIn("\n", error)
+
+
 class TestWatcherAppliesSettingsPerFile(unittest.TestCase):
     def test_settings_are_asked_for_before_every_file(self) -> None:
         """A changed config reaches the watcher at the next file: the provider

@@ -365,8 +365,9 @@ def _config_for_cli(config_file: Path | None) -> "Conf":
     the configured one), so a run never shows the sentence twice (issue #785).
 
     Raises:
-        typer.Exit: The config file fails validation (exit code 1); the
-            one-line error names the file, the rule and the remedy.
+        typer.Exit: The config file cannot be read, is not valid JSON or fails
+            validation (exit code 1); the one-line error names the file, the
+            problem and the remedy.
     """
     try:
         return load_config(config_file=config_file, warn_target=False)
@@ -1807,11 +1808,16 @@ def setup(
     from shrinkray.engine.pause import state_dir_for_cli
     from shrinkray.tui import SetupApp
 
-    SetupApp(
-        resolve_config_path(config_file=config_file),
-        state_dir_for_cli(db_file),
-        db_file,
-    ).run()
+    try:
+        setup_app = SetupApp(
+            resolve_config_path(config_file=config_file),
+            state_dir_for_cli(db_file),
+            db_file,
+        )
+    except ConfigError as error:
+        log_error(str(error))
+        raise typer.Exit(1) from None
+    setup_app.run()
 
 
 @dataclass

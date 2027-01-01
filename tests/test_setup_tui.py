@@ -511,6 +511,35 @@ class TestSetupCommand(unittest.TestCase):
         result = CliRunner().invoke(app, ["setup"])
         self.assertEqual(result.exit_code, 1)
 
+    def test_it_refuses_invalid_json_with_one_line_not_a_traceback(self) -> None:
+        import typer
+        from loguru import logger
+
+        from shrinkray.__main__ import setup
+
+        captured: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text('{"quality": {"target_vmaf": 96,}}', encoding="utf-8")
+            sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+            try:
+                with (
+                    mock.patch("shrinkray.__main__.sys.stdin.isatty", return_value=True),
+                    mock.patch("shrinkray.__main__.sys.stdout.isatty", return_value=True),
+                    self.assertRaises(typer.Exit) as ctx,
+                ):
+                    setup(config_file=cfg, db_file=None)
+            finally:
+                logger.remove(sink_id)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertEqual(len(captured), 1, captured)
+        line = captured[0].rstrip("\n")
+        self.assertEqual(line.count("\n"), 0, "the error must be one line")
+        self.assertIn(str(cfg), line)
+        self.assertIn("JSON syntax", line)
+        self.assertIn("Fix the JSON syntax in the file", line)
+        self.assertNotIn("Traceback", line)
+
     def test_setup_db_is_the_operator_database(self) -> None:
         from shrinkray.__main__ import setup
 

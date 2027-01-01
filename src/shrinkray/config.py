@@ -7,7 +7,7 @@ import tempfile
 import threading
 from datetime import datetime, time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import (
     BaseModel,
@@ -244,12 +244,13 @@ class FileSection(BaseModel):
 
 
 class ConfigError(ValueError):
-    """A config file that cannot be validated, as one operator-readable line
-    naming the file, the rule and the remedy (issues #596, #785).
+    """A config file that cannot be read, parsed or validated, as one
+    operator-readable line naming the file, the problem and the remedy
+    (issues #596, #785, #1031).
 
-    Raised by load_config() instead of pydantic's multi-line ValidationError so
-    a fresh start or one-shot CLI run reports the refusal in one line rather
-    than a traceback.
+    Raised instead of raw OSError/JSONDecodeError/pydantic ValidationError so a
+    fresh start, one-shot CLI run or terminal UI reports the refusal in one
+    line rather than a traceback.
     """
 
 
@@ -283,6 +284,72 @@ def _config_advice(error: ValidationError) -> str:
     if all(tuple(item["loc"]) == ("quality", "target_vmaf") for item in items):
         return "Fix the value in the file or run shrinkray setup."
     return "Fix the value in the file."
+
+
+def _read_problem(error: OSError | UnicodeDecodeError) -> str:
+    """One actionable sentence for a config file that cannot be read as text."""
+    if isinstance(error, UnicodeDecodeError):
+        return (
+            f"the file is not valid UTF-8 text ({error.reason} at byte position "
+            f"{error.start}). Save the file as UTF-8 or rewrite it."
+        )
+    reason = error.strerror or str(error)
+    return (
+        f"the file could not be read ({reason}). Check the file's permissions, then fix the file."
+    )
+
+
+def _json_problem(error: json.JSONDecodeError) -> str:
+    """One actionable sentence for invalid JSON syntax, with the remedy."""
+    return (
+        f"its JSON syntax is invalid ({error.msg} at line {error.lineno} column "
+        f"{error.colno}). Fix the JSON syntax in the file (shrinkray setup can "
+        "rewrite it only when the file it reads is valid)."
+    )
+
+
+def _read_config_data(path: Path) -> dict[str, Any]:
+    """Reads and parses one config file, raising ConfigError with the problem
+    and remedy (without the path; callers add it)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ConfigError(_read_problem(error)) from None
+    try:
+        return cast(dict[str, Any], json.loads(text))
+    except json.JSONDecodeError as error:
+        raise ConfigError(_json_problem(error)) from None
+
+
+def read_config_data(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
+    """Reads and parses config.json for a caller that needs the raw object.
+
+    The terminal UI edits the raw JSON instead of loading a ``Conf`` so keys
+    it does not show stay untouched; it passes ``missing_ok=True`` to open an
+    empty form for a file that does not exist yet.
+
+    Args:
+        path (Path): The config file to read.
+        missing_ok (bool): Return an empty object when the file does not exist.
+
+    Returns:
+        dict[str, Any]: The parsed config object.
+
+    Raises:
+        ConfigError: The file cannot be read or is not valid JSON; the
+            one-line message names the file, the problem and the remedy.
+    """
+    if missing_ok:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            pass  # the read below names the failure
+    try:
+        return _read_config_data(path)
+    except ConfigError as error:
+        raise ConfigError(f"cannot load config file '{path}': {error}") from None
 
 
 class TargetVmafError(ValueError):
@@ -840,7 +907,10 @@ def refresh_config() -> Conf:
             if _config_signature == _UNSTATABLE:
                 return _config
             _config_signature = _UNSTATABLE
-            config_error = f"'{path}' was not applied, the previous settings stay in effect: {e}"
+            config_error = (
+                f"'{path}' was not applied, the previous settings stay in effect: "
+                f"{_read_problem(e)}"
+            )
             log_error(config_error)
             return _config
         if signature == _config_signature:
@@ -850,15 +920,15 @@ def refresh_config() -> Conf:
         _config_signature = signature
         try:
             if signature is None:
-                raise FileNotFoundError("the file no longer exists")
-            data = json.loads(path.read_text(encoding="utf-8"))
+                raise ConfigError("the file no longer exists")
+            data = _read_config_data(path)
             try:
                 fresh = Conf(data)
             except ValidationError as e:
                 raise ConfigError(_config_problem(e)) from None
-        except (OSError, ValueError) as e:
-            # ValueError covers json's decode error and ConfigError (a
-            # ValueError subclass) with the validation rule flattened to one line
+        except ConfigError as e:
+            # covers invalid JSON, an unreadable file and a validation rule
+            # flattened to one line
             config_error = f"'{path}' was not applied, the previous settings stay in effect: {e}"
             log_error(config_error)
             return _config
@@ -965,8 +1035,9 @@ def load_config(
         Conf: The config settings.
 
     Raises:
-        ConfigError: The file fails validation; the one-line message names the
-            file, the rule and the remedy (issues #596, #785).
+        ConfigError: The file cannot be read, is not valid JSON, or fails
+            validation; the one-line message names the file, the problem and
+            the remedy (issues #596, #785, #1031).
     """
     global _config, config_file_used, _config_signature
     # an EXPLICIT config_file is a command-line instruction, not a cache hint:
@@ -981,10 +1052,12 @@ def load_config(
         return _config
 
     data: dict[str, Any] = {}
-    signature = _file_signature(path)
+    try:
+        signature = _file_signature(path)
+    except OSError as error:
+        raise ConfigError(f"cannot load config file '{path}': {_read_problem(error)}") from None
     if path.is_file():
-        with open(path, encoding="utf-8") as config:
-            data = json.load(config)
+        data = read_config_data(path)
         log(f"Using config {path}")
     else:
         log_warning(f"Config file not found at '{path}', using default values!")

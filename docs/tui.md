@@ -49,7 +49,10 @@ window.
   refused.`, and a value below 80 is refused before saving with the same rule the
   config loader enforces; saving a value below 93 appends the trade-off warning to
   the Saved message, and a stored refused value is flagged when the screen opens
-  (issue #785). On a native install it edits that install's config.
+  (issue #785). It opens only a `config.json` it can read and parse: a file that
+  cannot be read or is not valid JSON is refused with one line naming the file, the
+  problem and the fix instead of a traceback (issue #1031). On a native install it
+  edits that install's config.
 - **`shrinkray encode <path>`** — the existing Mode A command, unchanged, as the
   single-file path. By path for now; a file picker inside the TUI may come later. It
   warns at start that closing the terminal cancels the encode, and the resident
