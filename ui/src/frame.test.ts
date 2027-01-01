@@ -52,6 +52,12 @@ describe('addresses', () => {
     expect(parseRoute(redirectHash('#/title/%E0%A4%A')!)).toEqual({ page: 'invalid-link' })
   })
 
+  it('redirects an old-title link with an unpaired surrogate without throwing (issue #1032)', () => {
+    const redirect = redirectHash('#/title/\ud800')
+    expect(redirect).toBe(filmHref('\ud800'))
+    expect(parseRoute(redirect!)).toEqual({ page: 'film', path: '\ud800' })
+  })
+
   it('leads saved old addresses to the page that took their place (issue #906)', () => {
     const cases: [string, string][] = [
       ['#/overview', '#/'],

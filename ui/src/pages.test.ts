@@ -437,9 +437,10 @@ describe('the pages of the dashboard', () => {
     expect(heading()).toBe('Invalid link')
     expect(document.title).toBe('Invalid link · ShrinkRay')
     expect(text()).toContain(
-      'This address has a broken percent-encoding. Open the film from the Films list instead.',
+      'This address has a broken % code. Open the film from the Films list instead.',
     )
     expect(document.querySelector('main a')!.textContent).toBe('Go to the Films')
+    expect(document.querySelector('nav a[aria-current="page"]')!.textContent).toContain('Films')
     expect(location.hash).toBe('#/film/%E0%A4%A')
   })
 })

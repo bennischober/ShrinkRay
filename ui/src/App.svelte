@@ -53,7 +53,9 @@
       : null,
   )
   /** the navigation entry the page belongs to */
-  const current = $derived(route.page === 'film' ? 'films' : route.page)
+  const current = $derived(
+    route.page === 'film' || route.page === 'invalid-link' ? 'films' : route.page,
+  )
   const filmFound = $derived(
     route.page !== 'film' || data.library === null ? null : data.films.has(route.path),
   )

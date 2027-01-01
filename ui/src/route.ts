@@ -36,7 +36,7 @@ export function redirectHash(hash: string): string | null {
   if (raw.startsWith('#/title/')) {
     const tail = raw.slice('#/title/'.length)
     const path = decodeFilmPath(tail)
-    return path === null ? `#/film/${tail}` : `#/film/${encodeURIComponent(path)}`
+    return path === null ? `#/film/${tail}` : filmHref(path)
   }
   const path = raw.split('?')[0]
   if (path === '#/overview' || path === '#/overview/') return '#/'
