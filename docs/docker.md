@@ -103,7 +103,10 @@ the killed run's encode lock left to its heartbeat.
   encode job before each movie — so a running encode finishes with the settings it
   started with and no restart is needed. An edit that does not parse or validate, or whose
   top level is not a JSON object, is **not applied**: the previous settings stay in effect,
-  the error is logged once, and the dashboard shows it until the file is fixed. A broken
+  the error is logged once, and the dashboard shows it until the file is fixed. Changing an
+  unreadable file's permission bits or ownership (for example `chmod` or `chown`) re-judges
+  it at the next reload even when its mtime and size did not change, applying the waiting
+  settings and clearing the error ([#1052](https://github.com/bennischober/ShrinkRay/issues/1052)). A broken
   config file (unreadable, empty, invalid or unparseable JSON, not a JSON object, or failing
   validation) stops a fresh start or a one-shot command with one line naming the config file,
   the problem and the remedy (`shrinkray setup` can rewrite the file only when the file it
@@ -455,7 +458,9 @@ refused (`No space left on device`) until a little space is freed; like the rena
 marker's directory entry is not fsynced, so after a power cut on a filesystem that does
 not order metadata writes an interrupted restore can read as `source missing, original
 retained`, which `shrinkray retained restore <path>` still completes. The command
-needs the database and refuses when none exists; a stateless one-shot
+needs the database and refuses when none exists; a database path that cannot be inspected
+(an unsearchable folder, a stale mount) is reported as unreadable and the command exits 1
+without restoring anything. A stateless one-shot
 run records nothing, so there is no watcher to keep the file from. Without a database, put
 the original back by hand: move the smaller version in the film's place aside and rename the
 film's `.shrinkray-original` back to the film's name; nothing records a kept original then.

@@ -430,4 +430,99 @@ describe('errors', () => {
     expect(said(result.entries[0])).not.toContain('damaged')
     expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
   })
+
+  const folderAction =
+    'Check that the folder is there and that ShrinkRay may read it on the server. The error clears when ShrinkRay’s next look through the folder can read it, or when a scan finishes without reporting the folder. If the watcher is stopped, restart ShrinkRay so it looks through the folder again.'
+  const folderMessage = (folder: string) =>
+    `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+
+  it('shows a scan job folder error when status does not list the folder, and says how it clears', () => {
+    const folder = '/media/Movies'
+    const status = { roots: ['/media'], unreadable_folders: [] as string[] } as Status
+    const result = errorList({
+      status,
+      library: [],
+      originals: null,
+      jobs: [
+        job({
+          id: 4,
+          kind: 'scan',
+          payload: { paths: ['/media'] },
+          result: { errors: [folderMessage(folder)] },
+        }),
+      ],
+      failures: { ids: [], newest: [] },
+    })
+    expect(result.count).toBe(1)
+    expect(result.entries).toHaveLength(1)
+    expect(said(result.entries[0])).toBe(
+      `Folder cannot be read: /media/Movies | ShrinkRay cannot list the folder '/media/Movies'. | What it holds is not in the list. | ${folderAction}`,
+    )
+    expect(result.entries[0]).toMatchObject({ path: null, details: null, extras: [] })
+    expect(said(result.entries[0])).not.toContain('damaged')
+    expect(result.entries.map((e) => e.title)).not.toContain('Could not read')
+    const inside = errorList({
+      status: { ...status, in_container: true } as Status,
+      library: [],
+      originals: null,
+      jobs: [
+        job({
+          id: 4,
+          kind: 'scan',
+          payload: { paths: ['/media'] },
+          result: { errors: [folderMessage(folder)] },
+        }),
+      ],
+      failures: { ids: [], newest: [] },
+    })
+    expect(inside.entries[0].extras).toEqual([{ type: 'command', text: 'docker restart shrinkray' }])
+  })
+
+  it('clears a scan job folder error after a later watcher walk published the status list', () => {
+    const folder = '/media/Movies'
+    const scan = job({
+      id: 4,
+      kind: 'scan',
+      payload: { paths: ['/media'] },
+      finished_at: '2026-12-27 09:00:00',
+      result: { errors: [folderMessage(folder)] },
+    })
+    const check = (
+      unreadable_folders: string[],
+      unreadable_folders_at: string | null,
+      more: Partial<Status> = {},
+    ) => {
+      const status = {
+        roots: ['/media'],
+        unreadable_folders,
+        unreadable_folders_at,
+        ...more,
+      } as Status
+      return errorList({
+        status,
+        library: [],
+        originals: null,
+        jobs: [scan],
+        failures: { ids: [], newest: [] },
+      })
+    }
+    // the status list names the folder, then a walk after the scan clears it
+    expect(check([folder], '2026-12-27 08:59:00').count).toBe(1)
+    expect(check([], '2026-12-27 09:00:01')).toMatchObject({ count: 0, entries: [] })
+    // the walk stamp settles it without a full pass: a held-back read-only walk
+    // sets it while watcher_looked_at stays null
+    expect(
+      check([], '2026-12-27 09:00:01', { watcher: 'running', watcher_looked_at: null }),
+    ).toMatchObject({ count: 0, entries: [] })
+    // a continuous watcher that stopped after a clean walk keeps its stamp,
+    // so the error stays settled while the watcher is stopped
+    expect(
+      check([], '2026-12-27 09:05:00', { watcher: 'stopped', watcher_looked_at: null }),
+    ).toMatchObject({ count: 0, entries: [] })
+    // the watcher is stopped without a clean walk's stamp, or its walk predates the scan
+    const stopped = check([], null)
+    expect(stopped.count).toBe(1)
+    expect(stopped.entries[0].answers[2].text).toBe(folderAction)
+    expect(check([], '2026-12-27 08:59:59').count).toBe(1)
+  })
 })

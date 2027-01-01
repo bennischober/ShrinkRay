@@ -2655,11 +2655,10 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                     self.source.rename(replace.retained_path_for(self.source))
                     replace.staging_path_for(self.source).write_bytes(b"NEW")
                 result, _scanned = self._run(*argv)
-                # issue #935: a folder encode counts the unreadable folder
-                # apart from the failed files and exits non-zero; a dry run
-                # still only reports it (a glob listing does not report it)
-                folder = argv[-1] == str(self.root)
-                expected = 1 if argv[0] == "retained" or (folder and "--dry-run" not in argv) else 0
+                # issue #935/#1039: a real folder or glob encode counts the
+                # unreadable folder apart from the failed files and exits
+                # non-zero; a dry run still only reports it
+                expected = 1 if argv[0] == "retained" or "--dry-run" not in argv else 0
                 self.assertEqual(result.exit_code, expected, result.output)
                 self.assertEqual(self.source.exists(), "--dry-run" not in argv)
                 named = [m for m in self.messages if f"'{locked}'" in m]
@@ -2735,18 +2734,34 @@ class TestEncodeFolderAndGlobSwapRecovery(unittest.TestCase):
                 self.assertIn(str(library / "a.mkv"), warning.call_args.args[0])
 
     def _assert_unreachable_root(self, folder: Path) -> None:
-        """A glob below a folder that cannot be reached names it and ends in
-        the ordinary "no match" error, not in a traceback."""
+        """A glob below a folder that cannot be reached names it once and ends
+        in the ordinary "no match" error, not in a traceback."""
         pattern = str(folder / "*.mkv")
         for argv in (("encode", "--dry-run", pattern), ("encode", pattern)):
             with self.subTest(argv=argv):
                 self.messages.clear()
-                result, _scanned = self._run(*argv)
+                with (
+                    patch("shrinkray.engine.scan.log_error") as listing_error,
+                    patch("shrinkray.engine.scan.log_warning") as listing_warning,
+                ):
+                    result, _scanned = self._run(*argv)
                 self.assertIsInstance(result.exception, SystemExit)
                 self.assertEqual(result.exit_code, 1, result.output)
-                self.assertEqual(len(self.messages), 2, self.messages)
-                self.assertIn(f"skipped '{folder}': could not be read", self.messages[0])
-                self.assertIn("matched no movie file", self.messages[1])
+                self.assertIn("matched no movie file", self.messages[-1])
+                # the listing names the folder with its own reason (error for a
+                # blocked folder, warning for a link loop); the recovery's
+                # skipped warning is suppressed for the folder the listing
+                # already named (issues #935/#1039)
+                listed = [
+                    str(call.args[0])
+                    for calls in (listing_error.call_args_list, listing_warning.call_args_list)
+                    for call in calls
+                ]
+                named = [message for message in listed if str(folder) in message]
+                self.assertEqual(len(named), 1, listed)
+                self.assertIn("Cannot list the folder", named[0])
+                skipped = [m for m in self.messages if "skipped '" in m]
+                self.assertEqual(skipped, [], self.messages)
 
     def test_a_glob_below_a_locked_folder_ends_in_the_no_match_error(self) -> None:
         below = self.root / "Locked" / "sub"
@@ -6093,6 +6108,124 @@ class TestRetainedCommand(unittest.TestCase):
             self.assertIn("1.00 GB -> 512.00 MB", out.getvalue())
             self.assertIn(str(emoji_retained), out.getvalue())
             self.assertIn(str(closing_retained), out.getvalue())
+
+
+class TestUnsearchableDatabasePath(unittest.TestCase):
+    """Issue #1048: an unsearchable database path is unreadable, not absent."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.db_file = self.data / "metadata.db"
+        self.movie = self.root / "film.mkv"
+        self.movie.write_bytes(b"S" * 400)
+        self.retained = self.root / "film.mkv.shrinkray-original"
+        self.retained.write_bytes(b"O" * 1000)
+        connection = db.connect(self.db_file)
+        try:
+            db.add_retained(
+                connection,
+                self.movie,
+                self.retained,
+                encode_id=None,
+                size_before=1000,
+                size_after=400,
+            )
+        finally:
+            connection.close()
+
+    def tearDown(self) -> None:
+        self.data.chmod(0o755)
+        self.tmp.cleanup()
+
+    @contextmanager
+    def _unsearchable_database_folder(self):
+        """Makes the database's folder unsearchable; on platforms or as root
+        where permission bits do not refuse it, makes its stat raise EACCES."""
+        can_chmod = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0
+        if can_chmod:
+            self.data.chmod(0)
+            try:
+                yield
+            finally:
+                self.data.chmod(0o755)
+            return
+        original_stat = Path.stat
+
+        def refuse(path, *args, **kwargs):
+            if path == self.db_file:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", refuse):
+            yield
+
+    def _invoke_retained(self, *argv: str) -> tuple[object, str]:
+        from loguru import logger
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+        try:
+            result = CliRunner().invoke(app, list(argv))
+        finally:
+            logger.remove(sink_id)
+        return result, "".join(captured)
+
+    def test_retained_list_reports_an_unsearchable_path_as_unreadable(self) -> None:
+        with self._unsearchable_database_folder():
+            result, message = self._invoke_retained("retained", "list", "--db", str(self.db_file))
+        self.assertEqual(result.exit_code, 1, message)
+        self.assertIn(str(self.db_file), message)
+        self.assertIn("cannot be inspected or read", message)
+        self.assertNotIn("not found", message)
+
+    def test_retained_restore_reports_an_unsearchable_path_as_unreadable(self) -> None:
+        with self._unsearchable_database_folder():
+            result, message = self._invoke_retained(
+                "retained", "restore", str(self.movie), "--db", str(self.db_file)
+            )
+        self.assertEqual(result.exit_code, 1, message)
+        self.assertIn(str(self.db_file), message)
+        self.assertIn("cannot be inspected or read", message)
+        self.assertNotIn("not found", message)
+        self.assertNotIn("by hand", message)
+        self.assertEqual(self.movie.read_bytes(), b"S" * 400)
+        self.assertTrue(self.retained.exists())
+
+    def test_doctor_reports_an_unsearchable_path_and_still_checks_the_toolchain(self) -> None:
+        import io
+
+        from rich.console import Console
+
+        out = io.StringIO()
+        with (
+            self._unsearchable_database_folder(),
+            patch("shrinkray.service.all_problems", return_value=[]) as problems,
+            patch("shrinkray.service.stale_scratch_findings", return_value=[]),
+            patch(
+                "shrinkray.__main__.console",
+                Console(file=out, width=200, color_system=None),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["doctor", "--db", str(self.db_file)])
+        text = out.getvalue()
+        self.assertEqual(result.exit_code, 1, text)
+        self.assertEqual(problems.call_count, 1, "the toolchain check still runs")
+        self.assertIn(str(self.db_file), text)
+        self.assertIn("cannot be inspected or read", text)
+        self.assertNotIn("no database found", text)
+        self.assertIn("Toolchain is healthy", text)
+
+    def test_a_path_component_that_is_a_file_is_still_absent(self) -> None:
+        blocker = self.root / "not-a-folder"
+        blocker.write_text("x", encoding="utf-8")
+        missing = blocker / "metadata.db"
+        result, message = self._invoke_retained("retained", "list", "--db", str(missing))
+        self.assertEqual(result.exit_code, 1, message)
+        self.assertIn("not found", message)
+        self.assertNotIn("cannot be inspected or read", message)
 
 
 class TestInstanceDatabaseResolution(unittest.TestCase):

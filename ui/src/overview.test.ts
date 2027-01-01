@@ -288,6 +288,59 @@ describe('the Overview', () => {
     expect(unfolded()).toContain("ShrinkRay cannot list the folder '/media/Movies'.")
   })
 
+  it.each([
+    ['status lacks it', []],
+    ['status lists it', ['/media/Movies']],
+  ])(
+    'names a folder a finished scan could not list once when %s (issue #1040)',
+    async (_, statusFolders) => {
+      const folder = '/media/Movies'
+      const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+      const scan = {
+        id: 99,
+        kind: 'scan' as const,
+        payload: { paths: ['/media'] },
+        state: 'done' as const,
+        result: { errors: [folderMessage] },
+        error: null,
+        finished_at: '2026-12-27 09:00:00',
+      }
+      await open('overview', (snapshot) => {
+        snapshot.status.unreadable_folders = statusFolders
+        snapshot.status.unreadable_folders_at = statusFolders.length
+          ? '2026-12-27 08:59:00'
+          : null
+        snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+      })
+      expect(heading()).toBe('Converting, 1 error')
+      expect(sections()[0]).toBe('Errors (1)')
+      expect(unfolded()).toContain('Folder cannot be read: /media/Movies')
+      expect(unfolded()).not.toContain('damaged')
+    },
+  )
+
+  it('clears a finished scan folder error when a later watcher walk published the empty list (issue #1040)', async () => {
+    const folder = '/media/Movies'
+    const folderMessage = `Cannot list the folder '${folder}': what it holds is unknown => check that it is there and that ShrinkRay may enter and read it.`
+    const scan = {
+      id: 99,
+      kind: 'scan' as const,
+      payload: { paths: ['/media'] },
+      state: 'done' as const,
+      result: { errors: [folderMessage] },
+      error: null,
+      finished_at: '2026-12-27 09:00:00',
+    }
+    await open('overview', (snapshot) => {
+      snapshot.status.unreadable_folders = []
+      snapshot.status.unreadable_folders_at = '2026-12-27 09:05:00'
+      snapshot.jobs = [...(snapshot.jobs ?? []), scan]
+    })
+    expect(heading()).toBe('Converting')
+    expect(sections()).not.toContain('Errors (1)')
+    expect(unfolded()).not.toContain('Folder cannot be read')
+  })
+
   it('counts the errors in the sentence and shows each with three answers', async () => {
     await open('overview-errors')
     expect(heading()).toMatch(/^Converting, \d+ errors$/)
@@ -336,8 +389,17 @@ describe('the Overview', () => {
   it('loads the originals again from time to time', async () => {
     await open('overview')
     const calls = vi.mocked(api.retained).mock.calls.length
-    await settle(300_000)
-    expect(vi.mocked(api.retained).mock.calls.length).toBeGreaterThan(calls)
+    // Advance the fake clock synchronously: with Vitest's async tick, this span
+    // made the 1 s clock ticks and snapshot polls run hundreds of times, each
+    // re-rendering the Overview; under load that could outrun the test timeout
+    // (issue #1042). The 300 s originals interval still fires at 300 s and
+    // calls api.retained() synchronously before its first await; settle() then
+    // flushes the clock-jump reconnect, which would reload originals for a
+    // reason of its own.
+    vi.advanceTimersByTime(300_000)
+    const afterTimer = vi.mocked(api.retained).mock.calls.length
+    await settle()
+    expect(afterTimer).toBeGreaterThan(calls)
   })
 
   it('loads the originals again when the free space of a full disk changes', async () => {

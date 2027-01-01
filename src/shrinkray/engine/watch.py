@@ -889,6 +889,24 @@ def find_new_movies(
     return kept
 
 
+@dataclass(frozen=True)
+class UnreadableFolders:
+    """What the watcher's last walk published (issues #935, #1040).
+
+    Kept as one immutable value, replaced as a whole, so a status read never
+    pairs one walk's list with another walk's stamp.
+
+    Attributes:
+        folders (tuple[str, ...]): Sorted paths the walk could not list or
+            enter; empty when it could read every folder.
+        at (str | None): When that walk published the list (UTC), or None
+            before any walk has run.
+    """
+
+    folders: tuple[str, ...] = ()
+    at: str | None = None
+
+
 def _publish_unreadable(
     folders: list[Path], reported: set[str], warnings: list[str] | None = None
 ) -> set[str]:
@@ -910,14 +928,17 @@ def _publish_unreadable(
         set[str]: The folder paths and warning messages reported on this pass.
     """
     global UNREADABLE_FOLDERS
-    UNREADABLE_FOLDERS = sorted({str(folder) for folder in folders})
-    for folder in UNREADABLE_FOLDERS:
+    UNREADABLE_FOLDERS = UnreadableFolders(
+        folders=tuple(sorted({str(folder) for folder in folders})),
+        at=_utc_stamp(),
+    )
+    for folder in UNREADABLE_FOLDERS.folders:
         if folder not in reported:
             log_error(unreadable_folder_message(Path(folder)))
     for message in sorted(set(warnings or ())):
         if message not in reported:
             log_warning(message)
-    return set(UNREADABLE_FOLDERS) | set(warnings or ())
+    return set(UNREADABLE_FOLDERS.folders) | set(warnings or ())
 
 
 def _refresh_unreadable(roots: list[Path], extensions: list[str], reported: set[str]) -> set[str]:
@@ -1497,10 +1518,27 @@ COPYING: dict[str, str] = {}
 # COPYING while this is unchanged has not been looked at again yet.
 WATCHER_LOOKED_AT: str | None = None
 
-# the library folders the watcher could not list in its last walk (issue #935):
-# sorted paths, empty when it could read all. Updated on every walk, also after
-# the first scan; published by the status routes.
-UNREADABLE_FOLDERS: list[str] = []
+# the library folders the watcher could not list in its last walk and when that
+# walk published them (issues #935, #1040): sorted paths and a UTC stamp, empty
+# and None until a walk has run. Updated on every walk, also after the first
+# scan; published by the status routes.
+UNREADABLE_FOLDERS = UnreadableFolders()
+
+
+def _no_current_walk() -> UnreadableFolders:
+    """The published folders when no walk is current (issues #935, #1040).
+
+    The list is empty: a watcher that has not walked yet, or has stopped, has
+    no current walk to report. A stamp from a last walk that found every
+    folder readable is kept, so it still settles a finished scan's folder
+    message; a last walk that named a folder drops the stamp too, so a scan's
+    folder error is shown again while the watcher is stopped or before the
+    first walk.
+
+    Returns:
+        UnreadableFolders: The published state with an empty folder list.
+    """
+    return UnreadableFolders(at=UNREADABLE_FOLDERS.at if not UNREADABLE_FOLDERS.folders else None)
 
 
 def _drop_copying(path: str) -> None:
@@ -1729,7 +1767,7 @@ def watch(
     FIRST_SCAN_DONE = False
     COPYING = {}
     WATCHER_LOOKED_AT = None
-    UNREADABLE_FOLDERS = []
+    UNREADABLE_FOLDERS = _no_current_walk()
     reported_unreadable: set[str] = set()
     try:
         acquired = acquire_lock(lock_file)
@@ -2172,7 +2210,7 @@ def watch(
                     # so the watcher has finished a look for the status routes'
                     # watcher_looked_at (issue #945)
                     WATCHER_LOOKED_AT = _utc_stamp()
-                    if not FIRST_SCAN_DONE and not UNREADABLE_FOLDERS:
+                    if not FIRST_SCAN_DONE and not UNREADABLE_FOLDERS.folders:
                         FIRST_SCAN_DONE = True
 
                 # what this pass found still young; a pause or a closed time
@@ -2193,10 +2231,13 @@ def watch(
         SPACE_WAIT_FREE_BYTES = None
         COPYING = {}
         if not once:
-            # a continuous watcher that stopped has no current walk to report
-            # (a folder error must not outlive the running watcher); one pass
-            # (`once`) keeps its result for its caller and the status routes
-            UNREADABLE_FOLDERS = []
+            # a continuous watcher that stopped has no current walk to report;
+            # one pass (`once`) keeps its result for its caller and the status
+            # routes. A last walk that found every folder readable keeps its
+            # stamp, so a scan folder error it settled stays settled while the
+            # watcher is stopped; a last walk that named a folder clears it
+            # (issue #1040).
+            UNREADABLE_FOLDERS = _no_current_walk()
         release_lock(lock_file)
 
 
