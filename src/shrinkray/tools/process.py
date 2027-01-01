@@ -154,11 +154,10 @@ def spawn_kwargs() -> dict:
     On Windows this lowers the child's scheduling priority below normal so
     it yields to everything else on the machine. On POSIX children inherit
     the process niceness (set once via apply()/nice_self), so nothing is
-    needed here. Use for the LONG children only (encodes, probes,
-    measurements); short ffprobes that call `subprocess.run` directly stay
-    at normal priority, while `run_captured`'s bounded short reads (packet
-    and metadata json) use the same spawn kwargs. Honors the idle_priority
-    config (off => empty kwargs).
+    needed here. Use for long children and for `run_captured`'s bounded
+    short reads (packet and metadata json); short ffprobes that call
+    `subprocess.run` directly stay at normal priority. Honors the
+    idle_priority config (off => empty kwargs).
 
     Returns:
         dict: kwargs to splat into subprocess.run / subprocess.Popen
@@ -540,9 +539,11 @@ def run_captured(
     (ffprobe's packet json, issue #778, and metadata json, issue #1041): a
     crafted input can make the output grow without bound, so stdout is
     drained by a daemon thread with an optional byte ceiling, and the child
-    tree is terminated when the ceiling is exceeded, the timeout expires or
-    the caller cancels. stderr is drained the same way (and left uncapped:
-    `-v quiet` keeps a healthy child silent).
+    is stopped when the ceiling is exceeded, the timeout expires, the caller
+    cancels or the wait unwinds — the whole tree when it has its own session,
+    otherwise the direct child (the metadata probe keeps the caller's group).
+    stderr is drained the same way (and left uncapped: `-v quiet` keeps a
+    healthy child silent).
 
     Args:
         command (list[str]): The command to run.

@@ -20,9 +20,6 @@ class _FakeProc:
         self.pid = os.getpid()
         self.returncode = returncode
 
-    def poll(self) -> int | None:
-        return self.returncode
-
     def wait(self, timeout: float | None = None) -> int:
         if self.returncode is None:
             raise subprocess.TimeoutExpired("ffprobe", timeout)
@@ -141,7 +138,10 @@ class TestFfprobeMetadataBound(unittest.TestCase):
             self.assertRaises(RuntimeError) as ctx,
         ):
             read_media.run_ffprobe(self.movie)
-        self.assertIn("exceeded 100 bytes", str(ctx.exception))
+        self.assertIn("could not read", str(ctx.exception))
+        self.assertIn("chapter list", str(ctx.exception))
+        self.assertIn("larger than 100 bytes", str(ctx.exception))
+        self.assertIn("check that the film is intact", str(ctx.exception))
         self.assertIn("movie.mkv", str(ctx.exception))
 
     def test_run_ffprobe_reports_the_default_ceiling_in_mib_and_bytes(self) -> None:
@@ -152,11 +152,10 @@ class TestFfprobeMetadataBound(unittest.TestCase):
             self.assertRaises(RuntimeError) as ctx,
         ):
             read_media.run_ffprobe(self.movie)
-        self.assertIn("exceeded 2 MiB (2097152 bytes)", str(ctx.exception))
+        self.assertIn("larger than 2 MiB (2097152 bytes)", str(ctx.exception))
         self.assertIn("movie.mkv", str(ctx.exception))
 
     def test_run_ffprobe_keeps_normal_chapters_within_the_ceiling(self) -> None:
-        self.assertEqual(read_media.FFPROBE_METADATA_MAX_BYTES, 2 * 1024 * 1024)
         payload = json.dumps(
             {
                 "streams": [{"codec_type": "video", "codec_name": "h264"}],
@@ -232,22 +231,13 @@ class TestFfprobeMetadataBound(unittest.TestCase):
         runner waits on the child's exit instead of sleeping a fixed poll
         interval (issue #1041 integration review)."""
 
-        class FastExitProc(_FakeProc):
-            def __init__(self, stdout: bytes) -> None:
-                super().__init__(stdout)
-                self.polls = 0
-
-            def poll(self) -> int | None:
-                self.polls += 1
-                return None if self.polls == 1 else 0
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.returncode = 0
-                return 0
-
         payload = b'{"streams": [], "format": {}}'
         with (
-            patch.object(tools_process.subprocess, "Popen", return_value=FastExitProc(payload)),
+            patch.object(
+                tools_process.subprocess,
+                "Popen",
+                return_value=_FakeProc(payload, returncode=0),
+            ),
             patch.object(tools_process.time, "sleep") as slept,
         ):
             probe = read_media.run_ffprobe(self.movie)
@@ -268,7 +258,6 @@ class TestFfprobeMetadataBound(unittest.TestCase):
         with (
             patch.object(tools_process, "terminate_tree") as terminate,
             patch.object(tools_process.subprocess, "Popen", return_value=proc),
-            patch.object(tools_process.time, "sleep", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             read_media.run_ffprobe(self.movie)

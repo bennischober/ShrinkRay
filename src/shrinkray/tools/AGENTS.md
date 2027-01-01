@@ -51,8 +51,9 @@ the call site converts the failure into its step's documented shape (issue #401)
 `run_captured(command, cancel, timeout, max_stdout_bytes, own_session=True)` is
 the bounded-output sibling for a short read whose stdout is parsed (ffprobe's
 packet json, issue #778, and metadata json, issue #1041): it drains both pipes
-the same way, waits on the child's exit, kills the tree on cancel/timeout/overflow
-or on an unwind (Ctrl-C), joins the drainers before closing their pipes, and
+the same way, waits on the child's exit, stops the child tree when it has its
+own session (otherwise the direct child) on cancel/timeout/overflow or on an
+unwind (Ctrl-C), joins the drainers before closing their pipes, and
 returns `(returncode, stdout, stderr)` with `CAPTURED_CANCELLED` (cancelled),
 `CAPTURED_TIMED_OUT` (timed out) and `CAPTURED_OVERFLOW` (over the stdout
 ceiling) — codes below the POSIX signal range, so a signal-killed child cannot

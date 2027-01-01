@@ -6274,9 +6274,6 @@ class TestStreamSizeBreakdown(unittest.TestCase):
                 self.pid = os.getpid()
                 self.returncode: int | None = None
 
-            def poll(self) -> int | None:
-                return self.returncode
-
             def wait(self, timeout: float | None = None) -> int:
                 if self.returncode is None:
                     raise subprocess.TimeoutExpired("ffprobe", timeout)
@@ -6326,7 +6323,6 @@ class TestStreamSizeBreakdown(unittest.TestCase):
         with (
             patch.object(tools_process, "terminate_tree"),
             patch.object(tools_process.subprocess, "Popen", return_value=proc2),
-            patch.object(tools_process.time, "sleep", side_effect=lambda _s: cancel.set()),
             self.assertRaises(tools_ffprobe.Cancelled),
         ):
             tools_ffprobe.run_ffprobe_packets(self.movie, [(0.0, 30.0)], cancel=cancel)

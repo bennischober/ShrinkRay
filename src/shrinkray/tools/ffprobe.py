@@ -128,11 +128,11 @@ def _ffprobe_exec_error(path: Path, error: BaseException) -> RuntimeError:
 
 
 def _format_byte_limit(limit: int) -> str:
-    """Renders an output ceiling for an operator-facing error message.
+    """Renders an output ceiling for an operator: MiB plus exact bytes when whole.
 
-    The metadata ceiling is a whole number of MiB, so naming the MiB value
-    and the exact byte count keeps the message readable for a NAS operator
-    while stating the byte ceiling (issue #1041 review).
+    A NAS operator can read '2 MiB (2097152 bytes)' more easily than a raw
+    eight-digit byte count, while the exact ceiling stays stated (issue #1041
+    review).
 
     Args:
         limit (int): The byte ceiling.
@@ -182,8 +182,9 @@ def _run_ffprobe_json(arguments: list[str], path: Path) -> dict:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {FFPROBE_TIMEOUT:.0f}s")
     if code == CAPTURED_OVERFLOW:
         raise RuntimeError(
-            f"ffprobe metadata read for '{path}' exceeded "
-            f"{_format_byte_limit(FFPROBE_METADATA_MAX_BYTES)}"
+            f"ffprobe could not read '{path}': its metadata (for example its chapter list) "
+            f"is larger than {_format_byte_limit(FFPROBE_METADATA_MAX_BYTES)}; "
+            f"check that the film is intact"
         )
     if code != 0:
         stderr = stderr_bytes.decode(errors="replace").strip()
@@ -239,7 +240,7 @@ def _run_ffprobe_packets_json(
     and metadata ceiling), a packet read's output grows with the packet count
     across a window, which a crafted file controls and which sets its own
     budget. The child runs through `tools.process.run_captured`, whose stdout
-    drainer enforces the hard byte ceiling and whose poll loop honours the
+    drainer enforces the hard byte ceiling and whose wait loop honours the
     timeout and the caller's cancel event, killing the child tree on either.
 
     Args:
@@ -275,7 +276,9 @@ def _run_ffprobe_packets_json(
     if code == CAPTURED_TIMED_OUT:
         raise RuntimeError(f"ffprobe failed for '{path}': timed out after {timeout:.0f}s")
     if code == CAPTURED_OVERFLOW:
-        raise RuntimeError(f"ffprobe packet read for '{path}' exceeded {max_stdout_bytes} bytes")
+        raise RuntimeError(
+            f"ffprobe packet read for '{path}' exceeded {_format_byte_limit(max_stdout_bytes)}"
+        )
     if code != 0:
         stderr = stderr_bytes.decode(errors="replace").strip()
         raise RuntimeError(f"ffprobe error for '{path}': {stderr}")
