@@ -535,7 +535,10 @@ deleting it (delete that file yourself when you are satisfied). It records the r
 (path, size and modification time) as an operator-kept original in the database, which the
 command needs in order to record it; the running watcher re-scans the file within one poll and
 leaves it alone until its bytes change, and `plan` and `encode` without `--db` still check an
-existing instance database read-only for that record. Without a database (`restore` refuses),
+existing instance database read-only for that record. `retained list` and `retained
+restore` treat only a missing database path as no database; when the path cannot be
+inspected (an unsearchable folder, a stale mount), they report it as unreadable with its
+path and exit 1. Without a database (`restore` refuses),
 the undo is the manual rename of the `.shrinkray-original` back to the film’s name; see
 [docs/docker.md](docs/docker.md#restoring-an-original) for the stateless fallback and the
 remaining restore notes. `doctor` names a kept original as `operator kept original` without
@@ -557,7 +560,10 @@ scratch folders — both work without a database, so `doctor` is the last step o
 install. With a database (`metadata.db`, or `--db`) it also reports files the database
 knows but the disk lost and encode rows whose output vanished; `--probe-all` ffprobes
 every file row in that database, so it needs one. It is read-only: it reports, it never
-repairs.
+repairs. Only a missing database path means no database; when the path cannot be inspected
+(an unsearchable folder, a stale mount), `doctor` still runs the toolchain check but reports
+that the library was not checked because the database path cannot be inspected or read, and
+exits 1.
 
 For a catalogued file, `doctor` also reports what an interrupted swap left:
 
