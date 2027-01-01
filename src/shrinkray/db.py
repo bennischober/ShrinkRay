@@ -2125,6 +2125,48 @@ def recorded_skip(connection: sqlite3.Connection, path: Path) -> sqlite3.Row | N
     return latest if plan["skipped_reason"] == planned else None
 
 
+def plan_skips_to_retry(connection: sqlite3.Connection, reason: str) -> list[tuple[Path, int]]:
+    """Returns files whose stored plan is a skip with `reason` about these bytes.
+
+    The stored plan is the latest verdict on a file (one row per file). A plan
+    job records only this row for a gate skip; an encode job records the
+    encode skip row too. The plan matches while its input size and mtime equal
+    the file's current stat, and an open failure means something went wrong
+    since, so the skip is not a verdict to retry (the checks `recorded_skip`
+    makes for an encode row, applied to the plan itself). The watcher uses
+    this to retry films left alone by a failed kept-original lookup once the
+    database can be read again (issue #1047).
+
+    Args:
+        connection (sqlite3.Connection): The database connection.
+        reason (str): The skip reason to look for.
+
+    Returns:
+        list[tuple[Path, int]]: (file path, plan row id) for each such skip.
+    """
+    rows = connection.execute(
+        """
+        SELECT f.path AS path, p.id AS plan_id, p.input_mtime, p.input_size
+        FROM files f
+        JOIN plans p ON p.file_id = f.id
+        WHERE p.skipped_reason = ?
+        """,
+        (reason,),
+    ).fetchall()
+    matches: list[tuple[Path, int]] = []
+    for row in rows:
+        path = Path(str(row["path"]))
+        if _has_open_failure(connection, path):
+            continue
+        try:
+            found = path.stat()
+        except OSError:
+            continue
+        if found.st_size == int(row["input_size"]) and found.st_mtime == float(row["input_mtime"]):
+            matches.append((path, int(row["plan_id"])))
+    return matches
+
+
 def is_swapped_in(connection: sqlite3.Connection, path: Path) -> bool:
     """Whether the file is an output that a swap put at its path (issue #780).
 

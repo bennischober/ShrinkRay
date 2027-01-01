@@ -42,6 +42,7 @@ from shrinkray.engine.pipeline import (
 )
 from shrinkray.engine.plan import (
     KEPT_ORIGINAL_REASON,
+    KEPT_ORIGINAL_UNREADABLE_REASON,
     MIN_ENCODE_SECONDS,
     QualityResult,
     kept_original_error,
@@ -696,6 +697,74 @@ def _refresh_kept_originals(
     finally:
         connection.close()
     return attempted
+
+
+def _retry_kept_check_failures(
+    known: set[str],
+    db_file: Path,
+    retried: set[int],
+) -> None:
+    """Offers films left alone by a failed kept-original lookup for a new decision.
+
+    A resident plan or encode job that could not read the kept-original
+    database recorded the fail-closed skip `kept-original check failed`, and
+    the watcher kept the film's identity, so the film stayed skipped when the
+    database could be read again (issue #1047). On a readable database whose
+    stored plan still holds that skip for the film's bytes, the identity is
+    forgotten so the candidate walk offers the film again; an active
+    kept-original record is left to `_refresh_kept_originals`. Each plan row
+    is offered once, so a queued job is not queued again on every pass while
+    it waits its turn.
+
+    Args:
+        known (set[str]): The watcher's identity keys.
+        db_file (Path): The sqlite database file.
+        retried (set[int]): Plan row ids already offered; pruned when a plan
+            is replaced.
+    """
+    try:
+        connection = db.connect(db_file)
+    except (OSError, sqlite3.Error) as e:
+        log_error(f"Reading the recorded kept-original failures failed: {e} => retried next pass.")
+        return
+    try:
+        try:
+            rows = db.plan_skips_to_retry(connection, KEPT_ORIGINAL_UNREADABLE_REASON)
+        except (OSError, sqlite3.Error) as e:
+            log_error(
+                f"Reading the recorded kept-original failures failed: {e} => retried next pass."
+            )
+            return
+        current = {plan_id for _, plan_id in rows}
+        for path, plan_id in rows:
+            if plan_id in retried:
+                continue
+            try:
+                active = db.kept_original_active(connection, path)
+            except (OSError, sqlite3.Error) as e:
+                log_error(
+                    f"Reading whether '{db.escaped_text(path.name)}' is a kept original "
+                    f"failed: {e} => retried next pass."
+                )
+                continue
+            if active is not None:
+                continue
+            retried.add(plan_id)
+            try:
+                resolved = str(path.resolve())
+            except (OSError, RuntimeError):
+                continue
+            matching = [key for key in known if key.rsplit(":", 2)[0] == resolved]
+            if not matching:
+                continue
+            known.difference_update(matching)
+            log(
+                f"Trying '{db.escaped_text(path.name)}' again: "
+                "the kept-original record can be read again."
+            )
+        retried.intersection_update(current)
+    finally:
+        connection.close()
 
 
 def _is_own_output(movie: Path, db_file: Path) -> bool:
@@ -1725,6 +1794,7 @@ def watch(
     window_reason: str | None = None
     known: set[str] = set()
     reconciled: dict[str, str] = {}
+    retried_plans: set[int] = set()
     if db_file is not None:
         # the scanned library IS the memory (issue #231): every file row holds
         # the mtime+size its decision was made from, so a restart resumes
@@ -1910,6 +1980,7 @@ def watch(
                     continue
                 if db_file is not None:
                     _sync_known_from_db(known, db_file, reconciled)
+                    _retry_kept_check_failures(known, db_file, retried_plans)
                 unreadable_now: list[Path] = []
                 other_errors_now: list[str] = []
                 candidates = [

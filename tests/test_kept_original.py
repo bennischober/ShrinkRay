@@ -2025,6 +2025,135 @@ class TestWatcherNoticesRestoredOriginal(unittest.TestCase):
         self.assertEqual(probe.call_count, 1)
         self.assertEqual(submitted, [])
 
+    def _seed_kept_check_failure(self, *, encode_row: bool) -> None:
+        """Stores the fail-closed skip a resident job records when the db is unreadable."""
+        from shrinkray import service
+        from shrinkray.config import load_config
+
+        found = self.movie.stat()
+        result = engine_plan.QualityResult(
+            input=self.movie,
+            output=self.movie,
+            success=False,
+            error=engine_plan.kept_original_error(engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON),
+            skipped_reason=engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON,
+            input_size=found.st_size,
+            input_mtime=found.st_mtime,
+        )
+        connection = db.connect(self.db_file)
+        try:
+            db.upsert_file(
+                connection,
+                db.MovieRecord(
+                    path=self.movie.resolve(),
+                    mtime=found.st_mtime,
+                    size=found.st_size,
+                    name="movie",
+                    category="C",
+                ),
+            )
+            if encode_row:
+                service.record_quality_results(connection, self.movie, result, load_config())
+            service.record_plan(connection, self.movie, result, load_config())
+        finally:
+            connection.close()
+
+    def _run_watch_passes(self, *, submitted: list[Path], scanned: list[Path]) -> None:
+        stop = threading.Event()
+        sleeps = 0
+
+        def fake_sleep(interval, stop_event=None, **kwargs):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps >= 3 and stop_event is not None:
+                stop_event.set()
+
+        def fake_scan(movie, root, config, db_file=None):
+            scanned.append(Path(movie))
+            return _watch_scan_data(movie, root), None
+
+        stack = ExitStack()
+        with (
+            mock.patch("shrinkray.engine.watch.process_movie", side_effect=fake_scan),
+            mock.patch.object(watch_mod, "probe_duration_seconds", return_value=600.0),
+            mock.patch.object(watch_mod, "find_handbrake", return_value="hb"),
+            mock.patch.object(watch_mod, "_wait_or_stop", side_effect=fake_sleep),
+        ):
+            _isolated_lock(stack, self.tmp.name)
+            with stack:
+                watch_mod.watch(
+                    [self.root],
+                    None,
+                    once=False,
+                    poll_interval=0.01,
+                    stop_event=stop,
+                    db_file=self.db_file,
+                    submit=submitted.append,
+                )
+
+    def test_a_recorded_kept_check_failure_is_retried_when_the_database_is_readable(self) -> None:
+        """Issue #1047: a recorded fail-closed skip is offered again, once."""
+        self._seed_kept_check_failure(encode_row=True)
+        connection = db.connect(self.db_file)
+        try:
+            skip = db.recorded_skip(connection, self.movie)
+            self.assertIsNotNone(skip)
+            self.assertEqual(skip["outcome_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        self._run_watch_passes(submitted=submitted, scanned=scanned)
+        self.assertEqual(scanned, [self.movie], "the film is scanned once, not every pass")
+        self.assertEqual(submitted, [self.movie], "the film is queued once, not every pass")
+
+    def test_a_failed_kept_check_retry_leaves_identities_when_the_database_is_unreadable(
+        self,
+    ) -> None:
+        self._seed_kept_check_failure(encode_row=False)
+        identity = watch_mod._identity(self.movie)
+        known = {identity}
+        retried: set[int] = set()
+        with mock.patch.object(
+            watch_mod.db, "connect", side_effect=OSError("database folder unsearchable")
+        ):
+            watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+        self.assertEqual(known, {identity})
+        self.assertEqual(retried, set())
+
+    def test_a_recorded_kept_check_failure_with_an_active_kept_original_is_not_retried(
+        self,
+    ) -> None:
+        self._seed_kept_check_failure(encode_row=False)
+        connection = db.connect(self.db_file)
+        try:
+            found = self.movie.stat()
+            db.record_kept_original(connection, self.movie, found.st_mtime, found.st_size)
+        finally:
+            connection.close()
+        identity = watch_mod._identity(self.movie)
+        known = {identity}
+        retried: set[int] = set()
+        watch_mod._retry_kept_check_failures(known, self.db_file, retried)
+        self.assertEqual(known, {identity})
+        self.assertEqual(retried, set())
+
+    def test_a_plan_job_kept_check_failure_is_retried_without_an_encode_row(self) -> None:
+        """Issue #1047: a plan job records only the plan, not an encode skip row."""
+        self._seed_kept_check_failure(encode_row=False)
+        connection = db.connect(self.db_file)
+        try:
+            self.assertIsNone(db.recorded_skip(connection, self.movie))
+            latest = connection.execute("SELECT skipped_reason FROM plans").fetchone()
+            self.assertEqual(latest["skipped_reason"], engine_plan.KEPT_ORIGINAL_UNREADABLE_REASON)
+        finally:
+            connection.close()
+        submitted: list[Path] = []
+        scanned: list[Path] = []
+        self._run_watch_passes(submitted=submitted, scanned=scanned)
+        self.assertEqual(scanned, [self.movie])
+        self.assertEqual(submitted, [self.movie])
+
 
 class TestDoctorSurfacesKeptOriginal(unittest.TestCase):
     def setUp(self) -> None:

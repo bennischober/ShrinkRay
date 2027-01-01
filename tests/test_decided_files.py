@@ -20,7 +20,12 @@ from shrinkray.engine import watch as watch_mod
 from shrinkray.engine.encoders import encoder_for
 from shrinkray.engine.identity import capture_run_identity
 from shrinkray.engine.pipeline import Cancelled
-from shrinkray.engine.plan import QualityResult, encode_fingerprint
+from shrinkray.engine.plan import (
+    KEPT_ORIGINAL_UNREADABLE_REASON,
+    QualityResult,
+    encode_fingerprint,
+    kept_original_error,
+)
 from shrinkray.server import jobs
 from shrinkray.tools.vmaf import vmaf_recipe
 from tests.test_watch import _watch_scan_data
@@ -370,6 +375,25 @@ class TestTheSecondJobForAFile(unittest.TestCase):
                 (outcome,) = self._file_job()["outcomes"]
                 self.assertNotIn(jobs.ALREADY_DECIDED, outcome["error"])
                 self.assertNotEqual(self._records(), before)
+
+    def test_a_recorded_kept_check_failure_is_decided_again(self) -> None:
+        """Issue #1047: the fail-closed kept-original skip is not a durable verdict."""
+        found = self.movie.stat()
+        result = QualityResult(
+            input=self.movie,
+            output=self.movie,
+            success=False,
+            target_vmaf=96.0,
+            error=kept_original_error(KEPT_ORIGINAL_UNREADABLE_REASON),
+            skipped_reason=KEPT_ORIGINAL_UNREADABLE_REASON,
+            input_size=found.st_size,
+            input_mtime=found.st_mtime,
+        )
+        service.record_quality_results(self.connection, self.movie, result, self.config)
+        service.record_plan(self.connection, self.movie, result, self.config)
+        (outcome,) = self._file_job()["outcomes"]
+        self.assertNotIn(jobs.ALREADY_DECIDED, outcome["error"])
+        self.search.assert_called_once()
 
     def test_other_settings_decide_the_file_again(self) -> None:
         self._folder_job()
