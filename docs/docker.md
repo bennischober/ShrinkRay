@@ -449,7 +449,25 @@ as an operator-kept original in `/data/metadata.db`: the running watcher re-scan
 within one poll and leaves it alone until its bytes change, and `shrinkray doctor` lists it
 as `operator kept original` (without failing). A restore a crash stopped between its two
 renames is completed by `shrinkray retained recover --dir <folder>` or by running `restore`
-again. Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
+again. A restore killed while it holds the folder's encode lock (a power cut, `docker
+kill`) leaves that lock in place: until the lock has been silent for five minutes,
+`restore` is refused as busy while the original is still retained, and so is `retained
+recover --dir` on a folder where it has recovery to do. The busy message names the holder
+and, while the lock is younger than the five-minute window, the last heartbeat and an
+upper bound on the wait before the folder's encode lock can be taken over, and says to run
+the command again once its holder has stopped; at or past the window, or when its age
+cannot be measured, it states the rule alone. After that window, `restore` finishes a
+restore killed before its second rename, and `retained recover --dir` finishes one killed
+between its two renames (the restore marker `<name>.shrinkray-restore` and
+`<name>.shrinkray-previous` beside the still-retained original). A restore killed before
+its first rename is resumed only by `restore`: `retained recover --dir` does not put it
+back - with `<name>.shrinkray-restore` beside the present film it only removes that
+orphaned marker and leaves the film as it is, and with only the lock left behind it
+reports no interrupted swap and exits 0. A restore killed after its second rename but
+before removing the marker has already put the original back: `retained recover --dir` is
+refused as busy until the lock goes stale, then removes the leftover marker; with the
+marker already removed, only the stale lock is left to expire.
+Recovery takes a `<name>.shrinkray-previous` aside for that interrupted restore
 only while the restore's in-flight marker `<name>.shrinkray-restore` is beside it (the
 restore writes the marker before its two renames and removes it when they finish), so an
 old aside left from an earlier restore beside a later re-encode's

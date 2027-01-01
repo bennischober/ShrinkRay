@@ -513,6 +513,73 @@ class TestRestoreCommand(unittest.TestCase):
         self.assertFalse(self.retained.exists())
         self.assertFalse(restore_marker_path_for(self.movie).exists())
 
+    def test_a_killed_restores_lock_refuses_the_retry_with_the_wait_then_lets_it_through(
+        self,
+    ) -> None:
+        """Issue #1035: a restore killed while holding the folder's encode
+        lock leaves the fresh lock behind. An immediate retry or
+        `retained recover` is refused as busy until the lock has been silent
+        for the stale window, and the refusal names the holder, the wait and
+        that the command can be run again once the holder has stopped."""
+        from loguru import logger
+
+        from shrinkray import replace
+        from shrinkray.engine.lock import _lock_path, stale_window_seconds
+
+        # the restore died between its two renames, holding the folder slot
+        with self.assertRaises(_RestoreCrash), _crash_on_second_rename():
+            replace.restore_original(self.movie)
+        self.assertFalse(self.movie.exists())
+        self.assertTrue(restore_marker_path_for(self.movie).exists())
+        lock = _lock_path(self.root)
+        lock.write_text("999999999 retained-restore 0123456789ab", encoding="ascii")
+        os.utime(lock, None)  # the killed holder's last heartbeat is now
+
+        captured: list[str] = []
+        sink_id = logger.add(lambda message: captured.append(str(message)), level="ERROR")
+        try:
+            result, _text = self._invoke(
+                "retained", "restore", str(self.movie), "--db", str(self.db_file)
+            )
+            self.assertEqual(result.exit_code, 1)
+            refused = "".join(captured)
+            self.assertIn("retained-restore", refused)
+            self.assertIn("last heartbeat 0 min ago", refused)
+            self.assertIn(
+                "the folder's encode lock can be taken over after 5 min without a heartbeat",
+                refused,
+            )
+            self.assertIn(
+                "if its holder has stopped, run the command again after at most 5 min", refused
+            )
+            self.assertFalse(self.movie.exists())
+
+            captured.clear()
+            result, _text = self._invoke(
+                "retained", "recover", "--dir", str(self.root), "--db", str(self.db_file)
+            )
+            self.assertEqual(result.exit_code, 1)
+            held = "".join(captured)
+            self.assertIn(f"left '{self.root}' alone", held)
+            self.assertIn("retained-restore", held)
+            self.assertIn("run the command again after at most 5 min", held)
+            self.assertFalse(self.movie.exists())
+        finally:
+            logger.remove(sink_id)
+
+        # once the lock has been silent for the stale window, the retry takes
+        # the slot and completes the interrupted restore
+        old = time.time() - stale_window_seconds() - 60
+        os.utime(lock, (old, old))
+        result, text = self._invoke(
+            "retained", "restore", str(self.movie), "--db", str(self.db_file)
+        )
+        self.assertEqual(result.exit_code, 0, text)
+        self.assertEqual(self.movie.read_bytes(), b"O" * 1000)
+        self.assertEqual(restore_aside_path_for(self.movie).read_bytes(), b"S" * 400)
+        self.assertFalse(restore_marker_path_for(self.movie).exists())
+        self.assertFalse(lock.exists())
+
     def test_restore_leaves_the_file_alone_while_an_encoder_holds_the_folder(self) -> None:
         from shrinkray import service
         from shrinkray.engine.lock import guard_encodes, try_encode_slot
