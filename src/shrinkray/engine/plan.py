@@ -9,6 +9,7 @@ QualityResult, which lands in pipeline).
 import json
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -114,6 +115,36 @@ def kept_original_error(reason: str) -> str:
     return KEPT_ORIGINAL_UNREADABLE_ERROR
 
 
+def _database_file_present(path: Path) -> bool:
+    """Whether a regular database file stands at a path.
+
+    True for a regular file; False when no regular file stands at the path
+    (nothing is there, or a non-regular entry such as a directory or FIFO).
+    Only absence (ENOENT/ENOTDIR) is treated as a missing path. Any other stat
+    error - an unreadable folder, a stale network handle - propagates so the
+    keep lookup fails closed instead of reading the database as absent
+    (issue #1036).
+
+    Args:
+        path (Path): The database path to inspect.
+
+    Returns:
+        bool: True for a regular file, False when no regular file stands at
+            the path (nothing there, or a non-regular entry).
+
+    Raises:
+        OSError: When the path cannot be inspected for a reason other than
+            absence.
+        ValueError: When the path cannot be represented as a system path
+            (for example an embedded NUL).
+    """
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(mode)
+
+
 def _instance_kept_db() -> Path | None:
     """Returns the instance database the keep lookup may read, when it exists.
 
@@ -123,25 +154,34 @@ def _instance_kept_db() -> Path | None:
     lookup is read-only; an absent database is simply no record.
 
     Returns:
-        Path | None: The existing instance database, or None.
+        Path | None: The existing instance database, or None when none is
+            there.
+
+    Raises:
+        OSError: When the database path cannot be inspected for a reason other
+            than absence.
+        ValueError: When the database path cannot be represented as a system
+            path.
     """
     from shrinkray.engine.pause import state_dir_for_cli
 
     state_dir = state_dir_for_cli(None)
     candidate = state_dir / "metadata.db" if state_dir is not None else Path("metadata.db")
-    return candidate if candidate.is_file() else None
+    return candidate if _database_file_present(candidate) else None
 
 
 def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
     """Returns the kept-original skip reason while the file's bytes match one.
 
-    An explicit `db_file` is used when it exists (opened with schema setup as
-    before). Without one the run creates and writes no database, but an
-    existing instance database is still consulted read-only for a keep
-    recorded by `shrinkray retained restore`. A database that exists but
-    cannot be read is logged and reported as KEPT_ORIGINAL_UNREADABLE_REASON:
-    the file is left alone (invariant 5) rather than encoded on a failed
-    lookup. A database that is absent is no record.
+    An explicit `db_file` is used when a regular file exists there (opened
+    with schema setup as before). Without one the run creates and writes no
+    database, but an existing instance database is still consulted read-only
+    for a keep recorded by `shrinkray retained restore`. A missing path
+    (ENOENT/ENOTDIR) or a non-regular entry at the database name is no record;
+    a database that cannot be inspected (any other stat error, or an
+    unrepresentable path) or read is logged and reported as
+    KEPT_ORIGINAL_UNREADABLE_REASON: the file is left alone (invariant 5)
+    rather than encoded on a failed lookup.
 
     Args:
         input_file (Path): The movie file being decided.
@@ -155,7 +195,15 @@ def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
     from shrinkray import db as _db
 
     if db_file is not None:
-        if not db_file.is_file():
+        try:
+            present = _database_file_present(db_file)
+        except (OSError, ValueError) as e:
+            log_error(
+                f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+                f"failed: {e} => leaving the file alone until the database can be checked."
+            )
+            return KEPT_ORIGINAL_UNREADABLE_REASON
+        if not present:
             return None
         connection = None
         try:
@@ -172,7 +220,14 @@ def kept_original_skip(input_file: Path, db_file: Path | None) -> str | None:
             if connection is not None:
                 connection.close()
         return None
-    lookup = _instance_kept_db()
+    try:
+        lookup = _instance_kept_db()
+    except (OSError, ValueError) as e:
+        log_error(
+            f"Looking up whether '{_db.escaped_text(input_file.name)}' is a kept original "
+            f"failed: {e} => leaving the file alone until the database can be checked."
+        )
+        return KEPT_ORIGINAL_UNREADABLE_REASON
     if lookup is None:
         return None
     try:
