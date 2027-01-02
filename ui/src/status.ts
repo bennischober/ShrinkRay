@@ -140,7 +140,7 @@ export function reasonWords(
     ],
     'kept-original check failed': [
       'ShrinkRay couldn’t check the kept-original record',
-      'ShrinkRay leaves the film alone until it can read the kept-original record.',
+      'ShrinkRay tries again if the file changes, after a restart with “Work the backlog on start” on, or when a new plan or encode job covers the film.',
     ],
   }
   const found = words[reason ?? '']
