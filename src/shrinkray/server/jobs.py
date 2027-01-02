@@ -29,14 +29,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from shrinkray import db
-from shrinkray.config import Conf, encode_window_open, refresh_config
+from shrinkray.config import (
+    Conf,
+    encode_window_open,
+    refresh_config,
+    target_vmaf_warning,
+    validate_target_vmaf,
+)
 from shrinkray.engine.pause import read_pending_cancel_requests, remove_cancel_request
 from shrinkray.engine.pipeline import cap_threads
 from shrinkray.engine.progress import event as progress_event
 from shrinkray.engine.progress import file_state, with_run
 from shrinkray.engine.progress import merge as merge_progress
 from shrinkray.engine.progress import provenance as progress_provenance
-from shrinkray.logger import file_scope, log, log_error
+from shrinkray.logger import file_scope, log, log_error, log_warning
 from shrinkray.replace import STAGING_DIR_PREFIX, swap_leftover
 from shrinkray.tools.process import Cancelled, apply_config, apply_reloaded_config
 
@@ -1622,6 +1628,36 @@ def _raise_if_cancelled(cancel: threading.Event) -> None:
         raise Cancelled("cancelled by user")
 
 
+def _payload_target_vmaf(payload: dict) -> float | None:
+    """Checks a pre-#159 payload's stored target against the shared rules.
+
+    Current payloads carry no ``target_vmaf`` key and use the config's
+    validated target. A job row persisted before #159 still carries the
+    target it was queued with; it passes through ``validate_target_vmaf`` and
+    ``target_vmaf_warning`` like every other entry point, so a stored value
+    below 80 is refused with the shared rule sentence instead of bypassing
+    the floor (issue #1022).
+
+    Args:
+        payload (dict): The job's payload.
+
+    Returns:
+        float | None: The stored target, or None when the payload has no
+        ``target_vmaf`` key.
+
+    Raises:
+        TargetVmafError: The stored target breaks a rule; the message names
+            the rule.
+    """
+    if "target_vmaf" not in payload:
+        return None
+    target = validate_target_vmaf(payload["target_vmaf"])
+    warning = target_vmaf_warning(target)
+    if warning is not None:
+        log_warning(warning)
+    return target
+
+
 def execute_plan(
     job: Job,
     connection: sqlite3.Connection,
@@ -1656,6 +1692,7 @@ def execute_plan(
     payload = job.payload
     config = load_config()
     apply_config(config)
+    payload_target = _payload_target_vmaf(payload)
     movies = resolve_movies(payload, config, connection=connection, db_file=_db_file_of(connection))
 
     plans: list[dict] = []
@@ -1690,6 +1727,7 @@ def execute_plan(
         # (issue #247)
         config = refresh_config()
         apply_reloaded_config(config)
+        target_vmaf = payload_target if payload_target is not None else config.target_vmaf
         at_work.move_to(movie)
         # the completeness witness (issues #437, #479, #586): the boot
         # backlog's jobs run on whatever the boot scan catalogued - a copy
@@ -1787,7 +1825,7 @@ def execute_plan(
                     record_plan(
                         connection,
                         movie,
-                        skipped_result(decision, payload.get("target_vmaf", config.target_vmaf)),
+                        skipped_result(decision, target_vmaf),
                         config,
                     )
                 except (RuntimeError, FileNotFoundError) as e:
@@ -1835,7 +1873,7 @@ def execute_plan(
                 with file_scope(index + 1, total):
                     result = search_quality(
                         decision,
-                        target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+                        target_vmaf=target_vmaf,
                         min_saving_percent=config.min_saving_percent,
                         probe_encoder_preset=payload.get(
                             "probe_encoder_preset", config.handbrake_probe_encoder_preset
@@ -1890,7 +1928,7 @@ def execute_plan(
                 with file_scope(index + 1, total):
                     result = plan_quality(
                         movie,
-                        target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+                        target_vmaf=target_vmaf,
                         min_saving_percent=config.min_saving_percent,
                         probe_encoder_preset=payload.get(
                             "probe_encoder_preset", config.handbrake_probe_encoder_preset
@@ -2029,6 +2067,7 @@ def execute_encode(
         )
     config = load_config()
     apply_config(config)
+    payload_target = _payload_target_vmaf(payload)
     # an omitted output_dir is the IN-PLACE form (issue #192): the backlog's
     # payload carries no output directory, and the job crashed on the
     # unconditional index on every container boot. In place the encode lands
@@ -2098,6 +2137,7 @@ def execute_encode(
             progress,
             config,
             payload,
+            payload_target,
             output_dir=write_dir,
             in_place=output_dir is None,
             layout=layout,
@@ -2141,6 +2181,7 @@ def _stored_plan(
     decision: "Decision",
     config: "Conf",
     payload: dict,
+    target_vmaf: float,
 ) -> sqlite3.Row | None:
     """Returns the plan measured for an eligible file under the job's settings.
 
@@ -2150,6 +2191,7 @@ def _stored_plan(
         decision (Decision): The gates' verdict.
         config (Conf): The settings in effect for this file.
         payload (dict): The job's payload.
+        target_vmaf (float): The job's effective VMAF target.
 
     Returns:
         sqlite3.Row | None: The plan row, or None when nothing valid is stored.
@@ -2159,7 +2201,7 @@ def _stored_plan(
     return stored_plan_row(
         movie,
         decision,
-        target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+        target_vmaf=target_vmaf,
         min_saving_percent=config.min_saving_percent,
         probe_encoder_preset=payload.get(
             "probe_encoder_preset", config.handbrake_probe_encoder_preset
@@ -2172,7 +2214,11 @@ def _stored_plan(
 
 
 def _decided_skip(
-    connection: sqlite3.Connection, movie: Path, config: "Conf", payload: dict
+    connection: sqlite3.Connection,
+    movie: Path,
+    config: "Conf",
+    payload: dict,
+    target_vmaf: float,
 ) -> str | None:
     """Looks up whether a file was already left alone for good (issue #780).
 
@@ -2185,6 +2231,7 @@ def _decided_skip(
         movie (Path): The movie file.
         config (Conf): The settings in effect for this file.
         payload (dict): The job's payload.
+        target_vmaf (float): The job's effective VMAF target.
 
     Returns:
         str | None: The reason it was left alone, or None when it has to be
@@ -2204,7 +2251,7 @@ def _decided_skip(
     reason = str(skip["outcome_reason"])
     if not decision.eligible:
         return reason if decision.skipped_reason == reason else None
-    stored = _stored_plan(connection, movie, decision, config, payload)
+    stored = _stored_plan(connection, movie, decision, config, payload, target_vmaf)
     if stored is None:
         return None
     if reason == db.OUTPUT_NOT_SMALLER:
@@ -2229,6 +2276,7 @@ def _encode_measured(
     progress: ProgressCallback | None,
     config: "Conf",
     payload: dict,
+    payload_target: float | None,
     output_dir: Path,
     in_place: bool,
     layout: "MirroredLayout | None" = None,
@@ -2247,6 +2295,8 @@ def _encode_measured(
         progress: Callback progress(dict) for live updates.
         config: The config to encode with (refreshed per file inside).
         payload (dict): The job's payload.
+        payload_target (float | None): A validated pre-#159 stored target, or
+            None to use the refreshed config value.
         output_dir (Path): Where encoded files are written (a per-run staging
             directory when the job encodes in place).
         in_place (bool): True when the payload named no output directory: a
@@ -2349,6 +2399,7 @@ def _encode_measured(
         # (issue #247); the running encode keeps the settings it started with
         config = refresh_config()
         apply_reloaded_config(config)
+        target_vmaf = payload_target if payload_target is not None else config.target_vmaf
         # the target of a link, whose place an encode takes: the file's failure
         # is kept under it (not Path.resolve: db.record_failure)
         source = Path(os.path.realpath(movie))
@@ -2457,7 +2508,7 @@ def _encode_measured(
             decided = (
                 None
                 if payload.get("overwrite")
-                else _decided_skip(connection, movie, config, payload)
+                else _decided_skip(connection, movie, config, payload, target_vmaf)
             )
             if decided is not None:
                 outcomes.append(
@@ -2501,7 +2552,7 @@ def _encode_measured(
             if not decision.eligible:
                 # a gate skip is recorded exactly as before the split: the skip
                 # verdict rides the encodes row through the same recorder
-                verdict = skipped_result(decision, payload.get("target_vmaf", config.target_vmaf))
+                verdict = skipped_result(decision, target_vmaf)
                 skipped = record_quality_results(
                     connection,
                     movie,
@@ -2526,7 +2577,7 @@ def _encode_measured(
             # measured these bytes and these settings (issue #602's
             # no-double-probe rule): the search stage reports the reuse
             # and the encode boundary below reuses the same plan.
-            stored = _stored_plan(connection, movie, decision, config, payload)
+            stored = _stored_plan(connection, movie, decision, config, payload, target_vmaf)
             if stored is not None:
                 queue.finish_stage(
                     search_row,
@@ -2542,7 +2593,7 @@ def _encode_measured(
                 try:
                     prediction = search_quality(
                         decision,
-                        target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+                        target_vmaf=target_vmaf,
                         min_saving_percent=config.min_saving_percent,
                         probe_encoder_preset=payload.get(
                             "probe_encoder_preset", config.handbrake_probe_encoder_preset
@@ -2620,7 +2671,7 @@ def _encode_measured(
                 decided = (
                     None
                     if payload.get("overwrite")
-                    else _decided_skip(connection, movie, config, payload)
+                    else _decided_skip(connection, movie, config, payload, target_vmaf)
                 )
                 if decided is not None:
                     outcomes.append(
@@ -2691,7 +2742,7 @@ def _encode_measured(
                 result = encode_with_quality(
                     movie,
                     partial_output if partial_output is not None else target,
-                    target_vmaf=payload.get("target_vmaf", config.target_vmaf),
+                    target_vmaf=target_vmaf,
                     min_saving_percent=config.min_saving_percent,
                     encoder=config.handbrake_encoder,
                     probe_encoder_preset=payload.get(
