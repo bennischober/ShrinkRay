@@ -1,6 +1,8 @@
 /** The page of one film (issue #903), rendered against what the server sends:
  * a converted film reads as converted once, its history shows each event once
  * and in order, and a quality is shown only for it. */
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushSync, mount, unmount } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type EncodeRecord, type Job, type Movie, type MovieDetail, type RetainedFile } from './lib/api'
@@ -288,21 +290,35 @@ describe('the page of one film', () => {
     expect(main()).not.toContain('ShrinkRay leaves the film alone until its bytes change.')
   })
 
-  it('says in the history that a failed kept-original check is tried again', async () => {
+  it('says what retries a failed kept-original check', async () => {
+    const retry =
+      'ShrinkRay tries again if the file changes, after a restart with “Work the backlog on start” on, or when a new plan or encode job covers the film.'
     const failed = record({
       outcome: 'skipped',
       outcome_reason: 'kept-original check failed',
+      encoded_at: '2026-12-25 01:00:00',
       encode_seconds: null,
       output_size: 0,
     })
-    detail = { ...detail, history: [failed] }
+    film = row({ encode: failed, plan: null })
+    detail = { ...detail, file: { ...detail.file, ...film }, history: [failed], plan: null }
+    retained = []
     await open()
-    expect(events()).toContain(
-      'Decided to leave it alone. ShrinkRay tries again when it can read the kept-original record.',
-    )
+    expect(headings()).toContain('Left alone. ShrinkRay couldn’t check the kept-original record.')
+    expect(main()).toContain(retry)
+    expect(events()).toContain(`Decided to leave it alone. ${retry}`)
+    expect(main()).not.toContain('until it can read the kept-original record')
     expect(events()).not.toContain(
-      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart if a setting has changed.',
+      'Decided to leave it alone. ShrinkRay looks at it again if the file changes, or after a restart, which looks at every unfinished film again.',
     )
+    // DESIGN.md states the same trigger in the reason and history tables
+    const design = readFileSync(resolve(process.cwd(), '../DESIGN.md'), 'utf8')
+    expect(design).toContain(
+      `| \`kept-original check failed\` | ShrinkRay couldn’t check the kept-original record | ${retry} |`,
+    )
+    expect(design).toContain(`| Decided to leave it alone. ${retry} |`)
+    expect(design).not.toContain('until it can read the kept-original record')
+    expect(design).not.toContain('tries again when it can read the kept-original record')
   })
 
   it('does not call an original lost that may have been brought back', async () => {
