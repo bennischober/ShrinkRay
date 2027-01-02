@@ -250,6 +250,12 @@ One schema for every stage, built by `engine/progress.py` and mirrored in
   shutdown or crash left `interrupted`, before the worker starts and independent
   of `app.auto_backlog` (issue #622): the same row keeps its id and order, a
   pending cancel request wins, and a per-file stage row is history, never resumed.
+- A plan or encode job row persisted before #159 can still carry
+  `payload["target_vmaf"]`; `_payload_target_vmaf` checks it at job start with
+  the shared validator and band warning (issue #1022), so a stored target below
+  80 fails the job with the shared rule sentence instead of bypassing the floor.
+  Current payloads carry no such key and use the refreshed config target per
+  file.
 - `JobQueue` concurrency shape is fixed, not style: `_lock` is never held while waiting
   for the connection gate (`take_next` marks the job under `_lock`, releases it, then
   takes the gate for the RUNNING commit); a failed commit rolls back and restores the
